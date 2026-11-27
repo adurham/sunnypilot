@@ -345,6 +345,12 @@ def hardware_thread(end_event, hw_queue) -> None:
   is_unsupported_combo = COMMA_HARDWARE and HARDWARE.get_device_type() == "tici" and build_metadata.channel_type != "tici"
   timer = StepTimer()
 
+  startup_conditions["not_tici"] = not is_unsupported_combo
+  onroad_conditions["not_tici"] = not is_unsupported_combo
+  # fork: ParamsWorker owns every params write (FORK.md #131); set_alert is idempotent, so this one
+  # startup write replaces the per-iteration set_offroad_alert call upstream moved here.
+  params.set_alert("Offroad_TiciSupport", is_unsupported_combo, extra_text=build_metadata.channel)
+
   while not end_event.is_set():
     sm.update(PANDA_STATES_TIMEOUT)
 
@@ -481,16 +487,6 @@ def hardware_thread(end_event, hw_queue) -> None:
     offroad_mode = params.get_bool("OffroadMode")
     startup_conditions["not_always_offroad"] = not offroad_mode
     onroad_conditions["not_always_offroad"] = not offroad_mode
-
-    # if an unsupported device and branch is detected, going onroad is blocked
-    # only allow going onroad when:
-    # - TIZI, or
-    # - TICI and channel_type is "tici"
-    # (is_unsupported_combo is computed once at startup; set_alert is idempotent - this used to unlink+fsync
-    #  /data/params/d on EVERY iteration)
-    startup_conditions["not_tici"] = not is_unsupported_combo
-    onroad_conditions["not_tici"] = not is_unsupported_combo
-    params.set_alert("Offroad_TiciSupport", is_unsupported_combo, extra_text=build_metadata.channel)
 
     # if the temperature enters the danger zone, go offroad to cool down
     onroad_conditions["device_temp_good"] = thermal_status < ThermalStatus.critical

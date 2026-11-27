@@ -115,6 +115,7 @@ _services: dict[str, tuple] = {
   "offloadDrivingModelData": (False, 20., None, QueueSize.SMALL),
   "offloadModelDataV2SP": (False, 20., None, QueueSize.BIG),
   "liveLocationKalman": (True, 20.),
+  "gpsLocationSP": (True, 20., 20),
 
   # debug
   "uiDebug": (True, 0., 1),
