@@ -211,7 +211,7 @@ index 0133a459..2683d31d 100755
      self._open_window()
      # actuating frames must carry Warn 3; passive frames must carry Warn 0
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 9f86c27e..85026c2c 100644
+index 5e248c65..397250e0 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -80,6 +80,10 @@ class CarStateExt:

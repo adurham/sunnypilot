@@ -1,7 +1,8 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index f0e2581a..31ef38bf 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -178,6 +178,16 @@
+@@ -178,6 +178,16 @@ FCA11_REFUSED_STREAK_CUT = 3
  # disagreement is "we withheld a frame the panda would have accepted". A silent camera does not advance the counter.
  FCA11_CAM_QUIET_MARGIN = 2
  FCA11_CAM_RESUME_FRAMES = HYUNDAI_FCA11_CAM_QUIET_FRAMES + FCA11_CAM_QUIET_MARGIN
@@ -18,7 +19,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
  
  # *** 0053: refusal-cut PROBATION after a resume ***
  # The echo refusal cut (FCA11_REFUSED_STREAK_CUT, consecutive) is what actually protects against the 14d failure
-@@ -1024,6 +1034,9 @@
+@@ -1024,6 +1034,9 @@ class Fca11LongBrake:
      # (saturating). Starts released, like the panda's hyundai_init.
      self.cam_brake = False
      self._cam_quiet = FCA11_CAM_RESUME_FRAMES
@@ -28,7 +29,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      self.camera_braking_alert = False  # transient "camera braking - openpilot braking paused" (CarStateSP)
      # 0053: refusal-cut probation (FCA11_PROBATION_*): actuating echoes left in the window, refused ones counted in it,
      # and whether the window tripped the cut (held until the window closes).
-@@ -1302,6 +1315,26 @@
+@@ -1302,6 +1315,26 @@ class Fca11LongBrake:
        reason = self._last_why if self._last_why not in ("", "disabled") else "release"
        self.log.flush(frame, reason, FCA11_STOP_KPH)
  
@@ -55,7 +56,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
    def observe_echo(self, echoes) -> None:
      """0030 (D2-iii): the car layer's half of the echo-confirmed close.
  
-@@ -1315,6 +1348,8 @@
+@@ -1315,6 +1348,8 @@ class Fca11LongBrake:
      behaviour) until the first call, which is what sets ``_echo_wired``.
      """
      self._echo_wired = True
@@ -64,7 +65,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      if not echoes:
        return
      # 0035: a REFUSED ACTUATING frame while we are still braking restarts the ramp. The panda's onset rule resets its
-@@ -1337,12 +1372,17 @@
+@@ -1337,12 +1372,17 @@ class Fca11LongBrake:
      # zero deadlock. (A refused PASSIVE close frame is the separate re-owe path below, not counted here.)
      refused = sum(1 for src, dat in echoes if int(src) == 192 and len(dat) == 8 and dat[1] != 0)
      accepted = sum(1 for src, dat in echoes if int(src) == 128 and len(dat) == 8 and dat[1] != 0)
@@ -87,7 +88,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      # 0053 divergence guard: an ACCEPTED 0x38D of any shape arms it (the panda is in FCA11-long and taking frames) and
      # breaks a refused-passive streak; a REFUSED PASSIVE echo while we believe the camera is NOT braking extends it.
      if any(int(src) == 128 and len(dat) == 8 for src, dat in echoes):
-@@ -1384,6 +1424,8 @@
+@@ -1384,6 +1424,8 @@ class Fca11LongBrake:
        self._refused_cut = False
        self._pedal_cut = False
      elif refused and self.braking:
@@ -96,7 +97,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
        was = self._refused_streak
        self._refused_streak += refused
        if self._refused_streak >= FCA11_REFUSED_STREAK_CUT:
-@@ -1421,12 +1463,16 @@
+@@ -1421,12 +1463,16 @@ class Fca11LongBrake:
          self._refused_streak = 0         # refusals around the hand-back edge are the hand-back, not a wall
        self.cam_brake = True
        self._cam_quiet = 0
@@ -113,7 +114,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
          # the FIRST host 0x38D after every release is a PASSIVE frame (the camera's idle shape, zero decel - not a
          # probe): it re-opens our stream cleanly at the panda AND is the divergence guard's evidence - the panda
          # refuses a well-formed passive frame ONLY while its own cam_brake still holds.
-@@ -1848,6 +1894,7 @@
+@@ -1848,6 +1894,7 @@ class Fca11LongBrake:
        # 0053: the camera hand-back, the probation and the divergence guard start clean too (the panda's hyundai_init).
        self.cam_brake = False
        self._cam_quiet = FCA11_CAM_RESUME_FRAMES

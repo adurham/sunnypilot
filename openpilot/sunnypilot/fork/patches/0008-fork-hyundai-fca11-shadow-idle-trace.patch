@@ -1,7 +1,8 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 31ef38bf..8c51db2b 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -707,6 +707,16 @@
+@@ -707,6 +707,16 @@ def feel_anticipated_accel(accel: float, slope: float) -> float:
  FCA11_SHADOW_ENV_REMOVED = "FCA11_SHADOW"
  FCA11_V3_BUDGET_S = 0.003          # a V3 post-send step slower than this is an overrun (the 100 Hz frame is 10 ms)
  FCA11_V3_OVERRUN_TRIP = 5          # CONSECUTIVE overruns before V3 is disabled for the ignition (each one is logged)
@@ -18,7 +19,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
  
  
  def shadow_enabled(CP_SP) -> bool:
-@@ -1131,6 +1141,10 @@
+@@ -1131,6 +1141,10 @@ class Fca11LongBrake:
      self._sh_episode_id = 0
      self._sh_ep: dict | None = None
      self._sh_prev_echo: list = []      # 0045 (V3 core only): synthetic ACCEPTED echoes of the previous frame's frames
@@ -29,11 +30,10 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
  
    # ---- window ----
  
-@@ -1775,6 +1789,53 @@
-                                    v3_send_wouldbe=bool(v3_sends), wouldbe_sends=tuple(v3_sends or ()),
+@@ -1776,6 +1790,53 @@ class Fca11LongBrake:
                                     oldlaw_cmd_lsb=ol_lsb, oldlaw_send=bool(ol), oldlaw_instant_lsb=int(inst))
      self._shadow_record(accel, enabled, long_active, CS, frame, personality, accel_law)
-+
+ 
 +  def _shadow_diag_state(self, CS) -> dict:
 +    """0054: the diagnostic tuple the IDLE availability trace watches (and embeds in every idle record as ``diag``).
 +
@@ -80,10 +80,11 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
 +    if due:
 +      self._sh_idle_last_frame = int(frame)
 +    return due
- 
++
    def _shadow_record(self, accel, enabled, long_active, CS, frame: int, personality, accel_law: float) -> None:
      v3 = self._shadow_v3
-@@ -1794,7 +1855,12 @@
+     assert v3 is not None
+@@ -1794,7 +1855,12 @@ class Fca11LongBrake:
                           n_sent=0, v3_min=None, v3_max=0, v3_last=0, oldlaw_instant_max=0, oldlaw_cmd_max=0,
                           cap_hit_frames=0, held_band_frames=0, v_start_mps=v, v_min_mps=v, ask_min_mps2=accel_law,
                           camera_request_seen=False, tier_cap=cap)
@@ -97,7 +98,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
        return   # frame records ride the 50 Hz send slot; an episode close is never missed
      cam = getattr(CS, "fca11_cam_frame", None)
      dat = cam[1] if cam is not None and len(cam[1]) == 8 else None
-@@ -1851,7 +1917,11 @@
+@@ -1851,7 +1917,11 @@ class Fca11LongBrake:
      )
      if self.shadow_log is not None:
        window = bool(v3_braking or self.braking or cam_req or (long_active and accel_law <= FCA11_BRAKE_RELEASE_ACCEL))
@@ -111,9 +112,10 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
        ep.update(frame_end=int(frame), t_wall_end=time.time(), duration_s=round((frame - ep["frame_start"]) * 0.01, 2),
                  v_end_mps=v, end_reason=(why or "release"), v3_min=(ep["v3_min"] or 0))
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
+index 44f8dd8b..947383fa 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
-@@ -44,6 +44,14 @@
+@@ -44,6 +44,14 @@ FORMAT (one JSON object per line, ``sort_keys``; every record has ``"k"`` = reco
                   vRel = vLead - vEgo (< 0 = CLOSING); no lead => lead_present False and every other lead_* null (never 0);
                   low-quality leads are NOT filtered: lead_model_prob / lead_radar are logged raw for an offline gate.
      tier_cap, personality, episode_id (V3 would-be episode; null outside one)
@@ -128,7 +130,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py b/opendbc/sunnyp
    k="ep"     one EPILOGUE per V3 would-be episode (V3 braking true -> false): episode_id, frame/t bounds, duration_s,
               n_frames, n_sent, v3 min/max/last, oldlaw_instant max, oldlaw_cmd max, cap-hit and hold-band frame counts,
               v start/min/end, ask min, camera_request_seen, end_reason, tier_cap.
-@@ -214,6 +222,27 @@
+@@ -214,6 +222,27 @@ class ShadowLogger:
        if len(self._pre) > FCA11_SHADOW_CONTEXT_RECORDS:
          self._pre.pop(0)
  

@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/hyundai/carcontroller.py b/opendbc/car/hyundai/carcontroller.py
-index c099477a..e15704ab 100644
+index 981a30b1..545259bc 100644
 --- a/opendbc/car/hyundai/carcontroller.py
 +++ b/opendbc/car/hyundai/carcontroller.py
 @@ -155,7 +155,8 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea

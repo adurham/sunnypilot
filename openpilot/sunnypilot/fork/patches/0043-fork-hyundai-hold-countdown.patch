@@ -16,7 +16,7 @@ index 5b5f66b4..2ba833aa 100644
    # Fca11LongBrake.on_driver_mark (the single write path of the k="m" record), carried by the controller's 1-frame
    # pattern through CarState, and raised as a 2 s alert by car_specific.py -> events.py. Coupled with custom.capnp
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 85026c2c..f54f4716 100644
+index 397250e0..0fa96a6f 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -298,6 +298,10 @@ class CarStateExt:

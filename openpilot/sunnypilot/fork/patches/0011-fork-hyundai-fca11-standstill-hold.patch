@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index c0b67237a5..664ded9329 100644
+index c0b67237..664ded93 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -742,6 +742,52 @@ FCA11_FEEL_LEAD_LOSS_TAPER_S = 1.0   # then the floor ramps to 0 (~1 LSB per 0.1
@@ -122,7 +122,7 @@ index c0b67237a5..664ded9329 100644
          if not self.braking:
            self._shape_reset()   # a (re)opened episode starts at the floor with the onset hold armed
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
-index 76b7004cab..6422f15845 100644
+index 76b7004c..6422f158 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 @@ -220,11 +220,27 @@ class TestCoastFirst(unittest.TestCase):
@@ -159,7 +159,7 @@ index 76b7004cab..6422f15845 100644
    def test_hold_band_uses_deployed_open(self):
      for v in (0.5, 0.8):   # m/s (<= 3 km/h)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-index 8b3acd1d95..9b7fde658c 100644
+index 8b3acd1d..9b7fde65 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -3491,3 +3491,218 @@ class Test0053CameraHandback(unittest.TestCase):

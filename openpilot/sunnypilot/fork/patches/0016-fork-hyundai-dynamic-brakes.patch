@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index aed26d0..23908e1 100644
+index aed26d06..23908e17 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -71,11 +71,11 @@ class CarParamsSP:
@@ -18,7 +18,7 @@ index aed26d0..23908e1 100644
    # (param HyundaiPedalDeliveryLaw, default OFF). Written ONLY by setup_interfaces from that param; when unset the
    # pedal law is byte-for-byte the deployed linear one (gas_interceptor.get_pedal_command is still what runs).
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index b1c52eb..4c1650b 100644
+index b1c52ebb..4c1650b2 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -870,14 +870,20 @@ FCA11_CRAWL_RELEASE_HOLDOFF_FRAMES = 50   # controller frames at 100 Hz
@@ -189,7 +189,7 @@ index b1c52eb..4c1650b 100644
          ramp = self._dyn_release_level(frame, prev_sent,
                                         standstill=bool(getattr(CS.out, "standstill", False)) or self._feel_standstill_hold)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py b/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
-index f8e16d1..ce75f37 100644
+index f8e16d1f..ce75f378 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
 @@ -92,7 +92,7 @@ def _cp_sp(fca11=True, pedal=True, dyn=False):
@@ -202,7 +202,7 @@ index f8e16d1..ce75f37 100644
  
  
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-index a1320cd..b57e0f2 100644
+index a1320cd4..b57e0f2e 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -3730,7 +3730,7 @@ def _cp_sp(fca11=True, pedal=True, dyn=None):
@@ -355,7 +355,7 @@ index a1320cd..b57e0f2 100644
  
      f_off, win_off = rise(False)
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index a92360f..06a74c6 100644
+index a92360ff..06a74c6c 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
 @@ -181,14 +181,14 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca

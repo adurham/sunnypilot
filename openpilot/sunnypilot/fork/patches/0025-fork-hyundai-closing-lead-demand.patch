@@ -1,6 +1,8 @@
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 55876a61..0cf73847 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -221,7 +221,7 @@
+@@ -221,7 +221,7 @@ FCA11_LOG_ENABLED = os.environ.get("FCA11_LOG_DIR", "") != "0"
  # PID accel bound the interface hands the planner above the floor: 0.30 g cap x the measured
  # delivered/commanded ratio (FCA11_BRAKE_GAIN) + margin. A -2.0 request commands 0.30 g raw
  # (clamped). See the FCA11_BRAKE_GAIN block below for what that ratio is and is NOT.
@@ -9,7 +11,7 @@
  
  # *** FCA11_BRAKE_GAIN — ONE provenance block (the single source of truth for this constant) ***
  #
-@@ -878,6 +878,21 @@
+@@ -878,6 +878,21 @@ FCA11_CRAWL_MIN_LSB = 7                   # LSB: first level with an unambiguous
  # any host 0x38D with either set. A lane that set them (patch 0024) never actuated and has been REMOVED; panda safety is
  # deliberately not relaxed. build_fca11_frame copies both fields from the camera (always 0 here), so they are never ours.
  
@@ -31,14 +33,13 @@
  FCA11_CRAWL_RELEASE_HOLDOFF_S = 0.5       # s: a crawl release stays a release (no re-application chatter at 6-7 LSB)
  FCA11_CRAWL_RELEASE_HOLDOFF_FRAMES = 50   # controller frames at 100 Hz
  
-@@ -2657,7 +2672,31 @@
-       if self.shadow_log is not None:
+@@ -2658,6 +2673,30 @@ class Fca11LongBrake:
          self.shadow_log.epilogue(ep)
        self._sh_ep = None
-+
+ 
 +  def _closing_demand(self, CS, accel: float) -> float:
 +    """The law's OWN closing-lead demand, or ``accel`` unchanged.
- 
++
 +    To stop short of a lead at distance d while closing at c: a = -c^2 / (2 * (d - gap)). Takes the harder of that and
 +    the planner's ask, never softens it, only ever runs on the dynamic-brakes instance, and is capped by the wire gate.
 +    A missing lead, a lead beyond range, or any non-closing state leaves the ask exactly as the planner sent it.
@@ -63,7 +64,7 @@
    def _update_law(self, CC: structs.CarControl, CS, frame: int, personality=PERSONALITY_STANDARD) -> list[CanData]:
      """The FCA11 law path (OLD-LAW, or V3 when affine_gain - never in Shadow). Unchanged by 0045 except its name."""
      sends: list[CanData] = []
-@@ -2821,7 +2860,7 @@
+@@ -2821,7 +2860,7 @@ class Fca11LongBrake:
        self._log_tick(CS, frame, 0)           # 0040: close the episode, if one was open
        return sends
  
@@ -72,9 +73,11 @@
      ok, _why = self.fca11_ok(CS, frame)
      self._last_why = _why  # 0040: this frame's gate reason -> the episode's end_reason if !ok
  
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
+index 88318b2c..3bf07463 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-@@ -4554,3 +4554,47 @@
+@@ -4554,3 +4554,47 @@ class TestNoStopHoldBitsPandaTx(unittest.TestCase):
            lane[byte] |= mask
            lane[7] = hyundai_checksum(bytes(lane[:7]))
            self.assertEqual([False], self._verdicts(tc, [(f, bytes(lane))], lambda x: x), name)

@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 6f08b94..b22cb68 100644
+index 6f08b948..b22cb68e 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -315,7 +315,17 @@ def rate_limit_pedal_command(gas: float, gas_last: float, v_ego: float, launchin
@@ -42,7 +42,7 @@ index 6f08b94..b22cb68 100644
          if delivery_on:
            weight = get_delivery_blend_weight(CS.out.vEgo)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
-index f9a637a..e64b415 100644
+index f9a637a6..e64b4153 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 @@ -2380,3 +2380,32 @@ class TestHandover185:

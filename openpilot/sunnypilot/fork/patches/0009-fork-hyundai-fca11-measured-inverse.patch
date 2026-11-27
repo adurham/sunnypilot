@@ -1,12 +1,11 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 8c51db2b..c0b67237 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -442,8 +442,160 @@
-     msg += "the FCA11 brake-shaping law is enabled ONLY through the HyundaiFca11AffineGain param "
-     msg += "(Params -> initialize_params -> setup_interfaces -> CP_SP.fca11AffineGain, requires HyundaiFca11Brake). Unset the variable."
+@@ -444,6 +444,158 @@ def _refuse_affine_env() -> None:
      raise RuntimeError(msg)
-+
-+
+ 
+ 
 +# *** 0054: FCA11_MEAS_* — the MEASURED ask -> LSB inverse, and the RELEASE BELOW THE FLOOR rule ***
 +#
 +# WHAT IT REPLACES (quoted, so the next reader sees the exact thing rather than a paraphrase):
@@ -78,8 +77,8 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
 +# than this cannot be served by ANY actuating frame; it is commanded at the FLOOR anyway (see the rejected release
 +# variant above: releasing such an ask is a brake loss at exactly the asks where the car needs brake).
 +FCA11_MEAS_FLOOR_EXTRA = FCA11_MEAS_BITE + FCA11_MEAS_K * FCA11_MEAS_FLOOR_LSB / 100.0
- 
- 
++
++
 +# *** 0055: fca11_floor_lsb — the SPEED-INDEXED band floor (4 LSB moving -> 8 LSB in the stop band) ***
 +#
 +# WHY THERE IS A RAMP AT ALL (Fable's ruling on the 0054 stop-band step; intent quoted): 0054 dropped the MOVING floor
@@ -162,7 +161,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
  # *** 0049: FCA11_FEEL_* — brake FEEL on the DEPLOYED (OLD-LAW) path: coast-first open, lag-aware onset ramp through the
  # intermediate LSBs, and an anticipatory release (DEFAULT ON; the shaping/V3 path and cal are untouched) ***
  #
-@@ -482,6 +634,11 @@
+@@ -482,6 +634,11 @@ def _refuse_affine_env() -> None:
  # slows growth), a HARD ask from idle produces the deployed law's frames byte-for-byte, and the steady level for any ask
  # <= -0.5 is unchanged. Every panda contract (Warn 3, +RATE_STEP over the last SENT frame, passive close on every exit,
  # R7 latch, camera hand-back, no auto-resume, arming) is untouched - this block only chooses a level <= the old one.
@@ -174,7 +173,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
  # Set FCA11_FEEL_ENABLED False to restore the pre-0049 OLD-LAW byte-for-byte (read once per instance).
  FCA11_FEEL_ENABLED = True
  FCA11_FEEL_COAST_DECEL = 0.15        # m/s^2 zero-throttle coast near the onset asks (measured 0.13-0.19 by speed band)
-@@ -1088,6 +1245,11 @@
+@@ -1088,6 +1245,11 @@ class Fca11LongBrake:
      self._feel_dwell_slow = 0          # the same, AND vEgo < FCA11_FEEL_DWELL_SLOW_MPS on every counted frame (crawl escape)
      # 0051: the feel FIX round (wobble damping, gentle gain, lead-loss hold). Read ONCE; only ever on the feel path.
      self.feel_fix = self.feel and bool(FCA11_FEEL_FIX_0051)
@@ -186,7 +185,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      self._feel_slope_ant = 0.0         # slow EMA of d(ask)/dt (anticipation only; FCA11_FEEL_SLOPE_ALPHA_0051)
      self._feel_peak = 0.0              # episode peak of the feel accumulator (re-rise deadband reference)
      self._feel_lead_prev = False       # previous frame's lead presence (edge detector)
-@@ -1626,10 +1788,21 @@
+@@ -1626,10 +1788,21 @@ class Fca11LongBrake:
      self._feel_peak = float(seed)      # 0051: the re-rise deadband reference restarts with the episode
      self._feel_ll_frame = None         # 0051: no lead-loss hold survives into a new episode
  
@@ -210,7 +209,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      if not self.feel_fix:
        return feel_target_lsb(a_tgt, personality)
      return feel_gentle_target_lsb(a_tgt, personality, gain_accel=accel, gain_speed=gain_speed)
-@@ -1666,7 +1839,16 @@
+@@ -1666,7 +1839,16 @@ class Fca11LongBrake:
      step the level up at band entry). v_kph None (unit callers) = at speed = the gain in full force."""
      if self._feel_in_hold_band:
        # the stop/hold band runs the DEPLOYED law exactly: request clamped like before, +RATE_STEP over the last sent frame.
@@ -227,7 +226,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
        dec = clamp_dec_cmd(min(dec, self._dec_last_sent + HYUNDAI_FCA11_LONG_RATE_STEP), personality)
        if frame % FCA11_SEND_EVERY == 0:
          self._feel_acc = float(dec)
-@@ -1675,6 +1857,8 @@
+@@ -1675,6 +1857,8 @@ class Fca11LongBrake:
      if frame % FCA11_SEND_EVERY != 0:
        return max(1, min(int(self._feel_acc), self._dec_last_sent + HYUNDAI_FCA11_LONG_RATE_STEP))
      gain_speed = feel_gentle_gain_speed_frac(v_kph) if (self.feel_fix and v_kph is not None) else 1.0
@@ -236,7 +235,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      if self._feel_prev_ask is not None:
        inst = (accel - self._feel_prev_ask) / (FCA11_SEND_EVERY * 0.01)
        self._feel_slope += FCA11_FEEL_SLOPE_ALPHA * (inst - self._feel_slope)
-@@ -1688,7 +1872,7 @@
+@@ -1688,7 +1872,7 @@ class Fca11LongBrake:
      # a trend to run ahead of).
      ant_slope = self._feel_slope_ant if self.feel_fix else self._feel_slope
      a_tgt = accel if ll_floor > 0.0 else feel_anticipated_accel(accel, ant_slope)
@@ -245,7 +244,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      prev = self._feel_acc
      if target > prev:
        rate = feel_rate_lsb_per_sent(accel, prev)
-@@ -1704,11 +1888,14 @@
+@@ -1704,11 +1888,14 @@ class Fca11LongBrake:
        # (30 dips vs 28 with it active, same band-entry result) for no benefit.
        if (self.feel_fix and prev < self._feel_peak - 0.5 and accel > FCA11_FEEL_RATE_SOFT_ACCEL and
            self._feel_slope > FCA11_FEEL_DEEPEN_SLOPE and
@@ -262,7 +261,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      if self.feel_fix:
        self._feel_peak = max(self._feel_peak, new_acc)
      # the panda contract caps the SENT value at +RATE_STEP over the last SENT frame (0 at an episode open -> the first
-@@ -2175,6 +2362,11 @@
+@@ -2175,6 +2362,11 @@ class Fca11LongBrake:
      if self._attrib_hold > 0:
        self._attrib_hold -= 1
        want_brake = False
@@ -274,7 +273,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      # 0051 (c): lead present -> absent EDGE while a feel episode is open and moving (not the hold band, not cal): freeze the
      # last SENT level as a decaying floor (see FCA11_FEEL_LEAD_LOSS_*). The edge is tracked on every frame so a lead lost
      # BEFORE an episode never arms it. Inert off the fix (CS without the lead attribute reads as no lead -> never an edge).
-@@ -2217,7 +2409,8 @@
+@@ -2217,7 +2409,8 @@ class Fca11LongBrake:
          # Release hysteresis: inside the band [-0.50, -0.30] the command is floored at the ONSET value so
          # the ESC never sees a 0 mid-episode (a 0 would be an immediate release, defeating the hysteresis).
          # 0041: the OPT-IN affine law (self.affine_gain, DEFAULT OFF) replaces the through-origin inverse with the

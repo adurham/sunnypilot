@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index a40ac9f..083ed71 100644
+index a40ac9fd..083ed718 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -996,6 +996,96 @@ FCA11_AEB_MAX_MSS2 = 3.4             # m/s^2: the DEPLOYED 30 LSB ceiling - the
@@ -289,7 +289,7 @@ index a40ac9f..083ed71 100644
      if self.feel and self._feel_dwell_slow >= FCA11_FEEL_DWELL_SLOW_FRAMES:
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_track.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_track.py
 new file mode 100644
-index 0000000..412b432
+index 00000000..412b432d
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_track.py
 @@ -0,0 +1,340 @@

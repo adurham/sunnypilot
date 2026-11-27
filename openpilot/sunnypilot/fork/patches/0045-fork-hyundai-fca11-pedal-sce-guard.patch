@@ -108,7 +108,7 @@ index e0fcb1a0..708fd059 100644
      }
  
 diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
-index c953cbb3..18fafdb0 100644
+index d100034c..b8f5d985 100644
 --- a/opendbc/safety/modes/hyundai_common.h
 +++ b/opendbc/safety/modes/hyundai_common.h
 @@ -34,6 +34,10 @@ enum {
@@ -267,7 +267,7 @@ index 090a6e1e..d237859f 100755
      """T5 (G9b, drive-14): the SET runs BEFORE the clear, so a driver input ON the grant frame re-latches (driver
      wins that frame). The frame AFTER the input is released is CLEAN and — because the resume edge already armed
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 18daf68b..fcfddbe3 100644
+index f18a82f7..a616c0d2 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -48,6 +48,10 @@ class CarStateExt:

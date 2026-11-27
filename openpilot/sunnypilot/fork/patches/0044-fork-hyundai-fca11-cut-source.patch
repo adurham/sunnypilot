@@ -25,7 +25,7 @@ index 2ba833aa..ef73ee24 100644
    # openpilot braking is paused and resumes on its own when the camera stops. Coupled with custom.capnp CarStateSP.
    fca11CameraBraking: bool = auto_field()
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index f54f4716..18daf68b 100644
+index 0fa96a6f..f18a82f7 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -289,6 +289,9 @@ class CarStateExt:

@@ -1,6 +1,8 @@
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 5bb6be3d..55876a61 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -869,6 +869,15 @@
+@@ -869,6 +869,15 @@ FCA11_CRAWL_RELEASE_ACCEL = -0.10         # m/s^2: an open episode is not releas
  # 7 LSB reads -20.0 Nm, the same as every level above it, i.e. the clutch is unambiguously open and the creep torque is
  # gone. 6 is the boundary, not yet open; one more LSB costs ~+0.1 m/s^2 of commanded brake at crawl.
  FCA11_CRAWL_MIN_LSB = 7                   # LSB: first level with an unambiguously OPEN clutch (-20 Nm, creep torque gone)
@@ -16,7 +18,7 @@
  FCA11_CRAWL_RELEASE_HOLDOFF_S = 0.5       # s: a crawl release stays a release (no re-application chatter at 6-7 LSB)
  FCA11_CRAWL_RELEASE_HOLDOFF_FRAMES = 50   # controller frames at 100 Hz
  
-@@ -1311,6 +1320,7 @@
+@@ -1311,6 +1320,7 @@ def build_fca11_frame(cam_dat: bytes, cam_alive: int, m: Fca11MirrorFrame) -> by
    setb(31, 1, 1 if m.dec_cmd_act else 0)
    setb(35, 4, int(cam_alive) & 0xF)
  
@@ -24,9 +26,11 @@
    out = bytes(b[:7])
    return out + bytes([hyundai_checksum(out)])
  
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
+index 4545c24c..88318b2c 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-@@ -4440,3 +4440,117 @@
+@@ -4440,3 +4440,117 @@ class TestUrgentBrakeAuthority(unittest.TestCase):
      self.assertEqual(30, fl.personality_max_dec(fl.PERSONALITY_AGGRESSIVE))
      self.assertEqual(30, fl.fca11_standstill_hold_lsb())
      self.assertLessEqual(max(fl.PERSONALITY_MAX_DEC.values()), fl.FCA11_MEAS_CEIL_LSB)

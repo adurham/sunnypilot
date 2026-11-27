@@ -1,7 +1,8 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 69a8d4c9..3740cee1 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -1120,7 +1120,30 @@
+@@ -1120,6 +1120,29 @@ FCA11_CONT_BAND_EXIT_KPH = FCA11_SHAPE_HOLD_EXIT_KPH    # 5 km/h: the blend's ot
  FCA11_CONT_PLANT_LSB = (0, 4, 6, 8, 13, 20, 30)
  FCA11_CONT_PLANT_MSS2 = (0.0, 0.654, 0.794, 0.854, 1.144, 1.224, 2.214)
  
@@ -27,12 +28,11 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
 +# every change (so the steady-state error at a step is <= 0.5 LSB). A monotone ramp produces a monotone level, and
 +# command noise below 0.5 LSB produces no level change at all. 0.0 = plain rounding (the pre-0040 behaviour).
 +FCA11_CONT_QHYST_LSB = 1.0
- 
 +
+ 
  def fca11_cont_coast(v_ego_mps: float) -> float:
    """Engine-braking decel (m/s^2, >= 0) at ``v`` - the smooth monotone fit of the measured foot-off 0x700 ENABLE=0 bins."""
-   return FCA11_CONT_COAST_C * (1.0 - math.exp(-max(0.0, float(v_ego_mps)) / FCA11_CONT_COAST_TAU))
-@@ -1165,6 +1188,29 @@
+@@ -1165,6 +1188,29 @@ def fca11_cont_slope(lsb: float) -> float:
    return max(FCA11_TRACK_MIN_SLOPE, (A[i] - A[i - 1]) / (L[i] - L[i - 1]))
  
  
@@ -62,7 +62,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
  def fca11_cont_gain(personality) -> float:
    """Personality as a continuous GAIN on the demand - the gas law's exact table and position (PERSONALITY_SCALE_V)."""
    try:
-@@ -1842,6 +1888,9 @@
+@@ -1842,6 +1888,9 @@ class Fca11LongBrake:
      self._track_trim = 0.0               # 0035: integral trim (LSB), episode-local
      self._track_hist = deque(maxlen=FCA11_TRACK_LAG_SENT + 1)   # 0035: need per sent frame (the 0.3 s lag line)
      self._track_ceil_hi = False          # 0035 F2: latched raised (30 LSB) ceiling - hysteresis, never re-cut per frame
@@ -72,7 +72,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      # 0034: the stop-hold clutch lane (FCA11_STOP_HOLD_*). Read ONCE, CP_SP only, DEFAULT OFF; never on a disabled
      # instance or the Shadow compute core (whose frames never reach the wire).
      self.stop_hold_clutch = self.enabled and (not self._core) and stop_hold_enabled(CP_SP)
-@@ -2540,6 +2589,11 @@
+@@ -2540,6 +2589,11 @@ class Fca11LongBrake:
        # refuse to guess and leave the actuating frame as it is.
        return brake_sends
      self._dec_last_sent = 0     # the panda's rate reference is this PASSIVE frame now, not the level
@@ -84,7 +84,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      # the wire carried no level: keep the 17c level window and the PLATEAU tracker on the WIRE (a plateau sample at
      # lsb 0 closes the open window and does not qualify - fca11_log.PlateauTracker.sample), so a withheld sub-bite frame
      # can never be logged as a delivered 1-3 LSB plateau.
-@@ -2564,10 +2618,16 @@
+@@ -2564,10 +2618,16 @@ class Fca11LongBrake:
      self._track_reset()
  
    def _track_reset(self) -> None:
@@ -102,7 +102,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
  
    def _track_ceiling(self, need: float, personality) -> int:
      """0035: the tier cap, or the 30 LSB law ceiling while the need exceeds what the tier cap measurably delivers.
-@@ -2657,7 +2717,11 @@
+@@ -2657,7 +2717,11 @@ class Fca11LongBrake:
        # sub-1-LSB it is NOT reset - that is the continuous start of the next episode, not a new bucket.
        self._track_reset()
      if frame % FCA11_SEND_EVERY != 0:
@@ -115,7 +115,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      v = max(0.0, float(v_kph) / 3.6)
      standstill = bool(getattr(CS.out, "standstill", False))
      need = max(0.0, -float(accel_ask))
-@@ -2674,7 +2738,11 @@
+@@ -2674,7 +2738,11 @@ class Fca11LongBrake:
      # domain - what the pads delivered is the measured net decel MINUS the coast the engine is already providing - and
      # only while there IS a demand to correct (see above). `_shape_sent_n` counts SENT frames that actually carried a
      # level, so the 0.5 s delay is 0.5 s of real braking, not of sitting at 0.
@@ -128,7 +128,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
        delivered_b = max(0.0, -float(getattr(CS.out, "aEgo", 0.0)) - fca11_cont_coast(v))
        err = self._track_hist[0] - delivered_b
        ceil_now = float(FCA11_CONT_CEIL_LSB)
-@@ -2682,10 +2750,15 @@
+@@ -2682,10 +2750,15 @@ class Fca11LongBrake:
          self._track_trim += FCA11_TRACK_KI * err * FCA11_SHAPE_SENT_DT
          self._track_trim = max(-FCA11_TRACK_TRIM_DOWN, min(FCA11_TRACK_TRIM_UP, self._track_trim))
      if bn > 0.0:
@@ -145,7 +145,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
        target = 0.0
      # the stop/hold band is a BLEND now: the creep floor (or the standstill hold) fades in over 3->5 km/h instead of
      # swapping the law at 3 km/h. Only while the demand is a stop demand (bn > 0) - the planner asking to move must
-@@ -2695,6 +2768,33 @@
+@@ -2695,6 +2768,33 @@ class Fca11LongBrake:
        hold = float(fca11_standstill_hold_lsb()) if standstill else float(FCA11_CONT_HOLD_FLOOR_LSB)
        target = (1.0 - bw) * target + bw * max(target, hold)
      target = max(0.0, min(float(FCA11_CONT_CEIL_LSB), target))
@@ -179,7 +179,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      rate = FCA11_CONT_JERK * FCA11_SHAPE_SENT_DT / fca11_cont_slope(prev)
      step = float(HYUNDAI_FCA11_LONG_RATE_STEP)
      if target >= prev:
-@@ -2703,7 +2803,23 @@
+@@ -2703,7 +2803,23 @@ class Fca11LongBrake:
        new_acc = max(target, prev - min(step, FCA11_CONT_JERK_DOWN_MULT * rate, float(FCA11_CONT_DOWN_STEP_LSB)))
      new_acc = max(0.0, new_acc)
      self._shape_acc = new_acc
@@ -204,7 +204,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
      if dec > 0:
        if not self._actuating:
          # M3: the harvest counter is PER EPISODE - it restarts when a new episode opens (a cumulative lifetime count
-@@ -3971,6 +4087,11 @@
+@@ -3971,6 +4087,11 @@ class Fca11LongBrake:
            m = Fca11MirrorFrame(dec_cmd=ramp, prefill=True, warn=3, cmd_act=True, dec_cmd_act=False)
            sends.append(CanData(FCA11_ADDR, build_fca11_frame(dat, (cam_alive + 1) & 0xF, m), 0))
            self._dec_last_sent = ramp          # the panda's last ACCEPTED frame is this one
@@ -216,7 +216,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
            self._log_dyn_send(CS, frame, ramp, accel, v_kph_now)
            self._note_sent_level(frame, ramp)  # 17c FEEDBACK: a SENT ramp frame is part of the 5 s level window too
          self._actuating = True
-@@ -3985,6 +4106,25 @@
+@@ -3985,6 +4106,25 @@ class Fca11LongBrake:
          # "cannot jump" note on the ramp branch below promises. While the ramp keeps the episode open the reference
          # stays on the last level actually SENT (restored on the send slot above).
          self._dec_last_sent = 0
@@ -244,6 +244,7 @@ diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/c
            # braking true -> false edge: end the panda episode, owe a passive frame (the clean hand-back).
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py
 new file mode 100644
+index 00000000..9cf566b1
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py
 @@ -0,0 +1,1001 @@
@@ -1250,15 +1251,16 @@ new file mode 100644
 +  unittest.main()
 \ No newline at end of file
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py
+index 88ce4c6a..143aff5c 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py
-@@ -619,8 +619,17 @@
+@@ -619,7 +619,16 @@ class TestPhantomOnTheGasWire(unittest.TestCase):
  
  class TestTrimThroughTheHandover(unittest.TestCase):
    """M4: the feedback trim is held through the coast handover instead of being disarmed on every zero-demand frame,
 -  and it is still dropped when the episode really closes (the phantom hold the original guard was added for)."""
 +  and it is still dropped when the episode really closes (the phantom hold the original guard was added for).
- 
++
 +  0040 slice 1a ships with FCA11_CONT_TRIM_ENABLED = True (the trim is live); the setUp still pins the FLAG-ON branch
 +  for the duration of these tests so they mean the same thing on the trim-off tree they were written against.
 +  """
@@ -1267,14 +1269,14 @@ diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py b/ope
 +    prev = bool(getattr(fl, "FCA11_CONT_TRIM_ENABLED", True))
 +    self.addCleanup(setattr, fl, "FCA11_CONT_TRIM_ENABLED", prev)
 +    fl.FCA11_CONT_TRIM_ENABLED = True
-+
+ 
    def _open(self):
      d = _Drive().run(200, -1.5, v=15.0, a_ego=-1.2)
-     self.assertGreater(d.b._track_trim, 0.0, "the loop must have accumulated a correction to hold")
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py
+index eb59f8d1..947391cc 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py
-@@ -125,8 +125,15 @@
+@@ -125,8 +125,15 @@ class TestSubBiteNeverRidesWithThrottle(unittest.TestCase):
      for mf in (1, 2, 3, 5):
        with self.subTest(model_frames=mf):
          rows = _Replay().run(-0.20, [GHOST] * (5 * mf))

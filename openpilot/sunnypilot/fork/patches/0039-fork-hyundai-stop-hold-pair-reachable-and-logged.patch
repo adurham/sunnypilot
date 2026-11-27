@@ -1,3 +1,87 @@
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index 2683d31d..090a6e1e 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -2983,6 +2983,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+         self._hold_ready(0, dec=8, esc=esc)
+         self.assertFalse(self._tx(self._hold_cmd(8)), f"esc {esc}")
+         self.assertTrue(self._tx(self._brake_cmd(8)))
++
+     # the ack dropping mid-hold refuses the very next pair frame
+     self._hold_ready(0, dec=8)
+     self.assertTrue(self._tx(self._hold_cmd(8)))
+@@ -2993,6 +2994,33 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self._rx(self._user_brake_msg(False))
+     self.assertTrue(self._tx(self._hold_cmd(8)))
+ 
++  def test_0039_accepts_the_logged_route_195_hold_frame(self):
++    """0039: the panda accepts the pair frame the car NOW produces, at the route-195 hold inputs, proven from the wire.
++
++    The camera's own 0x38D on bus 2 at t=9851.314 was `00 00 08 00 d0 7f fe 94`; the production builder turns it into the
++    host frame the car sent 8 ms later, `19 1e 18 00 d8 7f fe d7` (Prefill 1, DecCmd 30, Warn 3, CmdAct 1, DecCmdAct 0,
++    HBA 0, StopReq 0) - reproduced here byte for byte. Adding the pair at that same level changes ONLY CF_VSM_HBACmd,
++    FCA_StopReq and the checksum. The harness encodes exactly those field values, so `_hold_cmd(30)` IS that frame; the
++    inputs are the logged ones (standstill, fastest wheel 0.00-0.31 km/h = raw 0, TCS13 FCA_ACK = StandStill = 1)."""
++    from opendbc.sunnypilot.car.hyundai import fca11_long as fl
++    cam = bytes.fromhex("00000800d07ffe94")
++    logged = bytes.fromhex("191e1800d87ffed7")
++    base = fl.Fca11MirrorFrame(dec_cmd=30, prefill=True, warn=3, cmd_act=True, dec_cmd_act=False)
++    self.assertEqual(logged, fl.build_fca11_frame(cam, 11, base), "the builder must reproduce the logged host frame")
++    held = fl.build_fca11_frame(cam, 11, fl.Fca11MirrorFrame(dec_cmd=30, prefill=True, warn=3, cmd_act=True,
++                                                            dec_cmd_act=False, stop_hold=True))
++    self.assertEqual((1, 1), (fl._get_bits(held, 1, 2), fl._get_bits(held, 21, 1)))
++    # only the two pair fields (and the checksum that covers them) move
++    self.assertEqual(logged[0] & ~0x06, held[0] & ~0x06)     # byte 0 bits 1-2 = CF_VSM_HBACmd
++    self.assertEqual(logged[2] & ~0x20, held[2] & ~0x20)     # byte 2 bit 5  = FCA_StopReq
++    self.assertEqual(logged[1], held[1])
++    self.assertEqual(logged[3:7], held[3:7])
++    self.assertNotEqual(logged[7], held[7])
++    for raw in (0, 1, self.STOP_RAW):                        # logged fastest wheel 0.00-0.31 km/h, bound 1.0
++      with self.subTest(raw=raw):
++        self._hold_ready(raw, dec=30)
++        self.assertTrue(self._tx(self._hold_cmd(30)), f"raw {raw}: the logged hold frame carrying the pair is accepted")
++
+   def test_0036_esc_flags_reset_on_init_and_need_a_fresh_tcs13(self):
+     self._hold_ready(0, dec=8)
+     self.assertTrue(self._tx(self._hold_cmd(8)))
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_log.py b/opendbc/sunnypilot/car/hyundai/fca11_log.py
+index 16eff704..6ef0e852 100644
+--- a/opendbc/sunnypilot/car/hyundai/fca11_log.py
++++ b/opendbc/sunnypilot/car/hyundai/fca11_log.py
+@@ -220,7 +220,8 @@ class EpisodeLogger:
+       self._panda_refused += n
+ 
+   # ------------------------------------------------------------------ record + write
+-  def episode_record(self, frame: int, reason: str, stop_kph: float, cont_low_lsb_frames: int = 0) -> dict | None:
++  def episode_record(self, frame: int, reason: str, stop_kph: float, cont_low_lsb_frames: int = 0,
++                     stop_hold_frames: int = 0, stop_hold_blockers: dict | None = None) -> dict | None:
+     if not self._open or self._frames == 0:
+       return None
+     return {
+@@ -248,6 +249,11 @@ class EpisodeLogger:
+       "aego_min_mss2": _r(self._aego_final),
+       "refused": dict(sorted(self._refused.items())),
+       "refused_panda": self._panda_refused,
++      # 0039: the stop-hold clutch lane's own census. `stop_hold_frames` = SENT frames that carried the HBA/StopReq pair;
++      # `stop_hold_blockers` = {first failing clause: count} for the SENT frames that did not, so the next drive answers
++      # "why was the pair never sent" from the log instead of a source read (route 195: 0 pairs, `lane_off` on 399).
++      "stop_hold_frames": int(stop_hold_frames),
++      "stop_hold_blockers": dict(sorted((stop_hold_blockers or {}).items())),
+       "plateaus": self._plateau_record(),
+       "plateaus_dropped": self.plateau.dropped,
+       "stop_kph": stop_kph,
+@@ -260,8 +266,9 @@ class EpisodeLogger:
+     except Exception:  # noqa: BLE001 - a malformed sample must not cost the whole episode line
+       return []
+ 
+-  def flush(self, frame: int, reason: str, stop_kph: float, cont_low_lsb_frames: int = 0) -> None:
+-    rec = self.episode_record(frame, reason, stop_kph, cont_low_lsb_frames)
++  def flush(self, frame: int, reason: str, stop_kph: float, cont_low_lsb_frames: int = 0,
++            stop_hold_frames: int = 0, stop_hold_blockers: dict | None = None) -> None:
++    rec = self.episode_record(frame, reason, stop_kph, cont_low_lsb_frames, stop_hold_frames, stop_hold_blockers)
+     self.reset()
+     if rec is not None:
+       self._append(rec)
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 index 7018b3ed..69a8d4c9 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
@@ -113,90 +197,6 @@ index 7018b3ed..69a8d4c9 100644
        # G5: an inert controller must not carry debounce/min-on state into a later re-enable.
        self._ask_frames = 0
        self._on_frames = 0
-diff --git a/opendbc/sunnypilot/car/hyundai/fca11_log.py b/opendbc/sunnypilot/car/hyundai/fca11_log.py
-index 16eff704..6ef0e852 100644
---- a/opendbc/sunnypilot/car/hyundai/fca11_log.py
-+++ b/opendbc/sunnypilot/car/hyundai/fca11_log.py
-@@ -220,7 +220,8 @@ class EpisodeLogger:
-       self._panda_refused += n
- 
-   # ------------------------------------------------------------------ record + write
--  def episode_record(self, frame: int, reason: str, stop_kph: float, cont_low_lsb_frames: int = 0) -> dict | None:
-+  def episode_record(self, frame: int, reason: str, stop_kph: float, cont_low_lsb_frames: int = 0,
-+                     stop_hold_frames: int = 0, stop_hold_blockers: dict | None = None) -> dict | None:
-     if not self._open or self._frames == 0:
-       return None
-     return {
-@@ -248,6 +249,11 @@ class EpisodeLogger:
-       "aego_min_mss2": _r(self._aego_final),
-       "refused": dict(sorted(self._refused.items())),
-       "refused_panda": self._panda_refused,
-+      # 0039: the stop-hold clutch lane's own census. `stop_hold_frames` = SENT frames that carried the HBA/StopReq pair;
-+      # `stop_hold_blockers` = {first failing clause: count} for the SENT frames that did not, so the next drive answers
-+      # "why was the pair never sent" from the log instead of a source read (route 195: 0 pairs, `lane_off` on 399).
-+      "stop_hold_frames": int(stop_hold_frames),
-+      "stop_hold_blockers": dict(sorted((stop_hold_blockers or {}).items())),
-       "plateaus": self._plateau_record(),
-       "plateaus_dropped": self.plateau.dropped,
-       "stop_kph": stop_kph,
-@@ -260,8 +266,9 @@ class EpisodeLogger:
-     except Exception:  # noqa: BLE001 - a malformed sample must not cost the whole episode line
-       return []
- 
--  def flush(self, frame: int, reason: str, stop_kph: float, cont_low_lsb_frames: int = 0) -> None:
--    rec = self.episode_record(frame, reason, stop_kph, cont_low_lsb_frames)
-+  def flush(self, frame: int, reason: str, stop_kph: float, cont_low_lsb_frames: int = 0,
-+            stop_hold_frames: int = 0, stop_hold_blockers: dict | None = None) -> None:
-+    rec = self.episode_record(frame, reason, stop_kph, cont_low_lsb_frames, stop_hold_frames, stop_hold_blockers)
-     self.reset()
-     if rec is not None:
-       self._append(rec)
-diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
-index 2683d31d..090a6e1e 100755
---- a/opendbc/safety/tests/test_hyundai.py
-+++ b/opendbc/safety/tests/test_hyundai.py
-@@ -2983,6 +2983,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
-         self._hold_ready(0, dec=8, esc=esc)
-         self.assertFalse(self._tx(self._hold_cmd(8)), f"esc {esc}")
-         self.assertTrue(self._tx(self._brake_cmd(8)))
-+
-     # the ack dropping mid-hold refuses the very next pair frame
-     self._hold_ready(0, dec=8)
-     self.assertTrue(self._tx(self._hold_cmd(8)))
-@@ -2993,6 +2994,33 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
-     self._rx(self._user_brake_msg(False))
-     self.assertTrue(self._tx(self._hold_cmd(8)))
- 
-+  def test_0039_accepts_the_logged_route_195_hold_frame(self):
-+    """0039: the panda accepts the pair frame the car NOW produces, at the route-195 hold inputs, proven from the wire.
-+
-+    The camera's own 0x38D on bus 2 at t=9851.314 was `00 00 08 00 d0 7f fe 94`; the production builder turns it into the
-+    host frame the car sent 8 ms later, `19 1e 18 00 d8 7f fe d7` (Prefill 1, DecCmd 30, Warn 3, CmdAct 1, DecCmdAct 0,
-+    HBA 0, StopReq 0) - reproduced here byte for byte. Adding the pair at that same level changes ONLY CF_VSM_HBACmd,
-+    FCA_StopReq and the checksum. The harness encodes exactly those field values, so `_hold_cmd(30)` IS that frame; the
-+    inputs are the logged ones (standstill, fastest wheel 0.00-0.31 km/h = raw 0, TCS13 FCA_ACK = StandStill = 1)."""
-+    from opendbc.sunnypilot.car.hyundai import fca11_long as fl
-+    cam = bytes.fromhex("00000800d07ffe94")
-+    logged = bytes.fromhex("191e1800d87ffed7")
-+    base = fl.Fca11MirrorFrame(dec_cmd=30, prefill=True, warn=3, cmd_act=True, dec_cmd_act=False)
-+    self.assertEqual(logged, fl.build_fca11_frame(cam, 11, base), "the builder must reproduce the logged host frame")
-+    held = fl.build_fca11_frame(cam, 11, fl.Fca11MirrorFrame(dec_cmd=30, prefill=True, warn=3, cmd_act=True,
-+                                                            dec_cmd_act=False, stop_hold=True))
-+    self.assertEqual((1, 1), (fl._get_bits(held, 1, 2), fl._get_bits(held, 21, 1)))
-+    # only the two pair fields (and the checksum that covers them) move
-+    self.assertEqual(logged[0] & ~0x06, held[0] & ~0x06)     # byte 0 bits 1-2 = CF_VSM_HBACmd
-+    self.assertEqual(logged[2] & ~0x20, held[2] & ~0x20)     # byte 2 bit 5  = FCA_StopReq
-+    self.assertEqual(logged[1], held[1])
-+    self.assertEqual(logged[3:7], held[3:7])
-+    self.assertNotEqual(logged[7], held[7])
-+    for raw in (0, 1, self.STOP_RAW):                        # logged fastest wheel 0.00-0.31 km/h, bound 1.0
-+      with self.subTest(raw=raw):
-+        self._hold_ready(raw, dec=30)
-+        self.assertTrue(self._tx(self._hold_cmd(30)), f"raw {raw}: the logged hold frame carrying the pair is accepted")
-+
-   def test_0036_esc_flags_reset_on_init_and_need_a_fresh_tcs13(self):
-     self._hold_ready(0, dec=8)
-     self.assertTrue(self._tx(self._hold_cmd(8)))
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_diag.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_diag.py
 new file mode 100644
 index 00000000..b27af6d3

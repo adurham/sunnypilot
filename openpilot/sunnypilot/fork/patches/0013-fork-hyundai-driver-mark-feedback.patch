@@ -15,7 +15,7 @@ index 2ba53e58..aed26d06 100644
    # decode; see sunnypilot/car/hyundai/fuel_level.py); 0.0 = not decoded / no valid frame yet.
    # Coupled with custom.capnp CarStateSP.
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index a176ad3f..9f86c27e 100644
+index d0df5db2..5e248c65 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -73,6 +73,9 @@ class CarStateExt:

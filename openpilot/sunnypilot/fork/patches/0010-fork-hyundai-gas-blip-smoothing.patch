@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index f7f1a7966e..d68e34ae0d 100644
+index f7f1a796..d68e34ae 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -258,9 +258,60 @@ def over_speed_release(active: bool, accel: float, v_ego: float, v_cruise: float
@@ -112,7 +112,7 @@ index f7f1a7966e..d68e34ae0d 100644
      # 50 Hz; the pedal only accepts frames whose counter is exactly previous + 1
      send_slot = frame % 2 == 0
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
-index 068a8b1736..cee31f5896 100644
+index 068a8b17..cee31f58 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 @@ -1432,3 +1432,357 @@ class TestFca11LongControllerIntegration:

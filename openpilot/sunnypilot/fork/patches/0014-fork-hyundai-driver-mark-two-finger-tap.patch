@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/driver_mark.py b/opendbc/sunnypilot/car/hyundai/driver_mark.py
-index 25b05ef..02369e2 100644
+index 25b05ef5..02369e2e 100644
 --- a/opendbc/sunnypilot/car/hyundai/driver_mark.py
 +++ b/opendbc/sunnypilot/car/hyundai/driver_mark.py
 @@ -13,8 +13,17 @@ The owner marks felt events with the on-screen bookmark button; what lands in th
@@ -159,7 +159,7 @@ index 25b05ef..02369e2 100644
  
  def mark_source(n_presses: int) -> str:
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index de586d3..b1c52eb 100644
+index de586d3d..b1c52ebb 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -2173,9 +2173,12 @@ class Fca11LongBrake:
@@ -179,7 +179,7 @@ index de586d3..b1c52eb 100644
            mark_level_window_frames=driver_mark.MARK_LEVEL_WINDOW_FRAMES))
      return self._mark_log
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py b/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
-index d77fa0c..f8e16d1 100644
+index d77fa0cd..f8e16d1f 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
 @@ -28,6 +28,16 @@ from opendbc.sunnypilot.car.hyundai import fca11_long as fl

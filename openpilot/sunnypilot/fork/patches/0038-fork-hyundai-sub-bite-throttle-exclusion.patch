@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 87428b0..7018b3e 100644
+index 87428b03..7018b3ed 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -1207,6 +1207,19 @@ FCA11_CRAWL_RELEASE_HOLDOFF_FRAMES = 50   # controller frames at 100 Hz
@@ -177,7 +177,7 @@ index 87428b0..7018b3e 100644
        self._gas_guard_left = 0          # 18x: an actuating frame re-arms the panda's window; the guard restarts at the edge
        self._sent_this_episode = True
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 1973134..b4a4857 100644
+index 19731345..b4a48570 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -734,8 +734,11 @@ class GasInterceptorCarController:
@@ -209,7 +209,7 @@ index 1973134..b4a4857 100644
      # Set on every call (including the inactive frames that reset the episode), after all command paths above.
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py
 new file mode 100644
-index 0000000..eb59f8d
+index 00000000..eb59f8d1
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py
 @@ -0,0 +1,197 @@

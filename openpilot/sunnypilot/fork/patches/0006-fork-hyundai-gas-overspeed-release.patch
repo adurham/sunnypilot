@@ -1,12 +1,11 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+index eef9410d..f7f1a796 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-@@ -229,6 +229,33 @@
-   """accel request -> pedal fraction. Accelerator only: <= 0 means coast, never brake."""
-   return float(np.clip(get_pedal_scale(v_ego, personality) * accel + get_hold_command(v_ego, personality),
+@@ -231,6 +231,33 @@ def get_pedal_command(accel: float, v_ego: float, personality=PERSONALITY_STANDA
                         0., get_personality_ceiling(v_ego, personality)))
-+
-+
+ 
+ 
 +# *** over-speed gas release (route 16a, measured) ***
 +# When the car is ABOVE the cruise set speed and the planner still asks accel <= 0, the hold feedforward must NOT
 +# apply. Route 16a: the owner lowered the set speed 88->80->72 km/h while at 80.6 km/h; for ~20 s the plan asked
@@ -32,10 +31,12 @@ diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypi
 +  return bool(active and accel <= 0. and
 +              0. < v_cruise < V_CRUISE_UNSET_KPH and
 +              v_ego > v_cruise * CV.KPH_TO_MS + OVERSPEED_RELEASE_MARGIN)
- 
- 
++
++
  def rate_limit_pedal_command(gas: float, gas_last: float, v_ego: float, launching: bool = False) -> float:
-@@ -375,16 +402,23 @@
+   """Rise at most get_pedal_rate_up(v_ego, launching) * DT_CTRL per controller frame; fall immediately."""
+   return min(gas, gas_last + get_pedal_rate_up(v_ego, launching) * DT_CTRL)
+@@ -375,16 +402,23 @@ class GasInterceptorCarController:
        self.gas_launching = False
      elif active and not self.fca11_brake.braking and not self.fca11_brake._cal_active:
        accel = CC.actuators.accel

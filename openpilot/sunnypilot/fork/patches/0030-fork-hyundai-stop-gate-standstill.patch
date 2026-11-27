@@ -1,6 +1,8 @@
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index bf468242..dd30c011 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -365,6 +365,30 @@
+@@ -365,6 +365,30 @@ FCA11_SHAPE_JERK_BAND = (0.5, 1.0)
  FCA11_SHAPE_HOLD_BAND_KPH = 3.0    # ENTER the stop/hold band at/below this (or CarState.standstill): floor at the tier cap
  FCA11_SHAPE_HOLD_EXIT_KPH = 5.0    # 0043 v2: EXIT the band only at/above this (hysteresis) - no cap<->level step chatter at 3 km/h
  FCA11_SHAPE_SENT_DT = 0.02         # seconds per SENT (50 Hz) frame: the jerk slew is per SENT frame
@@ -31,7 +33,7 @@
  
  
  def shape_dec_cmd_from_extra(extra: float, cap: int = 30) -> int:
-@@ -2070,7 +2094,52 @@
+@@ -2070,6 +2094,51 @@ class Fca11LongBrake:
      self._shape_acc = float(FCA11_SHAPE_FLOOR_LSB)
      self._shape_sent_n = 0
      self._shape_in_hold_band = False
@@ -45,7 +47,7 @@
 +    self._shape_band_ramp_n: int | None = None       # frames since the timeout ramp started (None = no ramp)
 +    self._shape_band_ramp_frame = 0                  # controller frame the timeout ramp started
 +    self._shape_band_ramp_from = float(FCA11_SHAPE_FLOOR_LSB)
- 
++
 +  def _shape_band_target(self, cap: int, shaped: int, v_kph: float, standstill: bool, hard: bool, frame: int) -> int:
 +    """WI3: the hold band's level target, called on EVERY frame while in the band (see the FCA11_SHAPE_BAND_* block).
 +
@@ -80,11 +82,10 @@
 +      self._shape_band_capped = True
 +    ramp = self._shape_band_ramp_from + (cap - self._shape_band_ramp_from) * frac
 +    return int(min(cap, max(creep, int(ramp))))
-+
+ 
    def _shape_level(self, accel_ask: float, v_kph: float, CS, frame: int,
                     personality=PERSONALITY_STANDARD) -> int:
-     """0043: the raw CR_VSM_DecCmd the SHAPED law requests for one 100 Hz frame (ON path).
-@@ -2093,15 +2162,23 @@
+@@ -2093,15 +2162,23 @@ class Fca11LongBrake:
      elif v_kph >= FCA11_SHAPE_HOLD_EXIT_KPH:
        self._shape_in_hold_band = False
      in_hold_band = self._shape_in_hold_band
@@ -112,9 +113,11 @@
      fast = bool(hard or in_hold_band)
      prev = self._shape_acc
      if (not in_hold_band) and (not hard) and self._shape_sent_n < FCA11_SHAPE_ONSET_HOLD_SENT:
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
+index 9eff4981..08ab077a 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-@@ -2388,15 +2388,19 @@
+@@ -2388,15 +2388,19 @@ class Test0041AffineGain(unittest.TestCase):
      self.assertLess(max(decs), fl.PERSONALITY_MAX_DEC[fl.PERSONALITY_AGGRESSIVE])
  
    def test_shaped_hold_band_edge_is_three_kph(self):
@@ -138,7 +141,7 @@
      b2 = self._brake(True)
      decs2 = []
      for f in range(0, 900, 2):
-@@ -2771,10 +2775,13 @@
+@@ -2771,10 +2775,13 @@ class Test0043ShapedLaw(unittest.TestCase):
        self.assertLessEqual(idx, 8, (p, decs))
  
    def test_hold_band_creep_is_floored_just_above_it_is_not(self):
@@ -154,6 +157,9 @@
      b2 = self._brake(True)
      mover = [d for _, d in self._sent(b2, -0.73, 900, cs=_CS(v_ego=10.0 / 3.6, cam=_cam()))]
      self.assertEqual(6, max(mover))
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_gate.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_gate.py
+new file mode 100644
+index 00000000..de47df3a
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_gate.py
 @@ -0,0 +1,172 @@

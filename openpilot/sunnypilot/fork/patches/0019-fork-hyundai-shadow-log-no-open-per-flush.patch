@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
-index 947383f..d979c71 100644
+index 947383fa..d979c71e 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
 @@ -90,6 +90,8 @@ FCA11_SHADOW_MAX_BYTES = 25 * 1024 * 1024   # per part (a drive, or one part of

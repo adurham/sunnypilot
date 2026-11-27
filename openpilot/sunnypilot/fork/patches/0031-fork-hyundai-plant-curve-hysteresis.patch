@@ -1,6 +1,8 @@
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index dd30c011..c0722d76 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -638,6 +638,30 @@
+@@ -638,6 +638,30 @@ def dec_cmd_from_plant_curve(want_extra: float) -> int:
    return pts_l[-1]
  
  
@@ -31,7 +33,7 @@
  def dec_cmd_from_accel_plant(accel: float, v_ego_mps=None) -> int:
    """The DYNAMIC-BRAKES (ON) ask -> raw CR_VSM_DecCmd: the inverse of the MEASURED plant curve (FCA11_PLANT_*).
  
-@@ -2212,6 +2236,8 @@
+@@ -2212,6 +2236,8 @@ class Fca11LongBrake:
      the last SENT level on a cal->planner hand-off so there is no step), the slope estimate is cleared."""
      self._feel_acc = float(seed)
      self._feel_slope = 0.0
@@ -40,7 +42,7 @@
      self._feel_prev_ask = None
      self._feel_slope_ant = 0.0         # 0051: the slow (anticipation-only) slope EMA
      self._feel_peak = float(seed)      # 0051: the re-rise deadband reference restarts with the episode
-@@ -2248,7 +2274,15 @@
+@@ -2248,7 +2274,15 @@ class Fca11LongBrake:
          # measurably worth (<= 20 LSB / 1.57 m/s^2). The ONE deliberate override is the existing urgent lane (the owner's
          # 0.5 g ruling): a genuine hard-stop PLANNER ask (<= FCA11_URGENT_ASK_MSS2) may still spend the analytic map up to
          # the raised gate, and only ever ADDS to the curve level (max), so the urgent lane can never brake less.
@@ -57,7 +59,7 @@
          if _ceil:
            lsb = max(lsb, dec_cmd_from_accel_measured(a_tgt, v_mps, _ceil))
          return min(effective_max_dec(personality, a_tgt, _ceil), lsb)
-@@ -2528,6 +2562,9 @@
+@@ -2528,6 +2562,9 @@ class Fca11LongBrake:
      ant_slope = self._feel_slope_ant if self.feel_fix else self._feel_slope
      a_tgt = accel if ll_floor > 0.0 else feel_anticipated_accel(accel, ant_slope)
      target = self._feel_target(a_tgt, accel, personality, gain_speed, v_mps)
@@ -67,9 +69,11 @@
      prev = self._feel_acc
      if target > prev:
        rate = feel_rate_lsb_per_sent(accel, prev)
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plant_curve.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plant_curve.py
+index 677681a7..a17c27b9 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plant_curve.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plant_curve.py
-@@ -107,5 +107,69 @@
+@@ -107,5 +107,69 @@ class TestOnPathRequestsTheCurve(unittest.TestCase):
        self.assertEqual(want, off[-1], f"OFF {ask}: the deployed level")
  
  

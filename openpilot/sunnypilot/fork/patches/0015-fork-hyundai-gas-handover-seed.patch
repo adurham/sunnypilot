@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 1e20ac5..32d4a97 100644
+index 1e20ac5f..32d4a973 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -560,6 +560,9 @@ class GasInterceptorCarController:
@@ -80,7 +80,7 @@ index 1e20ac5..32d4a97 100644
  
    def fca11_post_send(self) -> None:
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
-index d539834..53339a6 100644
+index d5398344..53339a6c 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 @@ -777,12 +777,21 @@ class TestPedalFaultClearEndToEnd:

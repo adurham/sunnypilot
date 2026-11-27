@@ -1,6 +1,8 @@
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 2b0d0560..17708cab 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -2223,15 +2223,22 @@
+@@ -2223,15 +2223,22 @@ class Fca11LongBrake:
      the car layer hold on this frame. Lead fields follow the k="f" trace convention (vRel = vLead - vEgo, negative =
      closing; absent lead => lead_present False and every lead value null, never 0)."""
      f = self.frame_now if frame is None else int(frame)
@@ -26,9 +28,11 @@
        personality=int(self._personality_last),
        clutch_tq_nm=getattr(CS, "fca11_clutch_tq_nm", None),
        lead_present=lead is not None,
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py b/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
+index ce75f378..f13c5e80 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
-@@ -536,3 +536,33 @@
+@@ -536,3 +536,33 @@ class TestStreamHeader(TestMarkRecord):
      self.assertIn("swipe", note.lower(), "and the GOOD one")
      self.assertEqual(dm.MARK_GAP_S, hdr[0]["mark_gap_s"])
      self.assertEqual(dm.MARK_PAIR_DEDUP_S, hdr[0]["mark_pair_dedup_s"])

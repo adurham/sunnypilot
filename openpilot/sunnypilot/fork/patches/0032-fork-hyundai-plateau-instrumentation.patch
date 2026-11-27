@@ -1,6 +1,8 @@
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_log.py b/opendbc/sunnypilot/car/hyundai/fca11_log.py
+index 0f6b2115..f5bb9f00 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_log.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_log.py
-@@ -43,7 +43,82 @@
+@@ -43,6 +43,81 @@ FCA11_LOG_DIR = "/data/fca11-log"
  FCA11_LOG_EPISODES = "episodes.jsonl"
  FCA11_LOG_MAX_BYTES = 2 * 1024 * 1024  # rotate past 2 MB so /data cannot fill
  
@@ -17,7 +19,7 @@
 +PLATEAU_V_MIN_MPS = 4.0
 +PLATEAU_MAX = 12
 +_DT = 0.01  # controller frame period (100 Hz); plateau times are frame-derived so they are deterministic
- 
++
 +
 +class PlateauTracker:
 +  """Accumulates the sustained constant-SENT-level windows of ONE episode. Fed one sample per SENT frame."""
@@ -79,11 +81,10 @@
 +    return [{"lsb": p["lsb"], "dur_s": round(p["dur_s"], 2), "v_mps": round(p["_sv"] / p["n"], 2),
 +             "a_mss2": round(p["_sa"] / p["n"], 3), "n": p["n"], "runs": p["runs"]} for p in self.plateaus]
 +
-+
+ 
  class EpisodeLogger:
    """Accumulates one FCA11 braking episode and writes ONE JSON line when the episode ends.
- 
-@@ -90,6 +165,7 @@
+@@ -90,6 +165,7 @@ class EpisodeLogger:
      self._aego_final_frame = -10**9
      self._refused: dict[str, int] = {}
      self._panda_refused = 0
@@ -91,7 +92,7 @@
  
    # ------------------------------------------------------------------ accumulation
    def begin(self, frame: int, v_kph: float, wheel_kph: float | None) -> None:
-@@ -123,6 +199,16 @@
+@@ -123,6 +199,16 @@ class EpisodeLogger:
        self._aego_final = float(aego) if self._aego_final is None else min(self._aego_final, float(aego))
        self._aego_final_frame = frame
  
@@ -108,7 +109,7 @@
    def note_refusal(self, why: str) -> None:
      """A car-layer gate refused this frame (fca11_ok's reason code). Counted only while an episode is open."""
      if self._open and why:
-@@ -158,10 +244,18 @@
+@@ -158,10 +244,18 @@ class EpisodeLogger:
        "aego_min_mss2": _r(self._aego_final),
        "refused": dict(sorted(self._refused.items())),
        "refused_panda": self._panda_refused,
@@ -127,9 +128,11 @@
    def flush(self, frame: int, reason: str, stop_kph: float) -> None:
      rec = self.episode_record(frame, reason, stop_kph)
      self.reset()
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index c0722d76..4cf7588d 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-@@ -1680,6 +1680,7 @@
+@@ -1680,6 +1680,7 @@ class Fca11LongBrake:
      self._mark_alert = driver_mark.MARK_CODE_NONE   # 0 none, 1 "marked GOOD", 2 "marked BAD" (CarStateSP.driverMark)
      self._mark_alert_until = -1        # controller frame the current confirmation expires on
      self._lsb_hist = deque(maxlen=driver_mark.MARK_LEVEL_WINDOW_FRAMES)  # (frame, lsb) of SENT actuating frames
@@ -137,7 +140,7 @@
      self._frame_last = 0               # last controller frame seen by update() (the record's frame reference)
      self._ask_last = 0.0               # the planner ask consumed this frame, clipped to FCA11_A_MAX_MSS2
      self._personality_last = 0         # raw LongitudinalPersonality of the last frame
-@@ -1887,6 +1888,13 @@
+@@ -1887,6 +1888,13 @@ class Fca11LongBrake:
          self.log.begin(frame, v_kph, wheel_kph)
        self.log.note_frame(frame, dec_cmd, v_kph, wheel_kph, getattr(CS.out, "aEgo", None),
                            bool(CS.out.standstill), FCA11_STOP_KPH)
@@ -151,7 +154,7 @@
      elif self.log._open:
        reason = self._last_why if self._last_why not in ("", "disabled") else "release"
        self.log.flush(frame, reason, FCA11_STOP_KPH)
-@@ -2416,6 +2424,7 @@
+@@ -2416,6 +2424,7 @@ class Fca11LongBrake:
      """Remember the level actually SENT this frame (the k="b" population), so a mark can report the last 5 s of our
      own level. A bounded deque push: no I/O, no send-path read, nothing that can change a CanData byte."""
      self._lsb_hist.append((int(frame), int(lsb)))
@@ -159,7 +162,10 @@
  
    def _mark_writer(self):
      """The writer for the k="m" channel: the SAME stream (fca11-shadow.jsonl) and the SAME one-writer-per-path rule as
---- /dev/nullopendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py
+new file mode 100644
+index 00000000..9a78dfcc
+--- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py
 @@ -0,0 +1,235 @@
 +"""

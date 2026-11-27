@@ -200,10 +200,10 @@ index cbff8c96..4902bcfe 100644
  
    // BUTTONS: used for resume spamming and cruise cancellation
 diff --git a/opendbc/safety/tests/libsafety/safety.c b/opendbc/safety/tests/libsafety/safety.c
-index 458ccee0..a313f721 100644
+index d32af971..4b42010e 100644
 --- a/opendbc/safety/tests/libsafety/safety.c
 +++ b/opendbc/safety/tests/libsafety/safety.c
-@@ -388,6 +388,15 @@ int get_gas_interceptor_prev(void){
+@@ -396,6 +396,15 @@ int get_gas_interceptor_prev(void){
    return gas_interceptor_prev;
  }
  
@@ -631,7 +631,7 @@ index 73dfe243..27013a86 100755
  @parameterized_class(LDA_BUTTON)
  class TestHyundaiNonSCCCN7SteerRampSafety(TestHyundaiNonSCCSafety):
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 4bf62c64..360eb69b 100644
+index 35ab457d..c0917160 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -54,6 +54,7 @@ class CarStateExt:

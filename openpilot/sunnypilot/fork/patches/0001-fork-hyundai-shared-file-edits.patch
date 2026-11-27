@@ -24,7 +24,7 @@ index f55d12c4..89f842ce 100644
          if state is None or len(dat) > 64:
            continue
 diff --git a/opendbc/car/hyundai/carcontroller.py b/opendbc/car/hyundai/carcontroller.py
-index 3b6e8909..c099477a 100644
+index 54b3d91e..981a30b1 100644
 --- a/opendbc/car/hyundai/carcontroller.py
 +++ b/opendbc/car/hyundai/carcontroller.py
 @@ -10,6 +10,7 @@ from opendbc.car.interfaces import CarControllerBase
@@ -204,7 +204,7 @@ index ed76996c..bbfc0f4a 100644
 +      parsers[Bus.cam].capture_addrs.add(FCA11_ADDR)
 +    return parsers
 diff --git a/opendbc/car/hyundai/interface.py b/opendbc/car/hyundai/interface.py
-index fe06e24c..3ca9a75d 100644
+index a0dd8e27..9a15a377 100644
 --- a/opendbc/car/hyundai/interface.py
 +++ b/opendbc/car/hyundai/interface.py
 @@ -2,13 +2,14 @@ from opendbc.car import Bus, get_safety_config, structs, uds
@@ -245,7 +245,7 @@ index fe06e24c..3ca9a75d 100644
    @staticmethod
    def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
      ret.brand = "hyundai"
-@@ -215,6 +231,22 @@ class CarInterface(CarInterfaceBase):
+@@ -226,6 +242,22 @@ class CarInterface(CarInterfaceBase):
        stock_cp.pcmCruise = True
        ret.safetyParam |= HyundaiSafetyFlagsSP.NON_SCC
  
@@ -268,7 +268,7 @@ index fe06e24c..3ca9a75d 100644
      # untested non-SCC platforms, need user validations
      if stock_cp.carFingerprint in (CAR.HYUNDAI_BAYON_1ST_GEN_NON_SCC, CAR.KIA_FORTE_2021_NON_SCC,
                                     CAR.KIA_SELTOS_2023_NON_SCC, CAR.GENESIS_G70_2021_NON_SCC):
-@@ -237,8 +269,9 @@ class CarInterface(CarInterfaceBase):
+@@ -248,8 +280,9 @@ class CarInterface(CarInterfaceBase):
      if communication_control is None:
        communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, 0x80 | uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX, uds.MESSAGE_TYPE.NORMAL])
  
@@ -281,7 +281,7 @@ index fe06e24c..3ca9a75d 100644
        if CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG.value:
          addr, bus = 0x730, CanBus(CP).ECAN
 diff --git a/opendbc/car/hyundai/values.py b/opendbc/car/hyundai/values.py
-index 4afdb88a..a5588c86 100644
+index 8cdd5d81..7f94b55e 100644
 --- a/opendbc/car/hyundai/values.py
 +++ b/opendbc/car/hyundai/values.py
 @@ -56,6 +56,13 @@ class CarControllerParams:
@@ -421,7 +421,7 @@ index 61657042..4cef9eff 100644
 +  nModeELSD: int = auto_field()         # 0 Normal / 1 Sport / 2 Sport+
 +  nModeSteering: int = auto_field()     # 0 Comfort / 1 Normal / 2 Sport
 diff --git a/opendbc/dbc/generator/hyundai/hyundai_can.dbc b/opendbc/dbc/generator/hyundai/hyundai_can.dbc
-index b147f22f..b9f35ffb 100644
+index 067dacd2..db1fe112 100644
 --- a/opendbc/dbc/generator/hyundai/hyundai_can.dbc
 +++ b/opendbc/dbc/generator/hyundai/hyundai_can.dbc
 @@ -1370,10 +1370,12 @@ BO_ 1292 CLU13: 8 CLU
@@ -437,7 +437,7 @@ index b147f22f..b9f35ffb 100644
   SG_ CF_Clu_IsaMainSW : 43|1@1+ (1.0,0.0) [0.0|1.0] ""  EMS
   SG_ CF_Clu_LdwsLkasSW : 56|1@1+ (1.0,0.0) [0.0|1.0] ""  LDWS_LKAS
   SG_ CF_Clu_AltLStatus : 59|1@1+ (1.0,0.0) [0.0|1.0] ""  BCM,DATC,EMS
-@@ -1673,15 +1675,47 @@ BO_ 683 ESCC: 8 XXX
+@@ -1676,6 +1678,34 @@ BO_ 683 ESCC: 8 XXX
   SG_ ACC_ObjDist : 33|11@1+ (0.1,0) [0|204.7] "m" ABS,ESC
   SG_ CR_VSM_DecCmd_FCA11 : 56|8@1+ (0.01,0) [0|2.55] "g" ESC
  
@@ -472,9 +472,10 @@ index b147f22f..b9f35ffb 100644
  CM_ "BO_ E_EMS11: All (plug-in) hybrids use this gas signal: CR_Vcu_AccPedDep_Pos, and all EVs use the Accel_Pedal_Pos signal. See hyundai/values.py for a specific car list";
  CM_ 145 "Contains signal with accelerator pedal press. Used by fuel cell hydrogen-powered (FCEV) cars such as the 2021 Hyundai Nexo.";
  CM_ 512 "Contains signal with gear shifter. Used by fuel cell hydrogen-powered (FCEV) cars such as the 2021 Hyundai Nexo.";
- CM_ SG_ 871 CF_Lvr_IsgState "Idle Stop and Go";
- CM_ SG_ 1056 SCCInfoDisplay "Goes to 1 for a second while transitioning from Cruise Control to No Message";
- CM_ SG_ 1348 SpeedLim_Nav_Clu "Speed limit displayed on Nav, Cluster and HUD";
+@@ -1685,9 +1715,13 @@ CM_ SG_ 1348 SpeedLim_Nav_Clu "Speed limit displayed on Nav, Cluster and HUD";
+ CM_ SG_ 882 EV_MOTOR_TORQUE "EV Drive motor torque, negative when regen braking, falls to zero or pos when friction only is braking. Raw units. Hybrids use these bits for SLC_SET_SPEED";
+ CM_ SG_ 1426 EV_MOTOR_POWER "EV Drive motor power, negative when regen braking. Matches the Drivetrain kW on the infotainment's Electricity Use page, scale provisional";
+ CM_ SG_ 1429 EV_BATTERY_POWER "EV Battery power, negative when regen is charging it. Raw units";
 +CM_ SG_ 1292 CF_Clu_DriveMode "Current drive mode: 1 Normal, 2 Eco, 3 Sport, 6 N Custom, 7 N. Bits 44-47 were undefined; decode from route 00000147 (car-features/0x4a0-decode.md).";
 +CM_ SG_ 1292 CF_Clu_EcoDriveInf "On CN7 (Elantra N) this low nibble carries the N Custom slot (0 not N Custom, 1 slot 1, 2 slot 2) when CF_Clu_DriveMode=6.";
 +CM_ SG_ 897 CF_Mdps_CurrMode "MDPS steering mode: 0 Normal, 1 Sport, 3 N. Corroborates the CLU13 drive mode; NOT an alive counter (that is CF_Mdps_AliveCnt).";
@@ -485,7 +486,7 @@ index b147f22f..b9f35ffb 100644
  VAL_ 871 CF_Lvr_IsgState 0 "enabled" 1 "activated" 2 "unknown" 3 "disabled";
  VAL_ 871 CF_Lvr_Gear 12 "T" 4 "S" 5 "D" 8 "S" 6 "N" 7 "R" 0 "P";
  VAL_ 882 Elect_Gear_Shifter 4 "S" 5 "D" 8 "S" 6 "N" 7 "R" 0 "P";
-@@ -1696,3 +1730,31 @@ VAL_ 1157 LFA_SysWarning 0 "no_message" 1 "switching_to_hda" 2 "switching_to_scc
+@@ -1702,3 +1736,31 @@ VAL_ 1157 LFA_SysWarning 0 "no_message" 1 "switching_to_hda" 2 "switching_to_scc
  VAL_ 1157 LFA_Icon_State 0 "no_wheel" 1 "white_wheel" 2 "green_wheel" 3 "green_wheel_blink";
  VAL_ 1157 HDA_SysWarning 0 "no_message" 1 "driving_convenience_systems_cancelled" 2 "highway_drive_assist_system_cancelled";
  VAL_ 1322 CF_Clu_Gear 1 "P" 2 "R" 4 "N" 8 "D";
@@ -2030,10 +2031,10 @@ index 51a21abe..cbff8c96 100644
    .get_checksum = hyundai_get_checksum,
    .compute_checksum = hyundai_compute_checksum,
 diff --git a/opendbc/safety/modes/hyundai_canfd.h b/opendbc/safety/modes/hyundai_canfd.h
-index 1d3864c8..adc4c100 100644
+index 5e0aa1f5..8bea8214 100644
 --- a/opendbc/safety/modes/hyundai_canfd.h
 +++ b/opendbc/safety/modes/hyundai_canfd.h
-@@ -268,6 +268,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
+@@ -281,6 +281,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
      {0x160, 0, 16, .check_relay = (longitudinal)}, /* ADRV_0x160 */ \
  
    hyundai_common_init(param);
@@ -2047,7 +2048,7 @@ index 1d3864c8..adc4c100 100644
    gen_crc_lookup_table_16(0x1021, hyundai_canfd_crc_lut);
    hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
 diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
-index 792014e3..c953cbb3 100644
+index 3fae78ec..d100034c 100644
 --- a/opendbc/safety/modes/hyundai_common.h
 +++ b/opendbc/safety/modes/hyundai_common.h
 @@ -22,7 +22,18 @@ enum {
@@ -2488,7 +2489,7 @@ index 792014e3..c953cbb3 100644
    }
  }
  
-@@ -135,12 +515,17 @@ void hyundai_common_cruise_buttons_check(const int cruise_button, const bool mai
+@@ -135,12 +515,19 @@ void hyundai_common_cruise_buttons_check(const int cruise_button, const bool mai
      hyundai_last_button_interaction = SAFETY_MIN(hyundai_last_button_interaction + 1U, HYUNDAI_PREV_BUTTON_SAMPLES);
    }
  
@@ -2499,20 +2500,22 @@ index 792014e3..c953cbb3 100644
 -    if (set || res) {
 -      controls_allowed = true;
 +  if (hyundai_longitudinal || hyundai_gas_interceptor) {
++    // RES/SET falling edges. Computed for BOTH modes: upstream's heartbeat-mismatch reset
++    // (opendbc #562) keys on them, while in pedal mode they still never grant controls.
++    const bool set = (cruise_button != HYUNDAI_BTN_SET) && (cruise_button_prev == HYUNDAI_BTN_SET);
++    const bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (cruise_button_prev == HYUNDAI_BTN_RESUME);
 +    if (hyundai_gas_interceptor) {
 +      // pedal mode: the pause/resume release is the only grant; up/down (RES/SET) edges never grant (buttons-v3)
 +      hyundai_gas_interceptor_pause_button_check(cruise_button);
 +    } else {
 +      // enter controls on falling edge of resume or set
-+      bool set = (cruise_button != HYUNDAI_BTN_SET) && (cruise_button_prev == HYUNDAI_BTN_SET);
-+      bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (cruise_button_prev == HYUNDAI_BTN_RESUME);
 +      if (set || res) {
 +        controls_allowed = true;
 +      }
      }
  
      // exit controls on cancel press
-@@ -149,7 +534,9 @@ void hyundai_common_cruise_buttons_check(const int cruise_button, const bool mai
+@@ -149,7 +536,9 @@ void hyundai_common_cruise_buttons_check(const int cruise_button, const bool mai
      }
  
      // toggle main cruise state on rising edge of main cruise button
@@ -2540,7 +2543,7 @@ index 37b855b7..67e241d2 100644
                continue
              volkswagen_shared = ('TestVolkswagenMqb', 'TestVolkswagenMlb', 'TestVolkswagenMeb')
 diff --git a/opendbc/safety/tests/libsafety/safety.c b/opendbc/safety/tests/libsafety/safety.c
-index 4266125b..458ccee0 100644
+index bed363f3..d32af971 100644
 --- a/opendbc/safety/tests/libsafety/safety.c
 +++ b/opendbc/safety/tests/libsafety/safety.c
 @@ -13,6 +13,57 @@ uint32_t microsecond_timer_get(void) {
@@ -2601,7 +2604,7 @@ index 4266125b..458ccee0 100644
  bool safety_config_valid() {
    if (current_safety_config.rx_checks_len <= 0) {
      printf("missing RX checks\n");
-@@ -357,4 +408,7 @@ void init_tests(void){
+@@ -365,4 +416,7 @@ void init_tests(void){
    mads_button_press = MADS_BUTTON_UNAVAILABLE;
    heartbeat_engaged_mads = false;
    heartbeat_engaged_mads_mismatches = 0U;
@@ -6469,7 +6472,7 @@ index 2fbf863f..0b8e6d14 100644
 -  return packer.make_can_msg("GAS_COMMAND", 0, values)
 +  return packer.make_can_msg(msg_name, 0, values)
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 776efb4f..4bf62c64 100644
+index 5cc8c001..35ab457d 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -7,11 +7,25 @@ See the LICENSE.md file in the root directory for more details.
