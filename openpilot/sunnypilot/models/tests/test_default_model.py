@@ -8,7 +8,6 @@ See the LICENSE.md file in the root directory for more details.
 import os
 import subprocess
 
-from openpilot.sunnypilot import get_file_hash
 import hashlib
 from openpilot.common.test import OpenpilotTestCase
 
@@ -34,7 +33,10 @@ class TestDefaultModel(OpenpilotTestCase):
   def test_compare_onnx_hashes(self):
     dm = _default_model()
     fields = dm._read_model_name_fields()
-    supercombo_hash = get_file_hash(dm.SUPERCOMBO_ONNX_PATH)
+    # The ONNX lives in LFS, and CI checks out without smudging it: hashing the working-tree file
+    # would hash the ~130-byte pointer, never the model. The LFS OID *is* the sha256 of the content,
+    # so read it from git exactly like the big-pkl test below does.
+    supercombo_hash = _get_lfs_oid(os.path.relpath(dm.SUPERCOMBO_ONNX_PATH, os.getcwd()))
     fingerprint = f"{supercombo_hash}:{fields.get('DEFAULT_MODEL', '')}:{fields.get('DEFAULT_MODEL_REF', '')}"
     combined_hash = hashlib.sha256(fingerprint.encode()).hexdigest()
 
