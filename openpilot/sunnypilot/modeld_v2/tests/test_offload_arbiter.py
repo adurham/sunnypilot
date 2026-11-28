@@ -388,6 +388,10 @@ class TestSocketPath(unittest.TestCase):
         s.close()
       except Exception:
         pass
+    # set_fake_prefix is process-global and msgq keeps it until it is deleted: leaving it set points
+    # every later test in this worker at /dev/shm/msgq_arbtest-<pid>, whose directory the prefix exit
+    # below removes -- those tests then fail (or block) on sockets that can never exist.
+    msgq.delete_fake_prefix()
     self._prefix.__exit__(None, None, None)
 
   def _publish_set(self, fid, t_ns, timeout_s=6.0):
