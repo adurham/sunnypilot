@@ -87,6 +87,10 @@ submodules = [
   "rednose",
   "teleoprtc",
   "tinygrad",
+  # the jetlink submodule is a python package (jetlink_repo/pyproject.toml, name "jetlink"). openpilot's
+  # sunnypilot/jetlink_adapter and its tests `import jetlink`, so it is installed the same way as the other
+  # submodules instead of relying on the submodule path being on PYTHONPATH.
+  "jetlink",
 ]
 
 [project.urls]
@@ -95,6 +99,14 @@ Homepage = "https://github.com/commaai/openpilot"
 [dependency-groups]
 standalone = [
   "openpilot[submodules]",
+]
+# Test tooling, not a shipped dependency. `tools/op.sh test` imports every test module (tools/test_runner.py),
+# and the fork's own modules (openpilot/offload/**, openpilot/sunnypilot/fork/tests/**) import pytest at module
+# scope for pytest.raises/monkeypatch. A group is the right home: scripts/lint/check_dependencies.py budgets
+# project.dependencies + optional-dependencies (the shipped footprint), and `uv sync` installs default groups,
+# so `tools/op.sh setup` gets pytest without moving that budget.
+test = [
+  "pytest",
 ]
 
 [build-system]
@@ -114,7 +126,7 @@ quiet-level = 3
 # if you've got a short variable name that's getting flagged, add it here
 ignore-words-list = "bu,ro,te,ue,alo,hda,ois,nam,nams,ned,som,parm,setts,inout,warmup,bumb,nd,sie,preints,whit,indexIn,ws,uint,grey,deque,stdio,amin,BA,LITE,atEnd,UIs,errorString,arange,FocusIn,od,tim,relA,hist,copyable,jupyter,thead,TGE,abl,lite,ser"
 builtin = "clear,rare,informal,code,names,en-GB_to_en-US"
-skip = "*.po, uv.lock, *.onnx, *.pem, */c_generated_code/*, docs/assets/*, openpilot/tools/plotjuggler/layouts/*, openpilot/selfdrive/assets/offroad/mici_fcc.html, ./openpilot/third_party/*, ./openpilot/cereal/gen/*"
+skip = "*.po, uv.lock, *.onnx, *.pem, */c_generated_code/*, docs/assets/*, openpilot/tools/plotjuggler/layouts/*, openpilot/selfdrive/assets/offroad/mici_fcc.html, ./openpilot/third_party/*, ./openpilot/cereal/gen/*, openpilot/sunnypilot/fork/patches/*"
 
 # https://docs.astral.sh/ruff/configuration/#using-pyprojecttoml
 [tool.ruff]
@@ -160,6 +172,15 @@ quote-style = "preserve"
 [tool.ty.src]
 exclude = [
   "openpilot/third_party/",
+  # Offline harness / probe / bench scripts: not shipped, not imported by the car, and never run by CI's test
+  # runner as a test (the probe/harness entry points are invoked by hand). Everything else -- production code
+  # and the tests that do run -- is checked.
+  "openpilot/sunnypilot/fork/tests/check_e2e_gate_logs.py",   # route-log analysis harness
+  "openpilot/sunnypilot/fork/tests/test_esc_probe_0027.py",   # ESC probe script
+  "openpilot/offload/device/bench/bench_resources.py",        # bench tool
+  "openpilot/offload/mac/bench_resources_mac.py",             # bench tool
+  "openpilot/offload/models/smoke_offline.py",                # offline smoke driver
+  "openpilot/offload/models/verify_offload_guards.py",        # offline guard probe
 ]
 
 [tool.ty.rules]
@@ -168,7 +189,7 @@ unresolved-attribute = "ignore"  # many from capnp and Cython modules
 
 [tool.uv]
 python-preference = "only-managed"
-default-groups = ["standalone"]
+default-groups = ["standalone", "test"]
 override-dependencies = [
   "opendbc",  # panda pins opendbc from git for standalone use; always use our submodule
 ]
@@ -180,3 +201,4 @@ pandacan = { path = "panda", editable = true }
 rednose = { path = "rednose_repo", editable = true }
 teleoprtc = { path = "teleoprtc_repo", editable = true }
 tinygrad = { path = "tinygrad_repo", editable = true }
+jetlink = { path = "jetlink_repo", editable = true }

@@ -15,7 +15,7 @@ These tests drive a real `Params` object, the real `initialize_params()`, and th
   * a raw string '1' (libparams form) still arms it (the bool/str type tolerance);
   * nothing else about the pedal-only baseline changes when the toggle is off.
 0044 adds TestFca11ShapingParamPlumbingE2E: the same real path for HyundaiFca11AffineGain (the brake-shaping law), four
-cases {pedal on/off} x {shaping on/off} incl. a behavioural difference of the controller.
+cases {pedal on/off} x {shaping on/off} incl. a behavioral difference of the controller.
 """
 import os
 import tempfile
@@ -29,6 +29,7 @@ from types import SimpleNamespace
 
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.sunnypilot.fork.hyundai_settings import MODE_KEY, SHAPING_KEY
 from openpilot.sunnypilot.selfdrive.car import interfaces as sp_interfaces
 from opendbc.car import structs
 from opendbc.car.car_helpers import interfaces
@@ -50,6 +51,11 @@ def _run_real_path(fca11, shaping=None):
   0044: `shaping` is the HyundaiFca11AffineGain key (the brake-shaping law), written through the REAL compiled
   registry - put_bool raises UnknownKeyName if the key is not in params_keys.h (the pre-0044 defect)."""
   params = Params()
+  # 0046: HyundaiLongitudinalMode / HyundaiFca11Shaping are authoritative once present, and
+  # initialize_params()'s one-time migration writes the mode from the legacy pair on its first call.
+  # Leaving either in the store lets an earlier test in this process decide what this one reads.
+  for k in (MODE_KEY, SHAPING_KEY):
+    params.remove(k)
   params.remove("HyundaiFca11Brake")
   params.remove("HyundaiGasInterceptor")
   params.remove("HyundaiFca11AffineGain")
@@ -71,7 +77,7 @@ def _run_real_path(fca11, shaping=None):
 
 
 def _soft_ask_dec_series(CP, CP_SP, accel=-0.8, kph=50.0, frames=200):
-  """BEHAVIOUR probe: an Fca11LongBrake built from the production CP/CP_SP, fed a fixed soft ask while moving.
+  """BEHAVIOR probe: an Fca11LongBrake built from the production CP/CP_SP, fed a fixed soft ask while moving.
   Returns (affine_gain, [sent CR_VSM_DecCmd...]). FCA11_AFFINE must be unset (0044 refuses it)."""
   CS = SimpleNamespace(out=structs.CarState(), interceptor_state=0, interceptor_fault_seen=False,
                        fca11_cam_frame=(0, bytes(8)), fca11_now_nanos=0, fca11_wheel_min_kph=None)
@@ -92,7 +98,7 @@ def _soft_ask_dec_series(CP, CP_SP, accel=-0.8, kph=50.0, frames=200):
 def _run_with_pedal(pedal, fca11, shaping):
   """As _run_real_path but the pedal param is driven too (pedal False => the whole FCA11 stack must stay off)."""
   params = Params()
-  for k in ("HyundaiGasInterceptor", "HyundaiFca11Brake", "HyundaiFca11AffineGain"):
+  for k in (MODE_KEY, SHAPING_KEY, "HyundaiGasInterceptor", "HyundaiFca11Brake", "HyundaiFca11AffineGain"):
     params.remove(k)
   params.put_bool("HyundaiGasInterceptor", pedal, block=True)
   params.put_bool("HyundaiFca11Brake", fca11, block=True)
@@ -112,7 +118,7 @@ class TestFca11ShapingParamPlumbingE2E(OpenpilotTestCase):
   params_keys.h (put_bool raised UnknownKeyName on the compiled registry), initialize_params never read it, and nothing
   wrote CP_SP.fca11AffineGain - the law was UNREACHABLE on the car. Four cases {pedal on/off} x {shaping on/off} with
   FCA11 Braking ON, each through REAL Params.put_bool -> initialize_params -> setup_interfaces, asserting the CP_SP
-  fields, the safetyParam bit, the car-layer dependency, and a BEHAVIOURAL difference of the controller."""
+  fields, the safetyParam bit, the car-layer dependency, and a BEHAVIORAL difference of the controller."""
 
   @classmethod
   def setUpClass(cls):
@@ -141,12 +147,16 @@ class TestFca11ShapingParamPlumbingE2E(OpenpilotTestCase):
           else:
             self.assertEqual([], decs, f"FCA11 braking not armed: the controller is inert {ctx}")
           seen[(pedal, brake, shaping)] = decs
-    # BEHAVIOUR: armed, shaping ON emits a DIFFERENT dec_cmd sequence than OFF for the same fixed soft ask (-0.8 moving)
+    # BEHAVIOR: armed, shaping ON emits a DIFFERENT dec_cmd sequence than OFF for the same fixed soft ask (-0.8 moving)
     on, off = seen[(True, True, True)], seen[(True, True, False)]
     self.assertNotEqual(on, off, "the shaping param must change the controller's output")
     self.assertEqual({4}, set(on[:fl.FCA11_SHAPE_ONSET_HOLD_SENT]), "shaped law: the onset hold at the 4 LSB floor")
-    self.assertEqual(fl.dec_cmd_from_accel(-0.8), max(off), "OFF = the deployed 0.67 law level")
-    self.assertGreater(max(off), max(on))
+    # 0054/0055: the shaping-OFF path is the MEASURED plant inverse (not the retired 0.67 through-origin map), so at
+    # 50 kph a -0.8 m/s^2 ask lands on the 4 LSB floor; the shaping-ON affine law inverts the same measured plant and
+    # differs in the RAMP (the onset hold asserted above), not in the level it converges to.
+    self.assertEqual(fl.dec_cmd_from_accel_measured(-0.8, 50.0 / 3.6), max(off),
+                     "OFF = the measured plant inverse at speed")
+    self.assertGreaterEqual(max(on), max(off), "the shaped law holds the 4 LSB onset and climbs from it")
     # shaping is inert whenever braking is not armed: ON and OFF identical (and empty)
     for pedal, brake in ((True, False), (False, True), (False, False)):
       self.assertEqual(seen[(pedal, brake, True)], seen[(pedal, brake, False)], (pedal, brake))
@@ -227,7 +237,8 @@ class TestFca11ParamPlumbingE2E(OpenpilotTestCase):
 def _run_shadow_path(brake, shaping, shadow):
   """0045: real Params (compiled registry) -> initialize_params() -> setup_interfaces() with HyundaiFca11Shadow."""
   params = Params()
-  for k in ("HyundaiGasInterceptor", "HyundaiFca11Brake", "HyundaiFca11AffineGain", "HyundaiFca11Shadow"):
+  for k in (MODE_KEY, SHAPING_KEY, "HyundaiGasInterceptor", "HyundaiFca11Brake", "HyundaiFca11AffineGain",
+            "HyundaiFca11Shadow"):
     params.remove(k)
   params.put_bool("HyundaiGasInterceptor", True, block=True)
   for k, v in (("HyundaiFca11Brake", brake), ("HyundaiFca11AffineGain", shaping), ("HyundaiFca11Shadow", shadow)):
@@ -246,7 +257,7 @@ def _run_shadow_path(brake, shaping, shadow):
 class TestFca11ShadowParamPlumbingE2E(OpenpilotTestCase):
   """0045 v2 (Amendment 1): HyundaiFca11Shadow end to end through the REAL compiled registry. Truth table: Shadow ON =>
   the wire stays OLD-LAW: fca11Brake / bit 256 follow HyundaiFca11Brake exactly as the deployed build, fca11AffineGain is
-  FORCED False (V3 never actuates); Shadow OFF => unchanged freeze behaviour."""
+  FORCED False (V3 never actuates); Shadow OFF => unchanged freeze behavior."""
 
   def test_key_is_registered_in_the_compiled_registry(self):
     params = Params()
@@ -265,7 +276,7 @@ class TestFca11ShadowParamPlumbingE2E(OpenpilotTestCase):
     for brake in (True, False, None):
       for shaping in (True, False, None):
         for shadow in (True, False, None):
-          ctx = dict(brake=brake, shaping=shaping, shadow=shadow)
+          ctx = {"brake": brake, "shaping": shaping, "shadow": shadow}
           _, CP_SP, _ = _run_shadow_path(brake, shaping, shadow)
           self.assertEqual(bool(shadow), CP_SP.fca11Shadow, ctx)
           self.assertEqual(bool(brake), CP_SP.fca11Brake, ctx)                       # OLD-LAW armed exactly as today
@@ -417,4 +428,4 @@ class TestFca11StopHoldRetired(OpenpilotTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+  unittest.main()

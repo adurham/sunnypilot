@@ -35,7 +35,7 @@ T0 = 10_000_000_000
 try:
   import msgq
   from openpilot.cereal import log as cereal_log
-  from openpilot.cereal.messaging import PubMaster, new_message
+  from openpilot.cereal.messaging import new_message
   from openpilot.cereal.services import SERVICE_LIST
   _HAVE_CEREAL = True
 except Exception:  # pragma: no cover - host without native bindings
@@ -286,6 +286,7 @@ class TestCohesion(_CodecPatched):
     _ingest_set(arb, 100, T0)
     out = arb.select(100, T0 + MS)
     self.assertIsNotNone(out)
+    assert out is not None
     self.assertEqual(set(out.keys()), set(oa.REAL_SERVICES))
     self.assertEqual(out["modelV2"], _raw("modelV2", 100) + b"@" + str(T0 + MS).encode())
     self.assertEqual(out["cameraOdometry"], _raw("cameraOdometry", 100) + b"@" + str(T0 + MS).encode())
@@ -360,12 +361,20 @@ class TestSocketPath(unittest.TestCase):
   """PubMaster on the SHADOW names -> arbiter.poll() raw sockets -> publish under the REAL names."""
 
   def setUp(self):
+    # A per-test isolation prefix: it creates /dev/shm/msgq_<prefix> (the directory the sockets below connect
+    # into). Without it the test depends on which module was imported first -- test_returnsend sets a global
+    # OPENPILOT_PREFIX whose directory is never created, and every socket here then fails with IpcError/ENOENT.
+    from openpilot.common.prefix import OpenpilotPrefix
+    self._prefix = OpenpilotPrefix()
+    self._prefix.__enter__()
     msgq.set_fake_prefix(f"arbtest-{os.getpid()}")
-    self.arb = oa.OffloadArbiter(eligible_ms=1000, enter_n=1, exit_n=3, settle_n=0)
-    self.arb.open()
     # publishers first (so the msgq segments exist), then subscribers, then let SUBSCRIBE propagate
+    # (arb.open() subscribes to the shadow names: the sockets cannot connect before their segments exist)
+    from openpilot.cereal.messaging import PubMaster
     self.pm_shadow = PubMaster(list(oa.SHADOW_NAMES))
     self.pm_real = PubMaster(list(oa.REAL_SERVICES))
+    self.arb = oa.OffloadArbiter(eligible_ms=1000, enter_n=1, exit_n=3, settle_n=0)
+    self.arb.open()
     self.real_subs = {
       name: msgq.sub_sock(name, addr="127.0.0.1", timeout=200, segment_size=SERVICE_LIST[name].queue_size)
       for name in oa.REAL_SERVICES
@@ -379,6 +388,11 @@ class TestSocketPath(unittest.TestCase):
         s.close()
       except Exception:
         pass
+    # set_fake_prefix is process-global and msgq keeps it until it is deleted: leaving it set points
+    # every later test in this worker at /dev/shm/msgq_arbtest-<pid>, whose directory the prefix exit
+    # below removes -- those tests then fail (or block) on sockets that can never exist.
+    msgq.delete_fake_prefix()
+    self._prefix.__exit__(None, None, None)
 
   def _publish_set(self, fid, t_ns, timeout_s=6.0):
     """Resend the shadow set until the arbiter has cached the complete frame set.
@@ -421,6 +435,7 @@ class TestSocketPath(unittest.TestCase):
     self.assertFalse(self.arb.engaged)                 # not engaged until select()
     out = self.arb.select(fid, now + MS)
     self.assertIsNotNone(out)
+    assert out is not None
     self.assertTrue(self.arb.engaged)
 
     pm_real = self.pm_real

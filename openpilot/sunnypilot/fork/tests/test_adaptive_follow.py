@@ -69,7 +69,7 @@ class TestClosingMargin(OpenpilotTestCase):
     self.assertEqual(af.closing_margin(0.5, 0.), 0.)
 
   def test_margin_matches_coast_physics(self):
-    # 30 m/s closing on a 28 m/s lead: coasting at 0.42 vs braking at 2.5 needs vrel^2/2*(1/0.42-1/2.5) extra metres
+    # 30 m/s closing on a 28 m/s lead: coasting at 0.42 vs braking at 2.5 needs vrel^2/2*(1/0.42-1/2.5) extra meters
     v, vl = 30., 28.
     expected = (2. ** 2 / 2. * (1. / 0.42 - 1. / 2.5)) / v
     self.assertAlmostEqual(af.closing_margin(v, vl), expected, places=6)
@@ -132,15 +132,20 @@ class TestAdaptiveFollowController(OpenpilotTestCase):
   def test_rate_limits(self):
     a = af.AdaptiveFollow(True, params=FakeParams())
     t0 = a.update(STANDARD, 15., "urban", False, 0.)
+    assert t0 is not None
     self.assertAlmostEqual(t0, af.BASE_T_FOLLOW)
     # jump to highway speed with no lead: the gap now SHRINKS, at most T_FOLLOW_RATE_DOWN per second
     t1 = a.update(STANDARD, 31., "highway", False, 0.)
+    assert t1 is not None
     self.assertAlmostEqual(t0 - t1, af.T_FOLLOW_RATE_DOWN * a.dt, places=6)
+    t_hi = None
     for _ in range(100):
       t_hi = a.update(STANDARD, 31., "highway", False, 0.)
+    assert t_hi is not None
     self.assertAlmostEqual(t_hi, af.get_adaptive_t_follow(STANDARD, 31., "highway", False, 0., True), places=6)
     # back to urban: the gap is given back slowly
     t2 = a.update(STANDARD, 15., "urban", False, 0.)
+    assert t2 is not None
     self.assertAlmostEqual(t2 - t_hi, af.T_FOLLOW_RATE_UP * a.dt, places=6)
 
   def test_throttle_only_detection(self):
