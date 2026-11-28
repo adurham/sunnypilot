@@ -7,7 +7,7 @@
 -      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [(DRIVE_MODE_MSG, 10), ("EMS_453", 100), ("ESP_49D", 10),
 -                                                         ("BATT_568", 20), ("N_MODE_4A0", 20),
 -                                                         ("TCU_DCT13", float("nan"))], 0),
-+      # 0047: every one of these is an OPTIONAL instrument on the legacy-CAN path, so all of them are
++      # 0059: every one of these is an OPTIONAL instrument on the legacy-CAN path, so all of them are
 +      # subscribed with a NaN rate = ignore_alive (opendbc/can/parser.py:161): they decode when present and
 +      # can NEVER time a parser out / make canValid flap on a platform that does not broadcast them. A 2021
 +      # Sonata (process-replay HYUNDAI) has no 0x49D, and a real rate there made carState/sendcan 0% valid
