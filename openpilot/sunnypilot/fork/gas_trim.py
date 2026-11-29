@@ -41,15 +41,25 @@ A/B (`GasTrimAB`, so a normal drive validates it without a scripted route): the 
 with a random start bit per planner start, so one drive carries both arms over the same roads. Read the arm per frame
 from the logged `arm_effective`, never from the segment number (initData params are a once-per-route snapshot).
 
-Inert unless `GasTrim` is set. A libparams that predates the key raises UnknownKeyName and the feature stays OFF, which
-is the deployed behaviour - and `key_known` says which of the two happened.
+Default ON for this car (DEFAULT_ON / DEFAULT_AB, owner decision 2026-11-28): the params persisted as "0" on the car
+before this was decided (manager materialises unset keys), so the registry default alone could not flip them -
+enablement is `DEFAULT_ON or param`. The kill switch is the file KILL_FILE (`touch /data/gas_trim_off`): it forces
+the whole feature OFF on the next frame, no reboot. A libparams that predates the key raises UnknownKeyName and the
+feature stays OFF even with the default on, which is the deployed behaviour - and `key_known` says which of the two
+happened.
 """
+import os
+
 from openpilot.common.realtime import DT_MDL
 
 import numpy as np
 
 PARAM = "GasTrim"
 PARAM_AB = "GasTrimAB"
+
+DEFAULT_ON = True    # the trim runs without the param being set
+DEFAULT_AB = True    # ...and alternates arms every AB_BLOCK_FRAMES so this drive is its own A/B; set False once validated
+KILL_FILE = "/data/gas_trim_off"   # presence forces the feature OFF (both flags), re-checked every frame
 
 KI = 0.3          # 1/s -- ~5 s to close a step against a 0.5 proportional loop
 TRIM_MAX = 0.5    # m/s^2 -- gas side only, small enough that a wrong sign cannot become a surge
@@ -62,9 +72,13 @@ AB_BLOCK_FRAMES = 1200   # 60 s at 20 Hz: >= 7 tau in the worst band
 class GasTrim:
   """Owned by LongitudinalPlanner. ``update`` returns the (possibly trimmed) final ask."""
 
-  def __init__(self, params=None, dt: float = DT_MDL, ab_start_bit: int | None = None):
+  def __init__(self, params=None, dt: float = DT_MDL, ab_start_bit: int | None = None,
+               default_on: bool = DEFAULT_ON, default_ab: bool = DEFAULT_AB, kill_file: str | None = KILL_FILE):
     self.dt = dt
     self._params = params
+    self._default_on = default_on
+    self._default_ab = default_ab
+    self._kill_file = kill_file
     self.enabled = False
     self.ab_enabled = False
     self.key_known = False
@@ -91,6 +105,12 @@ class GasTrim:
       self.key_known = True
     except Exception:
       new, new_ab, self.key_known = False, False, False
+    if self.key_known:
+      # default ON: the param only ever adds; the kill file is the one way to force OFF without a reboot
+      new = new or self._default_on
+      new_ab = new_ab or self._default_ab
+      if self._kill_file and os.path.exists(self._kill_file):
+        new, new_ab = False, False
     changed = (new != self.enabled) or (new_ab != self.ab_enabled)
     self.enabled, self.ab_enabled = new, new_ab
     if not new:

@@ -25,7 +25,7 @@ class FakeNoKey:
 
 
 def make(on=True, ab=False, start_bit=0):
-  t = GasTrim(params=FakeParams(on, ab), ab_start_bit=start_bit)
+  t = GasTrim(default_on=False, default_ab=False, kill_file=None, params=FakeParams(on, ab), ab_start_bit=start_bit)
   t.update_params()
   return t
 
@@ -38,7 +38,7 @@ def settle(t, a_target, a_ego, v=15.0, pedal=False, active=True, seconds=10.0, c
 
 
 def test_inert_when_param_off():
-  t = GasTrim(params=FakeParams(False))
+  t = GasTrim(default_on=False, default_ab=False, kill_file=None, params=FakeParams(False))
   t.update_params()
   for _ in range(200):
     assert t.update(0.5, 0.2, 15.0, False, True) == 0.5
@@ -99,7 +99,7 @@ def test_closes_a_real_steady_state_error():
 
 def test_without_the_trim_the_same_plant_stays_short():
   """The control arm: the same plant, param off -> the car never reaches the ask."""
-  t = GasTrim(params=FakeParams(False))
+  t = GasTrim(default_on=False, default_ab=False, kill_file=None, params=FakeParams(False))
   t.update_params()
   a_target, plant = 0.50, 0.65
   delivered = 0.0
@@ -156,7 +156,7 @@ def test_ki_and_rate_are_the_documented_ones():
 
 
 def test_unknown_key_stays_off_and_says_so():
-  t = GasTrim(params=FakeNoKey(), ab_start_bit=0)
+  t = GasTrim(default_on=False, default_ab=False, kill_file=None, params=FakeNoKey(), ab_start_bit=0)
   t.update_params()
   assert t.enabled is False and t.key_known is False
   for _ in range(50):
@@ -198,3 +198,55 @@ def test_ab_start_bit_shifts_the_first_block():
   t = make(ab=True, start_bit=1)
   t.update(0.5, 0.2, 15.0, False, True)
   assert t.arm_wanted == 0
+
+
+# --- default ON (owner decision 2026-11-28) -------------------------------------------------------------------------
+# The car's params were persisted as "0" before the default flipped, so enablement is `DEFAULT_ON or param`.
+
+def test_default_on_runs_with_the_param_still_zero():
+  t = GasTrim(params=FakeParams(False, False), ab_start_bit=0, kill_file=None)   # module defaults: on, A/B on
+  t.update_params()
+  assert t.enabled is True and t.ab_enabled is True and t.key_known is True
+  out = settle(t, 0.5, 0.2, seconds=10.0)
+  assert out > 0.5 and t.trim > 0.0
+
+
+def test_production_defaults_are_on():
+  from openpilot.sunnypilot.fork import gas_trim
+  assert gas_trim.DEFAULT_ON is True and gas_trim.DEFAULT_AB is True
+  assert gas_trim.KILL_FILE == "/data/gas_trim_off"
+
+
+def test_default_on_still_off_when_the_key_is_unknown():
+  t = GasTrim(params=FakeNoKey(), ab_start_bit=0, kill_file=None)
+  t.update_params()
+  assert t.enabled is False and t.ab_enabled is False and t.key_known is False
+  for _ in range(50):
+    assert t.update(0.5, 0.2, 15.0, False, True) == 0.5
+
+
+def test_kill_file_forces_everything_off_and_back_on(tmp_path):
+  kill = tmp_path / "gas_trim_off"
+  t = GasTrim(params=FakeParams(True, True), ab_start_bit=0, kill_file=str(kill))
+  t.update_params()
+  assert t.enabled is True
+  settle(t, 0.5, 0.2, seconds=5.0)
+  assert t.trim > 0.0
+  kill.write_text("")
+  assert t.update_params() is True                  # reports the change
+  assert t.enabled is False and t.ab_enabled is False
+  assert t.trim == 0.0 and t.applied == 0.0         # state dropped on the same frame
+  assert t.update(0.5, 0.2, 15.0, False, True) == 0.5
+  kill.unlink()
+  t.update_params()
+  assert t.enabled is True
+
+
+def test_default_ab_alternates_arms_without_the_ab_param():
+  t = GasTrim(params=FakeParams(False, False), ab_start_bit=0, kill_file=None)
+  t.update_params()
+  arms = set()
+  for _ in range(2 * 1200 + 5):
+    t.update(0.5, 0.3, 15.0, False, True)
+    arms.add(t.arm_effective)
+  assert arms == {0, 1}
