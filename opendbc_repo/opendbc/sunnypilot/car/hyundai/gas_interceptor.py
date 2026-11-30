@@ -329,6 +329,62 @@ def get_hold_command(v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: b
   return float(np.interp(v_ego, HOLD_FIT_BP, HOLD_FIT_V)) if hold_fit else float(np.interp(v_ego, HOLD_CMD_BP, HOLD_CMD_V))
 
 
+# *** 0060: POSITIVE-ASK PEDAL MAP (code switch PEDAL_MAP_FIT_ENABLED, default OFF) ***
+# MEASURED (lane F-PEDALMAP-2026-11-30; 122 routes / 1906 segments / 30.6 h, 18.4 h moving, 12.2 h engaged):
+# the deployed law pedal = scale(v)*ask + hold(v) is a STRAIGHT line through a plant that is not straight.
+# The local plant gain near the hold is 3.4-4.3 m/s^2 per unit pedal at 12-20 m/s, not the 5.0-6.1 the
+# deployed scale implies, and it rises with pedal: k = k0 + k1*(p-hold), k1 2.4-8.8. Measured steady
+# delivered/asked of the deployed map (pedal AND ask held): 0.85 (10-15), 0.74 (15-20), 1.24 (20-25),
+# 0.80 (25-30), 0.79 (30-45) m/s. Requiring the pedal itself to be held 1.5 s changes nothing, so the
+# error is a DC gain error, not a lag.
+#
+# THE LAW: invert the measured curve exactly. pedal = hold(v) + d, d >= 0 solving
+# k0(v)*d + k1(v)/2*d^2 = ask (the positive root; monotone in ask, smooth). Clipped to the personality
+# ceiling, which includes MAX_INTERCEPTOR_GAS 0.35. The offset d is personality-scaled (the feel dial
+# still works), the hold is not (it is physics). Below PEDAL_MAP_BLEND_LO_V the law is EXACTLY
+# get_pedal_command (the launch/creep band is ceiling-dominated and the plant is not identifiable
+# there), cross-faded over [LO, HI]. No brake path is touched: this is the positive branch only.
+#
+# PROVENANCE: hold = median pedal in steady-SPEED windows (|dv| < 0.2 m/s over 2 s, pedal held 1.5 s),
+# 2.4 h; k0/k1 = within-(segment, 3 s window) fixed-effects regression of aEgo on pedal over every
+# moving non-braking frame (18.4 h), so road grade cancels inside each window. aEgo integrates to dv on
+# all 1858 segments (bias 0.000 m/s^2); livePose pitch is not used (its +0.4 deg bias makes
+# aEgo + g*sin(pitch) 0.07 m/s^2 low). Route-held-out (80/20) the fit reproduces the measured
+# delivered/asked of the deployed map to 0.06-0.16 per band. Model: 1.00-1.10 at 10-25 m/s; 25-45 stays
+# 0.8-0.9 because the 0.35 cap, not the map, binds there.
+PEDAL_MAP_FIT_ENABLED = False       # code switch; OFF is byte-identical to the deployed law
+PEDAL_MAP_V = [0., 2., 5., 8., 10., 12., 14., 16., 18., 20., 22., 24., 26., 28., 30., 32., 35., 40.]
+PEDAL_MAP_HOLD_V = [0., 0.012, 0.061, 0.082, 0.085, 0.091, 0.098, 0.112, 0.122, 0.128, 0.135, 0.150,
+                    0.165, 0.176, 0.187, 0.192, 0.198, 0.210]
+PEDAL_MAP_K0_V = [5.299, 5.299, 5.389, 5.304, 5.304, 4.326, 4.326, 3.441, 3.441, 3.182, 3.182, 3.074,
+                  3.074, 2.899, 2.899, 2.784, 2.784, 2.784]
+PEDAL_MAP_K1_V = [8.817, 8.817, 5.718, 6.877, 6.877, 5.305, 5.305, 7.269, 7.269, 5.508, 5.508, 0.0,
+                  0.0, 0.0, 0.0, 2.399, 2.399, 2.399]
+PEDAL_MAP_BLEND_LO_V = 8.0
+PEDAL_MAP_BLEND_HI_V = 10.0
+PEDAL_MAP_DRIVE_MODES = (0, 1, 3)   # unknown / normal / sport; N (7) measured 37 % stronger -> keep deployed
+
+
+def get_pedal_map_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD,
+                          hold_fit: bool = False) -> float:
+  """0060: the measured positive-ask inverse. Monotone in ask, clipped to the ceiling; exactly the
+  deployed law at/below PEDAL_MAP_BLEND_LO_V."""
+  deployed = get_pedal_command(accel, v_ego, personality, hold_fit)
+  x = min(max((v_ego - PEDAL_MAP_BLEND_LO_V) / (PEDAL_MAP_BLEND_HI_V - PEDAL_MAP_BLEND_LO_V), 0.), 1.)
+  w = x * x * (3. - 2. * x)
+  if w <= 0.:
+    return deployed
+  hold = float(np.interp(v_ego, PEDAL_MAP_V, PEDAL_MAP_HOLD_V))
+  k0 = float(np.interp(v_ego, PEDAL_MAP_V, PEDAL_MAP_K0_V))
+  k1 = float(np.interp(v_ego, PEDAL_MAP_V, PEDAL_MAP_K1_V))
+  a = max(float(accel), 0.) * personality_scale(personality)
+  d = (-k0 + float(np.sqrt(k0 * k0 + 2. * k1 * a))) / k1 if k1 > 1e-9 else a / k0
+  mapped = float(np.clip(hold + d, 0., get_personality_ceiling(v_ego, personality)))
+  if w >= 1.:
+    return mapped
+  return float((1. - w) * deployed + w * mapped)
+
+
 def get_pedal_rate_up(v_ego: float, launching: bool = False) -> float:
   """Upward slew limit, pedal fraction per second. Not personality-scaled: the rise limit is the same for every tier
   (personality changes where the ramp lands, not how fast it climbs).
@@ -710,7 +766,7 @@ def get_delivery_pedal_command(accel: float, v_ego: float, personality=PERSONALI
 # *** 0047 REVISION 3: one frame of the pedal law as a PURE function of the state it is stepped from ***
 def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: float, accel_raw: float,
                   v_ego: float, personality: int, delivery_on: bool, delivery_ask: float,
-                  hand_over: bool, launching: bool, small_falls: bool) -> float:
+                  hand_over: bool, launching: bool, small_falls: bool, map_on: bool = False) -> float:
   """The pedal law's arithmetic for one frame, with NO state of its own: `gas_last` is the carried pedal the frame is
   stepped from, and every former `self.gas` read is that argument.
 
@@ -729,7 +785,10 @@ def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: flo
     coast = fca11_cont_coast(v_ego)
     pedal_target = get_hold_command(v_ego, hold_fit=hold_fit) * max(0., 1. - (-accel) / coast) if coast > 1e-3 else 0.
     return rate_limit_pedal_command(pedal_target, gas_last, v_ego, small_falls=small_falls)
-  if delivery_on:
+  if map_on and accel >= 0.:
+    # 0060: the measured positive-ask inverse, blended to the deployed law below PEDAL_MAP_BLEND_HI_V
+    pedal_target = get_pedal_map_command(accel, v_ego, personality, hold_fit)
+  elif delivery_on:
     weight = get_delivery_blend_weight(v_ego)
     ask = accel + weight * (delivery_ask - accel) if accel < 0. else accel
     pedal_target = get_delivery_pedal_command(ask, v_ego, personality, hold_fit)
@@ -895,6 +954,9 @@ class GasInterceptorCarController:
     # also clears any latched pedal fault (pedal firmware)
     # (no low-speed cut: a pause/resume engagement may start from a standstill; LOW_SPEED_MAX_GAS limits the launch)
     active = CC.longActive
+    # 0060: the measured positive-ask map runs only in the modes it was measured in (unknown/normal/sport;
+    # N measured 37 % stronger and keeps the deployed law), and never on an inactive frame.
+    map_on = bool(PEDAL_MAP_FIT_ENABLED) and active and int(drive_mode or 0) in PEDAL_MAP_DRIVE_MODES
     # *** 185 HAND-OVER: gas must not dip at the driver -> openpilot hand-over ***
     # Route 185 (deployed build, measured at the 100 Hz pedal frames): the rise limiter below starts every episode from
     # 0 (the command is 0 while inactive), so the FIRST engaged frame commanded gas 0.0-1.9 % while the driver's foot
@@ -1095,13 +1157,13 @@ class GasInterceptorCarController:
     else:
       self._gas_law = get_law_pedal(self._gas_law, False, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
                                     delivery_on, self.delivery_ask, hand_over, self.gas_launching,
-                                    small_falls=not self.gas_rise_lag)
-      if self.hold_fit:
+                                    small_falls=not self.gas_rise_lag, map_on=map_on)
+      if self.hold_fit and not map_on:
         # 0047: the fitted table only LOWERS the published pedal. Written as `fit if fit < deployed else deployed` so a
         # NaN (a broken table) falls back to the deployed value instead of NaN-ing onto the wire.
         fit = get_law_pedal(self.gas, True, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
                             delivery_on, self.delivery_ask, hand_over, self.gas_launching,
-                            small_falls=not self.gas_rise_lag)
+                            small_falls=not self.gas_rise_lag, map_on=map_on)
         self.gas = fit if fit < self._gas_law else self._gas_law
       else:
         self.gas = self._gas_law
