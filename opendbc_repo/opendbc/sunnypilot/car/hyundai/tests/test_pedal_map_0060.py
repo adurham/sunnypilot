@@ -188,3 +188,20 @@ def test_file_arms_the_map_through_the_controller(tmp_path):
     on = _drive(CI2, SEQ)
   diffs = [abs(x - y) for x, y in zip(on, off) if x is not None and y is not None]
   assert max(diffs) >= 2, max(diffs)          # >1 wire count: the map really ran
+
+
+def test_hold_fit_clamp_still_applies_below_the_blend_when_the_map_is_on(tmp_path):
+  """P2 review finding: with HyundaiPedalHoldFit=1 the map being ON must not drop the fitted-hold clamp below the blend
+  (v < PEDAL_MAP_BLEND_HI_V): 0-8 m/s must stay the shipped OFF law; the map may only differ at/above 8 m/s."""
+  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
+  low = [(0.3, 2.0), (0.5, 4.0), (0.2, 5.5), (0.6, 7.0), (0.1, 3.0)] * 8
+  CarInterface, CP, CP_SP = _get_ci_fca11("0")
+  (tmp_path / "pedal_map_on").write_text("")
+  res = {}
+  for name, arms in (("off", False), ("on", True)):          # off arm = the build veto: the file is ignored
+    CI = CarInterface(CP, CP_SP)
+    CI.CC.hold_fit = True
+    CI.CC.pedal_map_enable = _flag(tmp_path, build_on=False, arms=arms)
+    with mock.patch.object(gi, "PEDAL_MAP_FIT_ENABLED", False):
+      res[name] = _drive(CI, low)
+  assert res["on"] == res["off"] and any(w is not None for w in res["on"])

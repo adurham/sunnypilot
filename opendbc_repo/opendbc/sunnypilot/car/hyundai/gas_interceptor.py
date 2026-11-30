@@ -1219,7 +1219,7 @@ class GasInterceptorCarController:
       self._gas_law = get_law_pedal(self._gas_law, False, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
                                     delivery_on, self.delivery_ask, hand_over, self.gas_launching,
                                     small_falls=not self.gas_rise_lag, map_on=map_on)
-      if self.hold_fit and not map_on:
+      if self.hold_fit and not (map_on and CS.out.vEgo >= PEDAL_MAP_BLEND_HI_V):
         # 0047: the fitted table only LOWERS the published pedal. Written as `fit if fit < deployed else deployed` so a
         # NaN (a broken table) falls back to the deployed value instead of NaN-ing onto the wire.
         fit = get_law_pedal(self.gas, True, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
