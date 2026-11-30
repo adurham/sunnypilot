@@ -53,8 +53,10 @@ class TestPersonalityScale:
 
 
 class TestPersonalityCeiling:
-  def test_ceiling_table(self):
-    # standard keeps the shipped 0.12/0.20/0.35; relaxed and aggressive offset the first two anchors only
+  def test_ceiling_table(self, monkeypatch):
+    # standard keeps the shipped 0.12/0.20/0.35; relaxed and aggressive offset the first two anchors only.
+    # This pins the SHIPPED anchors, so the launch-ceiling opening (test_gas_interceptor_launch_ceiling.py) is OFF here.
+    monkeypatch.setattr(gi, "LAUNCH_CEILING_OPEN_ENABLED", False)
     assert gi.get_personality_ceiling(0., ST) == pytest.approx(0.12)
     assert gi.get_personality_ceiling(5., ST) == pytest.approx(0.20)
     assert gi.get_personality_ceiling(0., RE) == pytest.approx(0.10)
@@ -83,7 +85,15 @@ class TestPersonalityCeiling:
 
 
 class TestStandardIsShippedLaw:
-  """A drive that never touches the personality button (standard) must be byte-copied from before this feature."""
+  """A drive that never touches the personality button (standard) must be byte-copied from before this feature.
+
+  "Shipped" means the launch-ceiling opening is OFF (gas_interceptor.LAUNCH_CEILING_OPEN_ENABLED = False is bit-identical to the
+  ceiling that shipped before it; test_gas_interceptor_launch_ceiling.py pins that identity on a dense grid for every tier and
+  pins the opened table separately)."""
+  @pytest.fixture(autouse=True)
+  def _launch_ceiling_opening_off(self, monkeypatch):
+    monkeypatch.setattr(gi, "LAUNCH_CEILING_OPEN_ENABLED", False)
+
   @staticmethod
   def _shipped_ceiling(v):
     return min(gi.MAX_INTERCEPTOR_GAS, float(np.interp(v, gi.LOW_SPEED_MAX_GAS_BP, gi.LOW_SPEED_MAX_GAS_V)))

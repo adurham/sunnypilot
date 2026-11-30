@@ -373,8 +373,10 @@ class TestThresholds:
     for v in (17.5, 18.9, 19.9):
       assert gi.get_pedal_command(1.0, v) > 0.30, v  # route 123 climb: needed ~0.37, old cap 0.15
 
-  def test_low_speed_launch_ceiling(self):
-    # pause/resume may engage from a standstill: the launch is limited (pedal ~4-5x stronger per unit at <6 m/s)
+  def test_low_speed_launch_ceiling(self, monkeypatch):
+    # pause/resume may engage from a standstill: the launch is limited (pedal ~4-5x stronger per unit at <6 m/s).
+    # Pins the SHIPPED ceiling, so the launch-ceiling opening (test_gas_interceptor_launch_ceiling.py) is OFF here.
+    monkeypatch.setattr(gi, "LAUNCH_CEILING_OPEN_ENABLED", False)
     assert gi.get_pedal_command(5., 0.) == pytest.approx(0.12)
     assert gi.get_pedal_command(5., 5.) == pytest.approx(0.20)
     assert gi.get_pedal_command(5., 11.2) == pytest.approx(gi.MAX_INTERCEPTOR_GAS)

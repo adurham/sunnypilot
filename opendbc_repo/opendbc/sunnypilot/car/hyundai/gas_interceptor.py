@@ -263,11 +263,51 @@ LAUNCH_RAMP_V_MAX = 3.0      # m/s; at or below this a launch from (near) rest i
 LAUNCH_RAMP_RATE_UP = 0.6   # pedal fraction per second; 0 -> the 0.12 rest ceiling in 0.2 s
 
 
+# *** LAUNCH CEILING OPENING (2026-11-29; code switch, OFF as shipped until the gas trim has a clean drive; False = byte-for-byte the shipped ceiling) ***
+# THE DEFECT (F-LAUNCH-2026-11-29; 31 system launches + 49 owner-foot launches, same car, same pedal law, all STANDARD personality):
+# the low-speed ceiling above (0.12 -> 0.20 over 0-5 m/s, the full 0.35 only by 11.2 m/s) lets the pedal express an ask of only
+# ~1.36-1.5 m/s^2 between 3 and 8 m/s ((ceiling - hold_fit) / scale = 1.36 @3, 1.37 @4, 1.38 @5, 1.45 @6, 1.66 @8). The planner asks up
+# to 1.7 (its e2e turn budget) + 0.25 (AccelBoostSP) = 1.95 on a launch, so in 16 of 30 logged launches the pedal the law wanted was above
+# the ceiling on 35 % or more of the 3-6 m/s frames (median launch: 76 %), and the car delivered 0.88 of what was asked there (0.99 at 6-10).
+# On the logged frames the delivered accel falls 0.92 m/s^2 per 1 m/s^2 of ask the ceiling removes (3-5 m/s), while on the frames the
+# ceiling does not touch it runs +0.18 m/s^2 ABOVE the (lagged) ask there. The owner's own foot is at 0.22 (median) in the same band.
+# THE CHANGE (STANDARD tier only): between LAUNCH_CEILING_V_LO and LAUNCH_CEILING_V_FULL the ceiling is blended up to
+#   min(LAUNCH_CEILING_KNEE, hold_fit(v) + scale(v) * LAUNCH_CEILING_ASK_BUDGET)
+# and is never lowered (max with the shipped value). ASK_BUDGET 1.7 = the planner's own e2e launch cap, so the pedal may express what
+# the planner already asks for up to that, not more (an ask of 1.95 still clips, at 1.7). KNEE 0.23 = the pedal above which the plant
+# steepens (the law's out-of-sample bias against the owner's foot is -0.2..+0.1 m/s^2 up to 0.23 pedal and +0.3..+1.1 above it), so the
+# opening never reaches where the law under-predicts what the car delivers. Below V_LO (2.5 m/s) nothing changes: the clip there is
+# shallow (mean 0.07 m/s^2 of ask) and the band over-delivers (delivered/asked 1.14: clutch slip + creep); above ~6.2 m/s the shipped
+# ceiling is already >= KNEE and nothing changes either.
+# Relaxed and aggressive are NOT changed: every logged launch ran standard, so the data say nothing about them (aggressive's shipped
+# ceiling already reaches the knee by 3.5 m/s; relaxed is the owner's deliberately gentle tier).
+# Scope: the PEDAL ceiling only. The planner's ask, no_close, the lead MPC, the FCA11 brake stream (0x38D), the rise lag, the hold
+# tables, the launch rate limit and the panda's 0.35 cap are untouched. With the switch False get_personality_ceiling() is the function
+# that shipped.
+LAUNCH_CEILING_OPEN_ENABLED = False
+LAUNCH_CEILING_ASK_BUDGET = 1.7     # m/s^2 of ask the opened ceiling lets the pedal express (the planner's e2e launch cap)
+LAUNCH_CEILING_KNEE = 0.23          # pedal fraction: the opening never goes above this (measured plant steepens above it)
+LAUNCH_CEILING_V_LO = 2.5           # m/s: no opening at/below this speed
+LAUNCH_CEILING_V_FULL = 3.5         # m/s: the full opening at/above this speed (linear blend between)
+
+
 def get_personality_ceiling(v_ego: float, personality=PERSONALITY_STANDARD) -> float:
   """Launch ceiling (pedal fraction) for this personality at this speed."""
-  offset = LOW_SPEED_MAX_GAS_V_OFFSET.get(int(personality), LOW_SPEED_MAX_GAS_V_OFFSET[PERSONALITY_STANDARD])
+  tier = int(personality)
+  if tier not in LOW_SPEED_MAX_GAS_V_OFFSET:
+    tier = PERSONALITY_STANDARD   # unknown value: the standard row, exactly as before
+  offset = LOW_SPEED_MAX_GAS_V_OFFSET[tier]
   vals = [LOW_SPEED_MAX_GAS_V[0] + offset[0], LOW_SPEED_MAX_GAS_V[1] + offset[1], LOW_SPEED_MAX_GAS_V[2]]
-  return min(MAX_INTERCEPTOR_GAS, float(np.interp(v_ego, LOW_SPEED_MAX_GAS_BP, vals)))
+  shipped = min(MAX_INTERCEPTOR_GAS, float(np.interp(v_ego, LOW_SPEED_MAX_GAS_BP, vals)))
+  if not LAUNCH_CEILING_OPEN_ENABLED or tier != PERSONALITY_STANDARD or v_ego <= LAUNCH_CEILING_V_LO:
+    return shipped
+  # the pedal the (fitted-hold) law needs to express LAUNCH_CEILING_ASK_BUDGET at this speed, capped at the knee and the pedal firmware cap
+  opened = min(LAUNCH_CEILING_KNEE, MAX_INTERCEPTOR_GAS,
+               get_hold_command(v_ego, PERSONALITY_STANDARD, hold_fit=True) + get_pedal_scale(v_ego, PERSONALITY_STANDARD) * LAUNCH_CEILING_ASK_BUDGET)
+  if opened <= shipped:
+    return shipped
+  w = min(max((v_ego - LAUNCH_CEILING_V_LO) / (LAUNCH_CEILING_V_FULL - LAUNCH_CEILING_V_LO), 0.), 1.)
+  return float(shipped + w * (opened - shipped))
 
 
 def get_pedal_scale(v_ego: float, personality=PERSONALITY_STANDARD) -> float:
