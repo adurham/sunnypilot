@@ -24,7 +24,7 @@ from openpilot.sunnypilot.fork.stop_commit import StopCommit
 from openpilot.sunnypilot.fork.no_close import NoCloseCap
 from openpilot.sunnypilot.fork.min_gap_floor import MinGapFloor
 from openpilot.sunnypilot.fork.gas_trim import GasTrim
-from openpilot.sunnypilot.fork.standstill_launch import StandstillLaunchDebounce
+from openpilot.sunnypilot.fork.standstill_launch import StandstillLaunchDebounce, finite_or_none
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -108,6 +108,17 @@ def model_plans_stop(plan_v) -> bool:
   if not v or not all(math.isfinite(x) for x in v):
     return False
   return min(v) <= E2E_GATE_STOP_PLAN_V
+
+
+def model_plan_travel(plan_x) -> float | None:
+  """fork (stop-creep, 2026-11-29): how far the model plans to drive over its 10 s horizon (modelV2.position.x[-1], m). The
+  intent test of the standstill roll-in hold (fork/standstill_launch.py): a launch plans 21-70 m, a model-flag flicker -0.4..+7.
+  An empty or non-finite plan is None = no evidence of intent (the hold then falls back to its frame count)."""
+  try:
+    x = float(plan_x[-1])
+  except (TypeError, ValueError, IndexError):
+    return None
+  return x if math.isfinite(x) else None
 
 
 def turn_accel_limit(v_ego, angle_steers, CP):
@@ -376,9 +387,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target = self.min_gap_floor.apply(sm, output_a_target, v_ego, not reset_state)
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     # fork (lane C): a model shouldStop flicker must not release a held standstill (route 194 #8). Hold-only: never adds a
-    # go, never raises the ask; a moving car and a reset planner pass through unchanged.
+    # go, never raises the ask; a moving car and a reset planner pass through unchanged. fork (stop-creep, 2026-11-29): the
+    # same hold also arms while the stop is published at v < 0.30 m/s BEFORE carState.standstill comes on (the roll-in),
+    # where the same flicker released the brake on the owner's drive (fork/standstill_launch.py, "Roll-in extension"); the
+    # model's planned travel is the intent test that lets a real launch through on its second frame.
     self.output_should_stop, output_a_target = self.standstill_launch.update(self.output_should_stop, output_a_target,
-                                                                             sm['carState'].standstill, not reset_state)
+                                                                             sm['carState'].standstill, not reset_state,
+                                                                             finite_or_none(v_ego),
+                                                                             model_plan_travel(sm['modelV2'].position.x))
     # fork (lane-zeroask 2026-11-27): gas-side integral trim, param-gated (GasTrim, default OFF). Last stage, so no
     # candidate can raise it back; it only ever touches a POSITIVE ask and never runs below V_MIN, so a brake frame is
     # byte-identical to stock. Inert unless the param is set.

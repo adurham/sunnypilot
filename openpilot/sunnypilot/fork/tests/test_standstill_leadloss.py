@@ -176,13 +176,16 @@ class TestStandstillFlicker(OpenpilotTestCase):
     self.assertEqual(LAUNCH_CONFIRM_FRAMES, 10)                        # 0.5 s at 20 Hz (archive: 74/74 launches pass)
 
   def test_moving_car_is_byte_identical(self):
-    """A car that is not at a held standstill (rolling, or stopped without a held plan) is never touched."""
+    """A car that is not at a held standstill (rolling, or stopped without a held plan) is never touched.
+    stop-creep lane (2026-11-29): "rolling" here is v >= 0.5 m/s. The band below the planner's own should_stop speed
+    (v < 0.30 m/s, standstill flag not yet on) is the roll-in the debounce now ALSO holds - pinned by
+    test_standstill_rollin_hold.py - so this test's slow-roll frames moved from 0.2 to 0.5 m/s, where the stock path still applies."""
     from openpilot.sunnypilot.fork import standstill_launch as sl
     seq = [planner_sm(v, d, should_stop=s) for v, d, s in
-           [(5., -0.5, False)] * 20 + [(0.2, -0.2, True)] * 5 + [(0.2, 0.3, False)] * 10 + [(1.0, 0.5, False)] * 10]
+           [(5., -0.5, False)] * 20 + [(0.5, -0.2, True)] * 5 + [(0.5, 0.3, False)] * 10 + [(1.0, 0.5, False)] * 10]
     a, b = make_planner(), make_planner()
     b.standstill_launch = sl.StandstillLaunchDebounce()
-    b.standstill_launch.update = lambda s, acc, ss, act: (s, acc)    # the stock path
+    b.standstill_launch.update = lambda s, acc, ss, act, *rest: (s, acc)    # the stock path (the roll-in args are ignored)
     with mpc_as_logged():
       for sm in seq:
         a.update(sm)

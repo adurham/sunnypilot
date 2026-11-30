@@ -25,38 +25,140 @@ the go decision has been seen on LAUNCH_CONFIRM_FRAMES consecutive frames. The f
 through unchanged, and so is every frame after it until the car is held stopped again. It never adds a go, never raises an
 ask, never touches a moving car, and resets (pass-through) whenever the planner itself resets (long inactive / override).
 Cost: a genuine launch from a held stop starts 0.5 s later.
+
+Roll-in extension (stop-creep lane, 2026-11-29, owner drive 000001c4)
+---------------------------------------------------------------------
+The rule above arms only once the stop has been PUBLISHED at ``carState.standstill``. ``standstill`` comes on at
+vEgo ~0.09 m/s, 0.3-0.6 s after the planner has already published ``shouldStop`` (the car is still rolling in, 0.3 -> 0.1
+m/s), and the SAME model-flag flicker happens in that window, where nothing guards it. On the owner's drive two of the
+three creeps were exactly that: ``shouldStop`` 1 -> 0 for 10 and 3 plan frames at v 0.18 / 0.10 m/s, ask crossing
++0.02..+0.08 (no lead: the published flag IS the model's ``action.shouldStop``, the MPC and cruise candidates never say
+stop), ``longControlState`` stopping -> pid, the FCA11 level 7 -> 0 within 0.2 s (the 0056 clamp disarms on the same
+frame: ``standstill and bn <= 0``), the car rolled 0.24 m to 0.31 m/s, then the law re-ramped 1 -> 26 LSB at 4 per send into
+a moving car (jerk 4.6 m/s^3, grab -1.4 m/s^2). Measured over the 2026-11-21..11-29 drives (the current planner family, 98
+engaged held stops): 14 roll-in / near-standstill go runs of 1-11 frames that were not launches; 7 of them released the brake and
+all 7 then rolled 0.04-0.24 m (median 0.20 m); the 7 where the level happened to stay up rolled 0-0.10 m. The released
+events also have the longer go runs, so that comparison is suggestive, not clean (see the lane report).
+
+So the same hold now ALSO arms while the stop is published below ROLLIN_V_MPS (0.30 m/s - the speed under which the
+planner's own ``should_stop`` calls a go a stop) before standstill. A go run that begins there (the last published stop
+frame, or the first go frame, was rolling in) is confirmed by either of
+
+  * ROLLIN_CONFIRM_FRAMES (16 = 0.8 s: the longest roll-in dither in the corpus was 11 frames in this planner family and
+    14 in the previous one), or
+  * INTENT: the model's planned travel (modelV2.position.x[-1], its 10 s horizon) >= ROLLIN_INTENT_TRAVEL_M (20 m) on
+    ROLLIN_INTENT_FRAMES (2) consecutive go frames. Nine of nine logged real roll-in launches plan 21-70 m on their first
+    frame, so a launch that shows intent is delayed by one frame (50 ms), not by the count; this family's dithers plan
+    -0.4..+7 m. A dither that DID show intent is released exactly as it is today, so the test can only ever cost latency
+    on a launch with no planned travel, never add a go.
+
+A go run that begins at a held standstill keeps the shipped rule byte for byte (LAUNCH_CONFIRM_FRAMES, no intent test).
+With ``v_ego`` not passed, or ROLLIN_HOLD_ENABLED False, the whole class is the shipped class. It never adds a go, never
+raises an ask, never touches a car at v >= ROLLIN_V_MPS that is not at standstill, and resets with the planner.
 """
+import math
+import os
 
 LAUNCH_CONFIRM_FRAMES = 10   # 0.5 s at 20 Hz: consecutive go frames before a held standstill may release
+
+ROLLIN_HOLD_ENABLED = True       # code switch (no param, no libparams rebuild): False = the shipped debounce exactly
+ROLLIN_V_MPS = 0.30              # m/s: the planner's own should_stop speed (drive_helpers.should_stop)
+ROLLIN_CONFIRM_FRAMES = 16       # 0.8 s at 20 Hz: a roll-in go run with no planned travel releases only after this many frames
+ROLLIN_INTENT_TRAVEL_M = 20.0    # m: modelV2.position.x[-1] (10 s horizon) at or above this = the model plans to drive off
+ROLLIN_INTENT_FRAMES = 2         # consecutive go frames that must show it
+ROLLIN_KILL_FILE = "/data/rollin_hold_off"   # `touch` = the roll-in extension is OFF (the shipped debounce exactly), no rebuild/reboot
+ROLLIN_KILL_CHECK_FRAMES = 20    # the kill file is re-read once a second, not every frame
+
+
+def finite_or_none(x) -> float | None:
+  """The planner's inputs are floats from a capnp reader; anything non-finite (or not a number) is passed on as None."""
+  try:
+    f = float(x)
+  except (TypeError, ValueError):
+    return None
+  return f if math.isfinite(f) else None
+
+
+def _log_event(name: str, **kw) -> None:
+  """One cloudlog event per roll-in hold (arm / release), so a drive can be scored from its rlog without a control arm.
+  Only ever called for a run that began in the roll-in (rare), never per frame. Never raises into the planner."""
+  try:
+    from openpilot.common.swaglog import cloudlog
+    cloudlog.event(name, **kw)
+  except Exception:
+    pass
 
 
 class StandstillLaunchDebounce:
   """Owned by LongitudinalPlanner. ``update`` returns the (possibly held) (should_stop, a_target) pair."""
 
-  def __init__(self):
-    self.held = False      # the previous PUBLISHED frame was a hold at standstill
-    self.go_frames = 0     # consecutive frames whose raw candidates said go, while held
-    self.holding = False   # this frame was converted from go to hold (diagnostics / tests)
+  def __init__(self, kill_file: str | None = ROLLIN_KILL_FILE):
+    self._kill_file = kill_file
+    self._kill_on = False
+    self._kill_tick = 0
+    self.held = False         # the previous PUBLISHED frame was a hold: at standstill, or rolling in below ROLLIN_V_MPS
+    self.go_frames = 0        # consecutive frames whose raw candidates said go, while held
+    self.holding = False      # this frame was converted from go to hold (diagnostics / tests)
+    self.held_rollin = False  # the last published stop frame was still rolling in (not yet at standstill)
+    self.run_rollin = False   # the current go run began in the roll-in (decided on its first frame)
+    self.intent_frames = 0    # consecutive go frames of the current roll-in run whose plan travels >= ROLLIN_INTENT_TRAVEL_M
 
   def reset(self) -> None:
     self.held = False
     self.go_frames = 0
     self.holding = False
+    self.held_rollin = False
+    self.run_rollin = False
+    self.intent_frames = 0
 
-  def update(self, should_stop: bool, a_target: float, standstill: bool, active: bool) -> tuple[bool, float]:
+  def update(self, should_stop: bool, a_target: float, standstill: bool, active: bool,
+             v_ego: float | None = None, plan_travel: float | None = None) -> tuple[bool, float]:
     self.holding = False
     if not active:
       self.reset()
       return should_stop, a_target
-    if self.held and standstill and not should_stop:
+    if self._kill_file:
+      if self._kill_tick % ROLLIN_KILL_CHECK_FRAMES == 0:
+        self._kill_on = os.path.exists(self._kill_file)
+      self._kill_tick += 1
+    # rolling in = below the planner's own stop speed but carState.standstill has not come on yet. None / NaN -> not a roll-in.
+    rollin = bool(ROLLIN_HOLD_ENABLED and not self._kill_on and not standstill and v_ego is not None and v_ego < ROLLIN_V_MPS)
+    # a go run that began AT a held standstill is the shipped rule's, to its end: it stops being held the moment the flag drops
+    # (the car started to move), exactly as the shipped class does - the roll-in only ever adds runs that began before standstill
+    in_standstill_run = self.go_frames > 0 and not self.run_rollin
+    near_stop = bool(standstill) or (rollin and not in_standstill_run)
+    if self.held and near_stop and not should_stop:
+      if self.go_frames == 0:
+        # first go frame of a run: where did it begin? (a run that began in the roll-in keeps the roll-in rule to its end,
+        # even when standstill comes on mid-run: the shipped rule was never armed for it)
+        self.run_rollin = bool(ROLLIN_HOLD_ENABLED and not self._kill_on and (self.held_rollin or rollin))
+        self.intent_frames = 0
       self.go_frames += 1
-      if self.go_frames < LAUNCH_CONFIRM_FRAMES:
+      if self.run_rollin:
+        self.intent_frames = self.intent_frames + 1 if (plan_travel is not None and plan_travel >= ROLLIN_INTENT_TRAVEL_M) else 0
+        by_intent = self.intent_frames >= ROLLIN_INTENT_FRAMES
+        release = self.go_frames >= ROLLIN_CONFIRM_FRAMES or by_intent
+        if self.go_frames == 1 and not release:
+          _log_event("rollin_hold_arm", v_ego=float(v_ego) if v_ego is not None else None,
+                     plan_travel=float(plan_travel) if plan_travel is not None else None)
+        if release:
+          _log_event("rollin_hold_release", reason="intent" if by_intent else "count", go_frames=int(self.go_frames),
+                     plan_travel=float(plan_travel) if plan_travel is not None else None)
+      else:
+        release = self.go_frames >= LAUNCH_CONFIRM_FRAMES
+      if not release:
         self.holding = True
         return True, min(a_target, 0.)
     elif should_stop:
       self.go_frames = 0
-    # published this frame: held iff the car is stopped and the output is a stop
-    self.held = bool(standstill and should_stop)
-    if not standstill:
+      self.intent_frames = 0
+    # published this frame: held iff the car is stopped (or rolling in) and the output is a stop
+    self.held = bool(near_stop and should_stop)
+    if should_stop:
+      self.held_rollin = bool(rollin)
+    if not near_stop:
       self.go_frames = 0
+      self.intent_frames = 0
+      self.run_rollin = False
+      self.held_rollin = False
     return should_stop, a_target
