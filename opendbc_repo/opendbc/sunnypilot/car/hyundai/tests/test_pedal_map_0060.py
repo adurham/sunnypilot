@@ -5,6 +5,7 @@ wsSTOP/pedalmap/replay_pedalmap.py is what proves the OFF path bit-identical on 
 """
 import numpy as np
 import pytest
+from unittest import mock
 
 from opendbc.sunnypilot.car.hyundai import gas_interceptor as gi
 
@@ -86,3 +87,104 @@ def test_map_at_the_measured_knee():
   assert abs(gi.get_pedal_map_command(0.3, 16.) - (0.112 + d)) < 1e-9
   # the old linear law asked 0.165 there: the map adds +19 % pedal at this point
   assert gi.get_pedal_map_command(0.3, 16.) > gi.get_pedal_command(0.3, 16.)
+
+
+# *** 0060 runtime enable: /data/pedal_map_on (no libparams rebuild, no reboot) ***
+def _flag(tmp_path, name="pedal_map_on", **kw):
+  return gi.PedalMapRuntimeEnable(path=str(tmp_path / name), **kw)
+
+
+def test_runtime_flag_absent_file_is_off(tmp_path):
+  f = _flag(tmp_path, build_on=False)
+  assert f.on() is False
+  for frame in range(0, 2000, 7):
+    assert f.update(frame) is False
+
+
+def test_runtime_flag_file_arms_without_a_rebuild(tmp_path):
+  (tmp_path / "pedal_map_on").write_text("")
+  f = _flag(tmp_path, build_on=False)
+  assert f.on() is True
+  assert f.update(0) is True
+
+
+def test_runtime_flag_is_re_read_at_the_slow_cadence_not_every_frame(tmp_path):
+  f = _flag(tmp_path, build_on=False)
+  assert f.update(0) is False
+  (tmp_path / "pedal_map_on").write_text("")
+  n = gi.PEDAL_MAP_FILE_CHECK_FRAMES
+  assert f.update(n - 1) is False          # never on the very next frame
+  assert f.update(n) is True               # first read after the cadence elapses
+  (tmp_path / "pedal_map_on").unlink()
+  assert f.update(2 * n - 1) is True
+  assert f.update(2 * n) is False
+
+
+def test_runtime_flag_file_cannot_arm_when_the_build_vetoes_it(tmp_path):
+  (tmp_path / "pedal_map_on").write_text("")
+  f = _flag(tmp_path, build_on=False, arms=False)
+  assert f.on() is False
+  assert f.update(10 * gi.PEDAL_MAP_FILE_CHECK_FRAMES) is False
+
+
+def test_runtime_flag_build_switch_still_arms_it(tmp_path):
+  # the review/replay arm: the constant alone turns it on with no file at all
+  f = _flag(tmp_path, build_on=True)
+  assert f.on() is True and f.update(0) is True
+
+
+def test_runtime_flag_never_raises(tmp_path):
+  assert gi.pedal_map_file_on("\0bad path") is False
+  f = gi.PedalMapRuntimeEnable(path="\0bad path", build_on=False)
+  assert f.on() is False and f.update(0) is False
+  assert f.update(10 ** 6) is False
+
+
+# --- through the real controller: absent file == the shipped law, bit for bit ---------------
+def _drive(CI, seq):
+  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
+  from opendbc.car import structs
+  cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
+  words = []
+  for f, (accel, v) in enumerate(seq):
+    cc = structs.CarControl()
+    cc.enabled = cc.latActive = cc.longActive = True
+    cc.actuators.accel = accel
+    cs.out.vEgo = v
+    sends = CI.CC.create_gas_command(cc.as_reader(), cs, f, 0)
+    d = [bytes(dat) for addr, dat, _ in sends if addr in (0x200, 0x700)]
+    words.append(None if not d else (d[0][0] << 8) | d[0][1])
+  return words
+
+
+SEQ = [(0.3, 11.0), (0.5, 14.0), (0.2, 18.0), (0.6, 22.0), (0.1, 26.0)] * 8
+
+
+def test_absent_file_is_bit_identical_off(tmp_path):
+  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
+  CarInterface, CP, CP_SP = _get_ci_fca11("0")
+  CI = CarInterface(CP, CP_SP)
+  CI.CC.pedal_map_enable = _flag(tmp_path, build_on=False)          # absent file
+  with mock.patch.object(gi, "PEDAL_MAP_FIT_ENABLED", False):
+    a = _drive(CI, SEQ)
+  CI2 = CarInterface(CP, CP_SP)
+  CI2.CC.pedal_map_enable = _flag(tmp_path, build_on=False, arms=False)   # hard veto: the shipped law
+  with mock.patch.object(gi, "PEDAL_MAP_FIT_ENABLED", False):
+    b = _drive(CI2, SEQ)
+  assert a == b and any(w is not None for w in a)
+
+
+def test_file_arms_the_map_through_the_controller(tmp_path):
+  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
+  CarInterface, CP, CP_SP = _get_ci_fca11("0")
+  CI = CarInterface(CP, CP_SP)
+  CI.CC.pedal_map_enable = _flag(tmp_path, build_on=False)
+  with mock.patch.object(gi, "PEDAL_MAP_FIT_ENABLED", False):
+    off = _drive(CI, SEQ)
+  (tmp_path / "pedal_map_on").write_text("")
+  CI2 = CarInterface(CP, CP_SP)
+  CI2.CC.pedal_map_enable = _flag(tmp_path, build_on=False)
+  with mock.patch.object(gi, "PEDAL_MAP_FIT_ENABLED", False):
+    on = _drive(CI2, SEQ)
+  diffs = [abs(x - y) for x, y in zip(on, off) if x is not None and y is not None]
+  assert max(diffs) >= 2, max(diffs)          # >1 wire count: the map really ran

@@ -19,6 +19,7 @@ Driver-supervisory contract (this module drives the pedal only - it never comman
 """
 from collections import deque
 from dataclasses import dataclass
+import os
 
 import numpy as np
 
@@ -363,6 +364,63 @@ PEDAL_MAP_K1_V = [8.817, 8.817, 5.718, 6.877, 6.877, 5.305, 5.305, 7.269, 7.269,
 PEDAL_MAP_BLEND_LO_V = 8.0
 PEDAL_MAP_BLEND_HI_V = 10.0
 PEDAL_MAP_DRIVE_MODES = (0, 1, 3)   # unknown / normal / sport; N (7) measured 37 % stronger -> keep deployed
+
+# *** 0060 runtime enable: no libparams rebuild, no reboot ***
+# The switch above is a BUILD constant: flipping it needs a new opendbc build on the car. The owner's car already runs
+# a param-fed car layer (HyundaiPedalHoldFit / HyundaiFca11StrongHold come from params at build time), but a NEW param
+# needs libparams_c.so rebuilt on the device (the key has to be registered) plus a CarParamsSP field, i.e. more work
+# than the feature. So the enable is a FILE FLAG, exactly the pattern the planner already uses for the roll-in hold
+# (/data/rollin_hold_off): `touch /data/pedal_map_on` arms the map, `rm` disarms it. Read once when the controller is
+# built and re-read every PEDAL_MAP_FILE_CHECK_FRAMES frames (2 s at 100 Hz) - never on every frame, and every read is
+# inside a try/except: a stat failure keeps the previous value, and the value starts at the shipped answer (OFF).
+# Absent file => the shipped law, byte for byte; that is what `test_absent_file_is_bit_identical_off` pins.
+# PEDAL_MAP_FILE_ARMS False makes the file inert even if some stale copy exists on /data (a build-time veto).
+PEDAL_MAP_ON_FILE = "/data/pedal_map_on"
+PEDAL_MAP_FILE_CHECK_FRAMES = 200
+PEDAL_MAP_FILE_ARMS = True
+
+
+def pedal_map_file_on(path: str = PEDAL_MAP_ON_FILE) -> bool:
+  """Does the runtime enable file exist? Never raises: any failure (bad path, EIO, no /data) reads as OFF."""
+  try:
+    return bool(path) and os.path.exists(path)
+  except Exception:
+    return False
+
+
+class PedalMapRuntimeEnable:
+  """Effective 0060 enable = build switch OR (runtime file AND the build allows the file to arm it).
+
+  Constructed once per controller (one read at build) and advanced from the controller's own frame counter.
+  `update` is O(1) per frame; the filesystem is touched only every PEDAL_MAP_FILE_CHECK_FRAMES frames.
+  """
+
+  def __init__(self, path: str = PEDAL_MAP_ON_FILE, build_on: bool | None = None, arms: bool = PEDAL_MAP_FILE_ARMS):
+    self.path = path
+    self._build_on = build_on       # None = follow the module constant live (so tests/replay can monkeypatch it)
+    self._arms = bool(arms)
+    self._file_on = False
+    self._tick = -10 ** 9
+    self.refresh()
+
+  def refresh(self) -> bool:
+    if self._arms:
+      self._file_on = pedal_map_file_on(self.path)
+    return self.on()
+
+  def on(self) -> bool:
+    build = PEDAL_MAP_FIT_ENABLED if self._build_on is None else bool(self._build_on)
+    return bool(build or (self._arms and self._file_on))
+
+  def update(self, frame: int) -> bool:
+    if self._arms and (frame - self._tick) >= PEDAL_MAP_FILE_CHECK_FRAMES:
+      self._tick = frame
+      try:
+        self._file_on = pedal_map_file_on(self.path)
+      except Exception:
+        pass                        # keep the previous value; the first value is the shipped one (OFF)
+    return self.on()
+
 
 
 def get_pedal_map_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD,
@@ -914,6 +972,8 @@ class GasInterceptorCarController:
     self.interceptor_ids = get_interceptor_ids(CP_SP)
     self.interceptor_packer = CANPacker(dbc_names[GAS_INTERCEPTOR_BUS_KEY]) if CP_SP.enableGasInterceptor else None
     self.fca11_brake = Fca11LongBrake(CP, CP_SP, dbc_names)
+    # 0060 runtime enable (see PedalMapRuntimeEnable): one read at build, then re-read every 2 s from the frame counter.
+    self.pedal_map_enable = PedalMapRuntimeEnable()
 
   def _coast_zero(self, accel: float, v_ego: float) -> bool:
     """0037/M5: True -> the pedal must be at EXACTLY 0 (ENABLE=0 pass-through) because the ask is at/past the coast.
@@ -955,8 +1015,9 @@ class GasInterceptorCarController:
     # (no low-speed cut: a pause/resume engagement may start from a standstill; LOW_SPEED_MAX_GAS limits the launch)
     active = CC.longActive
     # 0060: the measured positive-ask map runs only in the modes it was measured in (unknown/normal/sport;
-    # N measured 37 % stronger and keeps the deployed law), and never on an inactive frame.
-    map_on = bool(PEDAL_MAP_FIT_ENABLED) and active and int(drive_mode or 0) in PEDAL_MAP_DRIVE_MODES
+    # N measured 37 % stronger and keeps the deployed law), never on an inactive frame, and only while the runtime
+    # enable says so (build switch or /data/pedal_map_on; the file is re-read every 2 s, not per frame).
+    map_on = bool(active and int(drive_mode or 0) in PEDAL_MAP_DRIVE_MODES) and self.pedal_map_enable.update(frame)
     # *** 185 HAND-OVER: gas must not dip at the driver -> openpilot hand-over ***
     # Route 185 (deployed build, measured at the 100 Hz pedal frames): the rise limiter below starts every episode from
     # 0 (the command is 0 while inactive), so the FIRST engaged frame commanded gas 0.0-1.9 % while the driver's foot
