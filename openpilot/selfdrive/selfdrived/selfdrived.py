@@ -33,6 +33,7 @@ from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -157,6 +158,13 @@ class SelfdriveD:
     self.state_machine = StateMachine()
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
+    # fork (2026-12-02): stall observability and the two Chestnut params reads off the 100 Hz loop.
+    # Both are write-only / read-only side state: no control decision reads them.
+    self.io_wait = IOWaitSampler()
+    self.params_ms = 0.0
+    self.chestnut = ChestnutCache(self.params)
+    self.lagging_log = LaggingLog(context=self.stall_context)
+
     # a dead Jetlink owner sends the drive back to the small model; it must not block engaging
     self.ignored_processes = {'mapd', jetlink_adapter.OWNER}
 
@@ -198,7 +206,7 @@ class SelfdriveD:
       self.events.add(EventName.joystickDebug)
       self.startup_event = None
 
-    loading = self.params.get_bool("ChestnutLoading")
+    loading = self.chestnut.loading  # fork (2026-12-02): refreshed on params_thread, stale by <= 0.1 s
     if self.big_model_loading and not loading:
       self.big_model_ready_t = time.monotonic()
       self.events_sp.add(custom.OnroadEventSP.EventName.bigModelReady)
@@ -214,7 +222,7 @@ class SelfdriveD:
       if flags.no_entry:
         self.events.add(EventName.bigModelLoading)
 
-    big_active = self.params.get("ChestnutActive")
+    big_active = self.chestnut.active  # fork (2026-12-02): refreshed on params_thread, stale by <= 0.1 s
     chestnut_present = self.sm['deviceState'].chestnutPresent
     model_unavailable = big_active is True and self.sm.seen['modelV2'] and not self.sm.alive['modelV2']
     big_failed = big_active is False or model_unavailable or (self.big_model_active and not chestnut_present)
@@ -438,6 +446,10 @@ class SelfdriveD:
           self.events.add(EventName.cameraFrameRate)
     if not REPLAY and self.rk.lagging:
       self.events.add(EventName.selfdrivedLagging)
+    # fork (2026-12-02): write-only observability, never an event input
+    self.lagging_log.selfdrived(not REPLAY and self.rk.lagging,
+                                late_ms=max(0.0, -self.rk.remaining * 1000.),
+                                avg_loop_ms=self.rk.avg_dt.get_average() * 1000.)
     if self.CP.openpilotLongitudinalControl:
       if self.sm['radarState'].radarErrors.canError:
         self.events.add(EventName.canError)
@@ -529,8 +541,13 @@ class SelfdriveD:
 
     # TODO: fix simulator
     if not SIMULATION or REPLAY:
-      if self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling:
+      modeld_lagging = self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling
+      if modeld_lagging:
         self.events.add(EventName.modeldLagging)
+      # fork (2026-12-02): log the trigger inputs once per episode; write-only, no control effect
+      self.lagging_log.modeld(modeld_lagging, self.sm['modelV2'].frameDropPerc, self.sm['modelV2'].frameId,
+                              self.sm['modelV2'].modelExecutionTime * 1000., big_model_settling,
+                              self.sm.logMonoTime['modelV2'])
 
     # mute canBusMissing event if in Park, as it sometimes may trigger a false alarm with MADS in Paused state
     if CS.gearShifter == car.CarState.GearShifter.park and self.mads.enabled:
@@ -679,8 +696,20 @@ class SelfdriveD:
 
     self.CS_prev = CS
 
+  def stall_context(self) -> dict:
+    # fork (2026-12-02): context attached to a lagging-trigger log line. Read-only, cheap, no side effects.
+    return {
+      "iowaitCores": round(self.io_wait.fraction, 2),
+      "iowaitValid": self.io_wait.valid,
+      "paramsThreadMs": round(self.params_ms, 2),
+      "vEgo": round(float(self.CS_prev.vEgo), 2),
+      "enabled": bool(self.enabled),
+      "bigModel": bool(self.sm['modelV2'].big) if self.sm.seen['modelV2'] else False,
+    }
+
   def params_thread(self, evt):
     while not evt.is_set():
+      t0 = time.monotonic()
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
@@ -688,6 +717,11 @@ class SelfdriveD:
       self.drive_mode_personality = dmp.read_enabled(self.params)
 
       self.mads.read_params()
+      # fork (2026-12-02): keep the Chestnut flags fresh off the 100 Hz loop, and keep a decaying max
+      # of this batch's Params latency so a stall log can say whether /data was slow at the time.
+      self.chestnut.refresh()
+      self.io_wait.sample()
+      self.params_ms = max(self.params_ms * 0.95, (time.monotonic() - t0) * 1000.)
       time.sleep(0.1)
 
   def run(self):
