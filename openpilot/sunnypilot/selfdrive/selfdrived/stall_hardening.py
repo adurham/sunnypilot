@@ -80,15 +80,17 @@ class LaggingLog:
     self._last_frame_t = None
 
   def modeld(self, active: bool, frame_drop_perc: float, frame_id: int, exec_ms: float,
-             settling: bool, t: float) -> None:
+             settling: bool, t_ns: int) -> None:
     # frames-skipped bookkeeping runs every cycle so the count at the trigger is the triggering
     # iteration's, but a restart (frameId not advancing) is never reported as a drop.
+    # t_ns is cereal logMonoTime: integer nanoseconds. Convert here, at the only place the delta is
+    # consumed, so no call site can pass the wrong unit (2026-12-02 review finding C1).
     skipped = None
     gap_ms = None
     if self._last_frame_id is not None and self._last_frame_t is not None and frame_id > self._last_frame_id:
       skipped = frame_id - self._last_frame_id - 1
-      gap_ms = (t - self._last_frame_t) * 1000.0
-    self._last_frame_id, self._last_frame_t = frame_id, t
+      gap_ms = (t_ns - self._last_frame_t) / 1e6
+    self._last_frame_id, self._last_frame_t = frame_id, t_ns
 
     if not active:
       self._active["modeldLagging"] = False
