@@ -61,6 +61,10 @@ RAW_PRED_ENV = 'SEND_RAW_PRED'
 # without guessing. A server that does not know the flag ignores it. Set to 1 to
 # keep them off, for an A/B run of the link against itself.
 NO_STAMPS_ENV = 'JETLINK_NO_STAMPS'
+# A state tail is a few KB (the phone caps it at 16 marks). Parsing JSON holds
+# the GIL for the whole document, so anything this large is refused before
+# json.loads: a bad tail may cost the state, never a frame.
+MAX_TELEMETRY_BYTES = 64 * 1024
 
 
 class Sent(NamedTuple):
@@ -104,6 +108,9 @@ class JetlinkClient:
     self.dead = False
     self.last_timings = (0, 0, 0)  # gpu_us, queue_us, total_us, server-side
     self.last_state: dict | None = None  # most recent piggybacked telemetry
+    # how many state tails have been read off this link (a frame's or an idle
+    # PING's): the idle poll logs only when it moved
+    self.state_rx = 0
     # the newest model output read off the link, whichever call read it: what
     # a frame whose own reply is late publishes again (JetlinkModelState.end)
     self.last_output: np.ndarray | None = None
@@ -282,11 +289,21 @@ class JetlinkClient:
     self.t.send_json(P.Msg.STATE_REQ, seq, {})
     return json.loads(bytes(self._expect(P.Msg.STATE_RESP, seq, timeout).payload))
 
-  def ping(self, timeout: float = 1.0) -> float:
+  def ping(self, timeout: float = 1.0, want_state: bool = False) -> float:
+    """One round trip. With `want_state` the PING asks the server for the same
+    JSON state tail an INFER_RESP carries, and a PONG that has one leaves it in
+    `last_state`: the idle comma's 1 Hz poll, sent only while no frame is on the
+    link. A server that predates the flag ignores it and answers an empty PONG,
+    which is "no state", never an error."""
     seq = self._next_seq()
     t0 = time.perf_counter()
-    self.t.send(P.Msg.PING, seq)
-    self._expect(P.Msg.PONG, seq, timeout)
+    self.t.send(P.Msg.PING, seq, flags=P.Flag.WANT_STATE if want_state else 0)
+    reply = self._expect(P.Msg.PONG, seq, timeout)
+    if want_state and reply.payload.nbytes:
+      state = _telemetry(reply.payload)
+      if state is not None:
+        self.last_state = state
+        self.state_rx += 1
     return time.perf_counter() - t0
 
   def shutdown(self, reason: str = '', timeout: float = 5.0) -> dict:
@@ -595,6 +612,7 @@ class JetlinkClient:
         self.dead = True
         raise LinkError(f'inference response is {msg.payload.nbytes} bytes, expected {end}')
       self.last_state = state
+      self.state_rx += 1
     receive = getattr(self.t, 'last_receive', None)
     if receive is not None and total_us > 50_000:
       log.warning('frame %d receive maxima: prepare %.1f read_wait %.1f handoff %.1f ms; '
@@ -653,7 +671,13 @@ class JetlinkClient:
 
 def _telemetry(tail) -> dict | None:
   """A WANT_STATE reply's telemetry: the JSON object after the outputs. None
-  for anything else, floats included, which is a reply laid out another way."""
+  for anything else, floats included, which is a reply laid out another way,
+  and for a tail too large to be one (MAX_TELEMETRY_BYTES)."""
+  size = getattr(tail, 'nbytes', None)
+  if size is None:
+    size = len(tail)
+  if size > MAX_TELEMETRY_BYTES:
+    return None
   raw = bytes(tail)
   if raw[:1] != b'{':
     return None

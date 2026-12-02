@@ -71,6 +71,13 @@ class Parts:
     return Progress(self.op, size=lambda: (self.models.selected_model() or {}).get('size'))
 
   @cached_property
+  def marks(self):
+    """The phone's thumbs marks, one per process, shared by the idle poll and
+    the driving model so a mark is logged once whichever saw it first."""
+    from jetlink.openpilot.marks import MarksLog
+    return MarksLog(self.op.event, self.log)
+
+  @cached_property
   def presence(self):
     from jetlink.openpilot.status import Presence
     return Presence()

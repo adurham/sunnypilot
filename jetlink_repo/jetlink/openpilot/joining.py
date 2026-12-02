@@ -71,9 +71,13 @@ REJOIN_DELAY_QUICK = 1.0
 # that fails on its heels this many times is backed off as usual
 QUICK_RETRIES = 3
 # how often a link that is ready but has nowhere to land gets checked, and
-# how long the check may take; both off the frame loop
-KEEPALIVE_PERIOD = 10.0
+# how long the check may take; both off the frame loop. One second, not ten:
+# the same ping is the idle state poll, and a thumbs mark must reach the log
+# within a second of the phone hearing it. A PING is 32 bytes each way.
+KEEPALIVE_PERIOD = 1.0
 PING_TIMEOUT = 2.0
+# idle jetlinkTelemetry lines, at most this far apart (the poll is 1 Hz)
+IDLE_TELEMETRY_PERIOD = 1.0
 # how often a backoff looks at the gadget. A host that configures it again
 # after it went away is a replug, which the backoff is not for: a replugged
 # Jetson is back in under half a second
@@ -186,7 +190,7 @@ class JoiningModelState:
   """
 
   def __init__(self, small, connect, build, prepare=None, reset_small=None, *, progress, log, in_control=None,
-               name=None, warm_handback=False):
+               name=None, warm_handback=False, marks=None, event=None):
     self._small = small
     self._active = small
     self._connect = connect
@@ -194,6 +198,13 @@ class JoiningModelState:
     self._reset_small = reset_small
     self._progress = progress
     self._log = log
+    # the phone's durable marks, one per process (parts.marks), and the log
+    # sink for the idle telemetry line: cloudlog.event on a comma
+    self._marks = marks
+    self._event = event if event is not None else (lambda *args, **fields: None)
+    self._last_idle_logged = 0.0
+    # one line if the marks path ever fails: the idle telemetry line still goes
+    self._marks_error_logged = False
 
     # whatever the swap would otherwise do on the frame loop, done now on
     # modeld's main thread before the frame loop exists; at the swap it costs
@@ -890,8 +901,14 @@ class JoiningModelState:
         joined, self._joined = self._joined, None
       if joined is None:
         return  # swapped in on a frame, or closed under us
+      state_before = getattr(joined[0], 'state_rx', None)
       try:
-        joined[0].ping(timeout=PING_TIMEOUT)
+        # The state flag rides on the keepalive: while the phone model is not
+        # driving, this PING is the only way its health and its thumbs marks
+        # reach the comma. The client is out of _joined for the ping, so the
+        # frame loop sees a whole link or none and no inference request can be
+        # in flight when this goes out (the two modes never overlap).
+        joined[0].ping(timeout=PING_TIMEOUT, want_state=True)
       except Exception as e:
         self._available = False
         self._log.warning("jetlink: the link died before it could be used (%s), reopening", e)
@@ -902,6 +919,12 @@ class JoiningModelState:
           self._log.exception('jetlink: closing the dead link')
         self._back_off()
         return
+      # A log path must never take the link handle with it: the client is out
+      # of _joined here, and an exception would leave it nowhere.
+      try:
+        self._log_idle_state(joined[0], state_before)
+      except Exception:
+        self._log.exception('jetlink: could not log the idle phone state')
       with self._lock:
         stopped = self._stop.is_set()
         if not stopped:
@@ -911,6 +934,39 @@ class JoiningModelState:
         self._say_leaving(joined[0], P.LEAVE_STOPPED)
         joined[0].close()
         return
+
+  def _log_idle_state(self, client, state_before) -> None:
+    """A PONG that carried a state tail: the idle half of `jetlinkTelemetry`,
+    and every thumbs mark in it.
+
+    `state_before` is `client.state_rx` before the ping. A phone that predates
+    the flag answers an empty PONG, so the counter does not move and there is
+    nothing to log or to retry: the link is as good as it was. A malformed or
+    oversized tail was already dropped by the client; this only sees a dict.
+    """
+    rx = getattr(client, 'state_rx', None)
+    if not isinstance(rx, int) or isinstance(rx, bool) or rx == state_before:
+      return
+    state = getattr(client, 'last_state', None)
+    if not isinstance(state, dict) or not state:
+      return
+    if self._marks is not None:
+      try:
+        self._marks.observe(state, time.monotonic())
+      except Exception:
+        if not self._marks_error_logged:
+          self._marks_error_logged = True
+          try:
+            self._log.exception('jetlink: a thumbs mark could not be logged while idle')
+          except Exception:
+            pass
+    now = time.monotonic()
+    if now - self._last_idle_logged < IDLE_TELEMETRY_PERIOD:
+      return
+    self._last_idle_logged = now
+    fields = dict(state)
+    fields['mode'] = 'idle'
+    self._event('jetlinkTelemetry', dead=bool(getattr(client, 'dead', False)), **fields)
 
   def _write_loop(self) -> None:
     """The runtime record (gadget.MODELD), once a second, on a hand-back and on
@@ -1013,6 +1069,9 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
   face = op.model_face()
   ready: dict = {}
   link = links.Link(parts.log)
+  # once, here on modeld's main thread: the journal seeds its seen-keys from
+  # the durable file, and a swap frame must not do that I/O
+  marks = parts.marks
 
   def prepare():
     from jetlink.openpilot.interface import FrameWarp, conformance
@@ -1046,14 +1105,15 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
     warp = ready.get('warp') if ready.get('geometry') == (img_w * 2, img_h * 2) else None
     if warp is None:
       raise RuntimeError('no prepared warp for the server model geometry')
-    return JetlinkModelState(client, spec, warp, face=face, log=parts.log, event=op.event)
+    return JetlinkModelState(client, spec, warp, face=face, log=parts.log, event=op.event, marks=marks)
 
   def connect(should_stop=None):
     return links.open_link(parts, link, should_stop)
 
   return JoiningModelState(small, connect, build, prepare, reset_small=lambda: ready['reset_small'](),
                            progress=parts.progress, log=parts.log, in_control=op.in_control,
-                           name=parts.models.name_for, warm_handback=warm_handback(op, parts.log))
+                           name=parts.models.name_for, warm_handback=warm_handback(op, parts.log),
+                           marks=marks, event=op.event)
 
 
 def warm_handback(op, log) -> bool:

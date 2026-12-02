@@ -197,7 +197,45 @@ from upstream and why — it is what keeps syncs debuggable and prevents silent 
 
 | 161 | **selfdrived lagging alerts now log their trigger inputs, and the two Chestnut Params reads left the 100 Hz loop** (route 000001c5 seg 85, 2026-12-01; `selfdrived.py` + new `sunnypilot/selfdrive/selfdrived/stall_hardening.py`). **Why:** the 85:41 disengage was one 215 ms modeld block that skipped 3 camera frames -> `frameDropPerc` 1.471 % > 1, and the RC-10 s filter stayed above the line for 3.86 s > the 3 s `SOFT_DISABLE_TIME`; the log held the threshold crossing and none of its inputs (frames skipped, loop lateness, I/O context), so the forensics needed raw rlog + procLog (F-STALL2-2026-12-02). **B1:** on the *rising edge* of `modeldLagging` / `selfdrivedLagging`, one `cloudlog.event("selfdrived stall trigger")` with kind, `frameDropPerc`, `framesSkipped` (frameId delta at publish granularity - `vipc_dropped_frames` is modeld-internal and absent from cereal), `modelFrameId`/`modelExecMs`/`modelGapMs`/`bigModelSettling`, or `lateMs`/`avgLoopMs` for selfdrivedLagging, plus `iowaitCores` (own /proc/stat sampler on the params thread), `paramsThreadMs`, `vEgo`/`enabled`/`bigModel`. Write-only (called after `events.add`, returns None), 5 s per-kind floor so the 14-edges-in-1-s pattern logs once, no new cereal fields. **B2:** `ChestnutLoading`/`ChestnutActive` were read from /data twice per 100 Hz cycle (200 file reads/s); now refreshed on the existing params_thread at 0.1 s (same pattern as #112's ParamsWorker) with one synchronous read at construction so cycle 0 is unchanged. Staleness <= 0.1 s: it can shift the big-model loading/ready/failed and `big_model_settling` edges by one refresh, never drop them (a SOFT_DISABLE needs 3 s of persistence). **Verified:** `tests/test_stall_hardening.py`, 8 tests - one log per episode, 5 s floor, C1 nanoseconds (a 200 ms cereal `logMonoTime` pair logs 200.0 ms), the real `SelfdriveD.update_events` for the Chestnut edges (same ordered events, each <= 0.1 s later; worst case exercised) and for the recorded 15:05 `selfdrivedLagging` episode (the observer adds/removes nothing, one log line), hot loop does 0 params reads; `tests/test_stall_replay_differential.py` runs the actual selfdrived process replay on routes 85 + 15 against a base `5ce577c5` worktree and requires identical onroadEvents/selfdriveState/alert fields and timestamps. Existing selfdrived tests: base 12 passed = candidate 12 passed (with the worktree's opendbc on PYTHONPATH; without it `test_alerts.py` cannot collect in either tree, pre-existing). **Not road-run; no firmware change.** | observability + robustness (Python only) | fork-local; B1 is an upstream-PR candidate |
 
+| 162 | **DEPLOY BUNDLE 2 — the stall-observability commits + the thumbs-marks Jetlink, vendored ON THE CAR'S OWN LINEAGE: the warm hand-back and `HOLDS_IN_A_ROW = 10` are KEPT** (2026-12-02, bundle re-cut after Opus R1 rejected the first bundle's lineage switch; local branch `lane/deploy-bundle2-2026-12-02`; superproject only: cherry-picks of `8a9be12da0` + `89da9aae44` (row 161), and `jetlink_repo/jetlink/` replaced with Jetlink `lane/marks-car-2026-12-02` @ `2995873` = Jetlink `809da38` + the car's comment-only `model_state.py` edit + the marks port). **The only vendored files that differ from the car's copy are `client.py`, `openpilot/{joining,model_state,parts}.py` and new `openpilot/marks.py`; no adapter file changes** — `Adapter.warm_handback()` stays and the vendored `joining.build()` wires `marks`/`event` itself; `jetlink_adapter/README.md` pin updated; this row. **NO param, NO capnp/cereal field, NO opendbc patch, NO panda / `safety/`, NO control-law change, NO default flip.** **Why:** the phone's thumbs marks ride the idle PING's PONG and need the comma-side five files; the earlier vendor of main's `fc7d63a` was a lineage switch that retired the warm hand-back (row 156) and set `HOLDS_IN_A_ROW` 10 -> 5, so it was superseded. **Lineage:** `809da38` (`jetlink/car-base-instr-2026-11-27`) is a side lineage off merge-base `9be48b1` (`9554b8e` warm hand-back, `8362ee0` its tests, `6a40fe4` `WARM_MAX`, `5abf57f` hold-run-10, `809da38` latency); `lane/marks-car-2026-12-02` starts from `7a5d0c2`, a byte-identical capture of the car's tree, then ports the marks work in seven commits, keeping `HOLDS_IN_A_ROW = 10`, `WARM_MAX = 60` and `warm_handback`. **Behaviour:** with `JetlinkLink=0` nothing changes; with the link on the hand-back and hold-run behaviour are exactly the car's, and the additions are labels only: the 1 s idle `PING`+`WANT_STATE`, the `mode=idle`/`mode=drive` `jetlinkTelemetry` lines, one `jetlinkMark` per new `(s,n)`, and `/data/jetlink-log/marks.jsonl` (4 MiB + one rotation, bounded startup seed). **Verified:** the vendored tree equals `2995873:jetlink/` for all 41 files (sha256); fork suite (`jetlink_adapter` + `modeld_v2/tests/test_offload_guard.py` + `selfdrived/tests/{test_state_machine,test_alertmanager}.py`) **4 failed / 46 passed** with the identical four IDs at clean `5ce577c5` (4 failed / 46 passed); adapter alone 39 passed both; stall files 8 passed / 1 skipped; MPC/acados tests do not collect in a fresh worktree (no compiled solver) — environment, not regression. | feature (vendored copy) | fork-local; `lane/deploy-bundle2-2026-12-02`; NOT deployed; needs `F-SIGNOFF2-2026-12-02.md` APPROVE |
+
 ## Entries
+
+### deploy-bundle2: the stall commits + the thumbs-marks Jetlink on the car's own lineage — 2026-12-02 (offline-tested; NOT deployed)
+
+- **Why this re-cut exists.** The first bundle (`lane/deploy-bundle-2026-12-02`) vendored Jetlink main's
+  `fc7d63a` over the car's copy. Opus R1 found that the car's `jetlink/` is a **side lineage**
+  (`809da38`, `jetlink/car-base-instr-2026-11-27`), not an ancestor of main `3064694`, so that vendor
+  was a lineage switch: it silently retired the warm hand-back (row 156) and set
+  `HOLDS_IN_A_ROW` 10 -> 5. That bundle is superseded and must not be deployed.
+- **What this bundle is.** `5ce577c5` + `8a9be12da0` + `89da9aae44` (row 161; the second commit is the
+  nanosecond `modelGapMs` fix and its replay differential), then `jetlink_repo/jetlink/` replaced with
+  Jetlink `lane/marks-car-2026-12-02` @ `2995873`. That branch starts from `7a5d0c2`, a byte-identical
+  capture of the car's tree (the car's only edit is a comment paragraph in `model_state.py`), and
+  ports the marks work onto it: `client.py` (PING may ask for the state tail), `openpilot/parts.py`
+  (`Parts.marks`), new `openpilot/marks.py`, `openpilot/model_state.py` (marks arg + `mode=drive`),
+  `openpilot/joining.py` (1 s idle keepalive + `mode=idle` telemetry + marks).
+- **What is deliberately unchanged.** `openpilot/interface.py`, `openpilot/status.py`, every other
+  vendored file, and the fork's whole `sunnypilot/jetlink_adapter/` tree (including
+  `Adapter.warm_handback() -> True`). The vendored `joining.build()` reads `marks = parts.marks` and
+  passes `marks=marks, event=op.event` itself, so the marks path is live with no adapter edit. The
+  vendored tree equals `2995873:jetlink/` for all 41 files (sha256). The only files that differ from
+  the car's copy are the five named above. `HOLDS_IN_A_ROW = 10` and `WARM_MAX = 60` stay.
+- **Behaviour.** With `JetlinkLink=0`: nothing changes. With the link on: the hand-back threshold and
+  the hold-run count are exactly the car's; the additions are labels only — the idle PING/PONG
+  telemetry, the `jetlinkTelemetry` `mode` field, one `jetlinkMark` per new `(s,n)`, and
+  `/data/jetlink-log/marks.jsonl`. No Params key, no capnp/cereal field, no opendbc patch, no
+  panda/`safety/` change, no control-law change, no default flip.
+- **Tests.** Fork suite (`jetlink_adapter`, `modeld_v2/tests/test_offload_guard.py`,
+  `selfdrived/tests/{test_state_machine,test_alertmanager}.py`) with the worktree's own `opendbc_repo`
+  on `PYTHONPATH`: **4 failed / 46 passed** here and **4 failed / 46 passed** at clean `5ce577c5`,
+  with the same four IDs (the stock-model action-rule test and three tinygrad `Buffer._host_mv`
+  offload tests). Adapter alone: 39 passed in both. `selfdrived/tests/`: 20 passed / 1 skipped here vs
+  12 passed at base (the +8 are the stall tests). Stall files alone: 8 passed, 1 skipped. MPC/acados
+  tests do not collect in a fresh worktree (`acados_ocp_solver_pyx.so` missing) — an environment
+  limit, not a regression.
+- **Not done.** Not pushed, not deployed, not installed, not driven. Needs
+  `F-SIGNOFF2-2026-12-02.md` to say APPROVE for each item before anything is deployable.
 
 ### stall-observability: log the lagging trigger inputs + Chestnut params off the 100 Hz loop — 2026-12-02 (offline-tested; NOT road-run)
 

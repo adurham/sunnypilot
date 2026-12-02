@@ -146,10 +146,15 @@ class JetlinkModelState:
 
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
 
-  def __init__(self, client, spec, warp, *, face, log, event):
+  def __init__(self, client, spec, warp, *, face, log, event, marks=None):
     self._log = log
     # (name, **fields): a structured log line, cloudlog.event on a comma
     self._event = event
+    # the phone's marks, one per process (parts.marks): a mark first seen while
+    # the small model drove is not logged again when the large model swaps in
+    self._marks = marks
+    # one line if the marks path ever fails: it is a label, the frame is not
+    self._marks_error_logged = False
     self.face = face
     # the joining model sets it from the small model before the first frame,
     # and modeld writes it every frame after
@@ -225,8 +230,25 @@ class JetlinkModelState:
 
     The frame stages ride along rather than a line of their own: one line a
     second is a drive's worth of log as it is, and a frame's stages and the
-    server's health are the same question asked of the same second."""
+    server's health are the same question asked of the same second.
+
+    `mode` says which state machine produced the record: `drive` here, `idle`
+    from the join loop's poll. The thumbs marks are logged the first time each
+    is seen, before the 1 Hz gate, so a mark never waits for the next line."""
     telemetry = self.client.last_state
+    if telemetry and self._marks is not None:
+      # A label, once: no control state, no frame timing, and the reply that
+      # carried it has already been read. Observe is hardened not to raise;
+      # this is the frame's last line of defence if it ever does.
+      try:
+        self._marks.observe(telemetry, time.monotonic())
+      except Exception:
+        if not self._marks_error_logged:
+          self._marks_error_logged = True
+          try:
+            self._log.exception('jetlink: a thumbs mark could not be logged; the frame continues')
+          except Exception:
+            pass
     now = time.monotonic()
     if now - self._last_logged < TELEMETRY_PERIOD:
       return
@@ -238,6 +260,7 @@ class JetlinkModelState:
     self._last_logged = now
     fields = dict(telemetry or {})
     fields.update(measured)
+    fields['mode'] = 'drive'
     self._event("jetlinkTelemetry", dead=bool(self.client.dead), **fields)
     send = getattr(self.client.t, 'last_send', None)
     if send:
