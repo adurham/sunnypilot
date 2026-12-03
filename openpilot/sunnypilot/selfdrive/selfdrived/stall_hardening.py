@@ -32,8 +32,18 @@ SelfReport
   procfs entry exists. It separates "runnable but not scheduled" from "blocked in block I/O" from
   "blocked elsewhere in the kernel" in the one line the incident already emits. Every source
   degrades to None. See tests/test_stall_hardening.py::test_self_report_*.
+
+2026-12-03 extension (the USB/xHCI hypothesis, F-DEPLOY-BUNDLE3-2026-12-03)
+  The same line also carries the system's interrupt side over the same ~1 s ring: per-CPU and
+  total irq/softirq time from /proc/stat, the top-3 /proc/softirqs and /proc/interrupts deltas,
+  and every xhci/usb interrupt line, plus the kernel CLOCK_MONOTONIC timestamp and age of the
+  last kernel USB/PD line. The kernel lines are the ones journald.py already relays on
+  `operatingSystemLog` (the same records the rlog carries); a private conflated subscriber is
+  polled on the params thread, so there is no new process and no new privilege. Both halves
+  degrade to None when the kernel, the journal relay or the parse is absent.
 """
 import glob
+import json
 import os
 import time
 from collections import deque
@@ -95,15 +105,21 @@ class SelfReport:
 
   WINDOW = 10        # samples kept: ~1 s at the 0.1 s params cadence
   SLOW_EVERY = 10    # PSI and jbd2 are gauges; refresh them at ~1 Hz
+  TOP = 3            # softirq / interrupt lines named on the line
+  DELTA_KEEP = 48    # per-sample non-USB interrupt deltas kept (bounded memory)
+  USB_KEEP = 8       # per-sample xhci/usb interrupt deltas always kept
+  IRQ_MAX_LINES = 4096  # hard bound on one /proc/interrupts parse
 
-  def __init__(self, proc: str = "/proc", clock=None):
+  def __init__(self, proc: str = "/proc", clock=None, usb_watch=None):
     self._proc = proc
     self._clock = clock if clock is not None else time.monotonic
+    self._usb = usb_watch
     try:
       self._ticks = float(os.sysconf("SC_CLK_TCK"))
     except (ValueError, OSError):
       self._ticks = 100.0
     self._prev = self._read()
+    self._prev_sys = self._read_system()
     self._prev_t = self._clock()
     self._window = deque(maxlen=self.WINDOW)
     self._n = 0
@@ -168,11 +184,117 @@ class SelfReport:
       out[os.path.basename(os.path.dirname(path))] = text[:160]
     return out or None
 
+  # -- system interrupt sources (extension, 2026-12-03) -----------------------
+
+  @staticmethod
+  def _usb_irq(key: str) -> bool:
+    low = key.lower()
+    return "xhci" in low or "usb" in low or "dwc3" in low
+
+  def _read_system(self) -> dict:
+    """One cumulative snapshot of /proc/stat per-CPU irq/softirq and the two IRQ tables.
+
+    Every file is optional and every parse is bounded; a missing or malformed source leaves its
+    value None/{} and never raises. /proc/interrupts is the only large one: lines are capped at
+    IRQ_MAX_LINES and only the summed per-line counts are kept.
+    """
+    out = {"irq": None, "irq_cpu_max": None, "softirq": None, "softirq_cpu_max": None,
+           "softirqs": {}, "irqs": {}}
+    try:
+      with open(os.path.join(self._proc, "stat")) as f:
+        lines = f.readlines()
+    except OSError:
+      lines = []
+    irq_vals, soft_vals = [], []
+    for line in lines:
+      if not line.startswith("cpu") or line.startswith("cpu "):
+        continue
+      parts = line.split()
+      if len(parts) < 9:
+        continue
+      try:
+        irq_vals.append(int(parts[6]))
+        soft_vals.append(int(parts[7]))
+      except ValueError:
+        continue
+    if irq_vals:
+      out["irq"], out["irq_cpu_max"] = sum(irq_vals), max(irq_vals)
+      out["softirq"], out["softirq_cpu_max"] = sum(soft_vals), max(soft_vals)
+
+    try:
+      with open(os.path.join(self._proc, "softirqs")) as f:
+        for line in f:
+          if ":" not in line:
+            continue
+          name, rest = line.split(":", 1)
+          vals = []
+          for tok in rest.split():
+            if not tok.isdigit():
+              break
+            vals.append(int(tok))
+          if vals:
+            out["softirqs"][name.strip()] = sum(vals)
+    except OSError:
+      pass
+
+    try:
+      with open(os.path.join(self._proc, "interrupts")) as f:
+        for i, line in enumerate(f):
+          if i >= self.IRQ_MAX_LINES or ":" not in line:
+            continue
+          name, rest = line.split(":", 1)
+          toks = rest.split()
+          vals = []
+          for tok in toks:
+            if not tok.isdigit():
+              break
+            vals.append(int(tok))
+          if not vals:
+            continue
+          desc = " ".join(toks[len(vals):]).strip() or name.strip()
+          key = (name.strip() + ":" + desc)[:80]
+          out["irqs"][key] = sum(vals)
+    except OSError:
+      pass
+
+    return out
+
+  def _sample_system(self, cur_sys: dict, dt: float) -> dict:
+    """Per-sample deltas, bounded: all softirq classes, top DELTA_KEEP IRQ lines + every USB one."""
+    delta = {"irq": None, "irq_cpu_max": None, "softirq": None, "softirq_cpu_max": None,
+             "softirqs": {}, "irqs": {}}
+    prev = self._prev_sys
+    if prev is None or dt <= 0:
+      return delta
+    for key in ("irq", "irq_cpu_max", "softirq", "softirq_cpu_max"):
+      a, b = prev.get(key), cur_sys.get(key)
+      delta[key] = None if (a is None or b is None) else max(0, b - a)
+
+    for name, val in cur_sys["softirqs"].items():
+      old = prev["softirqs"].get(name)
+      if old is not None and val > old:
+        delta["softirqs"][name] = val - old
+
+    irq_d = {}
+    for key, val in cur_sys["irqs"].items():
+      old = prev["irqs"].get(key)
+      if old is not None and val > old:
+        irq_d[key] = val - old
+    usb = {k: n for k, n in irq_d.items() if self._usb_irq(k)}
+    if len(usb) > self.USB_KEEP:
+      usb = dict(sorted(usb.items(), key=lambda kv: kv[1], reverse=True)[:self.USB_KEEP])
+    rest = {k: n for k, n in irq_d.items() if k not in usb}
+    if len(rest) > self.DELTA_KEEP:
+      rest = dict(sorted(rest.items(), key=lambda kv: kv[1], reverse=True)[:self.DELTA_KEEP])
+    delta["irqs"] = {**rest, **usb}
+    return delta
+
   # -- sampling ---------------------------------------------------------------
 
   def sample(self) -> None:
     now = self._clock()
     cur = self._read()
+    cur_sys = self._read_system()
     dt = now - self._prev_t
     self._prev_t = now
     delta = {"dt": dt if dt > 0 else None}
@@ -180,7 +302,11 @@ class SelfReport:
       a, b = self._prev.get(key), cur.get(key)
       delta[key] = None if (a is None or b is None or dt <= 0) else max(0, b - a)
     delta["blkio_ms"] = None if delta["blkio_ticks"] is None else delta["blkio_ticks"] * 1000.0 / self._ticks
+    delta.update(self._sample_system(cur_sys, dt))
     self._prev = cur
+    self._prev_sys = cur_sys
+    if self._usb is not None:
+      self._usb.poll()
     if delta["dt"] is not None:
       self._window.append(delta)
     self._n += 1
@@ -188,12 +314,38 @@ class SelfReport:
       self.psi = self._read_psi()
       self.jbd2 = self._read_jbd2()
 
+  @staticmethod
+  def _label(key: str) -> str:
+    """A bounded display name: keep the IRQ number when there is one, else the softirq class."""
+    head, sep, rest = key.partition(":")
+    if not sep:
+      return head[:40]
+    return f"{head}:{rest.split()[-1][:36]}"
+
   def snapshot(self) -> dict:
     """The last ~1 s of counter deltas plus the latest gauges; every missing source is None."""
     def total(key, scale=1.0):
-      vals = [w[key] for w in self._window if w[key] is not None]
+      vals = [w.get(key) for w in self._window if w.get(key) is not None]
       return round(sum(vals) * scale, 2) if vals else None
 
+    def top(acc: dict, scale: float, suffix: str):
+      if not acc:
+        return None
+      best = sorted(acc.items(), key=lambda kv: kv[1], reverse=True)[:self.TOP]
+      return [f"{self._label(k)}={n * scale:g}{suffix}" for k, n in best]
+
+    soft_acc, irq_acc, usb_acc = {}, {}, {}
+    for w in self._window:
+      for k, n in w.get("softirqs", {}).items():
+        soft_acc[k] = soft_acc.get(k, 0) + n
+      for k, n in w.get("irqs", {}).items():
+        irq_acc[k] = irq_acc.get(k, 0) + n
+        if self._usb_irq(k):
+          usb_acc[k] = usb_acc.get(k, 0) + n
+
+    usb = self._usb.snapshot() if self._usb is not None else {"usbKernelMonoS": None,
+                                                              "usbKernelAgeS": None,
+                                                              "usbKernelText": None}
     return {
       "selfWindowS": round(sum(w["dt"] for w in self._window if w["dt"] is not None), 2),
       "runDelayMs": total("run_delay_ns", 1e-6),
@@ -204,7 +356,99 @@ class SelfReport:
       "psiCpu": self.psi.get("cpu"),
       "psiMem": self.psi.get("memory"),
       "jbd2": self.jbd2,
+      "sysIrqMs": total("irq", 1000.0 / self._ticks),
+      "sysIrqMaxCpuMs": total("irq_cpu_max", 1000.0 / self._ticks),
+      "sysSoftirqMs": total("softirq", 1000.0 / self._ticks),
+      "sysSoftirqMaxCpuMs": total("softirq_cpu_max", 1000.0 / self._ticks),
+      "softirqTop": top(soft_acc, 1.0, ""),
+      "irqTop": top(irq_acc, 1.0, ""),
+      "irqUsb": top(usb_acc, 1.0, ""),
+      **usb,
     }
+
+
+class UsbKernelWatch:
+  """The most recent kernel USB/PD line, from journald's `operatingSystemLog` relay.
+
+  `openpilot/system/journald.py` runs `journalctl -f -o json` onroad and publishes each record as
+  an `operatingSystemLog` cereal message (`tag` = SYSLOG_IDENTIFIER, `message` = the journal JSON,
+  whose `__MONOTONIC_TIMESTAMP` is CLOCK_MONOTONIC in microseconds). Kernel USB lines therefore
+  already reach the rlog on that service; this class reads the same stream through a private
+  conflated subscriber, polled on the params thread at the SelfReport cadence. Read-only: no new
+  process, no new privilege, no new cereal field. In replay (or with journald down) no record
+  arrives and every field stays None.
+  """
+
+  KEYWORDS = ("type-c", "usbpd", "xhci", "cannot reset", "host not halted", "aborting reset",
+              "attempt power cycle", "unable to enumerate usb", "dwc3")
+  MAX_TEXT = 120
+  MAX_JSON = 65536   # a journal record larger than this is not a kernel USB line worth parsing
+
+  def __init__(self, sock=None, clock=None):
+    self._sock = sock           # a test double, or None: create the real subscriber lazily
+    self._tried = sock is not None
+    self._clock = clock if clock is not None else time.monotonic
+    self.last_mono = None
+    self.last_text = None
+    self.seen = 0
+
+  def _subscriber(self):
+    if self._tried:
+      return self._sock
+    self._tried = True
+    try:
+      from openpilot.cereal import messaging
+      self._sock = messaging.sub_sock("operatingSystemLog", conflate=True)
+    except Exception:
+      self._sock = None
+    return self._sock
+
+  def poll(self) -> None:
+    sock = self._subscriber()
+    if sock is None:
+      return
+    try:
+      from openpilot.cereal import messaging
+      while True:
+        dat = sock.receive(non_blocking=True)
+        if dat is None:
+          break
+        msg = messaging.log_from_bytes(dat)
+        if msg.which() == "operatingSystemLog":
+          e = msg.operatingSystemLog
+          self._observe(str(e.tag), str(e.message))
+    except Exception:
+      self._sock = None     # a broken channel must not be retried every 0.1 s
+      return
+
+  def _observe(self, tag: str, text: str) -> None:
+    if len(text) > self.MAX_JSON:
+      return
+    try:
+      j = json.loads(text)
+    except (ValueError, TypeError):
+      return
+    if str(j.get("SYSLOG_IDENTIFIER") or tag or "") != "kernel":
+      return
+    message = str(j.get("MESSAGE") or "")
+    if not any(k in message.lower() for k in self.KEYWORDS):
+      return
+    try:
+      mono_s = int(j.get("__MONOTONIC_TIMESTAMP")) * 1e-6
+    except (TypeError, ValueError):
+      return
+    if self.last_mono is None or mono_s >= self.last_mono:
+      self.last_mono = mono_s
+      self.last_text = message[:self.MAX_TEXT]
+      self.seen += 1
+
+  def snapshot(self) -> dict:
+    if self.last_mono is None:
+      return {"usbKernelMonoS": None, "usbKernelAgeS": None, "usbKernelText": None}
+    age = max(0.0, self._clock() - self.last_mono)
+    return {"usbKernelMonoS": round(self.last_mono, 3),
+            "usbKernelAgeS": round(age, 3),
+            "usbKernelText": self.last_text}
 
 
 class LaggingLog:

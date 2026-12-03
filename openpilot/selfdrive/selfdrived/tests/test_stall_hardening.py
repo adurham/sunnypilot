@@ -14,17 +14,18 @@ from the recorded onroadEvents publishes of route 000001c5--02044d1a09--15.
 The real process-replay base-vs-candidate comparison lives in
 `test_stall_replay_differential.py` (skipped unless its env vars are set).
 """
+import json
 import os
 import time
 from collections import defaultdict
 
-from openpilot.cereal import log
+from openpilot.cereal import log, messaging
 from opendbc.car.structs import car
 import openpilot.selfdrive.selfdrived.selfdrived as selfdrived_mod
 from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
 from openpilot.selfdrive.selfdrived.events import Events
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
-from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog, SelfReport
+from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog, SelfReport, UsbKernelWatch
 
 # modeld.py: frame_dropped_filter = FirstOrderFilter(0., 10., 1/20); one 3-frame skip -> 1.4706 %
 ALPHA = 0.05 / 10.05
@@ -426,7 +427,10 @@ def test_selfdrived_lagging_real_update_events_is_unchanged_by_the_observer(monk
   assert rec.calls[0][1]["lateMs"] == 350.0
   assert rec.calls[0][1]["avgLoopMs"] == 11.0
   for key in ("selfWindowS", "runDelayMs", "blkioDelayMs", "volCtxSw", "nonvolCtxSw",
-              "psiIo", "psiCpu", "psiMem", "jbd2"):
+              "psiIo", "psiCpu", "psiMem", "jbd2",
+              "sysIrqMs", "sysIrqMaxCpuMs", "sysSoftirqMs", "sysSoftirqMaxCpuMs",
+              "softirqTop", "irqTop", "irqUsb",
+              "usbKernelMonoS", "usbKernelAgeS", "usbKernelText"):
     assert key in rec.calls[0][1], f"the episode line must carry {key}"
 
 
@@ -504,7 +508,10 @@ def test_self_report_absent_or_broken_sources_degrade_to_none(tmp_path):
   s.sample()
   snap = s.snapshot()
   assert snap == {"selfWindowS": 0.0, "runDelayMs": None, "blkioDelayMs": None, "volCtxSw": None,
-                  "nonvolCtxSw": None, "psiIo": None, "psiCpu": None, "psiMem": None, "jbd2": None}, snap
+                  "nonvolCtxSw": None, "psiIo": None, "psiCpu": None, "psiMem": None, "jbd2": None,
+                  "sysIrqMs": None, "sysIrqMaxCpuMs": None, "sysSoftirqMs": None,
+                  "sysSoftirqMaxCpuMs": None, "softirqTop": None, "irqTop": None, "irqUsb": None,
+                  "usbKernelMonoS": None, "usbKernelAgeS": None, "usbKernelText": None}, snap
 
   # a stat line with no ')' is truncated: blkio stays None; schedstat is still read
   bad = tmp_path / "bad"
@@ -533,4 +540,126 @@ def test_self_report_window_keeps_only_the_last_second(tmp_path):
   assert snap["selfWindowS"] == 1.0, snap            # WINDOW = 10 samples
   assert snap["runDelayMs"] == 1.0, snap            # the last 10 x 0.1 ms, not all 12
   assert snap["volCtxSw"] == 10, snap               # one per sample, last 10 samples
+
+
+# --- system IRQ / softirq sources and the kernel USB watch (bundle3) -------------------------
+
+def _write_system(root, irq, soft, timer, rcu, net_rx, acpi, xhci, dwc3) -> None:
+  """The four /proc files the extension reads; every argument is a (cpu0, cpu1) pair."""
+  (root / "stat").write_text("\n".join([
+    "cpu  0 0 0 0 0 0 0 0 0 0",
+    f"cpu0 0 0 0 0 0 {irq[0]} {soft[0]} 0 0 0",
+    f"cpu1 0 0 0 0 0 {irq[1]} {soft[1]} 0 0 0",
+  ]) + "\n")
+  (root / "softirqs").write_text("\n".join([
+    "                    CPU0       CPU1",
+    "          HI:          1          2",
+    f"       TIMER: {timer[0]:10d} {timer[1]:10d}",
+    f"      NET_RX: {net_rx[0]:10d} {net_rx[1]:10d}",
+    "       BLOCK:          3          5",
+    "       SCHED:         10         20",
+    f"         RCU: {rcu[0]:10d} {rcu[1]:10d}",
+  ]) + "\n")
+  (root / "interrupts").write_text("\n".join([
+    "            CPU0       CPU1",
+    f"  9: {acpi[0]:10d} {acpi[1]:10d}   GIC  9-level   acpi",
+    f" 992: {xhci[0]:10d} {xhci[1]:10d}   GIC 992-level   xhci-hcd:usb1",
+    f" 993: {dwc3[0]:10d} {dwc3[1]:10d}   GIC 993-level   dwc3",
+  ]) + "\n")
+
+
+def test_self_report_reads_system_irq_softirq_deltas_from_a_synthetic_proc(tmp_path):
+  """Per-CPU and total irq/softirq time, top-3 softirqs, top-3 IRQs and the USB IRQ lines."""
+  clock = FakeClock(0.0)
+  _proc_fixture(tmp_path, 0, 0, 0, 0)
+  _write_system(tmp_path, (10, 30), (20, 40), (100, 200), (500, 600), (50, 70), (10, 20), (100, 200), (5, 6))
+  s = SelfReport(proc=str(tmp_path), clock=clock)
+
+  clock.t = 0.1
+  _write_system(tmp_path, (20, 60), (40, 80), (200, 400), (600, 700), (100, 170), (15, 25), (110, 220), (6, 7))
+  s.sample()
+  snap = s.snapshot()
+
+  assert snap["sysIrqMs"] == 400.0, snap              # +10 +30 ticks at 100 Hz
+  assert snap["sysIrqMaxCpuMs"] == 300.0, snap        # cpu1 +30
+  assert snap["sysSoftirqMs"] == 600.0, snap         # +20 +40
+  assert snap["sysSoftirqMaxCpuMs"] == 400.0, snap   # cpu1 +40
+  assert snap["softirqTop"] == ["TIMER=300", "RCU=200", "NET_RX=150"], snap
+  assert snap["irqTop"] == ["992:xhci-hcd:usb1=30", "9:acpi=10", "993:dwc3=2"], snap
+  assert snap["irqUsb"] == ["992:xhci-hcd:usb1=30", "993:dwc3=2"], snap
+
+
+def test_self_report_system_sources_degrade_to_none(tmp_path):
+  """A truncated /proc/stat or IRQ table costs only its own fields; nothing raises."""
+  clock = FakeClock(0.0)
+  _proc_fixture(tmp_path, 0, 0, 0, 0)
+  (tmp_path / "stat").write_text("cpu  0 0 0 0\ncpu0 0 0\n")
+  (tmp_path / "softirqs").write_text("CPU0 CPU1\n  TIMER: nope\n")
+  (tmp_path / "interrupts").write_text("CPU0 CPU1\n 992: x y z\n")
+  s = SelfReport(proc=str(tmp_path), clock=clock)
+  clock.t = 0.1
+  s.sample()
+  snap = s.snapshot()
+  assert snap["sysIrqMs"] is None and snap["sysSoftirqMs"] is None, snap
+  assert snap["softirqTop"] is None and snap["irqTop"] is None and snap["irqUsb"] is None, snap
+
+
+class _FakeSock:
+  def __init__(self, raws):
+    self.raws = list(raws)
+
+  def receive(self, non_blocking=False):
+    return self.raws.pop(0) if self.raws else None
+
+
+def _oslog(mapping, tag="kernel") -> bytes:
+  m = messaging.new_message("operatingSystemLog")
+  m.operatingSystemLog.ts = 1_796_200_000_000_000
+  m.operatingSystemLog.tag = tag
+  m.operatingSystemLog.message = json.dumps(mapping)
+  return m.to_bytes()
+
+
+def test_usb_kernel_watch_keeps_the_latest_kernel_usb_line_and_age():
+  clock = FakeClock(1000.0)
+  first = _oslog({"SYSLOG_IDENTIFIER": "kernel", "__MONOTONIC_TIMESTAMP": "900000000",
+                  "MESSAGE": "usb usb4-port1: cannot reset (err = -108)"})
+  second = _oslog({"SYSLOG_IDENTIFIER": "kernel", "__MONOTONIC_TIMESTAMP": "900500000",
+                   "MESSAGE": "xhci-hcd xhci-hcd.1.auto: Host not halted after 16000 microseconds."})
+  userline = _oslog({"SYSLOG_IDENTIFIER": "systemd", "__MONOTONIC_TIMESTAMP": "900600000",
+                     "MESSAGE": "usb unit stopped"}, tag="systemd")
+  other = _oslog({"SYSLOG_IDENTIFIER": "kernel", "__MONOTONIC_TIMESTAMP": "900700000",
+                  "MESSAGE": "random kernel line"})
+  huge = _oslog({"SYSLOG_IDENTIFIER": "kernel", "__MONOTONIC_TIMESTAMP": "901000000",
+                 "MESSAGE": "usb " + "x" * 70000})
+  broken = b"not a log event"
+  w = UsbKernelWatch(sock=_FakeSock([first, second, userline, other, huge, broken]), clock=clock)
+  w.poll()
+
+  snap = w.snapshot()
+  assert snap["usbKernelMonoS"] == 900.5, snap
+  assert snap["usbKernelAgeS"] == 99.5, snap
+  assert snap["usbKernelText"].startswith("xhci-hcd"), snap
+  assert w.seen == 2, "only the two kernel USB lines count"
+
+  empty = UsbKernelWatch(sock=_FakeSock([]), clock=clock)
+  empty.poll()
+  assert empty.snapshot() == {"usbKernelMonoS": None, "usbKernelAgeS": None, "usbKernelText": None}
+
+
+def test_self_report_merges_the_usb_watch(tmp_path):
+  clock = FakeClock(500.0)
+  _proc_fixture(tmp_path, 0, 0, 0, 0)
+  w = UsbKernelWatch(sock=_FakeSock([_oslog({"SYSLOG_IDENTIFIER": "kernel",
+                                             "__MONOTONIC_TIMESTAMP": "499000000",
+                                             "MESSAGE": "usbpd usbpd0: USB Type-C disconnect"})]),
+                     clock=clock)
+  s = SelfReport(proc=str(tmp_path), clock=clock, usb_watch=w)
+  clock.t = 500.1
+  s.sample()
+  snap = s.snapshot()
+  assert snap["usbKernelMonoS"] == 499.0, snap
+  assert snap["usbKernelAgeS"] == 1.1, snap
+  assert snap["usbKernelText"] == "usbpd usbpd0: USB Type-C disconnect", snap
+
 

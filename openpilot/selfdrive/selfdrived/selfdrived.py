@@ -33,7 +33,7 @@ from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
-from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog, SelfReport
+from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog, SelfReport, UsbKernelWatch
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -161,8 +161,9 @@ class SelfdriveD:
     # fork (2026-12-02): stall observability and the two Chestnut params reads off the 100 Hz loop.
     # Both are write-only / read-only side state: no control decision reads them.
     self.io_wait = IOWaitSampler()
-    # fork (2026-12-03): the victim's own scheduling counters, sampled on params_thread below.
-    self.self_report = SelfReport()
+    # fork (2026-12-03): the victim's own scheduling counters, sampled on params_thread below,
+    # plus the last kernel USB/PD line from journald's operatingSystemLog relay (bundle3).
+    self.self_report = SelfReport(usb_watch=UsbKernelWatch())
     self.params_ms = 0.0
     self.chestnut = ChestnutCache(self.params)
     self.lagging_log = LaggingLog(context=self.stall_context)
