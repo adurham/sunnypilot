@@ -130,6 +130,7 @@ class SelfReport:
     except Exception:
       self._prev_sys = self._empty_system()
     self._prev_t = self._clock()
+    self._sys_t = self._prev_t
     self._window = deque(maxlen=self.WINDOW)
     self._n = 0
     self.psi = {"io": None, "cpu": None, "memory": None}
@@ -312,7 +313,6 @@ class SelfReport:
   def sample(self) -> None:
     now = self._clock()
     cur = self._read()
-    cur_sys = self._read_system()
     dt = now - self._prev_t
     self._prev_t = now
     delta = {"dt": dt if dt > 0 else None}
@@ -320,9 +320,23 @@ class SelfReport:
       a, b = self._prev.get(key), cur.get(key)
       delta[key] = None if (a is None or b is None or dt <= 0) else max(0, b - a)
     delta["blkio_ms"] = None if delta["blkio_ticks"] is None else delta["blkio_ticks"] * 1000.0 / self._ticks
-    delta.update(self._sample_system(cur_sys, dt))
+    # fork (2026-12-03, C3): /proc/stat, /proc/softirqs and /proc/interrupts are ~1 s snapshots by
+    # nature (the episode window is 1 s) and cost ~15x the rest of this batch, so they are read on
+    # the same ~1 Hz branch as PSI/jbd2 instead of every 0.1 s. The nine samples in between record
+    # an all-None delta; snapshot() sums only the non-None ones, so the reported window is still
+    # the last ~1 s. Every read degrades to None, and nothing here can raise out of sample().
+    if self._n == 0 or self._n % self.SLOW_EVERY == 0:
+      try:
+        cur_sys = self._read_system()
+      except Exception:                    # defence in depth: _read_system already guards its reads
+        cur_sys = self._empty_system()
+      sys_dt = now - self._sys_t
+      self._sys_t = now
+      delta.update(self._sample_system(cur_sys, sys_dt))
+      self._prev_sys = cur_sys
+    else:
+      delta.update(self._sample_system(self._prev_sys, 0.0))
     self._prev = cur
-    self._prev_sys = cur_sys
     if self._usb is not None:
       self._usb.poll()
     if delta["dt"] is not None:
