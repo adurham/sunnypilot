@@ -82,6 +82,24 @@ TELEMETRY_EVERY = 2
 TELEMETRY_PERIOD = 1.0
 # frames Trips keeps the timings of: a minute at 20 Hz
 TRIPS_KEPT = 1200
+# Keys the telemetry line owns. A phone key with one of these names is a second
+# value for a keyword argument at the 1 Hz emit -- `dead` is passed by this
+# file, `mode` is set below, and `event`/`args`/`self` are cloudlog's own
+# signature -- so it raises TypeError out of the frame thread. They are dropped
+# and counted instead (`telemetry_keys_dropped`).
+RESERVED_TELEMETRY_KEYS = frozenset(('dead', 'mode', 'event', 'args', 'self'))
+
+
+def telemetry_fields(state) -> dict:
+  """`state`'s keys a `jetlinkTelemetry` line can carry: the phone's own, less
+  the names the line and cloudlog's `event` already use.
+
+  The schema is additive, so this copies everything else as it is; it never
+  raises for a dict, and anything else is no fields at all.
+  """
+  if not isinstance(state, dict):
+    return {}
+  return {k: v for k, v in state.items() if k not in RESERVED_TELEMETRY_KEYS}
 
 
 class Trips:
@@ -155,6 +173,12 @@ class JetlinkModelState:
     self._marks = marks
     # one line if the marks path ever fails: it is a label, the frame is not
     self._marks_error_logged = False
+    # the 1 Hz telemetry line: a phone key that collides with one of the line's
+    # own names is dropped and counted, and a sink that still raises costs the
+    # line (once-logged), never the frame that was writing it
+    self.telemetry_keys_dropped = 0
+    self.telemetry_errors = 0
+    self._telemetry_error_logged = False
     self.face = face
     # the joining model sets it from the small model before the first frame,
     # and modeld writes it every frame after
@@ -258,10 +282,22 @@ class JetlinkModelState:
     if not telemetry and not measured:
       return
     self._last_logged = now
-    fields = dict(telemetry or {})
-    fields.update(measured)
-    fields['mode'] = 'drive'
-    self._event("jetlinkTelemetry", dead=bool(self.client.dead), **fields)
+    phone = telemetry_fields(telemetry)
+    if isinstance(telemetry, dict):
+      # a phone key named `dead` is a build bug to see, not to raise over
+      self.telemetry_keys_dropped += len(telemetry) - len(phone)
+    phone.update(measured)
+    phone['mode'] = 'drive'
+    try:
+      self._event("jetlinkTelemetry", dead=bool(self.client.dead), **phone)
+    except Exception:
+      self.telemetry_errors += 1
+      if not self._telemetry_error_logged:
+        self._telemetry_error_logged = True
+        try:
+          self._log.exception('jetlink: could not log the telemetry line; the frame continues')
+        except Exception:
+          pass
     send = getattr(self.client.t, 'last_send', None)
     if send:
       self._event("jetlinkSend", nonce=self.client.nonce, frame=self._frame_id, totals=self.client.t.send_totals.copy(), **send)

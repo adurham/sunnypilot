@@ -51,7 +51,7 @@ from collections import deque
 
 from jetlink import protocol as P
 from jetlink.comma import gadget
-from jetlink.openpilot.model_state import HOLD_WINDOW, JetlinkModelState
+from jetlink.openpilot.model_state import HOLD_WINDOW, JetlinkModelState, telemetry_fields
 from jetlink.transport.priority import background_thread
 
 # after a join fails or the large model dies mid-drive. Long enough not to
@@ -205,6 +205,10 @@ class JoiningModelState:
     self._last_idle_logged = 0.0
     # one line if the marks path ever fails: the idle telemetry line still goes
     self._marks_error_logged = False
+    # and one if the idle telemetry line itself cannot be emitted (a phone key
+    # that collides with the line's own names is dropped, counted, never raised)
+    self._idle_telemetry_errors = 0
+    self._idle_telemetry_error_logged = False
 
     # whatever the swap would otherwise do on the frame loop, done now on
     # modeld's main thread before the frame loop exists; at the swap it costs
@@ -964,9 +968,21 @@ class JoiningModelState:
     if now - self._last_idle_logged < IDLE_TELEMETRY_PERIOD:
       return
     self._last_idle_logged = now
-    fields = dict(state)
+    fields = telemetry_fields(state)
     fields['mode'] = 'idle'
-    self._event('jetlinkTelemetry', dead=bool(getattr(client, 'dead', False)), **fields)
+    try:
+      self._event('jetlinkTelemetry', dead=bool(getattr(client, 'dead', False)), **fields)
+    except Exception:
+      # A phone key that collides with the line's own names was dropped above;
+      # a sink that still raises costs this line, never the link.
+      if hasattr(self, '_idle_telemetry_errors'):
+        self._idle_telemetry_errors += 1
+      if not getattr(self, '_idle_telemetry_error_logged', False):
+        self._idle_telemetry_error_logged = True
+        try:
+          self._log.exception('jetlink: could not log the idle telemetry line')
+        except Exception:
+          pass
 
   def _write_loop(self) -> None:
     """The runtime record (gadget.MODELD), once a second, on a hand-back and on

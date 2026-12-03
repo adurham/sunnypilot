@@ -63,7 +63,9 @@ RAW_PRED_ENV = 'SEND_RAW_PRED'
 NO_STAMPS_ENV = 'JETLINK_NO_STAMPS'
 # A state tail is a few KB (the phone caps it at 16 marks). Parsing JSON holds
 # the GIL for the whole document, so anything this large is refused before
-# json.loads: a bad tail may cost the state, never a frame.
+# json.loads: a bad tail may cost the state, never a frame. Depth is the other
+# cost: a 40 KB tail of nested `[` is under this cap and makes json.loads raise
+# RecursionError on Python 3.12, which is not a ValueError and used to escape.
 MAX_TELEMETRY_BYTES = 64 * 1024
 
 
@@ -672,7 +674,8 @@ class JetlinkClient:
 def _telemetry(tail) -> dict | None:
   """A WANT_STATE reply's telemetry: the JSON object after the outputs. None
   for anything else, floats included, which is a reply laid out another way,
-  and for a tail too large to be one (MAX_TELEMETRY_BYTES)."""
+  and for a tail too large to be one (MAX_TELEMETRY_BYTES) or too deep for
+  json on this Python (RecursionError: a nested tail, a hostile phone)."""
   size = getattr(tail, 'nbytes', None)
   if size is None:
     size = len(tail)
@@ -683,7 +686,9 @@ def _telemetry(tail) -> dict | None:
     return None
   try:
     state = json.loads(raw)
-  except ValueError:
+  except (ValueError, RecursionError):
+    # RecursionError is not a ValueError: a 40 KB tail of nested "[" passes the
+    # size cap and raises it out of the C scanner on Python 3.12 (the car's).
     return None
   return state if isinstance(state, dict) else None
 

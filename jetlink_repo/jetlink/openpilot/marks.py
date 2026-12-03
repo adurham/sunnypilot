@@ -95,6 +95,27 @@ def _bounded_int(value, maximum: int) -> int | None:
   return value
 
 
+def _key(mark, session: int | None) -> tuple[int | None, int] | None:
+  """The mark's identity, `(session, n)`, or None when it is not a mark.
+
+  A type check, two dict lookups and two range checks, no I/O: observe() runs
+  on every frame over a reply's marks, most of which were seen before, and this
+  is what a repeat is checked against before anything else is validated.
+  """
+  if not isinstance(mark, dict):
+    return None
+  n = _bounded_int(mark.get('n'), MAX_MARK_N)
+  if n is None:
+    return None
+  s = _bounded_int(mark.get('s'), MAX_SESSION)
+  return (session if s is None else s, n)
+
+
+# One observe() call's /proc read, not yet taken: the file is opened at most
+# once per call and only for a mark that is actually new.
+_UNREAD = object()
+
+
 def comma_uptime() -> float | None:
   """Seconds since the comma booted, or None where /proc is not there."""
   try:
@@ -175,6 +196,18 @@ class MarksLog:
 
   # -- one state tail -------------------------------------------------------
 
+  def _read_uptime(self) -> float | None:
+    """The comma's uptime for this observe() call, or None.
+
+    Taken at most once per call and only when a mark is new: the frame path
+    sees the same reply for up to a second, and a repeat must not open /proc.
+    """
+    try:
+      return _bounded_number(self._uptime(), MAX_MONO)
+    except Exception:
+      self.errors += 1
+      return None
+
   def observe(self, state, rx_mono: float) -> list[dict]:
     """Every mark in `state` not seen before, oldest first, as it was logged.
 
@@ -209,20 +242,34 @@ class MarksLog:
     if rx is None:
       rx = self._clock()
     session = _bounded_int(state.get('session'), MAX_SESSION)
+    uptime = _UNREAD
     fresh: list[dict] = []
     with self._lock:
       for mark in marks:
+        # The key first, before any validation: a reply's marks repeat for
+        # several seconds and this runs on every frame, so a mark already seen
+        # must cost one set lookup -- no /proc read, no row built.
         try:
-          row = self._row(mark, session, rx)
+          key = _key(mark, session)
+        except Exception:
+          self.errors += 1
+          self.dropped += 1
+          continue
+        if key is None:
+          self.dropped += 1
+          continue
+        if key in self._seen:
+          continue
+        try:
+          if uptime is _UNREAD:
+            uptime = self._read_uptime()
+          row = self._row(mark, key, rx, uptime)
         except Exception:
           self.errors += 1
           self.dropped += 1
           continue
         if row is None:
           self.dropped += 1
-          continue
-        key = (row['s'], row['n'])
-        if key in self._seen:
           continue
         self._seen.add(key)
         fresh.append(row)
@@ -242,35 +289,31 @@ class MarksLog:
       self._enqueue(fresh)
     return fresh
 
-  def _row(self, mark, session: int | None, rx_mono: float) -> dict | None:
+  def _row(self, mark, key: tuple[int | None, int], rx_mono: float, uptime) -> dict | None:
     """One validated mark as it is logged, or None for anything malformed.
 
-    Types and ranges: n a bounded non-negative int, v up/down, age_ms finite
-    and 0..24 h, s a bounded int (the reply's session is the fallback), t_wall
-    finite and 0..MAX_T_WALL_MS (else the field is omitted), age_src mono/wall.
+    `key` is the mark's identity from `_key()`, already checked against
+    `_seen`; `uptime` is this observe() call's one /proc read, shared by every
+    new mark in it.
+
+    Types and ranges: v up/down, age_ms finite and 0..24 h, t_wall finite and
+    0..MAX_T_WALL_MS (else the field is omitted), age_src mono/wall.
     """
     if not isinstance(mark, dict):
       return None
-    n = _bounded_int(mark.get('n'), MAX_MARK_N)
+    s, n = key
     v = mark.get('v')
-    if n is None or v not in ('up', 'down'):
+    if v not in ('up', 'down'):
       return None
     age = _bounded_number(mark.get('age_ms'), MAX_AGE_MS)
     if age is None:
       return None
     age_ms = int(round(age))
-    s = _bounded_int(mark.get('s'), MAX_SESSION)
-    if s is None:
-      s = session
     t_wall = _bounded_number(mark.get('t_wall'), MAX_T_WALL_MS)
     age_src = mark.get('age_src')
     if age_src not in ('mono', 'wall'):
       age_src = None
-    try:
-      up = _bounded_number(self._uptime(), MAX_MONO)
-    except Exception:
-      self.errors += 1
-      up = None
+    up = uptime
     return {
       's': s,
       'n': n,
