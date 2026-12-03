@@ -6,7 +6,7 @@ filter stays above 1 % for 3.86 s while SOFT_DISABLE_TIME is 3.0 s, openpilot di
 46.5 mph. The log had the threshold crossing and nothing else - no skipped-frame count, no loop
 timing, no I/O context; the forensics needed the raw rlog and procLog (F-STALL2-2026-12-02).
 
-Two independent, write-only pieces:
+Three independent, write-only pieces:
 
 LaggingLog
   When modeldLagging or selfdrivedLagging fires, cloudlog the trigger inputs. cloudlog rather than
@@ -24,9 +24,19 @@ ChestnutCache
   read so the first cycle sees real values, exactly as before. Staleness is <= 0.1 s: it can shift
   the big-model loading/ready/failed edges by up to one refresh, never drop them - no alert can be
   lost, only its edge moves. See tests/test_stall_hardening.py.
+
+SelfReport
+  The lagging line also carries the victim's own scheduling counters, read on the params thread at
+  ~10 Hz and never on the 100 Hz loop: schedstat run_delay, delayacct block-I/O delay, the two
+  context-switch counters, PSI io/cpu/memory `some avg10`, and the jbd2 journal summary when its
+  procfs entry exists. It separates "runnable but not scheduled" from "blocked in block I/O" from
+  "blocked elsewhere in the kernel" in the one line the incident already emits. Every source
+  degrades to None. See tests/test_stall_hardening.py::test_self_report_*.
 """
+import glob
 import os
 import time
+from collections import deque
 
 from openpilot.common.swaglog import cloudlog
 
@@ -63,6 +73,138 @@ class IOWaitSampler:
       self.valid = True
     self._prev = cur
     self._prev_t = now
+
+
+class SelfReport:
+  """This process's own stall evidence, sampled on the params thread (~10 Hz).
+
+  A lagging episode names the victim's own view of the wait: how long its main thread was
+  runnable but not running (`schedstat` run_delay), how long it was blocked on block I/O
+  (`delayacct`), how many times it was switched out, and the system's pressure and journal state
+  at that moment. Everything is read here, on the params thread; the 100 Hz loop only copies a
+  finished dict and never opens a file. Nothing here is read by a control decision.
+
+  The three deltas separate the mechanisms a bare wall-clock gap cannot:
+    high run_delay, low blkio  -> runnable but not scheduled (a higher-priority thread or IRQ)
+    low run_delay, high blkio  -> blocked in block I/O
+    low run_delay, low blkio   -> blocked in the kernel off the block path (driver, mutex, page fault
+                                  without I/O), or stopped as a whole process
+  A source that is absent (kernel without delayacct, PSI or jbd2 procfs) degrades to None; it
+  never costs the log line and never raises.
+  """
+
+  WINDOW = 10        # samples kept: ~1 s at the 0.1 s params cadence
+  SLOW_EVERY = 10    # PSI and jbd2 are gauges; refresh them at ~1 Hz
+
+  def __init__(self, proc: str = "/proc", clock=None):
+    self._proc = proc
+    self._clock = clock if clock is not None else time.monotonic
+    try:
+      self._ticks = float(os.sysconf("SC_CLK_TCK"))
+    except (ValueError, OSError):
+      self._ticks = 100.0
+    self._prev = self._read()
+    self._prev_t = self._clock()
+    self._window = deque(maxlen=self.WINDOW)
+    self._n = 0
+    self.psi = {"io": None, "cpu": None, "memory": None}
+    self.jbd2 = None
+
+  # -- sources (each optional) ------------------------------------------------
+
+  def _read(self) -> dict:
+    out: dict[str, int | None] = {"run_delay_ns": None, "blkio_ticks": None, "vol": None, "nonvol": None}
+    base = os.path.join(self._proc, "self")
+    try:
+      with open(os.path.join(base, "schedstat")) as f:
+        out["run_delay_ns"] = int(f.readline().split()[0])
+    except (OSError, ValueError, IndexError):
+      pass
+    try:
+      with open(os.path.join(base, "stat")) as f:
+        # field 2 (comm) may contain spaces and parentheses; split after the last ')'
+        rest = f.read().rsplit(")", 1)[1].split()
+      out["blkio_ticks"] = int(rest[39])          # /proc/<pid>/stat field 42
+    except (OSError, ValueError, IndexError):
+      pass
+    try:
+      with open(os.path.join(base, "status")) as f:
+        for line in f:
+          if line.startswith("voluntary_ctxt_switches:"):
+            out["vol"] = int(line.split()[1])
+          elif line.startswith("nonvoluntary_ctxt_switches:"):
+            out["nonvol"] = int(line.split()[1])
+    except (OSError, ValueError):
+      pass
+    return out
+
+  def _read_psi(self) -> dict:
+    out = {}
+    for name in ("io", "cpu", "memory"):
+      try:
+        with open(os.path.join(self._proc, "pressure", name)) as f:
+          for line in f:
+            if line.startswith("some "):
+              out[name] = float(line.split()[1].split("=")[1])
+              break
+      except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+  def _read_jbd2(self):
+    try:
+      infos = sorted(glob.glob(os.path.join(self._proc, "fs", "jbd2", "*", "info")))
+    except OSError:
+      return None
+    if not infos:
+      return None
+    out = {}
+    for path in infos[:2]:
+      try:
+        with open(path) as f:
+          text = " ".join(f.read().split())
+      except OSError:
+        continue
+      out[os.path.basename(os.path.dirname(path))] = text[:160]
+    return out or None
+
+  # -- sampling ---------------------------------------------------------------
+
+  def sample(self) -> None:
+    now = self._clock()
+    cur = self._read()
+    dt = now - self._prev_t
+    self._prev_t = now
+    delta = {"dt": dt if dt > 0 else None}
+    for key in ("run_delay_ns", "blkio_ticks", "vol", "nonvol"):
+      a, b = self._prev.get(key), cur.get(key)
+      delta[key] = None if (a is None or b is None or dt <= 0) else max(0, b - a)
+    delta["blkio_ms"] = None if delta["blkio_ticks"] is None else delta["blkio_ticks"] * 1000.0 / self._ticks
+    self._prev = cur
+    if delta["dt"] is not None:
+      self._window.append(delta)
+    self._n += 1
+    if self._n == 1 or self._n % self.SLOW_EVERY == 0:
+      self.psi = self._read_psi()
+      self.jbd2 = self._read_jbd2()
+
+  def snapshot(self) -> dict:
+    """The last ~1 s of counter deltas plus the latest gauges; every missing source is None."""
+    def total(key, scale=1.0):
+      vals = [w[key] for w in self._window if w[key] is not None]
+      return round(sum(vals) * scale, 2) if vals else None
+
+    return {
+      "selfWindowS": round(sum(w["dt"] for w in self._window if w["dt"] is not None), 2),
+      "runDelayMs": total("run_delay_ns", 1e-6),
+      "blkioDelayMs": total("blkio_ms"),
+      "volCtxSw": total("vol"),
+      "nonvolCtxSw": total("nonvol"),
+      "psiIo": self.psi.get("io"),
+      "psiCpu": self.psi.get("cpu"),
+      "psiMem": self.psi.get("memory"),
+      "jbd2": self.jbd2,
+    }
 
 
 class LaggingLog:

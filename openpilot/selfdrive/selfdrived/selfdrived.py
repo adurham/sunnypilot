@@ -33,7 +33,7 @@ from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
-from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog
+from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog, SelfReport
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -161,6 +161,8 @@ class SelfdriveD:
     # fork (2026-12-02): stall observability and the two Chestnut params reads off the 100 Hz loop.
     # Both are write-only / read-only side state: no control decision reads them.
     self.io_wait = IOWaitSampler()
+    # fork (2026-12-03): the victim's own scheduling counters, sampled on params_thread below.
+    self.self_report = SelfReport()
     self.params_ms = 0.0
     self.chestnut = ChestnutCache(self.params)
     self.lagging_log = LaggingLog(context=self.stall_context)
@@ -698,6 +700,8 @@ class SelfdriveD:
 
   def stall_context(self) -> dict:
     # fork (2026-12-02): context attached to a lagging-trigger log line. Read-only, cheap, no side effects.
+    # fork (2026-12-03): plus the process's own ~1 s of schedstat/delayacct/PSI/jbd2, sampled off the
+    # 100 Hz loop by params_thread.
     return {
       "iowaitCores": round(self.io_wait.fraction, 2),
       "iowaitValid": self.io_wait.valid,
@@ -705,6 +709,7 @@ class SelfdriveD:
       "vEgo": round(float(self.CS_prev.vEgo), 2),
       "enabled": bool(self.enabled),
       "bigModel": bool(self.sm['modelV2'].big) if self.sm.seen['modelV2'] else False,
+      **self.self_report.snapshot(),
     }
 
   def params_thread(self, evt):
@@ -721,6 +726,7 @@ class SelfdriveD:
       # of this batch's Params latency so a stall log can say whether /data was slow at the time.
       self.chestnut.refresh()
       self.io_wait.sample()
+      self.self_report.sample()
       self.params_ms = max(self.params_ms * 0.95, (time.monotonic() - t0) * 1000.)
       time.sleep(0.1)
 

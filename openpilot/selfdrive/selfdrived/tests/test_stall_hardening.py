@@ -14,6 +14,7 @@ from the recorded onroadEvents publishes of route 000001c5--02044d1a09--15.
 The real process-replay base-vs-candidate comparison lives in
 `test_stall_replay_differential.py` (skipped unless its env vars are set).
 """
+import os
 import time
 from collections import defaultdict
 
@@ -23,7 +24,7 @@ import openpilot.selfdrive.selfdrived.selfdrived as selfdrived_mod
 from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
 from openpilot.selfdrive.selfdrived.events import Events
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
-from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog
+from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog, SelfReport
 
 # modeld.py: frame_dropped_filter = FirstOrderFilter(0., 10., 1/20); one 3-frame skip -> 1.4706 %
 ALPHA = 0.05 / 10.05
@@ -331,8 +332,9 @@ def _make_selfdrived(params, cached=True, initialized=True, log_fn=None):
   d.ignored_processes = set()
   d.rk = _StubRk()
   d.io_wait = type("IOWait", (), {"fraction": 0.0, "valid": False})()
+  d.self_report = SelfReport()
   d.params_ms = 0.0
-  d.lagging_log = LaggingLog(log_fn=log_fn or (lambda *args, **kwargs: None))
+  d.lagging_log = LaggingLog(context=d.stall_context, log_fn=log_fn or (lambda *args, **kwargs: None))
   return d
 
 
@@ -423,6 +425,9 @@ def test_selfdrived_lagging_real_update_events_is_unchanged_by_the_observer(monk
   assert rec.calls[0][1]["kind"] == "selfdrivedLagging"
   assert rec.calls[0][1]["lateMs"] == 350.0
   assert rec.calls[0][1]["avgLoopMs"] == 11.0
+  for key in ("selfWindowS", "runDelayMs", "blkioDelayMs", "volCtxSw", "nonvolCtxSw",
+              "psiIo", "psiCpu", "psiMem", "jbd2"):
+    assert key in rec.calls[0][1], f"the episode line must carry {key}"
 
 
 def test_chestnut_cache_reads_once_at_construction_and_then_per_refresh():
@@ -445,3 +450,87 @@ def test_iowait_sampler_never_raises():
   time.sleep(0.01)
   s.sample()
   assert s.fraction >= 0.0
+
+
+# --- SelfReport -------------------------------------------------------------------------------
+
+def _stat_line(blkio_ticks: int) -> str:
+  """A /proc/<pid>/stat with field 42 (delayacct_blkio_ticks) set and everything else zero."""
+  fields = dict.fromkeys(range(4, 53), 0)
+  fields[42] = blkio_ticks
+  return "4242 (selfdrived) S " + " ".join(str(fields[f]) for f in range(4, 53)) + "\n"
+
+
+def _proc_fixture(root, run_delay_ns: int, blkio_ticks: int, vol: int, nonvol: int) -> None:
+  (root / "self").mkdir(parents=True, exist_ok=True)
+  (root / "pressure").mkdir(parents=True, exist_ok=True)
+  (root / "fs" / "jbd2" / "sda12-8").mkdir(parents=True, exist_ok=True)
+  (root / "self" / "schedstat").write_text(f"{run_delay_ns} 2000000 42\n")
+  (root / "self" / "stat").write_text(_stat_line(blkio_ticks))
+  (root / "self" / "status").write_text(
+      f"Name:\tselfdrived\nvoluntary_ctxt_switches:\t{vol}\nnonvoluntary_ctxt_switches:\t{nonvol}\n")
+  (root / "pressure" / "io").write_text(
+      "some avg10=1.25 avg60=0.50 avg300=0.10 total=1234\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+  (root / "pressure" / "cpu").write_text("some avg10=7.50 avg60=1.00 avg300=0.20 total=99\n")
+  (root / "pressure" / "memory").write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+  (root / "fs" / "jbd2" / "sda12-8" / "info").write_text("1 journal head: 2 transactions (7 commits)\n")
+
+
+def test_self_report_reads_deltas_and_gauges_from_a_synthetic_proc(tmp_path):
+  """schedstat/delayacct/ctxt deltas, PSI avg10 and the jbd2 summary, all from files we control."""
+  ticks = os.sysconf("SC_CLK_TCK")
+  clock = FakeClock(0.0)
+  _proc_fixture(tmp_path, 1_000_000, 10, 100, 20)
+  s = SelfReport(proc=str(tmp_path), clock=clock)
+
+  clock.t = 0.1
+  _proc_fixture(tmp_path, 2_000_000, 10 + ticks, 103, 22)
+  s.sample()
+  snap = s.snapshot()
+
+  assert snap["selfWindowS"] == 0.1
+  assert snap["runDelayMs"] == 1.0, snap            # 1e6 ns of runnable-but-not-running
+  assert snap["blkioDelayMs"] == 1000.0, snap       # exactly one second of delayacct ticks
+  assert snap["volCtxSw"] == 3 and snap["nonvolCtxSw"] == 2, snap
+  assert (snap["psiIo"], snap["psiCpu"], snap["psiMem"]) == (1.25, 7.5, 0.0), snap
+  assert snap["jbd2"] == {"sda12-8": "1 journal head: 2 transactions (7 commits)"}, snap
+
+
+def test_self_report_absent_or_broken_sources_degrade_to_none(tmp_path):
+  """A kernel without these procfs files, or a half-written one, must not cost the log line."""
+  empty = tmp_path / "empty"
+  empty.mkdir()
+  s = SelfReport(proc=str(empty), clock=FakeClock(0.0))
+  s.sample()
+  snap = s.snapshot()
+  assert snap == {"selfWindowS": 0.0, "runDelayMs": None, "blkioDelayMs": None, "volCtxSw": None,
+                  "nonvolCtxSw": None, "psiIo": None, "psiCpu": None, "psiMem": None, "jbd2": None}, snap
+
+  # a stat line with no ')' is truncated: blkio stays None; schedstat is still read
+  bad = tmp_path / "bad"
+  (bad / "self").mkdir(parents=True)
+  (bad / "self" / "schedstat").write_text("500 0 0\n")
+  (bad / "self" / "stat").write_text("4242 (selfdrived) S 0 0\n")
+  (bad / "self" / "status").write_text("voluntary_ctxt_switches:\tnot-a-number\n")
+  clock = FakeClock(0.0)
+  s = SelfReport(proc=str(bad), clock=clock)
+  clock.t = 0.1
+  s.sample()
+  snap = s.snapshot()
+  assert snap["runDelayMs"] == 0.0 and snap["blkioDelayMs"] is None and snap["volCtxSw"] is None, snap
+
+
+def test_self_report_window_keeps_only_the_last_second(tmp_path):
+  ticks = os.sysconf("SC_CLK_TCK")
+  clock = FakeClock(0.0)
+  _proc_fixture(tmp_path, 0, 0, 0, 0)
+  s = SelfReport(proc=str(tmp_path), clock=clock)
+  for i in range(1, 13):                      # 12 x 0.1 s, +100 us of run_delay each
+    clock.t = i * 0.1
+    _proc_fixture(tmp_path, i * 100_000, i * ticks // 10, i, i)
+    s.sample()
+  snap = s.snapshot()
+  assert snap["selfWindowS"] == 1.0, snap            # WINDOW = 10 samples
+  assert snap["runDelayMs"] == 1.0, snap            # the last 10 x 0.1 ms, not all 12
+  assert snap["volCtxSw"] == 10, snap               # one per sample, last 10 samples
+
