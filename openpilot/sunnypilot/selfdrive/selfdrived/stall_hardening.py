@@ -118,13 +118,31 @@ class SelfReport:
       self._ticks = float(os.sysconf("SC_CLK_TCK"))
     except (ValueError, OSError):
       self._ticks = 100.0
-    self._prev = self._read()
-    self._prev_sys = self._read_system()
+    # fork (2026-12-03, C2): construction runs on the main thread before the 100 Hz loop starts, so
+    # an escaping read would crash selfdrived at start-up (manager restart loop). Degrade instead:
+    # an empty previous sample only makes the first deltas None.
+    try:
+      self._prev = self._read()
+    except Exception:
+      self._prev = self._empty_read()
+    try:
+      self._prev_sys = self._read_system()
+    except Exception:
+      self._prev_sys = self._empty_system()
     self._prev_t = self._clock()
     self._window = deque(maxlen=self.WINDOW)
     self._n = 0
     self.psi = {"io": None, "cpu": None, "memory": None}
     self.jbd2 = None
+
+  @staticmethod
+  def _empty_read() -> dict:
+    return {"run_delay_ns": None, "blkio_ticks": None, "vol": None, "nonvol": None}
+
+  @staticmethod
+  def _empty_system() -> dict:
+    return {"irq": None, "irq_cpu_max": None, "softirq": None, "softirq_cpu_max": None,
+            "softirqs": {}, "irqs": {}}
 
   # -- sources (each optional) ------------------------------------------------
 
@@ -179,7 +197,7 @@ class SelfReport:
       try:
         with open(path) as f:
           text = " ".join(f.read().split())
-      except OSError:
+      except (OSError, ValueError):   # fork (C2): a non-UTF-8 byte is a ValueError, not an OSError
         continue
       out[os.path.basename(os.path.dirname(path))] = text[:160]
     return out or None
@@ -203,7 +221,7 @@ class SelfReport:
     try:
       with open(os.path.join(self._proc, "stat")) as f:
         lines = f.readlines()
-    except OSError:
+    except (OSError, ValueError):   # fork (C2): non-UTF-8 text raises UnicodeDecodeError (a ValueError)
       lines = []
     irq_vals, soft_vals = [], []
     for line in lines:
@@ -234,7 +252,7 @@ class SelfReport:
             vals.append(int(tok))
           if vals:
             out["softirqs"][name.strip()] = sum(vals)
-    except OSError:
+    except (OSError, ValueError, IndexError):
       pass
 
     try:
@@ -254,7 +272,7 @@ class SelfReport:
           desc = " ".join(toks[len(vals):]).strip() or name.strip()
           key = (name.strip() + ":" + desc)[:80]
           out["irqs"][key] = sum(vals)
-    except OSError:
+    except (OSError, ValueError, IndexError):
       pass
 
     return out
@@ -322,49 +340,72 @@ class SelfReport:
       return head[:40]
     return f"{head}:{rest.split()[-1][:36]}"
 
+  EMPTY_SNAPSHOT = {
+    "selfWindowS": None, "runDelayMs": None, "blkioDelayMs": None, "volCtxSw": None,
+    "nonvolCtxSw": None, "psiIo": None, "psiCpu": None, "psiMem": None, "jbd2": None,
+    "sysIrqMs": None, "sysIrqMaxCpuMs": None, "sysSoftirqMs": None, "sysSoftirqMaxCpuMs": None,
+    "softirqTop": None, "irqTop": None, "irqUsb": None,
+    "usbKernelMonoS": None, "usbKernelAgeS": None, "usbKernelText": None,
+  }
+
   def snapshot(self) -> dict:
-    """The last ~1 s of counter deltas plus the latest gauges; every missing source is None."""
-    def total(key, scale=1.0):
-      vals = [w.get(key) for w in self._window if w.get(key) is not None]
-      return round(sum(vals) * scale, 2) if vals else None
+    """The last ~1 s of counter deltas plus the latest gauges; every missing source is None.
 
-    def top(acc: dict, scale: float, suffix: str):
-      if not acc:
-        return None
-      best = sorted(acc.items(), key=lambda kv: kv[1], reverse=True)[:self.TOP]
-      return [f"{self._label(k)}={n * scale:g}{suffix}" for k, n in best]
+    fork (2026-12-03, C1): never raises. Two protections, both needed:
+    - the window is iterated over a `list()` copy: `params_thread` appends to the deque, and a GIL
+      switch inside a deque iteration raises "deque mutated during iteration" (reproduced 13-221
+      times per 6 s on the previous code; 0 over 36 M calls with the copy);
+    - the whole body is wrapped, so any other failure (e.g. the USB watch) returns the all-None
+      dict instead of dropping every field the caller would otherwise attach.
+    Before this, `_emit`'s `except Exception` turned such a raise into an episode line with no
+    context at all - the fields went missing instead of null.
+    """
+    try:
+      window = list(self._window)
 
-    soft_acc, irq_acc, usb_acc = {}, {}, {}
-    for w in self._window:
-      for k, n in w.get("softirqs", {}).items():
-        soft_acc[k] = soft_acc.get(k, 0) + n
-      for k, n in w.get("irqs", {}).items():
-        irq_acc[k] = irq_acc.get(k, 0) + n
-        if self._usb_irq(k):
-          usb_acc[k] = usb_acc.get(k, 0) + n
+      def total(key, scale=1.0):
+        vals = [w.get(key) for w in window if w.get(key) is not None]
+        return round(sum(vals) * scale, 2) if vals else None
 
-    usb = self._usb.snapshot() if self._usb is not None else {"usbKernelMonoS": None,
-                                                              "usbKernelAgeS": None,
-                                                              "usbKernelText": None}
-    return {
-      "selfWindowS": round(sum(w["dt"] for w in self._window if w["dt"] is not None), 2),
-      "runDelayMs": total("run_delay_ns", 1e-6),
-      "blkioDelayMs": total("blkio_ms"),
-      "volCtxSw": total("vol"),
-      "nonvolCtxSw": total("nonvol"),
-      "psiIo": self.psi.get("io"),
-      "psiCpu": self.psi.get("cpu"),
-      "psiMem": self.psi.get("memory"),
-      "jbd2": self.jbd2,
-      "sysIrqMs": total("irq", 1000.0 / self._ticks),
-      "sysIrqMaxCpuMs": total("irq_cpu_max", 1000.0 / self._ticks),
-      "sysSoftirqMs": total("softirq", 1000.0 / self._ticks),
-      "sysSoftirqMaxCpuMs": total("softirq_cpu_max", 1000.0 / self._ticks),
-      "softirqTop": top(soft_acc, 1.0, ""),
-      "irqTop": top(irq_acc, 1.0, ""),
-      "irqUsb": top(usb_acc, 1.0, ""),
-      **usb,
-    }
+      def top(acc: dict, scale: float, suffix: str):
+        if not acc:
+          return None
+        best = sorted(acc.items(), key=lambda kv: kv[1], reverse=True)[:self.TOP]
+        return [f"{self._label(k)}={n * scale:g}{suffix}" for k, n in best]
+
+      soft_acc, irq_acc, usb_acc = {}, {}, {}
+      for w in window:
+        for k, n in w.get("softirqs", {}).items():
+          soft_acc[k] = soft_acc.get(k, 0) + n
+        for k, n in w.get("irqs", {}).items():
+          irq_acc[k] = irq_acc.get(k, 0) + n
+          if self._usb_irq(k):
+            usb_acc[k] = usb_acc.get(k, 0) + n
+
+      usb = self._usb.snapshot() if self._usb is not None else {"usbKernelMonoS": None,
+                                                                "usbKernelAgeS": None,
+                                                                "usbKernelText": None}
+      return {
+        "selfWindowS": round(sum(w["dt"] for w in window if w["dt"] is not None), 2),
+        "runDelayMs": total("run_delay_ns", 1e-6),
+        "blkioDelayMs": total("blkio_ms"),
+        "volCtxSw": total("vol"),
+        "nonvolCtxSw": total("nonvol"),
+        "psiIo": self.psi.get("io"),
+        "psiCpu": self.psi.get("cpu"),
+        "psiMem": self.psi.get("memory"),
+        "jbd2": self.jbd2,
+        "sysIrqMs": total("irq", 1000.0 / self._ticks),
+        "sysIrqMaxCpuMs": total("irq_cpu_max", 1000.0 / self._ticks),
+        "sysSoftirqMs": total("softirq", 1000.0 / self._ticks),
+        "sysSoftirqMaxCpuMs": total("softirq_cpu_max", 1000.0 / self._ticks),
+        "softirqTop": top(soft_acc, 1.0, ""),
+        "irqTop": top(irq_acc, 1.0, ""),
+        "irqUsb": top(usb_acc, 1.0, ""),
+        **usb,
+      }
+    except Exception:
+      return dict(self.EMPTY_SNAPSHOT)
 
 
 class UsbKernelWatch:

@@ -164,6 +164,7 @@ class SelfdriveD:
     # fork (2026-12-03): the victim's own scheduling counters, sampled on params_thread below,
     # plus the last kernel USB/PD line from journald's operatingSystemLog relay (bundle3).
     self.self_report = SelfReport(usb_watch=UsbKernelWatch())
+    self.self_report_errors = 0
     self.params_ms = 0.0
     self.chestnut = ChestnutCache(self.params)
     self.lagging_log = LaggingLog(context=self.stall_context)
@@ -715,21 +716,33 @@ class SelfdriveD:
 
   def params_thread(self, evt):
     while not evt.is_set():
-      t0 = time.monotonic()
-      self.is_metric = self.params.get_bool("IsMetric")
-      self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
-      self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
-      self.personality = self.params.get("LongitudinalPersonality", return_default=True)
-      self.drive_mode_personality = dmp.read_enabled(self.params)
-
-      self.mads.read_params()
-      # fork (2026-12-02): keep the Chestnut flags fresh off the 100 Hz loop, and keep a decaying max
-      # of this batch's Params latency so a stall log can say whether /data was slow at the time.
-      self.chestnut.refresh()
-      self.io_wait.sample()
-      self.self_report.sample()
-      self.params_ms = max(self.params_ms * 0.95, (time.monotonic() - t0) * 1000.)
+      self._params_step()
       time.sleep(0.1)
+
+  def _params_step(self):
+    # fork (2026-12-03, C2): one full ~0.1 s batch, extracted from params_thread unchanged so a
+    # test can drive the real thread body (and so the guard below is testable without a clock).
+    t0 = time.monotonic()
+    self.is_metric = self.params.get_bool("IsMetric")
+    self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
+    self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+    self.drive_mode_personality = dmp.read_enabled(self.params)
+
+    self.mads.read_params()
+    # fork (2026-12-02): keep the Chestnut flags fresh off the 100 Hz loop, and keep a decaying max
+    # of this batch's Params latency so a stall log can say whether /data was slow at the time.
+    self.chestnut.refresh()
+    self.io_wait.sample()
+    # fork (2026-12-03, C2): the sampler is observability only - it must never kill this thread.
+    # Before this, a non-OSError read (e.g. UnicodeDecodeError on /proc/interrupts) escaped
+    # sample() and ended params_thread, so IsMetric/MADS/Chestnut stopped refreshing for the rest
+    # of the process. Counted, never re-raised, every field degrades to null.
+    try:
+      self.self_report.sample()
+    except Exception:
+      self.self_report_errors += 1
+    self.params_ms = max(self.params_ms * 0.95, (time.monotonic() - t0) * 1000.)
 
   def run(self):
     e = threading.Event()

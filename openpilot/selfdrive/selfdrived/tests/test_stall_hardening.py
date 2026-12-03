@@ -16,6 +16,8 @@ The real process-replay base-vs-candidate comparison lives in
 """
 import json
 import os
+import sys
+import threading
 import time
 from collections import defaultdict
 
@@ -171,7 +173,7 @@ class FakeParams:
     self.reads[key] += 1
     return bool(self.values.get(key, False))
 
-  def get(self, key):
+  def get(self, key, **kwargs):
     self.reads[key] += 1
     return self.values.get(key)
 
@@ -325,15 +327,16 @@ def _make_selfdrived(params, cached=True, initialized=True, log_fn=None):
   d.CS_prev = car.CarState.new_message()
   d.car_events = _StubEvents()
   d.car_events_sp = _StubEvents()
-  d.mads = type("Mads", (), {"enabled": False})()
+  d.mads = type("Mads", (), {"enabled": False, "read_params": lambda self: None})()
   d.icbm = type("Icbm", (), {"run": lambda *args, **kwargs: None})()
   d.gps_location_service = "gpsLocationExternal"
   d.camera_packets = ["narrowRoadCameraState", "cabinCameraState", "wideRoadCameraState"]
   d.sensor_packets = ["accelerometer", "gyroscope"]
   d.ignored_processes = set()
   d.rk = _StubRk()
-  d.io_wait = type("IOWait", (), {"fraction": 0.0, "valid": False})()
+  d.io_wait = type("IOWait", (), {"fraction": 0.0, "valid": False, "sample": lambda self: None})()
   d.self_report = SelfReport()
+  d.self_report_errors = 0
   d.params_ms = 0.0
   d.lagging_log = LaggingLog(context=d.stall_context, log_fn=log_fn or (lambda *args, **kwargs: None))
   return d
@@ -661,5 +664,168 @@ def test_self_report_merges_the_usb_watch(tmp_path):
   assert snap["usbKernelMonoS"] == 499.0, snap
   assert snap["usbKernelAgeS"] == 1.1, snap
   assert snap["usbKernelText"] == "usbpd usbpd0: USB Type-C disconnect", snap
+
+
+# --- C1: snapshot() against the appending params thread ---------------------------------------
+
+class _AppendOnRead(dict):
+  """A window sample that appends to the window when read.
+
+  Deterministic stand-in for a GIL switch between two `next()` calls of the old
+  `for w in self._window`: with a list() copy the append is harmless; iterating the deque raises
+  RuntimeError: deque mutated during iteration.
+  """
+
+  source = None
+
+  def get(self, key, default=None):
+    if self.source is not None:
+      self.source.append({"dt": 0.1})
+    return super().get(key, default)
+
+
+def test_snapshot_iterates_a_copy_so_a_mutation_mid_iteration_cannot_raise(tmp_path):
+  """C1: the exact mechanism of the 13-221 raises/6 s, made deterministic (no timing, no threads)."""
+  clock = FakeClock(0.0)
+  _proc_fixture(tmp_path, 1_000_000, 10, 100, 20)
+  s = SelfReport(proc=str(tmp_path), clock=clock)
+  sample = _AppendOnRead({"dt": 0.1, "run_delay_ns": 1_000_000})
+  sample.source = s._window
+  s._window.append(sample)
+
+  snap = s.snapshot()          # old code: RuntimeError: deque mutated during iteration
+  assert snap["runDelayMs"] == 1.0, snap
+  assert snap["selfWindowS"] == 0.1, snap
+  assert set(snap) == set(SelfReport.EMPTY_SNAPSHOT)
+
+
+def test_snapshot_never_raises_while_a_thread_appends_to_the_window(tmp_path):
+  """C1: the real race - a thread sampling (appending) while snapshot() is called repeatedly."""
+  clock = FakeClock(0.0)
+  _proc_fixture(tmp_path, 0, 0, 0, 0)
+  s = SelfReport(proc=str(tmp_path), clock=clock)
+  stop = threading.Event()
+
+  def appender():
+    while not stop.is_set():
+      clock.t += 0.1
+      s.sample()               # real sampler: appends to the maxlen-10 deque
+
+  old_switch = sys.getswitchinterval()
+  sys.setswitchinterval(1e-4)   # force frequent GIL switches inside the iteration
+  t = threading.Thread(target=appender, daemon=True)
+  t.start()
+  calls = 0
+  try:
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+      snap = s.snapshot()       # old code: raises within a few thousand calls
+      assert set(snap) == set(SelfReport.EMPTY_SNAPSHOT)
+      calls += 1
+  finally:
+    stop.set()
+    t.join(5)
+    sys.setswitchinterval(old_switch)
+  assert not t.is_alive()
+  assert calls > 1000, f"the budget did not actually run ({calls} snapshot calls)"
+
+
+class _RaisingWatch:
+  def poll(self):
+    pass
+
+  def snapshot(self):
+    raise RuntimeError("usb watch exploded")
+
+
+def test_snapshot_degrades_to_the_all_none_dict_when_a_source_raises(tmp_path):
+  """C1: a failing source costs all None fields, never the whole context (and never a raise)."""
+  clock = FakeClock(0.0)
+  _proc_fixture(tmp_path, 1_000_000, 10, 100, 20)
+  s = SelfReport(proc=str(tmp_path), clock=clock, usb_watch=_RaisingWatch())
+  clock.t = 0.1
+  s.sample()
+  snap = s.snapshot()          # old code: RuntimeError out of snapshot()
+  assert snap == SelfReport.EMPTY_SNAPSHOT, snap
+  assert snap is not SelfReport.EMPTY_SNAPSHOT, "must be a copy: a caller may not poison the default"
+
+
+# --- C2: params_thread must survive a failing sampler -----------------------------------------
+
+class _RaisingSampler:
+  """A SelfReport stand-in whose sample() always raises, like a non-OSError procfs read."""
+
+  def __init__(self):
+    self.calls = 0
+
+  def sample(self):
+    self.calls += 1
+    raise RuntimeError("sampler read exploded")
+
+  def snapshot(self):
+    return dict(SelfReport.EMPTY_SNAPSHOT)
+
+
+def _run_params_thread(d, seconds=0.4):
+  """Run the real SelfdriveD.params_thread; return (thread, uncaught exceptions it died with)."""
+  caught = []
+  old_hook = threading.excepthook
+  threading.excepthook = lambda args: caught.append(args.exc_value)
+  evt = threading.Event()
+  t = threading.Thread(target=d.params_thread, args=(evt,), daemon=True)
+  try:
+    t.start()
+    time.sleep(seconds)      # 3-4 real 0.1 s batches
+  finally:
+    evt.set()
+    t.join(5)
+    threading.excepthook = old_hook
+  return t, caught
+
+
+def test_params_thread_survives_a_sampler_that_raises():
+  """C2: the real thread body, real Params reads, a sampler that always raises.
+
+  Before the guard the thread died on the first batch (threading.excepthook saw the exception and
+  every later Params refresh stopped); now it keeps stepping and counts the failures.
+  """
+  params = FakeParams()
+  d = _make_selfdrived(params)
+  d.self_report = _RaisingSampler()
+  t, caught = _run_params_thread(d)
+
+  assert not caught, f"params_thread died: {caught}"
+  assert not t.is_alive()
+  assert d.self_report.calls >= 2, d.self_report.calls
+  assert d.self_report_errors == d.self_report.calls, (d.self_report_errors, d.self_report.calls)
+  # the other refreshes kept happening after every failure
+  assert params.reads["IsMetric"] >= 2 and params.reads["IsLdwEnabled"] >= 2, dict(params.reads)
+  assert params.reads["ChestnutLoading"] >= 2, dict(params.reads)
+  assert params.reads["DriveModePersonality"] >= 2, dict(params.reads)
+
+
+def test_params_thread_survives_invalid_utf8_in_proc(tmp_path):
+  """C2: a non-UTF-8 byte in /proc/interrupts is a ValueError, not an OSError.
+
+  Proven against the real thread: the old code killed params_thread here (Opus's q4 probe), so
+  IsMetric/MADS/Chestnut stopped refreshing. Now the table degrades to null and the batch continues.
+  """
+  _proc_fixture(tmp_path, 1_000_000, 10, 100, 20)
+  (tmp_path / "stat").write_text("cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 7 9 0 0 0\n")
+  (tmp_path / "softirqs").write_text("CPU0\n       TIMER: 10\n")
+  (tmp_path / "interrupts").write_bytes(b"           CPU0\n  9: 1 GIC acpi\n 992: \xff\xfe xhci-hcd:usb1\n")
+
+  params = FakeParams()
+  d = _make_selfdrived(params)
+  d.self_report = SelfReport(proc=str(tmp_path))
+  t, caught = _run_params_thread(d)
+
+  assert not caught, f"params_thread died on invalid UTF-8: {caught}"
+  assert not t.is_alive()
+  assert d.self_report_errors == 0, "the read itself degrades to null; the guard is not even needed"
+  assert params.reads["IsMetric"] >= 2 and params.reads["ChestnutLoading"] >= 2, dict(params.reads)
+  snap = d.self_report.snapshot()
+  assert snap["irqTop"] is None and snap["irqUsb"] is None, snap
+  assert snap["sysIrqMs"] is not None, snap    # the rest of /proc/stat still parsed
 
 
