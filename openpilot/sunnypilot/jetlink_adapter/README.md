@@ -10,7 +10,9 @@ at 0 every hook answers as if jetlink did not exist (`tests/test_default_off.py`
 link off, by jetlink's design: hardwared binds the shutdown/alert hooks (fail-open: a jetlink failure never blocks
 a power-off), and the launch script's boot hook is skipped unless the param file is non-zero.
 
-Pins: `jetlink_repo` (adurham/jetlink, fork of zoompilot/jetlink) vendored at `6745da6`
+Pins: `jetlink_repo` (adurham/jetlink, fork of zoompilot/jetlink) vendored at `8e1baf8`
+(`lane/handback-2026-12-04`: `6745da6` + `aff4780` the bumpless hand-back, off unless `/data/jetlink_bumpless_on`
+exists, + `8e1baf8` the link-timeout diagnostics, logging only); `6745da6` is
 (`lane/marks-car-2026-12-02`: Jetlink `809da38`, the car's warm hand-back lineage, + the thumbs-marks
 port + the Opus delta-sign-off fixes K1–K4), API 4. The warm hand-back (`FORK.md` row 156) is kept: the
 vendored interface still declares

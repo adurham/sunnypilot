@@ -163,6 +163,8 @@ class JetlinkModelState:
   """
 
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
+  # the joining model's linkdiag.LinkDiag: its 1 Hz ints ride on the telemetry line
+  diag = None
 
   def __init__(self, client, spec, warp, *, face, log, event, marks=None):
     self._log = log
@@ -287,6 +289,9 @@ class JetlinkModelState:
       # a phone key named `dead` is a build bug to see, not to raise over
       self.telemetry_keys_dropped += len(telemetry) - len(phone)
     phone.update(measured)
+    diag = self.diag
+    if diag is not None:
+      phone.update(diag.tel)
     phone['mode'] = 'drive'
     try:
       self._event("jetlinkTelemetry", dead=bool(self.client.dead), **phone)

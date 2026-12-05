@@ -168,6 +168,21 @@ class ModelSide(WorkerSide, Protocol):
     after it does not reset it. Off without the member, or with anything but
     True. Asked once on modeld's main thread; a raise is off, said."""
 
+  def bumpless_handback(self) -> bool:
+    """Optional (OPTIONAL): should a hand-back be held and faded? True turns
+    on joining.BUMPLESS_*: a lost link inside the small model's reset block
+    republishes the last published action for at most 5 frames while the
+    small model runs on, then the published action fades from the last one
+    to the driving model's over 15 frames (a lower acceleration goes at once),
+    and the warm-up runs 40 frames past the last held one. Off without the
+    member, or with anything but True. Asked once on modeld's main thread."""
+
+  def driver_override(self) -> bool:
+    """Optional (OPTIONAL): is the driver steering, braking or on the gas this
+    frame? On the frame thread, only on the frames a bumpless hand-back
+    shapes; True when it cannot tell, and never raises. Without the member a
+    fade ends on its first frame (stock.Stock has one, off carState)."""
+
   def model_warp(self, small: Any, cam_w: int, cam_h: int, model_w: int, model_h: int) -> FrameWarp | None:
     """Optional (OPTIONAL): the warp the link sends frames through, warmed,
     or None for openpilot's driving warp pickle at warp_path (warp.Warp). For
@@ -245,7 +260,7 @@ class FrameWarp(Protocol):
 # the protocols, where a name would be a member itself; a type checker still
 # asks for these, as typing has no optional member
 OPTIONAL: dict[type, tuple[str, ...]] = {
-  ModelSide: ('small_reset', 'model_warp', 'warm_handback'),
+  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'bumpless_handback', 'driver_override'),
   SmallModel: ('desire_key', 'numpy_inputs', 'lat_delay', 'PLANPLUS_CONTROL'),
   JoinedModel: ('get_action_from_model', 'constants', 'LAT_SMOOTH_SECONDS', 'LONG_SMOOTH_SECONDS', 'lat_delay'),
 }
