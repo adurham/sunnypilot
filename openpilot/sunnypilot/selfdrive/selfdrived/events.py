@@ -34,22 +34,19 @@ FCA11_STOP_COMPLETE_ALERT = Alert("stop complete - hold brake pedal", "FCA11 is 
 FCA11_STOP_COMPLETE_BLINKER_ALERT = Alert("Blinker on: press gas to go", "FCA11 is holding the stop; keep a foot ready",
                                           AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none,
                                           AudibleAlert.none, 2.)
-_BLINKER_HOLD_CACHE = {"t": None, "on": True, "params": None}
+_BLINKER_HOLD_CACHE = {"t": None, "on": True}
 
 
 def blinker_hold_banner_enabled() -> bool:
-  """StandstillBlinkerHold for the banner text: read at most once a second, and only while the hold banner is up with a
-  blinker on (the only caller). ON on any error, the same rule as the planner (fork/standstill_launch.read_blinker_hold)."""
+  """Is the blinker hold on (for the banner text)? The planner's own rule: ON unless /data/blinker_hold_off exists. The
+  file is stat()ed at most once a second, and only while the hold banner is up with a blinker on (the only caller)."""
   now = time.monotonic()
   c = _BLINKER_HOLD_CACHE
   if c["t"] is None or now - c["t"] >= 1.0:
     c["t"] = now
     try:
-      from openpilot.sunnypilot.fork.standstill_launch import read_blinker_hold
-      if c["params"] is None:
-        from openpilot.common.params import Params
-        c["params"] = Params()
-      c["on"] = read_blinker_hold(c["params"])
+      from openpilot.sunnypilot.fork.standstill_launch import blinker_hold_killed
+      c["on"] = not blinker_hold_killed()
     except Exception:
       c["on"] = True
   return bool(c["on"])

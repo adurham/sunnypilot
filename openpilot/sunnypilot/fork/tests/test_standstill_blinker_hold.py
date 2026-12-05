@@ -3,12 +3,13 @@ Lane G1 (2026-12-04, route 000001c9 mark #3): no automatic launch from a held st
 
 c9 seg 9: held stop from 9:35.08 (FCA11 level 40, no lead). 9:36.91 LEFT blinker on -> turn desire -> the e2e model planned
 "go"; its go run was sustained, so the shipped 10-frame debounce released the stop at 9:38.22 and the car launched until the
-owner braked at 9:39.56. The fix (fork/standstill_launch.py "Blinker hold") keeps such a stop held until gas / resume /
-blinker off. The "Turning Left" alert had also displaced the "stop complete - hold brake pedal" banner (equal LOW priority,
+owner braked at 9:39.56. The fix (fork/standstill_launch.py StandstillBlinkerHold) is the shipped class, unchanged, followed
+by an output filter that keeps such a stop held until gas / resume / blinker off. Off switch: /data/blinker_hold_off (no
+Params key). The "Turning Left" alert had also displaced the "stop complete - hold brake pedal" banner (equal LOW priority,
 later start wins): the turn alerts are LOWER now and the hold banner says "Blinker on: press gas to go".
 
-FAIL-BEFORE: on B4 (50e1626246) the planner test publishes the go on the 10th frame, the alert test shows "Turning Left",
-and the class tests error (B4's update() has no blinker input).
+FAIL-BEFORE: on B4 (50e1626246) this file does not import (no StandstillBlinkerHold); with the import removed, the planner
+test publishes the go on the 10th frame and the alert test shows "Turning Left".
 """
 import os
 import random
@@ -16,12 +17,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from openpilot.sunnypilot.fork.standstill_launch import (StandstillLaunchDebounce, LAUNCH_CONFIRM_FRAMES, ROLLIN_V_MPS,
-                                                          read_blinker_hold)
+from openpilot.sunnypilot.fork.standstill_launch import (StandstillLaunchDebounce, StandstillBlinkerHold, LAUNCH_CONFIRM_FRAMES,
+                                                          ROLLIN_V_MPS, blinker_hold_killed)
 
 
 def mk(on=True):
-  return StandstillLaunchDebounce(kill_file=None, blinker_hold=on, blinker_kill_file=None)
+  return StandstillBlinkerHold(kill_file=None, blinker_hold=on, blinker_kill_file=None)
 
 
 def held(d, frames=20):
@@ -33,6 +34,17 @@ def go(d, n, a=0.3, blinker=True, driver_go=False, standstill=True, v=0.0, trave
   return [d.update(False, a, standstill, True, v, travel, blinker=blinker, driver_go=driver_go) for _ in range(n)]
 
 
+def random_frames(rng, n):
+  """Stateful random planner inputs: stops, holds, go runs, creeps, roll-ins, resets, flickers."""
+  st = True
+  for _ in range(n):
+    if rng.random() < 0.05:
+      st = not st
+    v = 0.0 if st else rng.choice([0.03, 0.08, 0.15, 0.25, 0.29, 0.31, 0.6, 3.0, None])
+    yield (rng.random() < (0.55 if rng.random() < 0.5 else 0.15), rng.uniform(-2.0, 1.5), st, rng.random() < 0.98, v,
+           rng.choice([0.0, 3.0, 19.9, 20.0, 45.0, None, float("nan")]))
+
+
 class TestBlinkerHoldClass(unittest.TestCase):
   def test_c9_mark3_sustained_go_with_blinker_is_never_released(self):
     # c9: model go 9:37.76 -> owner brake 9:39.56 = 36 plan frames, every one a go; B4 released on the 10th
@@ -42,7 +54,6 @@ class TestBlinkerHoldClass(unittest.TestCase):
     self.assertTrue(all(s for s, _ in outs))
     self.assertTrue(all(a <= 0. for _, a in outs))
     self.assertTrue(d.blinker_holding)
-    self.assertEqual(d.go_frames, 36)
 
   def test_same_sequence_without_blinker_keeps_the_shipped_ten_frame_release(self):
     d = mk()
@@ -54,8 +65,7 @@ class TestBlinkerHoldClass(unittest.TestCase):
     d = mk()
     held(d)
     go(d, 25)
-    s, a = d.update(False, 0.3, True, True, 0.0, 30.0, blinker=False)
-    self.assertEqual((s, a), (False, 0.3))
+    self.assertEqual(d.update(False, 0.3, True, True, 0.0, 30.0, blinker=False), (False, 0.3))
 
   def test_blinker_off_before_the_go_is_sustained_keeps_the_ten_frame_rule(self):
     d = mk()
@@ -77,6 +87,7 @@ class TestBlinkerHoldClass(unittest.TestCase):
     go(d, 15)
     self.assertEqual(d.update(False, 0.3, True, False, 0.0, 30.0, blinker=True), (False, 0.3))
     self.assertFalse(d.held)
+    self.assertFalse(d.stop_held)
 
   def test_one_frame_resume_press_is_consent_for_the_rest_of_this_hold(self):
     d = mk()
@@ -92,17 +103,15 @@ class TestBlinkerHoldClass(unittest.TestCase):
     go(d, 12, driver_go=True)          # released by consent, car leaves
     go(d, 5, standstill=False, v=2.0)
     held(d)                            # next stop
-    outs = go(d, 30)
-    self.assertTrue(all(s for s, _ in outs))
+    self.assertTrue(all(s for s, _ in go(d, 30)))
 
   def test_lead_departure_with_blinker_does_not_release(self):
-    # the lead pulls away: MPC/e2e ask +0.8, no stop candidate - still held while the blinker is on (a gas tap is the price)
+    # the lead pulls away: ask +0.8, no stop candidate - still held while the blinker is on (a gas tap is the price)
     d = mk()
     held(d)
-    outs = go(d, 60, a=0.8, travel=40.0)
-    self.assertTrue(all(s and a <= 0. for s, a in outs))
+    self.assertTrue(all(s and a <= 0. for s, a in go(d, 60, a=0.8, travel=40.0)))
 
-  def test_param_off_is_the_class_without_the_hold(self):
+  def test_kill_switch_on_is_the_shipped_class(self):
     d = mk(on=False)
     held(d)
     outs = go(d, 12)
@@ -112,7 +121,7 @@ class TestBlinkerHoldClass(unittest.TestCase):
     d = mk()
     held(d)
     go(d, 12)
-    self.assertTrue(go(d, 5, standstill=False, v=0.08)[-1][0])            # creep with standstill off: still held
+    self.assertTrue(go(d, 5, standstill=False, v=0.08)[-1][0])                 # creep with standstill off: still held
     self.assertFalse(go(d, 1, standstill=False, v=ROLLIN_V_MPS + 0.05)[0][0])  # > 0.30 m/s: not a hold any more
 
   def test_a_stop_frame_during_the_creep_keeps_the_blinker_hold(self):
@@ -123,6 +132,21 @@ class TestBlinkerHoldClass(unittest.TestCase):
     self.assertEqual(d.update(True, -0.2, False, True, 0.08, 0.0, blinker=True), (True, -0.2))
     self.assertTrue(all(s for s, _ in go(d, 10, standstill=False, v=0.08)))
 
+  def test_blinker_off_after_a_creep_falls_back_to_the_shipped_roll_in_debounce(self):
+    # the 79-frame case of the first build: creep under the hold, blinker off, a stop frame, a go -> wherever the shipped
+    # class holds (its roll-in rule) the guard publishes exactly that, never an earlier go
+    d, ref = mk(), StandstillLaunchDebounce(kill_file=None)
+    seq = ([(True, -0.4, True, 0.0, True)] * 20 + [(False, 0.3, True, 0.0, True)] * 12 +
+           [(False, 0.3, False, 0.15, True)] * 2 + [(True, -0.5, False, 0.08, False)] + [(False, 0.3, False, 0.08, False)] * 20)
+    n_ref_hold = 0
+    for ss, a, st, v, blk in seq:
+      ob = ref.update(ss, a, st, True, v, 0.0)
+      og = d.update(ss, a, st, True, v, 0.0, blinker=blk)
+      if ob[0]:
+        n_ref_hold += 1
+        self.assertEqual(og, ob)
+    self.assertGreater(n_ref_hold, 20)
+
   def test_blinker_does_not_arm_in_the_roll_in(self):
     # before carState.standstill the roll-in rule decides, with or without a blinker
     seq = [(True, -0.5, False, 0.2)] * 5 + [(False, 0.3, False, 0.15)] * 20
@@ -131,40 +155,56 @@ class TestBlinkerHoldClass(unittest.TestCase):
     ob = [b.update(s, x, st, True, v, 30.0, blinker=False) for s, x, st, v in seq]
     self.assertEqual(oa, ob)
 
-  def test_without_a_blinker_the_param_never_matters_fuzz(self):
+  def test_without_a_blinker_it_is_the_shipped_class_fuzz(self):
     rng = random.Random(1204)
+    fields = ("held", "go_frames", "holding", "held_rollin", "run_rollin", "intent_frames")
     for _ in range(200):
-      on, off = mk(True), mk(False)
-      for _ in range(300):
-        ss = rng.random() < 0.6
-        st = rng.random() < 0.7
-        act = rng.random() < 0.97
-        v = rng.choice([0., 0.05, 0.2, 0.29, 0.31, 1.0, None])
-        tr = rng.choice([0., 5., 25., None])
-        x = rng.uniform(-1., 1.)
-        dg = rng.random() < 0.05
-        self.assertEqual(on.update(ss, x, st, act, v, tr, blinker=False, driver_go=dg),
-                         off.update(ss, x, st, act, v, tr, blinker=rng.random() < 0.5, driver_go=dg))
+      ref, g = StandstillLaunchDebounce(kill_file=None), mk(True)
+      for ss, a, st, act, v, tr in random_frames(rng, 300):
+        self.assertEqual(g.update(ss, a, st, act, v, tr, blinker=False, driver_go=rng.random() < 0.05),
+                         ref.update(ss, a, st, act, v, tr))
+        self.assertEqual([getattr(g, f) for f in fields], [getattr(ref, f) for f in fields])
 
-  def test_read_blinker_hold_default_is_on(self):
-    class P:
-      def __init__(self, v=None, exc=False):
-        self.v, self.exc = v, exc
+  def test_strict_superset_of_the_shipped_hold_fuzz(self):
+    """REGRESSION: on every frame of any input history, where the shipped class publishes a hold / stop the guard
+    publishes exactly the same, and where they differ the guard publishes a hold and the shipped class a go."""
+    rng = random.Random(4)
+    extra = 0
+    for _ in range(200):
+      ref, g = StandstillLaunchDebounce(kill_file=None), mk(True)
+      for ss, a, st, act, v, tr in random_frames(rng, 300):
+        ob = ref.update(ss, a, st, act, v, tr)
+        og = g.update(ss, a, st, act, v, tr, blinker=rng.random() < 0.8, driver_go=rng.random() < 0.03)
+        if ob[0]:
+          self.assertEqual(og, ob)
+        elif og != ob:
+          self.assertEqual(og, (True, min(a, 0.)))
+          extra += 1
+    self.assertGreater(extra, 0)
 
-      def get(self, k):
-        if self.exc:
-          raise RuntimeError("UnknownKeyName")
-        return self.v
-    self.assertTrue(read_blinker_hold(P(None), None))
-    self.assertTrue(read_blinker_hold(P(exc=True), None))
-    self.assertTrue(read_blinker_hold(P(True), None))
-    self.assertTrue(read_blinker_hold(P(b"1"), None))
-    self.assertFalse(read_blinker_hold(P(False), None))
-    self.assertFalse(read_blinker_hold(P(b"0"), None))
+  def test_kill_file_only_a_positive_stat_turns_it_off(self):
+    self.assertFalse(blinker_hold_killed(None))
     with tempfile.TemporaryDirectory() as td:
       kf = os.path.join(td, "blinker_hold_off")
+      self.assertFalse(blinker_hold_killed(kf))
       open(kf, "w").close()
-      self.assertFalse(read_blinker_hold(P(True), kf))
+      self.assertTrue(blinker_hold_killed(kf))
+      with mock.patch("os.stat", side_effect=PermissionError):
+        self.assertFalse(blinker_hold_killed(kf))   # a stat failure keeps the hold ON
+
+  def test_kill_file_turns_it_off_and_is_read_at_most_once_a_second(self):
+    with tempfile.TemporaryDirectory() as td:
+      kf = os.path.join(td, "blinker_hold_off")
+      d = StandstillBlinkerHold(kill_file=None, blinker_kill_file=kf)
+      held(d)
+      with mock.patch("os.stat", wraps=os.stat) as st:
+        outs = go(d, 40)
+      self.assertTrue(all(s for s, _ in outs))
+      self.assertLessEqual(st.call_count, 2)        # 31 acting frames: stat on the first and once 20 frames later
+      open(kf, "w").close()
+      d2 = StandstillBlinkerHold(kill_file=None, blinker_kill_file=kf)
+      held(d2)
+      self.assertEqual([s for s, _ in go(d2, 12)], [True] * (LAUNCH_CONFIRM_FRAMES - 1) + [False] * 3)
 
 
 class TestBlinkerHoldPlanner(unittest.TestCase):
@@ -226,7 +266,7 @@ class TestHoldBannerWins(unittest.TestCase):
   def test_hold_banner_says_how_to_go_with_the_blinker_on(self):
     self.assertEqual(self._current(), "Blinker on: press gas to go")
 
-  def test_hold_banner_text_is_unchanged_without_blinker_or_with_the_param_off(self):
+  def test_hold_banner_text_is_unchanged_without_blinker_or_with_the_kill_switch(self):
     self.assertEqual(self._current(blinker_on_frame=10 ** 6), "stop complete - hold brake pedal")
     self.assertEqual(self._current(banner_on=False), "stop complete - hold brake pedal")
 
