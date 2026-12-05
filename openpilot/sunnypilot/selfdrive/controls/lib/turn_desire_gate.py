@@ -17,8 +17,11 @@ What, per B5 turn episode (a run of one non-none Lane Turn Desire direction; B5 
   * onset, stable open: the desire reaches the model on B5's frame: the B5 pulse, unchanged.
   * onset, not stable open: the desire is DEFERRED (latched; the model gets none for now).
   * RE-ARM (once per blinker episode): a desire that has reached the model is re-armed (DEFERRED again) when the car comes to a
-    standstill during the episode: the turn from a stop. The model input is zero after a pulse frame either way, so the
-    re-arm changes nothing at the stop; it only allows one later pulse at the launch.
+    standstill during the episode AND that stop begins less than REARM_WINDOW_FRAMES (30 s) after the pulse: the turn from a
+    stop (a pulse while approaching, then a stop for a crosswalk or traffic, then the turn). A stop that begins later does not
+    re-arm, so a forgotten blinker cannot send a second turn pulse at a launch minutes later (sign-off 10 SF2, probe P1). The
+    model input is zero after a pulse frame either way, so the re-arm changes nothing at the stop; it only allows one later
+    pulse at the launch.
   * a DEFERRED desire reaches the model ONCE, on the first frame that is stably open (the car is under way: after the launch
     guard released on gas, or after a slowdown the model no longer plans to stop) and the previous turn pulse is at least
     ISOLATION_FRAMES old (it has left the model's 132-frame desire queue, so the model never holds two turn pulses: one
@@ -32,10 +35,13 @@ What, per B5 turn episode (a run of one non-none Lane Turn Desire direction; B5 
     behaviour for that episode; absent or any error => gate ON.
 Only the model's desire input changes (and the published laneTurnDirection, which reports the turn direction the model has).
 
-TurnAssistWarning (selfdrived side): frames since the turn desire reached the model (the published laneTurnDirection onset);
+TurnAssistWarning (selfdrived side): age since the turn desire reached the model (the published laneTurnDirection onset);
 from WARN_AGE_FRAMES (4.0 s, 1 s before the 5-s age-out) with the blinker still on and the wheel still turned toward the turn
 by >= WARN_ANGLE_DEG, it latches a warning ("Turn assist ending: steer") until WARN_END_FRAMES or the episode/blinker ends.
-It never touches the model.
+It never touches the model. The age is wall-clock (the message's logMonoTime) in 50-ms units, on purpose (sign-off 10 N6):
+when modeld drops runs, the desire queue advances per run, so the pulse stays in the model's window longer than 5 s of
+wall-clock and a wall-clock age fires early (the safe side); a count of received messages would lag whenever selfdrived
+stalls and fire late.
 """
 import os
 
@@ -45,6 +51,7 @@ PLAN_IDX = 20         # T_IDXS[20] = 10 * (20 / 32) ** 2 = 3.906 s
 OPEN_CONFIRM_FRAMES = 10     # 0.5 s of model frames (20 Hz): the open condition must hold this long (onset and deferred)
 ISOLATION_FRAMES = 132       # the model's desire queue length: a deferred pulse never shares the queue with an older one
 DEFER_TIMEOUT_FRAMES = 500   # 25 s of MOVING time (standstill frames do not count) after the deferral began
+REARM_WINDOW_FRAMES = 600    # 30 s: a re-arm needs the stop to begin less than 30 s after the pulse (sign-off 10 SF2)
 KILL_FILE = "/data/turn_gate_off"
 
 WARN_AGE_FRAMES = 80    # 4.0 s after the turn desire reached the model (it leaves the model's window at 100)
@@ -95,6 +102,7 @@ class TurnDesireGate:
     self.deferred_frames = 0     # moving frames since the current deferral began
     self.open_frames = 0         # consecutive frames the open condition has held (every frame)
     self.since_pulse = ISOLATION_FRAMES  # frames since a turn pulse last reached the model
+    self.passed_frames = 0       # frames since this episode's desire reached the model (saturates at the re-arm window)
 
   def reset(self):
     """The feature is off: forget everything (the next enabled frame starts with no open history, i.e. closed)."""
@@ -114,11 +122,14 @@ class TurnDesireGate:
       if self.killed_fn():
         self.state = BYPASS
       elif stable_open:
-        self.state = PASSED
+        self.state, self.passed_frames = PASSED, 0
       else:
         self.state = DEFERRED
     elif self.state == PASSED:
-      if standstill and self.rearm_left:  # a turn from a stop: re-arm once, fire at the launch
+      if self.passed_frames < REARM_WINDOW_FRAMES:
+        self.passed_frames += 1
+      # a turn from a stop: re-arm once, fire at the launch; only if the stop begins within the window after the pulse
+      if standstill and self.rearm_left and self.passed_frames < REARM_WINDOW_FRAMES:
         self.state, self.rearm_left = DEFERRED, False
         self.deferred_frames = 0
     elif self.state == DEFERRED:
@@ -127,7 +138,7 @@ class TurnDesireGate:
       if self.deferred_frames > DEFER_TIMEOUT_FRAMES:
         self.state = DROPPED
       elif stable_open and self.since_pulse >= ISOLATION_FRAMES:
-        self.state = PASSED  # the one deferred pulse
+        self.state, self.passed_frames = PASSED, 0  # the one deferred pulse
     self.prev_direction = turn_direction
     out = turn_direction if self.state in (PASSED, BYPASS) else self.none_direction
     if out != self.none_direction and out != self.prev_out:

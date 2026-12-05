@@ -220,3 +220,114 @@ def test_warning_clears_on_blinker_off_and_resets_per_episode():
 def test_warning_needs_age_80():
   w = TurnAssistWarning(N, L)
   assert not any(_warn_run(w, tdg.WARN_AGE_FRAMES))
+
+
+# ---- sign-off 10 follow-up: SF2 (re-arm window), N3 (pinned values), SF3 (DesireHelper / modeld wiring)
+def test_forgotten_blinker_no_second_pulse_minutes_later():
+  """Probe P1: a pulse passes, 3 minutes of driving with the blinker left on, then a stop and a launch: no second turn pulse
+  (93c18120e3 re-armed at the first stop of the episode however late it came)."""
+  g = TurnDesireGate(N, killed_fn=alive)
+  fr = WARM + [(L, False, 5.0, GO, True)] * (20 * 180) + [(L, True, 0.0, STOP_PLAN, True)] * 200 + [(L, False, 2.0, GO, True)] * 60
+  assert edges(run(g, fr)) == [12]
+
+
+def test_rearm_needs_the_stop_to_begin_within_30_s_of_the_pulse():
+  assert tdg.REARM_WINDOW_FRAMES == 600  # 30 s at 20 Hz; the corpus re-arms begin their stop 3.0-9.5 s after the pulse
+  for moving, n_pulses in ((599, 2), (600, 1)):  # the stop begins 29.95 s / 30.0 s after the pulse frame
+    g = TurnDesireGate(N, killed_fn=alive)
+    fr = WARM + [(L, False, 5.0, GO, True)] * moving + [(L, True, 0.0, STOP_PLAN, True)] * 50 + [(L, False, 2.0, GO, True)] * 200
+    assert len(edges(run(g, fr))) == n_pulses, moving
+
+
+def test_rearm_is_reset_per_blinker_episode():
+  g = TurnDesireGate(N, killed_fn=alive)
+  ep = [(L, False, 4.0, GO, True)] * 40 + [(L, True, 0.0, STOP_PLAN, True)] * 100 + [(L, False, 2.0, GO, True)] * 200
+  off = [(N, False, 4.0, GO, False)] * 20
+  e = edges(run(g, WARM + ep + off + ep))
+  assert e == [12, 161, 372, 521]  # onset, re-armed at the launch, then the same again in the next blinker episode
+
+
+def test_constants_pinned():
+  assert (tdg.V_EGO_MIN, tdg.PLAN_V_MIN, tdg.PLAN_IDX) == (1.0, 1.0, 20)
+  assert (tdg.OPEN_CONFIRM_FRAMES, tdg.ISOLATION_FRAMES, tdg.DEFER_TIMEOUT_FRAMES, tdg.REARM_WINDOW_FRAMES) == (10, 132, 500, 600)
+  assert (tdg.WARN_AGE_FRAMES, tdg.WARN_END_FRAMES, tdg.WARN_ANGLE_DEG, tdg.MODEL_DT_NS) == (80, 160, 20.0, 50_000_000)
+  assert tdg.KILL_FILE == "/data/turn_gate_off"
+
+
+def test_warning_fires_4_0_s_after_the_desire_reached_the_model():
+  w = TurnAssistWarning(N, L)
+  first = next(k for k in range(200) if w.update(L, k * 50_000_000, 45.0, True, False))
+  assert first * 50_000_000 == 4_000_000_000  # 1 s before the pulse leaves the model's 100-frame window
+
+
+def _dh(enabled=True):
+  from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LANE_CHANGE_SPEED_MIN
+  dh = DesireHelper()
+  ltc = dh.lane_turn_controller
+  ltc.read_params = lambda: None
+  ltc.enabled, ltc.lane_turn_value = enabled, LANE_CHANGE_SPEED_MIN
+  ltc.turn_gate.killed_fn = alive
+  return dh
+
+
+def _dh_run(dh, frames):
+  from types import SimpleNamespace
+  out = []
+  for v, ss, left, plan in frames:
+    cs = SimpleNamespace(vEgo=v, standstill=ss, leftBlinker=left, rightBlinker=False, leftBlindspot=False, rightBlindspot=False,
+                         steeringPressed=False, steeringTorque=0.0, brakePressed=False)
+    dh.update(cs, True, 0.0, plan_v=plan)
+    out.append((int(dh.desire), int(dh.model_desire), int(dh.model_turn_direction)))
+  return out
+
+
+def _rising(xs, val):
+  return [i for i, x in enumerate(xs) if x == val and (i == 0 or xs[i - 1] != val)]
+
+
+def test_desire_helper_feeds_the_model_the_gated_desire():
+  """SF3 / mutant M14: at a standstill with the blinker on, DH.desire is B5's turnLeft but the model gets none; at the launch
+  the model gets exactly one turnLeft rising edge."""
+  from openpilot.cereal import log
+  TL, NONE = int(log.Desire.turnLeft), int(log.Desire.none)
+  dh = _dh()
+  fr = [(3.0, False, False, GO)] * 12 + [(0.0, True, False, STOP_PLAN)] * 20 + [(0.0, True, True, STOP_PLAN)] * 100
+  fr += [(2.0, False, True, GO)] * 40
+  out = _dh_run(dh, fr)
+  stop = out[32:132]
+  assert all(d == TL for d, _, _ in stop)                    # B5's desire is unchanged
+  assert all(m == NONE and t == N for _, m, t in stop)       # the model and laneTurnDirection get nothing at the stop
+  assert _rising([m for _, m, _ in out], TL) == [132 + tdg.OPEN_CONFIRM_FRAMES - 1]
+  assert _rising([t for _, _, t in out], L) == [132 + tdg.OPEN_CONFIRM_FRAMES - 1]
+
+
+def test_desire_helper_tells_the_gate_the_car_is_stopped():
+  """SF3 / mutant M15: the re-arm needs DesireHelper to pass carState.standstill to the gate."""
+  from openpilot.cereal import log
+  TL = int(log.Desire.turnLeft)
+  dh = _dh()
+  fr = [(4.0, False, False, GO)] * 12 + [(4.0, False, True, GO)] * 40 + [(0.0, True, True, STOP_PLAN)] * 100
+  fr += [(2.0, False, True, GO)] * 200
+  model = [m for _, m, _ in _dh_run(dh, fr)]
+  assert _rising(model, TL) == [12, 152 + tdg.OPEN_CONFIRM_FRAMES - 1]
+
+
+def test_desire_helper_param_off_is_b5():
+  dh = _dh(enabled=False)
+  calls = []
+  dh.lane_turn_controller.turn_gate.update = lambda *a, **k: calls.append(1)
+  fr = [(0.0, True, True, STOP_PLAN)] * 50 + [(3.0, False, True, GO)] * 50 + [(3.0, False, False, GO)] * 10
+  out = _dh_run(dh, fr)
+  assert all(m == d and t == N for d, m, t in out) and calls == []
+
+
+def test_modeld_feeds_and_publishes_the_gated_desire():
+  """SF3: both modeld variants build the model input from DH.model_desire, give the gate the plan, and publish the gated turn."""
+  from pathlib import Path
+  op = Path(__file__).resolve().parents[5]
+  for f in ("sunnypilot/modeld_v2/modeld.py", "selfdrive/modeld/modeld.py"):
+    src = (op / f).read_text()
+    assert "model_desire = DH.model_desire" in src and "vec_desire[model_desire] = 1" in src, f
+    assert "vec_desire[desire] = 1" not in src, f
+    assert "plan_v=plan_speeds(model_output, Plan.VELOCITY.start)" in src, f
+    assert "laneTurnDirection = DH.model_turn_direction" in src, f
