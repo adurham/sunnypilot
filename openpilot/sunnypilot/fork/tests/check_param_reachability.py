@@ -61,6 +61,7 @@ FORK_KEY_PREFIXES = ("HyundaiFca11", "HyundaiGasInterceptor", "DriveModePersonal
                      "GasTrim",              # lane-zeroask 2026-11-27: a whole key outside every Hyundai* prefix; without
                                              #          this the compiled-libparams guard never checks it
                      "HyundaiGasRiseLag",  # 0042-Z rise-lag: named for the same reason (a fork key that must stay registered)
+                     "StandstillBlinkerHold",  # lane G1 2026-12-04: a whole key outside every prefix (the blinker hold)
                      "HyundaiPedalHoldFit")  # 0047 hold-fit: same reason (inside the pedal family, but named so a prefix edit cannot drop it)
 
 # CarParamsSP fields that are read but intentionally never written by the fork's wiring. Keep minimal; reason each.

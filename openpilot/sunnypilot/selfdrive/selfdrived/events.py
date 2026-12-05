@@ -4,6 +4,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import time
+
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
@@ -25,6 +27,38 @@ EventNameSP = custom.OnroadEventSP.EventName
 EVENT_NAME_SP = {v: k for k, v in EventNameSP.schema.enumerants.items()}
 
 IS_MICI = HARDWARE.get_device_type() == 'mici'
+
+
+FCA11_STOP_COMPLETE_ALERT = Alert("stop complete - hold brake pedal", "FCA11 is holding the stop; keep a foot ready",
+                                  AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none, AudibleAlert.none, 2.)
+FCA11_STOP_COMPLETE_BLINKER_ALERT = Alert("Blinker on: press gas to go", "FCA11 is holding the stop; keep a foot ready",
+                                          AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none,
+                                          AudibleAlert.none, 2.)
+_BLINKER_HOLD_CACHE = {"t": None, "on": True, "params": None}
+
+
+def blinker_hold_banner_enabled() -> bool:
+  """StandstillBlinkerHold for the banner text: read at most once a second, and only while the hold banner is up with a
+  blinker on (the only caller). ON on any error, the same rule as the planner (fork/standstill_launch.read_blinker_hold)."""
+  now = time.monotonic()
+  c = _BLINKER_HOLD_CACHE
+  if c["t"] is None or now - c["t"] >= 1.0:
+    c["t"] = now
+    try:
+      from openpilot.sunnypilot.fork.standstill_launch import read_blinker_hold
+      if c["params"] is None:
+        from openpilot.common.params import Params
+        c["params"] = Params()
+      c["on"] = read_blinker_hold(c["params"])
+    except Exception:
+      c["on"] = True
+  return bool(c["on"])
+
+
+def fca11_stop_complete_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  if (CS.leftBlinker or CS.rightBlinker) and blinker_hold_banner_enabled():
+    return FCA11_STOP_COMPLETE_BLINKER_ALERT
+  return FCA11_STOP_COMPLETE_ALERT
 
 
 def speed_limit_adjust_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -189,20 +223,26 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.WARNING: NoEntryAlert("Pedal Pressed")
   },
 
+  # fork (lane G1, 2026-12-04): LOWER, not LOW. AlertManager ranks (priority, start_frame), so at equal LOW the turn alert
+  # (raised when the blinker comes on) displaced the older "stop complete - hold brake pedal" banner at a held stop
+  # (000001c9 9:36.97). Informational, silent; it now yields to every LOW+ alert and still shows on its own.
   EventNameSP.laneTurnLeft: {
     ET.WARNING: Alert(
       "Turning Left",
       "",
       AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlert.none, 1.),
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 1.),
   },
 
+  # fork (lane G1, 2026-12-04): LOWER, not LOW. AlertManager ranks (priority, start_frame), so at equal LOW the turn alert
+  # (raised when the blinker comes on) displaced the older "stop complete - hold brake pedal" banner at a held stop
+  # (000001c9 9:36.97). Informational, silent; it now yields to every LOW+ alert and still shows on its own.
   EventNameSP.laneTurnRight: {
     ET.WARNING: Alert(
       "Turning Right",
       "",
       AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlert.none, 1.),
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 1.),
   },
 
   EventNameSP.speedLimitActive: {
@@ -263,9 +303,10 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # steady YELLOW "stop complete - hold brake pedal": FCA11 has brought the car to a stop and is STILL holding. This
   # is an explicit HAND-OFF, not a cap: the brake command keeps flowing. It tells the driver to put a foot on the
   # brake so releasing openpilot/ignition leaves the car held.
+  # fork (lane G1, 2026-12-04): with a turn blinker on the planner does not release the hold (fork/standstill_launch.py
+  # "Blinker hold"), so the same banner says how to go. Without a blinker it is the B4 alert object, unchanged.
   EventNameSP.fca11StopComplete: {
-    ET.WARNING: Alert("stop complete - hold brake pedal", "FCA11 is holding the stop; keep a foot ready",
-                      AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none, AudibleAlert.none, 2.),
+    ET.WARNING: fca11_stop_complete_alert,
   },
 
   # RED persistent "BRAKE NOW": the ESC is not delivering what we asked (non-response) or the hold was lost. Urgent,

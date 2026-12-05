@@ -357,6 +357,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"StopApproachCommit", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork (17c): sunnypilot/fork/stop_commit.py (default OFF)
     {"GasTrim", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork (lane-zeroask): sunnypilot/fork/gas_trim.py (gas-side integral trim, default OFF)
     {"GasTrimAB", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork (lane-zeroask): gas_trim.py A/B arm alternation, 60 s blocks
+    {"StandstillBlinkerHold", {PERSISTENT | BACKUP, BOOL, "1"}},  // fork (lane G1 2026-12-04): sunnypilot/fork/standstill_launch.py (no auto-launch from a held stop while a blinker is on, default ON)
     {"MinGapBrakeFloor", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork: sunnypilot/fork/min_gap_floor.py (low-speed minimum-gap brake floor, default OFF)
     {"BlindSpot", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"ConfidenceMeter", {PERSISTENT | BACKUP, BOOL, "1"}},  // 3X: the comma 4 confidence ball on the wide onroad screen

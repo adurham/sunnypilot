@@ -26,6 +26,8 @@ from openpilot.sunnypilot.fork.min_gap_floor import MinGapFloor
 from openpilot.sunnypilot.fork.gas_trim import GasTrim
 from openpilot.sunnypilot.fork.standstill_launch import StandstillLaunchDebounce, finite_or_none
 
+DRIVER_GO_BUTTONS = ('resumeCruise', 'accelCruise')  # fork (lane G1): RES / SET+ = "go" (selfdrive/car/cruise.py:220)
+
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
@@ -391,10 +393,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # same hold also arms while the stop is published at v < 0.30 m/s BEFORE carState.standstill comes on (the roll-in),
     # where the same flicker released the brake on the owner's drive (fork/standstill_launch.py, "Roll-in extension"); the
     # model's planned travel is the intent test that lets a real launch through on its second frame.
+    # fork (lane G1, 2026-12-04, c9 mark #3): ...and while a turn blinker is on a held standstill is not released at all until
+    # gas / resume / blinker off (fork/standstill_launch.py "Blinker hold", param StandstillBlinkerHold, default ON).
+    # driver_go is only computed with a blinker on (short-circuit): no extra work on any other frame.
+    _cs = sm['carState']
+    _blinker = bool(_cs.leftBlinker or _cs.rightBlinker)
+    _driver_go = _blinker and (bool(_cs.gasPressed) or any(be.pressed and str(be.type) in DRIVER_GO_BUTTONS
+                                                           for be in _cs.buttonEvents))
     self.output_should_stop, output_a_target = self.standstill_launch.update(self.output_should_stop, output_a_target,
                                                                              sm['carState'].standstill, not reset_state,
                                                                              finite_or_none(v_ego),
-                                                                             model_plan_travel(sm['modelV2'].position.x))
+                                                                             model_plan_travel(sm['modelV2'].position.x),
+                                                                             blinker=_blinker, driver_go=_driver_go)
     # fork (lane-zeroask 2026-11-27): gas-side integral trim, param-gated (GasTrim, default OFF). Last stage, so no
     # candidate can raise it back; it only ever touches a POSITIVE ask and never runs below V_MIN, so a brake frame is
     # byte-identical to stock. Inert unless the param is set.
