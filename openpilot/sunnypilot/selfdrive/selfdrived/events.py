@@ -14,6 +14,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Pr
   NoEntryAlert, ImmediateDisableAlert, EngagementAlert, NormalPermanentAlert, AlertCallbackType, wrong_car_mode_alert
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, CONFIRM_SPEED_THRESHOLD
 from openpilot.common.hardware import HARDWARE
+from openpilot.sunnypilot.selfdrive.controls.lib.turn_desire_gate import TurnAssistWarning
 
 AlertSize = log.SelfdriveState.AlertSize
 AlertStatus = log.SelfdriveState.AlertStatus
@@ -56,6 +57,29 @@ def fca11_stop_complete_alert(CP: car.CarParams, CS: car.CarState, sm: messaging
   if (CS.leftBlinker or CS.rightBlinker) and blinker_hold_banner_enabled():
     return FCA11_STOP_COMPLETE_BLINKER_ALERT
   return FCA11_STOP_COMPLETE_ALERT
+
+
+# fork (lane TA, 2026-12-05): turn assist ending. The model keeps the turn desire for 100 model frames (5.00 s) after it
+# reaches it, then the turn unwinds (F-VIDEO-REPLAY-2026-12-04, mark #2). selfdrived updates TURN_ASSIST_WARNING every
+# frame from the published laneTurnDirection (the turn direction the model has: it starts on the frame the desire reached
+# the model); 4.0 s later, with the blinker still on and the wheel still turned toward the turn, the turn alert's text
+# becomes "Turn assist ending: steer" with one soft chime. Same event (laneTurnLeft/Right), same LOWER priority, so it never
+# displaces a hold or safety alert; no visual HUD alert (nothing changes on CAN); the model input is not touched.
+TURN_ASSIST_WARNING = TurnAssistWarning(none_direction=0, left_direction=1)  # custom.ModelDataV2SP.TurnDirection: none 0, turnLeft 1
+LANE_TURN_LEFT_ALERT = Alert("Turning Left", "", AlertStatus.normal, AlertSize.small, Priority.LOWER, VisualAlert.none,
+                             AudibleAlert.none, 1.)
+LANE_TURN_RIGHT_ALERT = Alert("Turning Right", "", AlertStatus.normal, AlertSize.small, Priority.LOWER, VisualAlert.none,
+                              AudibleAlert.none, 1.)
+TURN_ASSIST_ENDING_ALERT = Alert("Turn assist ending: steer", "", AlertStatus.userPrompt, AlertSize.small, Priority.LOWER,
+                                 VisualAlert.none, AudibleAlertSP.promptSingleLow, 2.)
+
+
+def lane_turn_left_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  return TURN_ASSIST_ENDING_ALERT if TURN_ASSIST_WARNING.active else LANE_TURN_LEFT_ALERT
+
+
+def lane_turn_right_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  return TURN_ASSIST_ENDING_ALERT if TURN_ASSIST_WARNING.active else LANE_TURN_RIGHT_ALERT
 
 
 def speed_limit_adjust_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -224,22 +248,14 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # (raised when the blinker comes on) displaced the older "stop complete - hold brake pedal" banner at a held stop
   # (000001c9 9:36.97). Informational, silent; it now yields to every LOW+ alert and still shows on its own.
   EventNameSP.laneTurnLeft: {
-    ET.WARNING: Alert(
-      "Turning Left",
-      "",
-      AlertStatus.normal, AlertSize.small,
-      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 1.),
+    ET.WARNING: lane_turn_left_alert,  # lane TA: "Turning Left" (as B5), or "Turn assist ending: steer" (LOWER too)
   },
 
   # fork (lane G1, 2026-12-04): LOWER, not LOW. AlertManager ranks (priority, start_frame), so at equal LOW the turn alert
   # (raised when the blinker comes on) displaced the older "stop complete - hold brake pedal" banner at a held stop
   # (000001c9 9:36.97). Informational, silent; it now yields to every LOW+ alert and still shows on its own.
   EventNameSP.laneTurnRight: {
-    ET.WARNING: Alert(
-      "Turning Right",
-      "",
-      AlertStatus.normal, AlertSize.small,
-      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 1.),
+    ET.WARNING: lane_turn_right_alert,  # lane TA: "Turning Right" (as B5), or "Turn assist ending: steer" (LOWER too)
   },
 
   EventNameSP.speedLimitActive: {

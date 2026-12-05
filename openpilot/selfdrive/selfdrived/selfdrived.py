@@ -32,7 +32,7 @@ from openpilot.sunnypilot.fork import drive_mode_personality as dmp
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
-from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP, TURN_ASSIST_WARNING
 from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog, SelfReport, UsbKernelWatch
 
 REPLAY = "REPLAY" in os.environ
@@ -406,6 +406,9 @@ class SelfdriveD:
 
     # Handle lane turn
     lane_turn_direction = self.sm['modelDataV2SP'].laneTurnDirection
+    # fork (lane TA): model frames since the turn desire reached the model -> "Turn assist ending: steer" (sunnypilot events.py)
+    TURN_ASSIST_WARNING.update(1 if lane_turn_direction == TurnDirection.turnLeft else 2 if lane_turn_direction == TurnDirection.turnRight else 0,
+                               self.sm.logMonoTime['modelDataV2SP'], CS.steeringAngleDeg, CS.leftBlinker, CS.rightBlinker)
     if lane_turn_direction == TurnDirection.turnLeft:
       self.events_sp.add(custom.OnroadEventSP.EventName.laneTurnLeft)
     elif lane_turn_direction == TurnDirection.turnRight:
