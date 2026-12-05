@@ -8,6 +8,7 @@ from openpilot.cereal import custom
 
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
+from openpilot.sunnypilot.selfdrive.controls.lib.turn_desire_gate import TurnDesireGate
 
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
@@ -22,6 +23,7 @@ class LaneTurnController:
     self.lane_turn_value = float(self.params.get("LaneTurnValue", return_default=True)) * CV.MPH_TO_MS
     self.param_read_counter = 0
     self.enabled = self.params.get_bool("LaneTurnDesire")
+    self.turn_gate = TurnDesireGate(TurnDirection.none)
 
   def read_params(self):
     self.enabled = self.params.get_bool("LaneTurnDesire")
@@ -45,3 +47,11 @@ class LaneTurnController:
     if not self.enabled:
       return TurnDirection.none
     return self.turn_direction
+
+  def gate_turn_direction(self, turn_direction, standstill: bool, v_ego: float, plan_v, blinker: bool):
+    """Lane TA: the turn direction the model may have this frame (turn_direction, or none while the gate defers it).
+    turn_direction is get_turn_direction(). With LaneTurnDesire off the gate is reset and not run: none, as B5."""
+    if not self.enabled:
+      self.turn_gate.reset()
+      return TurnDirection.none
+    return self.turn_gate.update(turn_direction, standstill, v_ego, plan_v, blinker)
