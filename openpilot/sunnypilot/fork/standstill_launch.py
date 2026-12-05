@@ -174,22 +174,30 @@ class StandstillLaunchDebounce:
 # StandstillBlinkerHold = the class above, UNCHANGED (it still runs on every frame with the same inputs and keeps its own
 # state, so its decision is exactly the shipped one), followed by an OUTPUT FILTER: while a turn blinker is on and the
 # published stop is held with the car stopped, a frame the class above publishes as a GO is published as the same hold it
-# uses itself, (shouldStop True, accel min(ask, 0)). Every frame the class above publishes as a hold or a stop is passed
-# through untouched, so the result holds on a SUPERSET of the shipped hold frames, on every frame and for any input
-# history, and with no blinker it IS the shipped output. The blinker hold ends on the first of:
-#   * blinker off: the shipped decision for that frame is published - a go it has already confirmed releases at once, a
-#     run it is still debouncing (its 10-frame rule, or its roll-in rule after a creep) keeps its own count;
-#   * a gas press or a RES / SET+ press while held (``in_driver_go``): consent for the rest of this hold (a gas press
-#     also resets the planner - long control off - which passes everything through);
-#   * the planner resetting (long inactive: driver brake, disengage, override).
+# uses itself, (shouldStop True, accel min(ask, 0)), unless the driver has given the go-ahead. Every frame the class
+# above publishes as a hold or a stop is passed through untouched, so the result holds on a SUPERSET of the shipped hold
+# frames, on every frame and for any input history, and with no blinker it IS the shipped output. The blinker hold ends:
+#   * on blinker off: the shipped decision for that frame is published - a go it has already confirmed releases at once,
+#     a run it is still debouncing (its 10-frame rule, or its roll-in rule after a creep) keeps its own count;
+#   * on the driver's GO-AHEAD (``go_consent``): gas / RES / SET+ while the stop is held, or gas seen during the planner
+#     reset that the gas press itself causes (long override) when that reset began at a held stop. From then on the
+#     shipped decision is published (after a reset the class above re-debounces a held stop itself: 10 frames) until the
+#     car has LEFT (moving at >= ROLLIN_V_MPS on CONSENT_LEAVE_FRAMES frames in a row), the blinker goes off, or the
+#     driver brakes. So a light gas tap that does not move the car is not undone by the next stop frame (sign-off 8 SF2),
+#     and the next stop after the car has driven off is guarded again. A RES press while the planner is reset (the engage
+#     press) is not a go-ahead;
+#   * the planner resetting (long inactive: brake, disengage, override) passes everything through, as the class above does.
 # A lead that moves away while the blinker is on does NOT release it: the driver taps the gas (the accepted price).
 # It arms only once a stop has been published with the car at carState.standstill (never in the roll-in), and keeps a
 # creep under its own hold (standstill off, v < ROLLIN_V_MPS) held. It never adds braking and never raises an ask.
 # Off switch: `touch /data/blinker_hold_off`. No Params key on purpose: a new key needs a libparams rebuild, which the
-# Python-only overlay deploy does not do. The file is stat()ed only on frames where the hold would act - on the first
-# such frame of every hold, then at most once a second - and anything but a positive stat keeps the hold ON.
+# Python-only overlay deploy does not do. The file is stat()ed only on frames where the hold would act: on the first such
+# frame of every held stop (the cached answer is dropped whenever the published stop ends, so removing the file re-enables
+# the guard at the next stop - sign-off 8 N1), then at most once per BLINKER_HOLD_CHECK_FRAMES acting frames. Anything but
+# a positive stat keeps the hold ON.
 BLINKER_HOLD_KILL_FILE = "/data/blinker_hold_off"
 BLINKER_HOLD_CHECK_FRAMES = 20   # 1 s at 20 Hz
+CONSENT_LEAVE_FRAMES = 10        # 0.5 s at 20 Hz: moving at >= ROLLIN_V_MPS this many frames in a row = the car has left
 
 
 def blinker_hold_killed(kill_file: str | None = BLINKER_HOLD_KILL_FILE) -> bool:
@@ -205,9 +213,9 @@ def blinker_hold_killed(kill_file: str | None = BLINKER_HOLD_KILL_FILE) -> bool:
 
 class StandstillBlinkerHold(StandstillLaunchDebounce):
   """The shipped StandstillLaunchDebounce plus the blinker hold, an output filter (see the block comment above).
-  The planner writes ``in_blinker`` / ``in_driver_go`` before every update(): attributes, not arguments, so update()
-  keeps the shipped positional signature (pinned by test_standstill_rollin_hold's wiring test) and a plain
-  StandstillLaunchDebounce put in its place simply ignores them."""
+  The planner writes ``in_blinker`` / ``in_driver_go`` / ``in_gas`` / ``in_brake`` before every update(): attributes, not
+  arguments, so update() keeps the shipped positional signature (pinned by test_standstill_rollin_hold's wiring test) and
+  a plain StandstillLaunchDebounce put in its place simply ignores them."""
 
   def __init__(self, kill_file: str | None = ROLLIN_KILL_FILE, blinker_hold: bool | None = None,
                blinker_kill_file: str | None = BLINKER_HOLD_KILL_FILE):
@@ -217,10 +225,15 @@ class StandstillBlinkerHold(StandstillLaunchDebounce):
     self._blinker_on = True                   # last value read; ON until read (the safe default)
     self._blinker_age = None                  # frames since the last stat, counted only on frames where the hold acts
     self.in_blinker = False                   # carState.leftBlinker or rightBlinker (written by the planner)
-    self.in_driver_go = False                 # gas / RES / SET+ seen with a blinker on (written by the planner)
+    self.in_driver_go = False                 # gas / RES / SET+ with a blinker on (written by the planner)
+    self.in_gas = False                       # gas with a blinker on (written by the planner)
+    self.in_brake = False                     # brake with a blinker on (written by the planner)
     self.stop_held = False                    # the previous PUBLISHED frame was a stop with the car stopped (or creeping here)
     self.blinker_episode = False              # a blinker hold is in progress (a go was converted, the stop has not ended)
-    self.go_consent = False                   # gas / resume seen during this hold: no blinker hold until the hold ends
+    self.go_consent = False                   # the driver's go-ahead: the shipped decision is published (see above)
+    self.leave_frames = 0                     # frames in a row moving at >= ROLLIN_V_MPS (counted in every planner state)
+    self.in_reset = False                     # the planner is resetting (long inactive)
+    self.reset_from_hold = False              # ... and that reset began at a held stop: a gas press in it is the go-ahead
     self.blinker_holding = False              # this frame was converted from the shipped go to a hold (diagnostics / tests)
 
   def blinker_hold_enabled(self) -> bool:
@@ -234,33 +247,50 @@ class StandstillBlinkerHold(StandstillLaunchDebounce):
 
   def update(self, should_stop: bool, a_target: float, standstill: bool, active: bool,
              v_ego: float | None = None, plan_travel: float | None = None,
-             blinker: bool | None = None, driver_go: bool | None = None) -> tuple[bool, float]:
+             blinker: bool | None = None, driver_go: bool | None = None,
+             gas: bool | None = None, brake: bool | None = None) -> tuple[bool, float]:
     # the shipped class, unchanged, on the same inputs: its state and its decision are exactly the shipped ones
     out_stop, out_a = super().update(should_stop, a_target, standstill, active, v_ego, plan_travel)
     self.blinker_holding = False
     was_episode = self.blinker_episode
-    if not active:
-      self.stop_held = self.blinker_episode = self.go_consent = False
-      self._blinker_age = None
-      return out_stop, out_a
     blinker = self.in_blinker if blinker is None else bool(blinker)
     driver_go = self.in_driver_go if driver_go is None else bool(driver_go)
+    gas = self.in_gas if gas is None else bool(gas)
+    brake = self.in_brake if brake is None else bool(brake)
+    # the driver's go-ahead. It only ever lets the shipped decision through (it never adds a go), so none of this
+    # bookkeeping can break the superset property. It is kept through the reset its own gas press causes (sign-off 8 SF2).
+    moving = bool(not standstill and v_ego is not None and v_ego >= ROLLIN_V_MPS)
+    at_stop = bool(standstill) or (v_ego is not None and v_ego < ROLLIN_V_MPS)
+    self.leave_frames = self.leave_frames + 1 if moving else 0
+    if not active:
+      if not self.in_reset:
+        self.in_reset = True
+        self.reset_from_hold = bool(self.stop_held or self.blinker_episode or self.go_consent)
+      if blinker and gas and at_stop and self.reset_from_hold:
+        self.go_consent = True
+    else:
+      self.in_reset = self.reset_from_hold = False
+      if blinker and driver_go and self.stop_held:
+        self.go_consent = True
+    if brake:
+      self.go_consent = False
+    if not blinker or self.leave_frames >= CONSENT_LEAVE_FRAMES:
+      self.go_consent = self.reset_from_hold = False
+    if not active:
+      self.stop_held = self.blinker_episode = False
+      self._blinker_age = None
+      return out_stop, out_a
     creep = bool(was_episode and not standstill and v_ego is not None and v_ego < ROLLIN_V_MPS)
     stopped = bool(standstill) or creep
-    if blinker:
-      if driver_go and self.stop_held:
-        self.go_consent = True
-      if not out_stop and self.stop_held and stopped and not self.go_consent and self.blinker_hold_enabled():
-        out_stop, out_a = True, min(a_target, 0.)
-        self.blinker_holding = True
-        if not was_episode:
-          _log_event("blinker_hold_arm", go_frames=int(self.go_frames),
-                     v_ego=float(v_ego) if v_ego is not None else None)
+    if blinker and not out_stop and self.stop_held and stopped and not self.go_consent and self.blinker_hold_enabled():
+      out_stop, out_a = True, min(a_target, 0.)
+      self.blinker_holding = True
+      if not was_episode:
+        _log_event("blinker_hold_arm", go_frames=int(self.go_frames),
+                   v_ego=float(v_ego) if v_ego is not None else None)
     # bookkeeping on what is PUBLISHED (never fed back into the shipped class)
     self.stop_held = bool(out_stop and stopped)
     self.blinker_episode = bool(self.blinker_holding or (was_episode and blinker and self.stop_held))
-    if not self.stop_held:
-      self.go_consent = False
-    if was_episode and not self.blinker_episode:
-      self._blinker_age = None   # the next hold stats the kill file on its first frame
+    if not self.stop_held or (was_episode and not self.blinker_episode):
+      self._blinker_age = None   # every new held stop / episode stats the kill file on its first acting frame (N1)
     return out_stop, out_a

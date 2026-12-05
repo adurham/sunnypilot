@@ -398,10 +398,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # driver_go is only computed with a blinker on (short-circuit): no extra work on any other frame.
     _cs = sm['carState']
     _blinker = bool(_cs.leftBlinker or _cs.rightBlinker)
-    _driver_go = _blinker and (bool(_cs.gasPressed) or any(be.pressed and str(be.type) in DRIVER_GO_BUTTONS
-                                                           for be in _cs.buttonEvents))
+    _gas = _blinker and bool(_cs.gasPressed)
+    _driver_go = _gas or (_blinker and any(be.pressed and str(be.type) in DRIVER_GO_BUTTONS for be in _cs.buttonEvents))
     self.standstill_launch.in_blinker = _blinker      # read by StandstillBlinkerHold.update (attributes: the update()
-    self.standstill_launch.in_driver_go = _driver_go  # call below keeps the shipped 6 positional args)
+    self.standstill_launch.in_driver_go = _driver_go  # call below keeps the shipped 6 positional args). gas / brake: the
+    self.standstill_launch.in_gas = _gas              # go-ahead survives the reset its own gas press causes, a brake
+    self.standstill_launch.in_brake = _blinker and bool(_cs.brakePressed)  # takes it back (sign-off 8 SF2)
     self.output_should_stop, output_a_target = self.standstill_launch.update(self.output_should_stop, output_a_target,
                                                                              sm['carState'].standstill, not reset_state,
                                                                              finite_or_none(v_ego),
