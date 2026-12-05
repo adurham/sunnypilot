@@ -24,7 +24,9 @@ from openpilot.sunnypilot.fork.stop_commit import StopCommit
 from openpilot.sunnypilot.fork.no_close import NoCloseCap
 from openpilot.sunnypilot.fork.min_gap_floor import MinGapFloor
 from openpilot.sunnypilot.fork.gas_trim import GasTrim
-from openpilot.sunnypilot.fork.standstill_launch import StandstillLaunchDebounce, finite_or_none
+from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold, finite_or_none
+
+DRIVER_GO_BUTTONS = ('resumeCruise', 'accelCruise')  # fork (lane G1): RES / SET+ = "go" (selfdrive/car/cruise.py:220)
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -167,7 +169,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # constructor never raises.
     self.min_gap_floor = MinGapFloor(cp_sp=CP_SP)
     # fork (lane C, route 194 #8): a held standstill releases only on a sustained go (fork/standstill_launch.py)
-    self.standstill_launch = StandstillLaunchDebounce()
+    self.standstill_launch = StandstillBlinkerHold()  # fork (lane G1): + the blinker hold (output filter, see the file)
     # fork (2026-11-19): LOG-ONLY planner telemetry, published on longitudinalPlanSP.noClose (custom.capnp) every frame.
     # Written in update() and read only by publish_fork_plan_log(); no control path reads them, so they cannot change
     # the ask. The offline reviews had to rebuild these from longitudinalPlan.speeds/accels + modelV2.
@@ -391,6 +393,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # same hold also arms while the stop is published at v < 0.30 m/s BEFORE carState.standstill comes on (the roll-in),
     # where the same flicker released the brake on the owner's drive (fork/standstill_launch.py, "Roll-in extension"); the
     # model's planned travel is the intent test that lets a real launch through on its second frame.
+    # fork (lane G1, 2026-12-04, c9 mark #3): ...and while a turn blinker is on a held standstill is not released at all until
+    # gas / resume / blinker off (fork/standstill_launch.py "Blinker hold"; ON unless /data/blinker_hold_off exists).
+    # driver_go is only computed with a blinker on (short-circuit): no extra work on any other frame.
+    _cs = sm['carState']
+    _blinker = bool(_cs.leftBlinker or _cs.rightBlinker)
+    _gas = _blinker and bool(_cs.gasPressed)
+    _driver_go = _gas or (_blinker and any(be.pressed and str(be.type) in DRIVER_GO_BUTTONS for be in _cs.buttonEvents))
+    self.standstill_launch.in_blinker = _blinker      # read by StandstillBlinkerHold.update (attributes: the update()
+    self.standstill_launch.in_driver_go = _driver_go  # call below keeps the shipped 6 positional args). gas / brake: the
+    self.standstill_launch.in_gas = _gas              # go-ahead survives the reset its own gas press causes, a brake
+    self.standstill_launch.in_brake = _blinker and bool(_cs.brakePressed)  # takes it back (sign-off 8 SF2)
     self.output_should_stop, output_a_target = self.standstill_launch.update(self.output_should_stop, output_a_target,
                                                                              sm['carState'].standstill, not reset_state,
                                                                              finite_or_none(v_ego),
