@@ -42,6 +42,11 @@ KEYS = _Keys(link='JetlinkLink', offroad='IsOffroad', progress='JetlinkProgress'
              charge_phone='JetlinkChargePhone')
 
 _AGNOS = os.path.isfile('/AGNOS')
+# The bumpless hand-back's switch (jetlink joining.BUMPLESS_*; FORK.md row 166): a file and not a Params key, so the
+# car turns it on or off with no rebuild (a new key is a libparams_c rebuild). Present: on. Absent, unreadable or
+# anything else: off. Read by bumpless_handback() once per modeld start, when jetlink builds its joining model (the
+# link on only), never on the frame thread: `touch` or `rm` it while parked, and the next drive has it
+BUMPLESS_FLAG = Path('/data/jetlink_bumpless_on')
 
 
 def _params_dir() -> Path:
@@ -181,6 +186,21 @@ def _adapter_class():
       # (the default) nothing asks and nothing changes. jetlink takes a raise or any answer but True as off.
       # Delete this method to go back to a cold hand-back
       return True
+
+    def bumpless_handback(self) -> bool:
+      # jetlink.openpilot.interface.ModelSide.bumpless_handback (optional): hold and fade the published action at a
+      # hand-back. On a lost link inside the small model's reset block the last published action goes out again for
+      # at most 5 frames while the small model runs on; then, as after every hand-back and swap, the action fades
+      # from the last published one to the driving model's over 15 frames (curvature both ways; a lower
+      # acceleration, any brake, goes at once); a driver on the wheel, brake or gas ends it (Stock.driver_override,
+      # off carState); the warm-up runs 40 frames past the last held one, not 20. Why: route c9 2:33.41, a silent
+      # phone abandoned 4 frames after its first held frame published the small model's 4th frame from a reset, a
+      # 0.0038 -> -0.0003 1/m swing in 0.13 s. Off unless BUMPLESS_FLAG exists; jetlink takes a raise or any answer
+      # but True as off, and asks only while JetlinkLink is on
+      try:
+        return BUMPLESS_FLAG.is_file()
+      except Exception:
+        return False
 
   return Adapter
 

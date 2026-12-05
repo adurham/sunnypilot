@@ -51,6 +51,7 @@ from collections import deque
 
 from jetlink import protocol as P
 from jetlink.comma import gadget
+from jetlink.openpilot.linkdiag import LinkDiag, is_timeout
 from jetlink.openpilot.model_state import HOLD_WINDOW, JetlinkModelState, telemetry_fields
 from jetlink.transport.priority import background_thread
 
@@ -160,6 +161,36 @@ WARM_LOGGED = 4
 # the forward speed and lateral position columns, and the point 2.2 s ahead
 # (T_IDXS = 10 (i / 32)^2)
 PLAN_VX, PLAN_Y, PLAN_2S = 3, 1, 15
+# The bumpless hand-back (JoiningModelState(bumpless=True); off by default, and
+# off is the frame path call for call: modeld's action read is the driving
+# model's, through __getattr__, and none of what follows runs). On 2026-12-04
+# (route c9 2:33.41) a phone that went silent was held on one frame and
+# abandoned 4 frames later (no answer in 0.2 s): the held frame had reset the
+# small model for its warm-up, so the hand-back published its 4th frame from a
+# reset, and its first 9 swung the steering command +0.0038 to -0.0003 1/m
+# against the phone's +0.0016 within 0.13 s. A silent phone is always abandoned
+# 4 frames after its first held frame, so a loss lands in the reset block by
+# construction. With it on:
+# - the warm-up runs until BUMPLESS_WARM_QUIET frames were answered in time
+#   after the last held one, not WARM_QUIET: c9's warm-up had ended 0.75 s
+#   before the silence (still under WARM_MAX, which is unchanged)
+# - a lost link whose small model has run fewer than BUMPLESS_WARM_RUNS frames
+#   from its reset publishes the last published action again (the small
+#   model's own run of the frame goes out but for the action), at most
+#   BUMPLESS_HOLD_MAX frames: the 4 a silent phone was held plus these stay
+#   under model_state.HOLDS_IN_A_ROW, the staleness the hold rule accepts
+# - then, and after every other hand-back and swap, the published action
+#   fades linearly from the last published one to the driving model's over
+#   BUMPLESS_FADE_FRAMES: curvature both ways; acceleration only upwards, a
+#   lower one (a brake) is published at once, never later or weaker
+# - a driver on the wheel, the brake or the gas ends the hold and the fade on
+#   that frame: the driving model's action goes as it is
+BUMPLESS_WARM_QUIET = 40
+BUMPLESS_WARM_RUNS = 10
+BUMPLESS_HOLD_MAX = 5
+BUMPLESS_FADE_FRAMES = 15
+# what a fade is armed for besides a demote's why
+SWAPPED_IN = 'swapped in'
 
 
 def plan_point(outputs) -> tuple[float, float, float] | None:
@@ -190,9 +221,21 @@ class JoiningModelState:
   """
 
   def __init__(self, small, connect, build, prepare=None, reset_small=None, *, progress, log, in_control=None,
-               name=None, warm_handback=False, marks=None, event=None):
+               name=None, warm_handback=False, marks=None, event=None, bumpless=False, driver_override=None):
     self._small = small
     self._active = small
+    # the bumpless hand-back (BUMPLESS_*), all of it the frame thread's.
+    # _bump: the hold and fade under way, or None; _driver_override: the
+    # adapter's, asked only on a frame a hold or a fade shapes
+    self._bumpless = bool(bumpless)
+    self._driver_override = driver_override
+    self._bump: dict | None = None
+    self._bump_failed = False
+    self._warm_quiet = BUMPLESS_WARM_QUIET if self._bumpless else WARM_QUIET
+    if self._bumpless:
+      # an instance attribute, found before __getattr__; off there is none,
+      # and modeld's read is the driving model's own, as before
+      self.get_action_from_model = self._bumpless_action
     self._connect = connect
     self._build = build
     self._reset_small = reset_small
@@ -309,6 +352,13 @@ class JoiningModelState:
     self._reset_s = 0.0
     # when the warm frames in the last HOLD_WINDOW ran (WARM_MAX)
     self._warm_times: deque = deque()
+    # what a link timeout is measured against (linkdiag), for the log alone:
+    # the frame thread's id, read here on modeld's main thread, the join
+    # thread's, set by it, and a frame-path failure for the join thread
+    self._diag = LinkDiag()
+    self._frame_tid = threading.get_native_id()
+    self._join_tid: int | None = None
+    self._loss: tuple | None = None
     if warm_handback and reset_small is None:
       log.warning("jetlink: no reset of the small model to warm it from; every hand-back starts it cold")
 
@@ -462,6 +512,8 @@ class JoiningModelState:
     the large model's wait, published rather than run again: a second run of
     one camera frame would put it in the small model's history twice."""
     failed = time.monotonic()
+    # for the join thread's timeout line (_timed_out): one store, no read
+    self._loss = (e, failed)
     self._log.exception("jetlink: large model failed mid-drive, back to the small model")
     self._demote(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST)
     demoted = time.monotonic()
@@ -469,6 +521,9 @@ class JoiningModelState:
       self._log.warning("jetlink: fallback frame %.0f ms: link with the small model's warm run in its wait %.0f, "
                         "demote %.0f; its warm output is this frame's", (demoted - started) * 1e3,
                         (failed - started) * 1e3, (demoted - failed) * 1e3)
+      if self._bump is not None:
+        # this frame's run is the warm one, already counted: one run fewer
+        self._bump_arm(self._bump['why'], self._bump['runs'] - 1)
       self._recorded(ran)
       return ran
     # re-run the frame rather than propagate: modeld's fallback is permanent,
@@ -588,7 +643,7 @@ class JoiningModelState:
                           "one unpublished, warm for a hand-back")
     elif self._warming:
       self._quiet += 1
-      if self._quiet >= WARM_QUIET:
+      if self._quiet >= self._warm_quiet:
         self._log.warning("jetlink: the large model answered %d frames in time; the small model stops warming after "
                           "%d frames (small model up to %.1f ms, done up to %.1f ms into the frame, frame up to "
                           "%.1f ms, reset %.1f ms)", self._quiet, self._warm, *self._warm_ms)
@@ -682,10 +737,18 @@ class JoiningModelState:
       self._back_off()
       return
     self._big = big
+    try:
+      # its 1 Hz telemetry line carries linkdiag's two ints
+      big.diag = self._diag
+    except Exception:
+      pass
     self._joined_at = time.monotonic()
     # no wake: the record says the swap with the first answer, which wakes it
     self._handovers += 1
     self._active = big
+    if self._bumpless:
+      # out of control by the window, so the fade only shapes the message
+      self._bump_arm(SWAPPED_IN, None)
     if self._warm_handback:
       # a swap starts cold, with the warm-up on if the large model splits its
       # frame as JetlinkModelState does (prepare, send, end)
@@ -712,10 +775,92 @@ class JoiningModelState:
     self._active = self._small
     self._handed_over()
     self._loading = True
+    if self._bumpless:
+      # before _demote_warm clears it: the small model's runs from its reset
+      # with this frame's, which comes next (none warm: a reset, and this is
+      # its first)
+      self._bump_arm(why, (self._warm if self._warming else 0) + 1)
     if self._warm_handback:
       self._demote_warm(why)
     elif self._reset_small is not None:
       self._reset_small()
+
+  # -- the bumpless hand-back (BUMPLESS_*); none of it runs while it is off ----
+
+  def _bump_arm(self, why: str, runs: int | None) -> None:
+    """A hold and a fade for the frames from this one. `runs`: the small
+    model's runs from its reset when it publishes this frame, for a hand-back."""
+    hold = 0
+    if why == LOST and runs is not None:
+      hold = max(0, min(BUMPLESS_HOLD_MAX, BUMPLESS_WARM_RUNS - runs))
+    self._bump = {'why': why, 'runs': runs, 'hold': hold, 'held': 0, 'k': 0, 'c0': None, 'a0': None,
+                  'step': 0.0}
+
+  def _bumpless_action(self, model_output, prev_action, *args, **kwargs):
+    """modeld's action read with the bumpless hand-back on: the driving
+    model's action, held or faded from the last published one on the frames
+    after a hand-back or a swap. A failure here is said once and publishes
+    the driving model's action as it is; nothing past its own rule raises."""
+    action = self._active.get_action_from_model(model_output, prev_action, *args, **kwargs)
+    bump = self._bump
+    if bump is None:
+      return action
+    try:
+      self._bumped(bump, action, prev_action)
+    except Exception:
+      self._bump = None
+      if not self._bump_failed:
+        self._bump_failed = True
+        self._log.exception("jetlink: the bumpless hand-back failed; the driving model's action goes as it is")
+    return action
+
+  def _override(self) -> bool:
+    """Is the driver steering, braking or on the gas? True when the adapter
+    cannot say: the action then goes as it is, as without the fade."""
+    ask = self._driver_override
+    if ask is None:
+      return True
+    try:
+      return bool(ask())
+    except Exception:
+      return True
+
+  def _bumped(self, bump: dict, action, prev_action) -> None:
+    """Shape this frame's action in place: hold, then fade (BUMPLESS_*)."""
+    if self._override():
+      self._bump = None
+      self._log.warning("jetlink: bumpless hand-back (%s): the driver is in, the action goes as it is after %d held "
+                        "and %d faded frames", bump['why'], bump['held'], bump['k'])
+      return
+    if bump['c0'] is None:
+      # modeld's prev_action: the last published action (the car's curvature
+      # with lateral control off)
+      bump['c0'], bump['a0'] = float(prev_action.desiredCurvature), float(prev_action.desiredAcceleration)
+    c0, a0 = bump['c0'], bump['a0']
+    c_new, a_new = float(action.desiredCurvature), float(action.desiredAcceleration)
+    if not all(math.isfinite(v) for v in (c0, a0, c_new, a_new)):
+      self._bump = None
+      return
+    if bump['hold'] > 0:
+      bump['hold'] -= 1
+      bump['held'] += 1
+      w = 0.0
+    else:
+      bump['k'] += 1
+      w = bump['k'] / BUMPLESS_FADE_FRAMES
+    if w >= 1.0:
+      # the last faded frame is the driving model's own action, exactly
+      self._bump = None
+      self._log.warning("jetlink: bumpless hand-back (%s): %d frames held and %d faded (small model's run %s at the "
+                        "hand-back; largest gap to its own curvature %.6f 1/m)", bump['why'], bump['held'], bump['k'],
+                        bump['runs'], bump['step'])
+      return
+    curvature = c0 + w * (c_new - c0)
+    # a brake (or less gas) from the driving model goes at once
+    accel = min(a0 + w * (a_new - a0), a_new)
+    bump['step'] = max(bump['step'], abs(c_new - curvature))
+    action.desiredCurvature = float(curvature)
+    action.desiredAcceleration = float(accel)
 
   def _handed_over(self) -> None:
     self._handovers += 1
@@ -805,6 +950,27 @@ class JoiningModelState:
     msg, code = RECONNECTING[why]
     self._report('connect', msg, 'reconnecting', {'why': code})
 
+  def _timed_out(self, model, why: str) -> None:
+    """A frame-path loss the frame thread handed over (_fall_back): one
+    jetlinkTimeout line if it timed out. On the join thread, before the
+    retired link is torn down, so its socket is still there to read."""
+    loss, self._loss = self._loss, None
+    if loss is None or why != LOST or not is_timeout(loss[0]):
+      return
+    self._log_timeout(loss[0], getattr(model, 'client', None), 'frame', self._frame_tid, self._output_at, loss[1])
+
+  def _log_timeout(self, error, client, thread: str, tid, last_reply: float, at: float | None = None) -> None:
+    """One jetlinkTimeout line (linkdiag), at most one a second: what the
+    comma's side saw when the link timed out. Off the frame thread; never
+    raises, never waits."""
+    try:
+      since = ((at or time.monotonic()) - last_reply) if last_reply else None
+      fields = self._diag.timeout_fields(LOST, f'{type(error).__name__}: {error}', client, thread, tid, since)
+      if fields is not None:
+        self._event('jetlinkTimeout', **fields)
+    except Exception:
+      pass
+
   def _join_loop(self) -> None:
     """Open the link and get the engine ready. No tinygrad in here."""
     # off modeld's realtime core first. A thread started after
@@ -813,6 +979,7 @@ class JoiningModelState:
     # it blocks. Measured with these threads left as created: exec p95
     # 90.8 ms, max 159.9, 5% frame drops, enough for modeldLagging
     background_thread()
+    self._join_tid = threading.get_native_id()
     while not self._stop.is_set():
       # no timeout: once joined there is nothing to poll for, the frames find
       # a dead link, and close() sets this. An idle wake per second is not
@@ -836,6 +1003,7 @@ class JoiningModelState:
           # before the teardown below, which can block: the port is read about
           # when it let go. Not after close(), which has cleared the progress
           self._note_link_loss(why)
+          self._timed_out(model, why)
         # unbind and reader joins can block; only this thread does teardown,
         # and it finishes before opening another link
         self._close_retired(model, why)
@@ -916,6 +1084,8 @@ class JoiningModelState:
       except Exception as e:
         self._available = False
         self._log.warning("jetlink: the link died before it could be used (%s), reopening", e)
+        if is_timeout(e):
+          self._log_timeout(e, joined[0], 'join', self._join_tid, self._diag.reply_at)
         self._note_link_loss(LOST)
         try:
           joined[0].close()
@@ -923,6 +1093,8 @@ class JoiningModelState:
           self._log.exception('jetlink: closing the dead link')
         self._back_off()
         return
+      # the timeout line's baseline: this answered ping (linkdiag; never raises)
+      self._diag.sample(self._join_tid, self._frame_tid, reply=True)
       # A log path must never take the link handle with it: the client is out
       # of _joined here, and an exception would leave it nowhere.
       try:
@@ -969,6 +1141,9 @@ class JoiningModelState:
       return
     self._last_idle_logged = now
     fields = telemetry_fields(state)
+    diag = getattr(self, '_diag', None)
+    if diag is not None:
+      fields.update(diag.tel)
     fields['mode'] = 'idle'
     try:
       self._event('jetlinkTelemetry', dead=bool(getattr(client, 'dead', False)), **fields)
@@ -1010,6 +1185,8 @@ class JoiningModelState:
         failing = True
       if stopping:
         return
+      # the 1 Hz baseline and telemetry ints (linkdiag): here, never on the frame thread
+      self._diag.sample(self._join_tid, self._frame_tid)
       self._record.wait(gadget.RECORD_PERIOD)
 
   def _runtime(self, pid: int, names: dict, kinds: dict, stopping: bool) -> dict:
@@ -1129,7 +1306,28 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
   return JoiningModelState(small, connect, build, prepare, reset_small=lambda: ready['reset_small'](),
                            progress=parts.progress, log=parts.log, in_control=op.in_control,
                            name=parts.models.name_for, warm_handback=warm_handback(op, parts.log),
-                           marks=marks, event=op.event)
+                           marks=marks, event=op.event, bumpless=bumpless_handback(op, parts.log),
+                           driver_override=getattr(op, 'driver_override', None))
+
+
+def bumpless_handback(op, log) -> bool:
+  """The adapter's bumpless_handback() (interface.ModelSide), asked once: True
+  and nothing else turns the bumpless hand-back on (BUMPLESS_*). Off without
+  the member, and off, said, when it raises or answers something else."""
+  ask = getattr(op, 'bumpless_handback', None)
+  if ask is None:
+    return False
+  try:
+    answer = ask()
+  except Exception:
+    log.exception("jetlink: the adapter's bumpless_handback() failed; hand-backs are not faded")
+    return False
+  if answer is not True:
+    if answer not in (False, None):
+      log.error("jetlink: the adapter's bumpless_handback() answered %r, not True or False; it is off", answer)
+    return False
+  log.warning("jetlink: hand-backs are held and faded (bumpless_handback)")
+  return True
 
 
 def warm_handback(op, log) -> bool:
