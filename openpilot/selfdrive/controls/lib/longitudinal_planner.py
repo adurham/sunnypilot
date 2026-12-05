@@ -400,11 +400,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     _blinker = bool(_cs.leftBlinker or _cs.rightBlinker)
     _driver_go = _blinker and (bool(_cs.gasPressed) or any(be.pressed and str(be.type) in DRIVER_GO_BUTTONS
                                                            for be in _cs.buttonEvents))
+    self.standstill_launch.set_driver_inputs(_blinker, _driver_go)
     self.output_should_stop, output_a_target = self.standstill_launch.update(self.output_should_stop, output_a_target,
                                                                              sm['carState'].standstill, not reset_state,
                                                                              finite_or_none(v_ego),
-                                                                             model_plan_travel(sm['modelV2'].position.x),
-                                                                             blinker=_blinker, driver_go=_driver_go)
+                                                                             model_plan_travel(sm['modelV2'].position.x))
     # fork (lane-zeroask 2026-11-27): gas-side integral trim, param-gated (GasTrim, default OFF). Last stage, so no
     # candidate can raise it back; it only ever touches a POSITIVE ask and never runs below V_MIN, so a brake frame is
     # byte-identical to stock. Inert unless the param is set.

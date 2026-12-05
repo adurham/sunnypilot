@@ -145,6 +145,8 @@ class StandstillLaunchDebounce:
     self.blinker_holding = False  # this frame was published as a hold ONLY because a blinker is on (diagnostics / tests)
     self.blinker_held = False     # the previous published frame was held with a blinker on (keeps a creep under it held)
     self.go_consent = False       # gas / resume seen while held with a blinker: no blinker hold until this hold ends
+    self._in_blinker = False      # set_driver_inputs(): the planner's carState blinker / driver go for the next update()
+    self._in_driver_go = False
     self._kill_on = False
     self._kill_tick = 0
     self.held = False         # the previous PUBLISHED frame was a hold: at standstill, or rolling in below ROLLIN_V_MPS
@@ -165,6 +167,12 @@ class StandstillLaunchDebounce:
     self.blinker_held = False
     self.go_consent = False
 
+  def set_driver_inputs(self, blinker: bool, driver_go: bool) -> None:
+    """The planner hands carState's blinker / driver go (gas, RES, SET+) to the next update(); update()'s positional
+    signature stays the B4 one (test_standstill_rollin_hold wiring test, test_standstill_leadloss stub)."""
+    self._in_blinker = bool(blinker)
+    self._in_driver_go = bool(driver_go)
+
   def blinker_hold_enabled(self) -> bool:
     if self._blinker_fixed is not None:
       return bool(self._blinker_fixed)
@@ -182,7 +190,11 @@ class StandstillLaunchDebounce:
 
   def update(self, should_stop: bool, a_target: float, standstill: bool, active: bool,
              v_ego: float | None = None, plan_travel: float | None = None,
-             blinker: bool = False, driver_go: bool = False) -> tuple[bool, float]:
+             blinker: bool | None = None, driver_go: bool | None = None) -> tuple[bool, float]:
+    if blinker is None:
+      blinker = self._in_blinker
+    if driver_go is None:
+      driver_go = self._in_driver_go
     self.holding = False
     self.blinker_holding = False
     if not active:
@@ -201,11 +213,13 @@ class StandstillLaunchDebounce:
     # blinker hold (lane G1): evaluated only with a blinker on. With blinker False, blinker_hold stays False and every
     # line below reduces to the class without it.
     blinker_hold = False
+    creep_ok = False  # a creep (standstill off, v < ROLLIN_V_MPS) under a blinker hold is still that hold
     if blinker:
       if driver_go and self.held:
         self.go_consent = True
-      if self.held and not should_stop and not self.go_consent and \
-         (bool(standstill) or (self.blinker_held and v_ego is not None and v_ego < ROLLIN_V_MPS)):
+      creep_ok = bool(self.held and self.blinker_held and not self.go_consent and not standstill and
+                      v_ego is not None and v_ego < ROLLIN_V_MPS)
+      if self.held and not should_stop and not self.go_consent and (bool(standstill) or creep_ok):
         blinker_hold = self.blinker_hold_enabled()
     if self.held and (near_stop or blinker_hold) and not should_stop:
       if self.go_frames == 0:
@@ -238,9 +252,10 @@ class StandstillLaunchDebounce:
     elif should_stop:
       self.go_frames = 0
       self.intent_frames = 0
-    self.blinker_held = False
+    # a stop frame during a creep under a blinker hold keeps it (else the next go frame would pass straight through)
+    self.blinker_held = bool(creep_ok and should_stop)
     # published this frame: held iff the car is stopped (or rolling in) and the output is a stop
-    self.held = bool(near_stop and should_stop)
+    self.held = bool((near_stop or creep_ok) and should_stop)
     if not self.held:
       self.go_consent = False  # the hold ended (published go / moving): the next hold starts without consent
     if should_stop:

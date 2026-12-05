@@ -115,6 +115,14 @@ class TestBlinkerHoldClass(unittest.TestCase):
     self.assertTrue(go(d, 5, standstill=False, v=0.08)[-1][0])            # creep with standstill off: still held
     self.assertFalse(go(d, 1, standstill=False, v=ROLLIN_V_MPS + 0.05)[0][0])  # > 0.30 m/s: not a hold any more
 
+  def test_a_stop_frame_during_the_creep_keeps_the_blinker_hold(self):
+    d = mk()
+    held(d)
+    go(d, 12)
+    go(d, 2, standstill=False, v=0.08)
+    self.assertEqual(d.update(True, -0.2, False, True, 0.08, 0.0, blinker=True), (True, -0.2))
+    self.assertTrue(all(s for s, _ in go(d, 10, standstill=False, v=0.08)))
+
   def test_blinker_does_not_arm_in_the_roll_in(self):
     # before carState.standstill the roll-in rule decides, with or without a blinker
     seq = [(True, -0.5, False, 0.2)] * 5 + [(False, 0.3, False, 0.15)] * 20
@@ -179,7 +187,7 @@ class TestBlinkerHoldPlanner(unittest.TestCase):
 
   def test_c9_mark3_left_blinker_held_stop_is_not_released_by_the_planner(self):
     outs = self._run(36)
-    self.assertTrue(all(s for s, _ in outs), f'released on frame {[s for s, _ in outs].index(False)}')
+    self.assertEqual([s for s, _ in outs], [True] * len(outs))
     self.assertTrue(all(a <= 0. for _, a in outs))
 
   def test_no_blinker_still_releases_on_the_tenth_frame(self):
