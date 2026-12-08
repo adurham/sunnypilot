@@ -13,8 +13,12 @@ ease does not end it), a driver pedal, or longitudinal off. These tests pin:
   * lane FU2 (sign-off 16 SF1): a SLOW ease through 0 (every fall < FALL_EPS) ends the latch exactly at ask <= 0 and it never
     re-arms while rolling - the ask <= 0 exit on its own, through the latch and through the controller;
   * lane FU2 (sign-off 16 SF2): the LIVE flag through the controller's own wiring: removing the file mid-launch ends the latch
-    within PEDAL_MAP_FILE_CHECK_FRAMES with the pedal between OFF and ON and no step; creating it while rolling never arms it.
+    within PEDAL_MAP_FILE_CHECK_FRAMES with the pedal between OFF and ON and no step; creating it while rolling never arms it;
+  * lane FU2 (sign-off 16 SF3): the event log (carlog INFO lines): one start line, one line per sampled flag change, one arm and
+    one end line (with the latch's own exit reason) per bypass window, at most one arm/end line per LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES
+    under any input, silent with the file absent, and a raising logger changes no output frame.
 """
+import logging
 import random
 
 import pytest
@@ -425,19 +429,25 @@ def _wired_controller(tmp_path, monkeypatch, name, present):
   return CI, path
 
 
-def _drive_files(CI, path, seq, schedule):
-  """_drive, with the switch file `path` created (True) or removed (False) right before the frames in `schedule`."""
+def _drive_files(CI, path, seq, schedule, cap=None):
+  """_drive, with the switch file `path` created (True) or removed (False) right before the frames in `schedule`. A seq item may
+  carry a 5th element, longActive (default True). Per frame: (word, 0x38D payloads, gas_ask, latch, gas, sampled flag). `cap` (the
+  event-log capture) is told the frame being driven."""
   from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
   cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
   out = []
-  for f, (accel, v, gas, brake) in enumerate(seq):
+  for f, x in enumerate(seq):
+    accel, v, gas, brake = x[:4]
     if f in schedule:
       if schedule[f]:
         path.write_text("")
       elif path.exists():
         path.unlink()
+    if cap is not None:
+      cap.now = f
     cc = structs.CarControl()
-    cc.enabled = cc.latActive = cc.longActive = True
+    cc.enabled = cc.latActive = True
+    cc.longActive = bool(x[4]) if len(x) > 4 else True
     cc.actuators.accel = accel
     cs.out.vEgo = v
     cs.out.gasPressed = gas
@@ -445,7 +455,8 @@ def _drive_files(CI, path, seq, schedule):
     sends = CI.CC.create_gas_command(cc.as_reader(), cs, f, 0)
     d = [bytes(dat) for addr, dat, _ in sends if addr in (0x200, 0x700)]
     b = tuple(bytes(dat) for addr, dat, _ in sends if addr == 0x38D)
-    out.append(((d[0][0] << 8) | d[0][1] if d else None, b, float(CI.CC.gas_ask), bool(CI.CC._lag_launch), float(CI.CC.gas)))
+    out.append(((d[0][0] << 8) | d[0][1] if d else None, b, float(CI.CC.gas_ask), bool(CI.CC._lag_launch), float(CI.CC.gas),
+                bool(CI.CC.launch_lag_bypass_enable.on())))
   return out
 
 
@@ -496,3 +507,229 @@ def test_creating_the_file_while_rolling_never_arms_until_the_next_stop(tmp_path
   assert tog[i_l2][3] is True                                             # the next launch from rest arms it
   for t, o, f in zip(tog, on, off):
     assert f[4] - 1e-12 <= t[4] <= o[4] + 1e-12
+
+
+# --- lane FU2 (sign-off 16 SF3): the event log -------------------------------------------------------------------------------------
+# One INFO line on carlog (forwarded to cloudlog -> rlog logMessage on the car) at build, per change of the sampled flag, and per
+# latch arm / end (+ why), coalesced to at most one arm/end line per LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES; never per frame; a logging
+# failure never changes a frame.
+class _LogCap(logging.Handler):
+  def __init__(self):
+    super().__init__(level=logging.DEBUG)
+    self.recs = []
+    self.now = None                                                       # the frame being driven = the frame a line is WRITTEN on
+
+  def emit(self, record):
+    m = record.msg
+    if isinstance(m, dict) and m.get("event") == gi.LAUNCH_LAG_BYPASS_LOG_EVENT:
+      self.recs.append(dict(m, _level=record.levelno, _at=self.now))
+
+
+@pytest.fixture
+def bylog():
+  h = _LogCap()
+  lvl = gi.carlog.level
+  gi.carlog.addHandler(h)
+  gi.carlog.setLevel(logging.DEBUG)                                       # independent of LOGPRINT; the level is asserted per line
+  yield h
+  gi.carlog.removeHandler(h)
+  gi.carlog.setLevel(lvl)
+
+
+def _scenario(kind):
+  """(seq, file schedule, the end reason) of one launch from rest (armed at frame 0, v 0) whose bypass ends by `kind`."""
+  if kind == "v>=6":
+    return _launch(n=900, a_veh=1.6, ask_rate=0.4, ask_max=2.0), {}, "v>=6"
+  if kind == "fall":                                                      # a one-frame ease of 0.3 while rolling
+    s = _launch(n=200)
+    s += [(s[-1][0] - 0.3, s[-1][1] + 0.002 * k, False, False) for k in range(20)]
+    return s + [(min(1.9, s[-1][0] + 0.01 * k), s[-1][1] + 0.012 * k, False, False) for k in range(150)], {}, "fall"
+  if kind == "ask<=0":                                                    # a slow ease through 0 (SF1)
+    return [(a, v, False, False) for a, v in _slow_decline(0.003)], {}, "ask<=0"
+  s = _launch(n=400, a_veh=0.9, ask_rate=0.25)
+  if kind == "pedal_gas":
+    return [(a, v, 200 <= k < 230, False) for k, (a, v, _, _) in enumerate(s)], {}, "pedal_gas"
+  if kind == "pedal_brake":
+    return [(a, v, False, 200 <= k < 230) for k, (a, v, _, _) in enumerate(s)], {}, "pedal_brake"
+  if kind == "long_off":
+    return [(a, v, False, False, not (200 <= k < 230)) for k, (a, v, _, _) in enumerate(s)], {}, "long_off"
+  if kind == "flag_off":                                                  # the owner's abort: rm mid-launch, seen at the frame-200 read
+    return s, {150: False}, "flag_off"
+  raise ValueError(kind)
+
+
+def test_log_one_start_line_with_the_flag_as_read_at_build(tmp_path, monkeypatch, bylog):
+  _wired_controller(tmp_path, monkeypatch, "absent", False)
+  _wired_controller(tmp_path, monkeypatch, "present", True)
+  assert [(r["what"], r["on"]) for r in bylog.recs] == [("start", False), ("start", True)]
+  assert all(r["_level"] == logging.INFO and isinstance(r["rise_lag"], bool) for r in bylog.recs)
+
+
+def test_log_is_silent_with_the_file_absent_except_the_start_line(tmp_path, monkeypatch, bylog):
+  rng = random.Random(5)
+  seqs = [_launch(), _launch(v0=2.0), [(a, v, False, False) for a, v in _slow_decline(0.003)]]
+  for _ in range(4):
+    v, s = 0.0, []
+    for _k in range(800):
+      v = max(0.0, v + rng.uniform(-0.03, 0.05))
+      s.append((rng.uniform(-0.6, 2.0), v, rng.random() < 0.01, rng.random() < 0.005, rng.random() > 0.01))
+    seqs.append(s)
+  for s in seqs:
+    bylog.recs.clear()
+    ci, path = _wired_controller(tmp_path, monkeypatch, "absent", False)
+    _drive_files(ci, path, s, {}, bylog)
+    assert [r["what"] for r in bylog.recs] == ["start"]
+
+
+@pytest.mark.parametrize("kind", ["v>=6", "fall", "ask<=0", "pedal_gas", "pedal_brake", "long_off", "flag_off"])
+def test_log_one_arm_and_one_end_per_launch_with_its_reason(tmp_path, monkeypatch, bylog, kind):
+  s, sched, reason = _scenario(kind)
+  ci, path = _wired_controller(tmp_path, monkeypatch, "f", True)
+  out = _drive_files(ci, path, s, sched, bylog)
+  lat = [x[3] for x in out]
+  k_arm = lat.index(True)
+  k_end = next(k for k in range(k_arm, len(lat)) if not lat[k])
+  assert not any(lat[k_end:])
+  recs = bylog.recs
+  assert [r["what"] for r in recs] == (["start", "arm", "flag", "end"] if kind == "flag_off" else ["start", "arm", "end"])
+  arm, end = recs[1], recs[-1]
+  assert (arm["frame"], arm["_at"], arm["edges"]) == (k_arm, k_arm, 1) and arm["v"] <= VR and arm["ask"] > 0
+  assert (end["frame"], end["_at"], end["edges"], end["reason"]) == (k_end, k_end, 1, reason)
+  assert end["v"] == pytest.approx(s[k_end][1], abs=1e-3) and end["ask"] == pytest.approx(s[k_end][0], abs=2e-4)
+  assert all(r["_level"] == logging.INFO for r in recs)                  # INFO: a logMessage, never an errorLogMessage
+  if kind == "flag_off":
+    assert (recs[2]["frame"], recs[2]["on"]) == (k_end, False)            # the flag line first, on the same frame
+
+
+def test_log_a_short_latch_still_gets_its_end_line_with_its_own_frame(tmp_path, monkeypatch, bylog):
+  """An end closer than LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES to its arm line is written when the bound allows it, carrying the frame,
+  v, ask and reason of the frame the latch actually ended on."""
+  s = [(0.4, 0.0, k >= 30, False) for k in range(300)]                    # armed at rest, the driver's gas 0.3 s later
+  ci, path = _wired_controller(tmp_path, monkeypatch, "f", True)
+  _drive_files(ci, path, s, {}, bylog)
+  arm, end = bylog.recs[1:]
+  assert (arm["what"], arm["frame"], arm["_at"]) == ("arm", 0, 0)
+  assert (end["what"], end["frame"], end["reason"], end["edges"]) == ("end", 30, "pedal_gas", 1)
+  assert end["_at"] == gi.LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES
+
+
+def test_log_flag_changes_once_per_sampled_change(tmp_path, monkeypatch, bylog):
+  n = gi.PEDAL_MAP_FILE_CHECK_FRAMES
+  s = [(-0.5, 0.0, False, False)] * (5 * n + 10)                         # held at a stop: no launch, only the flag moves
+  ci, path = _wired_controller(tmp_path, monkeypatch, "f", False)
+  out = _drive_files(ci, path, s, {50: True, 250: False, 450: True, 470: False, 480: True, 900: False}, bylog)
+  flags = [False] + [x[5] for x in out]
+  changes = [(k, flags[k + 1]) for k in range(len(out)) if flags[k + 1] != flags[k]]
+  assert len(changes) == 4
+  assert [r["what"] for r in bylog.recs] == ["start"] + ["flag"] * len(changes)
+  assert [(r["frame"], r["on"]) for r in bylog.recs[1:]] == changes
+
+
+def _expected_lines(out, flag0):
+  """The documented log rule, replayed from a run's own latch / sampled-flag trace: (what, frame, on|edges)."""
+  exp, logged, last, pend, edge = [], False, -10 ** 9, 0, None
+  lat, flags = [False] + [x[3] for x in out], [flag0] + [x[5] for x in out]
+  for k in range(len(out)):
+    if flags[k + 1] != flags[k]:
+      exp.append(("flag", k, flags[k + 1]))
+    if lat[k + 1] != lat[k]:
+      pend, edge = pend + 1, k
+    if lat[k + 1] != logged and k - last >= gi.LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES:
+      logged, last = lat[k + 1], k
+      exp.append(("arm" if logged else "end", edge, pend))
+      pend = 0
+  return exp
+
+
+def test_log_lines_follow_the_latch_and_the_flag_on_random_drives(tmp_path, monkeypatch, bylog):
+  rng = random.Random(23)
+  n_latch, n_flag, n_coalesced = 0, 0, 0
+  for run in range(8):
+    s, v = [], 0.0
+    for _c in range(rng.randint(2, 4)):
+      s += [(-rng.uniform(0.2, 1.0), 0.0, False, False)] * rng.randint(20, 150)                   # held stop
+      ask, v = rng.uniform(0.05, 0.4), 0.0
+      for k in range(rng.randint(100, 700)):                                                       # launch, jitter, events
+        ask = max(-0.5, min(2.0, ask + rng.uniform(-0.012, 0.02)))
+        v = min(8.0, v + 0.01 * max(ask, 0.0) * rng.uniform(0.8, 1.2)) if k > 20 else 0.0
+        s.append((ask, v, rng.random() < 0.004, rng.random() < 0.003, rng.random() > 0.003))
+      while v > 0:
+        v = max(0.0, v - 0.03)
+        s.append((-1.0, v, False, False))
+    sched = {k: rng.random() < 0.6 for k in rng.sample(range(len(s)), 10)}
+    bylog.recs.clear()
+    present = rng.random() < 0.6
+    ci, path = _wired_controller(tmp_path, monkeypatch, "r%d" % run, present)
+    out = _drive_files(ci, path, s, sched, bylog)
+    got = [(r["what"], r["frame"], r["on"] if r["what"] == "flag" else r["edges"]) for r in bylog.recs[1:]]
+    assert got == _expected_lines(out, present)
+    ats = [r["_at"] for r in bylog.recs[1:] if r["what"] in ("arm", "end")]
+    assert all(b - a >= gi.LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES for a, b in zip(ats, ats[1:]))
+    n_latch += len(ats)
+    n_flag += sum(1 for x in got if x[0] == "flag")
+    n_coalesced += sum(1 for x in got if x[0] != "flag" and x[2] > 1)
+  assert n_latch >= 10 and n_flag >= 10 and n_coalesced >= 1             # the drives really exercised every kind of line
+
+
+def test_log_is_rate_bounded_under_a_toggling_input(tmp_path, monkeypatch, bylog):
+  """The latch can flip every frame (here: at rest with a positive ask and a flickering gas flag); the log cannot."""
+  n_frames = 1000
+  s = [(0.5, 0.0, k % 2 == 1, False) for k in range(n_frames)]
+  ci, path = _wired_controller(tmp_path, monkeypatch, "f", True)
+  out = _drive_files(ci, path, s, {}, bylog)
+  flips = sum(1 for k in range(1, n_frames) if out[k][3] != out[k - 1][3])
+  assert flips >= n_frames - 2                                            # the latch really toggled every frame
+  lines = [r for r in bylog.recs if r["what"] in ("arm", "end")]
+  assert len(lines) <= n_frames // gi.LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES + 1
+  assert all(b["_at"] - a["_at"] >= gi.LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES for a, b in zip(lines, lines[1:]))
+  assert max(r["edges"] for r in lines) > 1                               # coalesced, and counted
+
+
+class _Boom:
+  """A logger whose every method raises."""
+  def __getattr__(self, name):
+    def f(*a, **k):
+      raise RuntimeError("injected logging failure")
+    return f
+
+
+@pytest.mark.parametrize("target", ["carlog", "end_reason"])
+def test_log_failure_never_changes_a_frame_and_never_raises(tmp_path, monkeypatch, target):
+  s = []
+  for kind in ("fall", "pedal_gas", "flag_off"):                          # arms, ends of three kinds, a flag change
+    seq, _, _ = _scenario(kind)
+    s += [(-0.5, 0.0, False, False)] * 50 + list(seq) + [(-1.0, max(0.0, seq[-1][1] - 0.03 * k), False, False) for k in range(300)]
+  sched = {len(s) - 500: False, len(s) - 200: True}
+  ref = _drive_files(*_wired_controller(tmp_path, monkeypatch, "ref", True), s, sched)
+  if target == "carlog":
+    monkeypatch.setattr(gi, "carlog", _Boom())                            # the start line raises inside the constructor too
+  else:
+    monkeypatch.setattr(gi, "launch_lag_bypass_end_reason", lambda *a, **k: 1 / 0)
+  got = _drive_files(*_wired_controller(tmp_path, monkeypatch, "boom", True), s, sched)
+  assert got == ref
+  assert sum(1 for k in range(1, len(ref)) if ref[k][3] != ref[k - 1][3]) >= 6   # the events really happened
+
+
+def test_end_reason_names_the_latch_exit():
+  """For every input where the latch drops from True, the logged reason is the latch's FIRST failing condition."""
+  rng = random.Random(9)
+  odd = [float("nan"), float("inf"), -float("inf"), None, "x"]
+  n = 0
+  for _ in range(40000):
+    en, act, gas, brk = rng.random() < 0.9, rng.random() < 0.9, rng.random() < 0.1, rng.random() < 0.1
+    a = rng.choice(odd) if rng.random() < 0.02 else rng.uniform(-1.0, 2.0)
+    ap = rng.choice(odd) if rng.random() < 0.02 else (a if isinstance(a, float) else 0.5) + rng.uniform(-0.02, 0.02)
+    v = rng.choice(odd) if rng.random() < 0.02 else rng.uniform(0.0, 8.0)
+    if L(True, en, act, a, ap, v, gas, brk):
+      continue
+    n += 1
+    r = gi.launch_lag_bypass_end_reason(en, act, a, ap, v, gas, brk)
+    try:
+      fa, fv = float(a), float(v)
+      float(ap)
+    except (TypeError, ValueError):
+      assert r == "bad_input"
+      continue
+    assert r == ("flag_off" if not en else "long_off" if not act else "pedal_gas" if gas else "pedal_brake" if brk else
+                 "ask<=0" if not fa > 0 else "v>=6" if not fv < VMAX else "fall")
+  assert n > 5000

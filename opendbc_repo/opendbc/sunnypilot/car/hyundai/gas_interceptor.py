@@ -27,6 +27,7 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.can_definitions import CanData
+from opendbc.car.carlog import carlog
 from opendbc.sunnypilot.car import create_gas_interceptor_command
 from opendbc.sunnypilot.car.hyundai.fca11_long import Fca11LongBrake, fca11_cont_coast
 from opendbc.sunnypilot.car.hyundai.drive_mode import DRIVE_MODE_NORMAL
@@ -886,6 +887,64 @@ def launch_lag_bypass_latch(prev: bool, enabled: bool, active: bool, ask: float,
   return bool(prev)
 
 
+# lane FU2 (2026-12-07, sign-off 16 SF3): the bypass's EVENTS in the route's own log. `carlog` is opendbc's logger; on the car
+# card.py forwards it to cloudlog, so every line lands in the rlog as a logMessage (JSON; msg.event == LAUNCH_LAG_BYPASS_LOG_EVENT;
+# INFO: published with the default LOGPRINT, never an errorLogMessage). Lines: "start" when the controller is built (the flag as
+# read at build); "flag" on each change of the sampled flag (re-read every PEDAL_MAP_FILE_CHECK_FRAMES: at most one per 2 s);
+# "arm" / "end" on a latch transition with its frame, v, ask (and why it ended) - at most one per LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES:
+# transitions closer together than that (a toggling input) are coalesced into the next line, which carries the latest transition's
+# own frame / v / ask / reason and `edges` = how many transitions it stands for. Never one per frame. Nothing the controller
+# computes is read back from the log state, every line goes through launch_lag_bypass_log() (which swallows any exception) and the
+# caller's step is wrapped too: a logging failure can never change the pedal.
+LAUNCH_LAG_BYPASS_LOG_EVENT = "launch_lag_bypass"
+LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES = 100   # 1 s at 100 Hz: at most one arm/end line per second under any input
+
+
+def launch_lag_bypass_end_reason(enabled, active, ask, ask_prev, v_ego, gas_pressed, brake_pressed) -> str:
+  """Why launch_lag_bypass_latch() returned False on a frame whose previous value was True - the latch's own exit order, for the
+  log only (never read back). As in the latch, a NaN ask reads "ask<=0" and a NaN speed "v>=6". Never raises."""
+  try:
+    try:
+      a = float(ask)
+      v = float(v_ego)
+      a_prev = float(ask_prev)
+    except (TypeError, ValueError):
+      return "bad_input"
+    if not enabled:
+      return "flag_off"
+    if not active:
+      return "long_off"
+    if gas_pressed:
+      return "pedal_gas"
+    if brake_pressed:
+      return "pedal_brake"
+    if not (a > 0.):
+      return "ask<=0"
+    if not (v < LAUNCH_LAG_BYPASS_V_MAX):
+      return "v>=6"
+    if a < a_prev - LAUNCH_LAG_BYPASS_FALL_EPS:
+      return "fall"
+    return "unexplained"
+  except Exception:
+    return "error"
+
+
+def launch_lag_bypass_log(what: str, frame=None, v=None, ask=None, **kw) -> None:
+  """One log line of the launch rise-lag bypass (what: start / flag / arm / end). Never raises."""
+  try:
+    rec = {"event": LAUNCH_LAG_BYPASS_LOG_EVENT, "what": what}
+    if frame is not None:
+      rec["frame"] = int(frame)
+    if v is not None:
+      rec["v"] = round(float(v), 3)
+    if ask is not None:
+      rec["ask"] = round(float(ask), 4)
+    rec.update(kw)
+    carlog.info(rec)
+  except Exception:
+    pass
+
+
 def get_delivery_pedal_command_highway(accel: float, v_ego: float, personality=PERSONALITY_STANDARD,
                                        hold_fit: bool = False) -> float:
   """The measured-inverse law alone (blend weight 1). Accelerator only: <= 0 means the plateau floor or a coast,
@@ -1073,6 +1132,13 @@ class GasInterceptorCarController:
     self.launch_lag_bypass_enable = LaunchLagBypassEnable()
     self._lag_launch = False
     self._lag_ask_prev = 0.
+    # lane FU2 (sign-off 16 SF3): the event log's own state (read only by the log) and its one start line (the flag as read at build).
+    self._lag_flag_logged = bool(self.launch_lag_bypass_enable.on())
+    self._lag_log_latch = False         # the latch state the last arm/end line reported
+    self._lag_log_frame = -10 ** 9      # the frame that line was written on (the rate bound)
+    self._lag_log_edges = 0             # latch transitions since that line
+    self._lag_log_edge = None           # the latest transition: (frame, v, ask, end reason or None)
+    launch_lag_bypass_log("start", on=self._lag_flag_logged, rise_lag=bool(self.gas_rise_lag))
     self.interceptor_ids = get_interceptor_ids(CP_SP)
     self.interceptor_packer = CANPacker(dbc_names[GAS_INTERCEPTOR_BUS_KEY]) if CP_SP.enableGasInterceptor else None
     self.fca11_brake = Fca11LongBrake(CP, CP_SP, dbc_names)
@@ -1111,6 +1177,32 @@ class GasInterceptorCarController:
     elif pedal <= COAST_ZERO_ENTER_PEDAL:
       self.coast_zero_latched = True
     return self.coast_zero_latched
+
+  def _launch_lag_bypass_log_step(self, frame: int, flag: bool, latch: bool, active, ask: float, CS) -> None:
+    """lane FU2 (sign-off 16 SF3): the event log of the launch rise-lag bypass (see LAUNCH_LAG_BYPASS_LOG_EVENT). Called only on a
+    frame where the sampled flag or the latch changed, or while a coalesced arm/end line is owed; runs before the caller updates
+    _lag_launch / _lag_ask_prev (so the end reason sees the previous frame's ask). Writes only the _lag_log* / _lag_flag_logged
+    state, which nothing else reads, and never raises."""
+    try:
+      if flag != self._lag_flag_logged:
+        self._lag_flag_logged = flag
+        launch_lag_bypass_log("flag", frame=frame, v=CS.out.vEgo, ask=ask, on=bool(flag))
+      if latch != self._lag_launch:
+        self._lag_log_edges += 1
+        reason = None if latch else launch_lag_bypass_end_reason(flag, bool(active), ask, self._lag_ask_prev, CS.out.vEgo,
+                                                                    bool(CS.out.gasPressed), bool(CS.out.brakePressed))
+        self._lag_log_edge = (frame, CS.out.vEgo, ask, reason)
+      if latch != self._lag_log_latch and frame - self._lag_log_frame >= LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES:
+        self._lag_log_latch = latch
+        self._lag_log_frame = frame
+        edges, self._lag_log_edges = self._lag_log_edges, 0
+        f, v, a, reason = self._lag_log_edge
+        if latch:
+          launch_lag_bypass_log("arm", frame=f, v=v, ask=a, edges=edges)
+        else:
+          launch_lag_bypass_log("end", frame=f, v=v, ask=a, reason=reason, edges=edges)
+    except Exception:
+      pass
 
   def create_gas_command(self, CC: structs.CarControl, CS, frame: int, now_nanos: int = 0,
                          personality: int = PERSONALITY_STANDARD, drive_mode: int = 0) -> list[CanData]:
@@ -1179,9 +1271,14 @@ class GasInterceptorCarController:
       # lane LAUNCH (2026-12-07): launch rise-lag bypass (file switch, default OFF): from a launch at rest the lag is re-seeded to
       # the planner's own ask (no lag) until LAUNCH_LAG_BYPASS_V_MAX, ask <= 0, a one-frame fall > LAUNCH_LAG_BYPASS_FALL_EPS, a
       # pedal or long off (launch_lag_bypass_latch; a slow ease does not end it). Off = this line changes nothing.
-      self._lag_launch = launch_lag_bypass_latch(self._lag_launch, self.launch_lag_bypass_enable.update(frame), bool(active),
-                                                 ask_raw, self._lag_ask_prev, CS.out.vEgo, bool(CS.out.gasPressed),
-                                                 bool(CS.out.brakePressed))
+      lag_flag = self.launch_lag_bypass_enable.update(frame)
+      lag_launch = launch_lag_bypass_latch(self._lag_launch, lag_flag, bool(active), ask_raw, self._lag_ask_prev, CS.out.vEgo,
+                                           bool(CS.out.gasPressed), bool(CS.out.brakePressed))
+      # lane FU2 (sign-off 16 SF3): the event log - three compares per frame; the logger runs only on a change (or while a coalesced
+      # line is owed), reads the values above and never raises. Nothing below reads its state.
+      if lag_flag != self._lag_flag_logged or lag_launch != self._lag_launch or lag_launch != self._lag_log_latch:
+        self._launch_lag_bypass_log_step(frame, lag_flag, lag_launch, active, ask_raw, CS)
+      self._lag_launch = lag_launch
       self._lag_ask_prev = ask_raw
       lag_reset = lag_reset or self._lag_launch
       self._gas_lagging = bool(active) and not lag_reset and ask_raw > self.gas_ask
