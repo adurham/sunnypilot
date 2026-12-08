@@ -812,6 +812,66 @@ def filter_gas_rise(accel: float, accel_prev: float, dt: float = DT_CTRL,
   return float(accel_prev + (accel - accel_prev) * (1. - np.exp(-dt / tau)))
 
 
+# *** LAUNCH RISE-LAG BYPASS (lane LAUNCH 2026-12-07; runtime FILE switch, default OFF) ***
+# MEASURED (wsSTOP/drive-2026-12-06/lane-launch/F-LAUNCH-2026-12-07.md; 43 engaged launches from a stop on the current planner and
+# pedal law, routes 1c5/1c7/1cd): with HyundaiGasRiseLag on (it is on the car), the rise-only lag above holds the pedal-path ask
+# 0.1-0.5 m/s^2 under the planner's ask for roughly 0.8-1.8 s of every launch - it is re-seeded only while v <= GAS_RISE_LAG_RESET_V,
+# so it starts lagging the moment the car rolls. It is the frame's limiter on 14 % (behind a lead) to 32 % (no lead) of the first
+# 3 s after the release (mean loss 0.08-0.17 m/s^2). An offline replay of this law reproduces the logged pedal within 2 LSB on 100 %
+# of pedal frames (median launch) only WITH the lag (70 % without), so the lag is live at launch. The lag was built for 1.3-2 s
+# highway blips (0042-Z), not for a pull-away, where the planner's own ask is already a ramp.
+# THE CHANGE (only while the switch file exists): a launch latch, armed when the engaged ask is positive with the car at (near)
+# rest (v <= GAS_RISE_LAG_RESET_V), keeps the lag re-seeded to the planner's ask on every frame (= no lag) until the car reaches
+# LAUNCH_LAG_BYPASS_V_MAX, the ask is <= 0, the ask FALLS (by more than LAUNCH_LAG_BYPASS_FALL_EPS from the previous frame), the
+# driver touches a pedal, or longitudinal goes inactive; the lag then carries on from the ask itself (no step). So the bypass only
+# ever covers the uninterrupted RISE of a launch: any easing of the ask - the NoClose cap tightening behind a lead that is not
+# pulling away, the lead MPC or the model easing - hands the rest of that launch back to the deployed lag (replay: this removes every
+# frame where the bypassed pedal exceeded B6's while NoClose acted, 279 -> 0, and keeps 0.21 of the 0.23 m/s median gain).
+# A rolling re-engagement (v > GAS_RISE_LAG_RESET_V when the ask turns positive) never arms it.
+# NOT touched: the planner's ask (NoClose, the standstill hold and its release), the FCA11 brake path (0x38D), the launch ceiling,
+# the hold tables, the rise-rate limiter and every fall. On a bypassed frame the pedal is exactly the deployed law of the planner's
+# own ask - the pre-0042-Z pedal - never more.
+# Switch: `touch /data/launch_lag_bypass_on` arms it (read at build and every PEDAL_MAP_FILE_CHECK_FRAMES = 2 s, the same file-flag
+# class as /data/pedal_map_on, never per frame, every read inside a try/except); absent file = B6 byte for byte.
+LAUNCH_LAG_BYPASS_ON_FILE = "/data/launch_lag_bypass_on"
+LAUNCH_LAG_BYPASS_V_MAX = 6.0   # m/s: the bypass ends here (above it the lag is the deployed one again)
+LAUNCH_LAG_BYPASS_FALL_EPS = 0.005   # m/s^2: an ask this much below the previous frame's ends the bypass for the rest of the launch
+
+
+class LaunchLagBypassEnable(PedalMapRuntimeEnable):
+  """Runtime file flag of the launch rise-lag bypass. Only the file can arm it (no build constant); any stat failure reads OFF.
+  `path` None = the module's LAUNCH_LAG_BYPASS_ON_FILE resolved at construction (so a test or replay can redirect it)."""
+
+  def __init__(self, path: str | None = None, arms: bool = True):
+    super().__init__(path=LAUNCH_LAG_BYPASS_ON_FILE if path is None else path, build_on=False, arms=arms)
+
+
+def launch_lag_bypass_latch(prev: bool, enabled: bool, active: bool, ask: float, ask_prev: float, v_ego: float,
+                            gas_pressed: bool, brake_pressed: bool) -> bool:
+  """The launch latch of the rise-lag bypass (True = re-seed the lag to the ask this frame).
+
+  False whenever the switch is off, longitudinal is inactive, the driver is on a pedal, the ask is not positive, or the car is
+  at/above LAUNCH_LAG_BYPASS_V_MAX (non-finite ask / speed read as False). Armed only at (near) rest: v <= GAS_RISE_LAG_RESET_V
+  with a positive ask (where the deployed lag is re-seeded every frame anyway). Once rolling it holds its previous value, except
+  that a FALLING ask (ask < ask_prev - LAUNCH_LAG_BYPASS_FALL_EPS) ends it; it can therefore only continue the uninterrupted rise of
+  a launch that began at rest (a non-finite ask_prev is no fall)."""
+  try:
+    a = float(ask)
+    v = float(v_ego)
+    a_prev = float(ask_prev)
+  except (TypeError, ValueError):
+    return False
+  if not enabled or not active or gas_pressed or brake_pressed:
+    return False
+  if not (a > 0.) or not (v < LAUNCH_LAG_BYPASS_V_MAX):
+    return False
+  if v <= GAS_RISE_LAG_RESET_V:
+    return True
+  if a < a_prev - LAUNCH_LAG_BYPASS_FALL_EPS:
+    return False
+  return bool(prev)
+
+
 def get_delivery_pedal_command_highway(accel: float, v_ego: float, personality=PERSONALITY_STANDARD,
                                        hold_fit: bool = False) -> float:
   """The measured-inverse law alone (blend weight 1). Accelerator only: <= 0 means the plateau floor or a coast,
@@ -994,6 +1054,11 @@ class GasInterceptorCarController:
     self.gas_rise_lag = bool(getattr(CP_SP, 'gasRiseLag', False))
     self.gas_ask = 0.
     self._gas_lagging = False
+    # lane LAUNCH (2026-12-07): the launch rise-lag bypass - runtime file flag (default OFF, /data/launch_lag_bypass_on) and its
+    # launch latch. Only read where the rise lag runs; absent file = the deployed lag frame for frame.
+    self.launch_lag_bypass_enable = LaunchLagBypassEnable()
+    self._lag_launch = False
+    self._lag_ask_prev = 0.
     self.interceptor_ids = get_interceptor_ids(CP_SP)
     self.interceptor_packer = CANPacker(dbc_names[GAS_INTERCEPTOR_BUS_KEY]) if CP_SP.enableGasInterceptor else None
     self.fca11_brake = Fca11LongBrake(CP, CP_SP, dbc_names)
@@ -1097,6 +1162,13 @@ class GasInterceptorCarController:
     if self.gas_rise_lag:
       lag_reset = (not active) or hand_over or bool(CS.out.gasPressed) or bool(CS.out.brakePressed) \
                   or CS.out.vEgo <= GAS_RISE_LAG_RESET_V
+      # lane LAUNCH (2026-12-07): launch rise-lag bypass (file switch, default OFF): from a launch at rest until
+      # LAUNCH_LAG_BYPASS_V_MAX the lag is re-seeded to the planner's own ask (no lag). Off = this line changes nothing.
+      self._lag_launch = launch_lag_bypass_latch(self._lag_launch, self.launch_lag_bypass_enable.update(frame), bool(active),
+                                                 ask_raw, self._lag_ask_prev, CS.out.vEgo, bool(CS.out.gasPressed),
+                                                 bool(CS.out.brakePressed))
+      self._lag_ask_prev = ask_raw
+      lag_reset = lag_reset or self._lag_launch
       self._gas_lagging = bool(active) and not lag_reset and ask_raw > self.gas_ask
       self.gas_ask = filter_gas_rise(ask_raw, self.gas_ask, DT_CTRL, GAS_RISE_LAG_TAU_S, reset=lag_reset)
     else:
