@@ -2,13 +2,18 @@
 
 With HyundaiGasRiseLag on, the rise-only lag (0042-Z, tau 0.45 s) holds the pedal-path ask under the planner's ask from the moment
 the car rolls (it is re-seeded only at v <= GAS_RISE_LAG_RESET_V). The bypass keeps it re-seeded (no lag) from a launch at rest
-until LAUNCH_LAG_BYPASS_V_MAX, the ask is <= 0, the ask FALLS, a driver pedal, or longitudinal off. These tests pin:
+until LAUNCH_LAG_BYPASS_V_MAX, the ask is <= 0, the ask FALLS by more than LAUNCH_LAG_BYPASS_FALL_EPS in one frame (a slower, smooth
+ease does not end it), a driver pedal, or longitudinal off. These tests pin:
   * the latch (pure function): arms only at rest with a positive ask, holds below V_MAX through a rising ask, clears on every exit
-    (including any falling ask once rolling), never arms rolling;
+    (including a one-frame fall > FALL_EPS once rolling), never arms rolling;
   * the runtime flag: absent file = off, re-read at the slow cadence, never raises, no build constant can arm it;
   * through the real controller: absent file == the shipped controller frame for frame (pedal AND brake words); ON never commands
     less pedal than OFF, never more than the unlagged law of the same ask, never touches a 0x38D frame, and changes nothing on a
-    rolling re-engagement, a fall, or a pedal frame.
+    rolling re-engagement, a fall, or a pedal frame;
+  * lane FU2 (sign-off 16 SF1): a SLOW ease through 0 (every fall < FALL_EPS) ends the latch exactly at ask <= 0 and it never
+    re-arms while rolling - the ask <= 0 exit on its own, through the latch and through the controller;
+  * lane FU2 (sign-off 16 SF2): the LIVE flag through the controller's own wiring: removing the file mid-launch ends the latch
+    within PEDAL_MAP_FILE_CHECK_FRAMES with the pedal between OFF and ON and no step; creating it while rolling never arms it.
 """
 import random
 
@@ -293,8 +298,9 @@ def test_on_a_fall_ends_it_and_falls_are_identical(tmp_path):
 
 
 def test_on_an_eased_ask_hands_the_rest_of_the_launch_back_to_the_lag(tmp_path):
-  """A partial ease of the ask while rolling (still positive: the NoClose cap tightening, the lead MPC easing) ends the bypass for
-  the rest of that launch: the latch drops on the ease frame, the lag is live again on the next rise, and it never re-arms."""
+  """A partial ease of the ask while rolling that is FAST (a one-frame drop of 0.3, far above FALL_EPS; still positive: e.g. the
+  NoClose cap tightening, the lead MPC easing) ends the bypass for the rest of that launch: the latch drops on the ease frame, the
+  lag is live again on the next rise, and it never re-arms. (A slow ease does not end it - see the FU2 tests below.)"""
   s = _launch(n=200)                                      # rising launch, the car rolls from frame 40
   v_now = s[-1][1]
   top = s[-1][0]
@@ -320,3 +326,173 @@ def test_rise_lag_off_means_the_bypass_never_runs(tmp_path):
   o = _drive(ci, s)
   assert not any(x[3] for x in o)
   assert _words(o) == _words(_drive(_controller(tmp_path, "nolag"), s))
+
+
+# --- lane FU2 (sign-off 16 SF1): the ask <= 0 exit on its own - a SLOW ease never trips the falling-ask rule -------------------
+# Every test above reaches ask <= 0 through a one-frame fall larger than LAUNCH_LAG_BYPASS_FALL_EPS, which the falling-ask rule
+# catches first, so dropping the "ask <= 0 ends it" rule (sign-off 16 mutant M2) survived them. Here the ask eases by LESS than
+# FALL_EPS per frame (sign-off 16's slow-decline family S, made deterministic): only the ask <= 0 exit can end the bypass.
+def _slow_decline(d, a0=0.15, rise=0.01, peak=0.8, low=-0.2, low_frames=40, top=1.0, rerise=0.01, tail=100, rest=100):
+  """[(ask, v)] at 100 Hz: a held stop (ask -0.5, v 0); a launch from rest (the ask rises by `rise` per frame to `peak`, the car
+  rolls); the ask then DECLINES by `d` per frame (d < FALL_EPS) through 0 to `low`; holds `low_frames`; and RISES again by `rerise`
+  per frame to `top` while the car is still rolling (v kept within 0.3 .. 5.5 m/s once it has rolled, as in family S)."""
+  out = [(-0.5, 0.0)] * rest
+  v, ask = 0.0, a0
+  while ask < peak:                                      # the launch from rest
+    out.append((ask, v))
+    v = min(5.5, v + 0.01 * ask)
+    ask += rise
+  asks = []
+  while ask > low:                                       # the slow ease, through 0
+    asks.append(ask)
+    ask -= d
+  asks += [ask] * low_frames                             # below 0 for a while
+  while ask < top:                                       # the re-rise, still rolling
+    asks.append(ask)
+    ask += rerise
+  asks += [ask] * tail
+  for a in asks:
+    out.append((a, v))
+    v = min(5.5, max(0.3, v + 0.01 * a))
+  return out
+
+
+def _latch_trace(seq):
+  prev, ask_prev, out = False, 0.0, []
+  for ask, v in seq:
+    prev = L(prev, True, True, ask, ask_prev, v, False, False)
+    out.append(prev)
+    ask_prev = ask
+  return out
+
+
+@pytest.mark.parametrize("d", [0.001, 0.0025, 0.0045, 0.00499])
+def test_slow_ease_through_zero_ends_exactly_at_ask_le_0_and_never_rearms_rolling(d):
+  seq = _slow_decline(d)
+  lat = _latch_trace(seq)
+  i_arm = next(i for i, x in enumerate(lat) if x)
+  assert seq[i_arm][0] > 0 and seq[i_arm][1] <= VR                       # armed at rest
+  i_end = next((i for i in range(i_arm, len(lat)) if not lat[i]), None)
+  assert i_end is not None, "the latch never ended: the ask <= 0 exit is missing"
+  # the slow ease kept it: it really eased inside the latch, every frame-to-frame fall <= FALL_EPS (no fall rule) ...
+  assert max(a for a, _ in seq[i_arm:i_end]) - seq[i_end - 1][0] > 0.5
+  assert all(seq[i - 1][0] - seq[i][0] <= gi.LAUNCH_LAG_BYPASS_FALL_EPS for i in range(i_arm + 1, i_end + 1))
+  # ... and it ends on exactly the first frame whose ask is <= 0, with the car rolling
+  assert seq[i_end][0] <= 0 < seq[i_end - 1][0]
+  assert VR < seq[i_end][1] < VMAX
+  # no re-arm without a stop: still rolling, the ask positive again (re-rise) - the latch stays off to the end
+  assert all(v > VR for _, v in seq[i_end:])
+  assert max(a for a, _ in seq[i_end:]) > 0.5
+  assert not any(lat[i_end:])
+
+
+@pytest.mark.parametrize("d", [0.001, 0.003, 0.0045])
+def test_slow_ease_through_zero_through_the_controller(tmp_path, d):
+  """The same scenario through the real controller: the latch ends on the first ask <= 0 frame, never re-arms while rolling, and
+  from that frame on ON is the deployed (B6) controller frame for frame - the lag is live again on the re-rise."""
+  s = [(a, v, False, False) for a, v in _slow_decline(d)]
+  on = _drive(_controller(tmp_path, "on"), s)
+  off = _drive(_controller(tmp_path, "off"), s)
+  lat = [x[3] for x in on]
+  i_arm = next(i for i, x in enumerate(lat) if x)
+  i_end = next((i for i in range(i_arm, len(lat)) if not lat[i]), None)
+  assert i_end is not None, "the latch never ended: the ask <= 0 exit is missing"
+  assert s[i_end][0] <= 0 < s[i_end - 1][0] and s[i_end][1] > VR
+  assert not any(lat[i_end:])                                             # no re-arm while rolling
+  for k in range(i_arm, i_end):                                           # latched through the slow ease: no lag, >= OFF
+    assert on[k][2] == pytest.approx(s[k][0], abs=1e-6) and on[k][4] >= off[k][4] - 1e-12
+  assert [(x[0], x[1]) for x in on[i_end:]] == [(x[0], x[1]) for x in off[i_end:]]   # B6 from the end on
+  rerise = [k for k in range(i_end, len(s)) if s[k][0] > s[k - 1][0] + 1e-9]
+  assert sum(1 for k in rerise if on[k][2] < s[k][0] - 1e-6) > 50          # the deployed lag acts on the re-rise
+
+
+# --- lane FU2 (sign-off 16 SF2): the LIVE flag through the controller's own wiring ----------------------------------------------
+# The flag tests above drive the enable class; a port that steps it with `.on()` instead of `.update(frame)` (read only at build,
+# sign-off 16 mutant M5) passed them and the whole hyundai suite. These build the controller with the module path redirected
+# BEFORE construction, so the enable the controller constructs in __init__ and steps in create_gas_command is the one under test,
+# and create / remove the switch file between frames.
+def _wired_controller(tmp_path, monkeypatch, name, present):
+  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
+  path = tmp_path / name
+  if present:
+    path.write_text("")
+  monkeypatch.setattr(gi, "LAUNCH_LAG_BYPASS_ON_FILE", str(path))
+  CarInterface, CP, CP_SP = _get_ci_fca11("0")
+  CI = CarInterface(CP, CP_SP)
+  CI.CC.gas_rise_lag = True
+  CI.CC.hold_fit = True
+  assert CI.CC.launch_lag_bypass_enable.path == str(path)                 # the controller's own instance, nothing injected
+  return CI, path
+
+
+def _drive_files(CI, path, seq, schedule):
+  """_drive, with the switch file `path` created (True) or removed (False) right before the frames in `schedule`."""
+  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
+  cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
+  out = []
+  for f, (accel, v, gas, brake) in enumerate(seq):
+    if f in schedule:
+      if schedule[f]:
+        path.write_text("")
+      elif path.exists():
+        path.unlink()
+    cc = structs.CarControl()
+    cc.enabled = cc.latActive = cc.longActive = True
+    cc.actuators.accel = accel
+    cs.out.vEgo = v
+    cs.out.gasPressed = gas
+    cs.out.brakePressed = brake
+    sends = CI.CC.create_gas_command(cc.as_reader(), cs, f, 0)
+    d = [bytes(dat) for addr, dat, _ in sends if addr in (0x200, 0x700)]
+    b = tuple(bytes(dat) for addr, dat, _ in sends if addr == 0x38D)
+    out.append(((d[0][0] << 8) | d[0][1] if d else None, b, float(CI.CC.gas_ask), bool(CI.CC._lag_launch), float(CI.CC.gas)))
+  return out
+
+
+@pytest.mark.parametrize("k_rm", [150, 200, 201, 333, 399])
+def test_removing_the_file_mid_launch_ends_it_within_200_frames_through_the_controller(tmp_path, monkeypatch, k_rm):
+  n = gi.PEDAL_MAP_FILE_CHECK_FRAMES
+  s = _launch(n=700, a_veh=0.9, ask_rate=0.25)       # rolls from frame 40, still rising and below 6 m/s at the end
+  on = _drive_files(*_wired_controller(tmp_path, monkeypatch, "on", True), s, {})
+  off = _drive_files(*_wired_controller(tmp_path, monkeypatch, "off", False), s, {})
+  ci, path = _wired_controller(tmp_path, monkeypatch, "tog", True)
+  tog = _drive_files(ci, path, s, {k_rm: False})
+  assert all(x[3] for x in on)                                            # ON: latched for the whole launch
+  assert tog[k_rm - 1][3] is True and s[k_rm][1] > VR                     # mid-launch, rolling, when the file goes
+  k_drop = next((k for k in range(k_rm, len(s)) if not tog[k][3]), None)
+  assert k_drop is not None and k_drop - k_rm <= n                        # off within 200 frames (the next re-read)
+  assert not any(x[3] for x in tog[k_drop:])                              # and stays off: no re-arm while rolling
+  assert ci.CC.launch_lag_bypass_enable.on() is False
+  assert [x[0] for x in tog[:k_drop]] == [x[0] for x in on[:k_drop]]      # ON until the drop
+  for t, o, f in zip(tog, on, off):                                       # never above ON, never below OFF (= B6)
+    assert f[4] - 1e-12 <= t[4] <= o[4] + 1e-12
+    assert t[1] == f[1]                                                   # 0x38D untouched
+  # no step at the hand-back: the lag resumes from the ask, the pedal moves no more than ON's or OFF's own step on that frame
+  assert abs(tog[k_drop][2] - tog[k_drop - 1][2]) <= abs(on[k_drop][2] - on[k_drop - 1][2]) + 1e-9
+  assert abs(tog[k_drop][4] - tog[k_drop - 1][4]) <= max(abs(on[k_drop][4] - on[k_drop - 1][4]),
+                                                         abs(off[k_drop][4] - off[k_drop - 1][4])) + 1e-12
+  assert sum(1 for t, o in zip(tog[k_drop:], on[k_drop:]) if t[2] < o[2] - 1e-6) > 50   # the deployed lag is back
+
+
+def test_creating_the_file_while_rolling_never_arms_until_the_next_stop(tmp_path, monkeypatch):
+  s1 = _launch(n=400, a_veh=0.9, ask_rate=0.25)                           # file absent at build; rolling from frame 40
+  v = s1[-1][1]
+  stop = []
+  while v > 0.0:                                                          # brake to a stop, then hold
+    v = max(0.0, v - 0.02)
+    stop.append((-1.0, v, False, False))
+  stop += [(-0.5, 0.0, False, False)] * 100
+  s = s1 + stop + _launch(n=300, a_veh=0.9, ask_rate=0.25)
+  i_stop, i_l2 = len(s1), len(s1) + len(stop)
+  on = _drive_files(*_wired_controller(tmp_path, monkeypatch, "on", True), s, {})
+  off = _drive_files(*_wired_controller(tmp_path, monkeypatch, "off", False), s, {})
+  ci, path = _wired_controller(tmp_path, monkeypatch, "tog", False)
+  assert s[150][1] > VR
+  tog = _drive_files(ci, path, s, {150: True})                            # created while rolling (~1 m/s)
+  assert ci.CC.launch_lag_bypass_enable.on() is True                      # the controller's flag did see the file
+  assert not any(x[3] for x in tog[:i_l2])                                # no arm while rolling, nor while stopping
+  assert [x[0] for x in tog[:i_l2]] == [x[0] for x in off[:i_l2]]         # OFF (= B6) frame for frame until the next launch
+  assert any(x[3] for x in on[:i_stop])                                   # (ON did arm on that first launch)
+  assert tog[i_l2][3] is True                                             # the next launch from rest arms it
+  for t, o, f in zip(tog, on, off):
+    assert f[4] - 1e-12 <= t[4] <= o[4] + 1e-12
