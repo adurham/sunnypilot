@@ -134,6 +134,9 @@ class JetlinkClient:
     self.on_stamps: Callable[[int, int, int, int], None] | None = None
     # take a server's offer of frame datagrams (_take_datagrams); False keeps frames on the stream, for A/B runs
     self.allow_datagrams = True
+    # what the last hello said of the link (Transport.link_info), {} before
+    # one: the joining model's Ethernet drive gate reads its medium
+    self.link: dict = {}
 
   # -- construction ---------------------------------------------------------
 
@@ -263,6 +266,7 @@ class JetlinkClient:
       link = self.t.link_info()
     except Exception:
       link = {}   # never worth a failed hello
+    self.link = dict(link) if isinstance(link, dict) else {}
     if link:
       # Which link this is and how fast: the server shows it (USB 3, USB 2,
       # TCP), and only this end always knows. See Transport.link_info.

@@ -94,6 +94,13 @@ class Settings:
     key = self.keys.charge_phone
     return bool(key) and self.params.get_bool(key) is True
 
+  def ethernet_drive(self) -> bool:
+    """May the big model drive over a USB Ethernet adapter? Off when the
+    param is unset or the fork declares none: the large model then runs in
+    shadow over Ethernet and the small model drives."""
+    name = self.keys.ethernet_drive
+    return bool(name) and self.params.get_bool(name) is True
+
   def marks(self) -> dict[str, int]:
     """When each watched param last changed, by key; 0 for one that is unset."""
     out = {}

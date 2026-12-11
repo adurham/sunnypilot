@@ -63,6 +63,13 @@ class Keys:
   select: str | None = None
   # API 3's kept pointers, unread since the model index: until the next minor release
   pointers: str | None = None
+  # BOOL: the big model may drive over a USB Ethernet adapter (comma.ethernet).
+  # Off when unset, and without the key: over Ethernet the large model then
+  # runs in shadow, its frames sent and its answers read, and never drives
+  # (joining.JoiningModelState's drive gate). Not read for an adapter with
+  # the ethernet_drive() member (ModelSide), whose answer decides instead.
+  # Last, so a Keys made by position keeps its meaning
+  ethernet_drive: str | None = None
 
 
 @dataclass(frozen=True)
@@ -183,6 +190,16 @@ class ModelSide(WorkerSide, Protocol):
     shapes; True when it cannot tell, and never raises. Without the member a
     fade ends on its first frame (stock.Stock has one, off carState)."""
 
+  def ethernet_drive(self) -> bool:
+    """Optional (OPTIONAL): may the large model drive over a phone's cable on
+    a USB Ethernet adapter (comma.ethernet)? True and nothing else is a yes;
+    anything else, or a raise, keeps it in shadow there (joining's drive
+    gate: its frames sent and its answers read, the small model driving).
+    With the member its answer alone decides and Keys.ethernet_drive is not
+    read; without it that param does, off when unset or undeclared. For a
+    fork that switches it without declaring a param (a file, say). Asked on
+    the join thread once per link that is ready, never for a gadget's."""
+
   def model_warp(self, small: Any, cam_w: int, cam_h: int, model_w: int, model_h: int) -> FrameWarp | None:
     """Optional (OPTIONAL): the warp the link sends frames through, warmed,
     or None for openpilot's driving warp pickle at warp_path (warp.Warp). For
@@ -260,7 +277,7 @@ class FrameWarp(Protocol):
 # the protocols, where a name would be a member itself; a type checker still
 # asks for these, as typing has no optional member
 OPTIONAL: dict[type, tuple[str, ...]] = {
-  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'bumpless_handback', 'driver_override'),
+  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'bumpless_handback', 'driver_override', 'ethernet_drive'),
   SmallModel: ('desire_key', 'numpy_inputs', 'lat_delay', 'PLANPLUS_CONTROL'),
   JoinedModel: ('get_action_from_model', 'constants', 'LAT_SMOOTH_SECONDS', 'LONG_SMOOTH_SECONDS', 'lat_delay'),
 }

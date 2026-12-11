@@ -9,7 +9,10 @@
 #   sudo jetlink/comma/jetlink-root.sh gadget            # the gadget for a Jetson or a Mac
 #   sudo jetlink/comma/jetlink-root.sh gadget --ios      # the gadget for an iPhone
 #   sudo jetlink/comma/jetlink-root.sh net               # after a bind, iOS only: address, DHCP
-#   sudo jetlink/comma/jetlink-root.sh rps               # the cable's receive work onto core 6, read back
+#   sudo jetlink/comma/jetlink-root.sh eth up NETDEV     # the same network on a USB Ethernet adapter
+#   sudo jetlink/comma/jetlink-root.sh eth down          # stop its DHCP server and drop its address
+#   sudo jetlink/comma/jetlink-root.sh eth awake NETDEV  # the adapter's USB autosuspend off (eth up does it)
+#   sudo jetlink/comma/jetlink-root.sh rps [NETDEV]      # the cable's receive work onto core 6, read back
 #   sudo jetlink/comma/jetlink-root.sh check             # what is there now
 #   sudo jetlink/comma/jetlink-root.sh teardown
 #   sudo jetlink/comma/jetlink-root.sh port hold|off     # the USB-C port held as the device, or let go
@@ -152,7 +155,7 @@ PROC_SYS=${JETLINK_PROC_SYS:-/proc/sys}
 SYSCTL_PREV=${JETLINK_SYSCTL_PREV:-/dev/shm/jetlink-sysctl-prev}
 
 usage() {
-  echo "usage: $0 gadget [--ios] | net | rps | check | teardown | port hold|off|device|reset|source|sink | udc apply|restore|start|stop | vm apply|restore | draw off|on | boot SETTING" >&2
+  echo "usage: $0 gadget [--ios] | net | eth up NETDEV|down|awake NETDEV | rps [NETDEV] | check | teardown | port hold|off|device|reset|source|sink | udc apply|restore|start|stop | vm apply|restore | draw off|on | boot SETTING" >&2
   exit 2
 }
 
@@ -230,17 +233,27 @@ untrack() {
   "$IPTABLES" -w -t raw -I OUTPUT -o "$dev" -m comment --comment "$TRACK_TAG" -j CT --notrack 2>/dev/null || true
 }
 
+# The cable's address on `dev` and on no other netdev. A gadget's NCM netdev
+# keeps it after its unbind, and an adapter that re-enumerated can leave it on
+# the netdev before: two routes to the phone's network, and the kernel may
+# take the dead one. Never fatal.
+addr_only_on() {
+  local dev=$1 other
+  while read -r other; do
+    other=${other%%@*}
+    [[ -n "$other" && "$other" != "$dev" ]] || continue
+    ip addr del "$COMMA_ADDR/$COMMA_PREFIX" dev "$other" 2>/dev/null || true
+  done < <(ip -o -4 addr show to "$COMMA_ADDR/32" 2>/dev/null | awk '{print $2}')
+}
+
 # The comma's end of the cable network. Idempotent, and never fatal. The owner
-# runs it through net once it has bound the UDC and the interface has appeared.
-net_up() {
-  local dev why
-  if ! dev=$(net_ifname); then
-    net_status "error: no netdev yet; it appears when the owner binds the UDC (then run net)"
-    echo "$NET_FN present, its netdev not yet created (appears at bind); run net after binding" >&2
-    return 0
-  fi
+# runs it through net once it has bound the UDC and the interface has appeared,
+# and through eth when the cable is a USB Ethernet adapter on the port.
+cable_dev_up() {
+  local dev=$1 why
   # NetworkManager manages every device on AGNOS and would DHCP on it itself
   nmcli dev set "$dev" managed no >/dev/null 2>&1 || true
+  addr_only_on "$dev"
   if ! ip addr replace "$COMMA_ADDR/$COMMA_PREFIX" dev "$dev" 2>/dev/null; then
     why="could not set $COMMA_ADDR/$COMMA_PREFIX on $dev"
     net_status "error: $why"; echo "jetlink: $why" >&2
@@ -275,8 +288,68 @@ net_up() {
     echo "$dev" > "$DNSMASQ_IF"
   fi
   net_status "ok $COMMA_ADDR $dev"
-  echo "$dev (ncm) at $COMMA_ADDR/$COMMA_PREFIX, DHCP $DHCP_RANGE"
+  echo "$dev at $COMMA_ADDR/$COMMA_PREFIX, DHCP $DHCP_RANGE"
   return 0
+}
+
+net_up() {
+  local dev why
+  if ! dev=$(net_ifname); then
+    net_status "error: no netdev yet; it appears when the owner binds the UDC (then run net)"
+    echo "$NET_FN present, its netdev not yet created (appears at bind); run net after binding" >&2
+    return 0
+  fi
+  cable_dev_up "$dev"
+}
+
+# eth: the same network on a USB Ethernet adapter the comma hosts on its USB-C
+# port, instead of on the gadget's NCM function. The owner names the netdev
+# (jetlink.comma.ethernet picks it by the port and the driver); this only
+# addresses it. `eth down` stops the DHCP server and takes the address away.
+eth_up() {
+  local dev=${1:-} why
+  if [[ -z "$dev" ]]; then
+    net_status "error: eth needs a netdev"
+    echo "jetlink: eth needs a netdev" >&2
+    return 0
+  fi
+  if [[ ! -d "$SYS_NET/$dev" ]]; then
+    net_status "error: no netdev $dev"
+    echo "jetlink: no netdev $dev" >&2
+    return 0
+  fi
+  # awake first: frames on an adapter the USB core suspended wait on its resume
+  eth_awake "$dev" || true
+  cable_dev_up "$dev"
+}
+
+# The adapter's USB device kept awake: runtime autosuspend off, power/control
+# on and, where the kernel has it, autosuspend_delay_ms -1. r8152 supports
+# autosuspend, so anything that set the device to auto (a power-saving rule)
+# lets the USB core suspend an adapter that idles, and its resume is a stall
+# the next frame pays for. eth down leaves it: an adapter that enumerates
+# again gets the kernel's default, and the owner's eth up its own. No root
+# check of its own: the kernel's permissions on the files decide, as for udc.
+eth_awake() {
+  local dev=${1:-} usb
+  [[ -n "$dev" ]] || { echo "jetlink: eth awake needs a netdev" >&2; return 1; }
+  usb=$(readlink -f "$SYS_NET/$dev/device/.." 2>/dev/null) || usb=""
+  if [[ -z "$usb" || ! -e "$usb/power/control" ]]; then
+    echo "jetlink: $dev has no USB device to keep awake" >&2
+    return 1
+  fi
+  put on "$usb/power/control" "could not keep $dev's USB device awake" || return 1
+  if [[ -e "$usb/power/autosuspend_delay_ms" ]]; then
+    put -1 "$usb/power/autosuspend_delay_ms" "could not take $dev's USB autosuspend delay off" || return 1
+  fi
+}
+
+eth_down() {
+  net_down
+  # the address off every netdev that has it: the adapter's, and one a failed
+  # eth up or a netdev gone under the status file's name left behind
+  addr_only_on ""
+  net_status "eth: off"
 }
 
 net_down() {
@@ -446,10 +519,23 @@ cmd_net() {
   net_up
 }
 
+# eth: the cable on a USB Ethernet adapter, which the owner names: the netdev
+# is found by jetlink.comma.ethernet, not here, so `check` can say what the
+# port has even when the owner is not running.
+cmd_eth() {
+  case "${1:-}" in
+    up|down)
+      [[ $EUID -eq 0 ]] || fail "jetlink-root.sh eth must run as root"
+      if [[ $1 == up ]]; then eth_up "${2:-}"; else eth_down; fi ;;
+    awake) eth_awake "${2:-}" || exit 1 ;;
+    *) usage ;;
+  esac
+}
+
 # Not fail(): that is the gadget's record.
 cmd_rps() {
-  local dev
-  dev=$(net_ifname) || { echo "jetlink: no cable network interface to steer" >&2; exit 1; }
+  local dev=${1:-}
+  [[ -n "$dev" ]] || dev=$(net_ifname) || { echo "jetlink: no cable network interface to steer" >&2; exit 1; }
   steer "$dev" || exit 1
 }
 
@@ -523,6 +609,14 @@ cmd_check() {
   if [[ -d "$UDC_GLUE" ]]; then
     echo "USB device controller: $(cat "$UDC_GLUE/mode" 2>/dev/null || echo unknown), charger detection $(cat "$USB_PSY/real_type" 2>/dev/null || echo unknown), kept a device $(cat "$PE_PARAMS/usb_compliance_mode" 2>/dev/null || echo '?')/$(cat "$UDC_GLUE/usb_compliance_mode" 2>/dev/null || echo '?')"
   fi
+  # every netdev that is a USB Ethernet adapter, ours or not: the cable can be
+  # one on the USB-C port instead of the gadget's NCM function (eth up)
+  for n in "$SYS_NET"/*; do
+    [[ -e "$n/device" ]] || continue
+    driver=$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)" 2>/dev/null || true)
+    [[ -n "$driver" ]] || continue
+    echo "netdev ${n##*/}: driver $driver, $(cat "$n/operstate" 2>/dev/null || echo unknown), carrier $(cat "$n/carrier" 2>/dev/null || echo '?'), $(cat "$n/speed" 2>/dev/null || echo '?') Mb/s, USB $(cat "$n/device/../idVendor" 2>/dev/null || echo '?'):$(cat "$n/device/../idProduct" 2>/dev/null || echo '?')"
+  done
   if ! net_present; then
     echo "network function: none (the USB gadget, or no gadget)"
     return 0
@@ -716,7 +810,8 @@ if [[ $# -gt 0 ]]; then shift; fi
 case "$cmd" in
   gadget) cmd_gadget "$@" ;;
   net) cmd_net ;;
-  rps) cmd_rps ;;
+  eth) cmd_eth "$@" ;;
+  rps) cmd_rps "$@" ;;
   check) cmd_check ;;
   teardown) cmd_teardown ;;
   port) cmd_port "$@" ;;

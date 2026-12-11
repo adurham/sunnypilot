@@ -51,7 +51,7 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from jetlink.comma import gadget, lending, port, root
+from jetlink.comma import ethernet, gadget, lending, port, root
 
 POLL = 0.5
 # how long the gadget is held after the last thing that wanted it. The server
@@ -71,6 +71,14 @@ GADGET_SETUP_BACKOFF = 60.0
 GADGET_HELD_RETRY = 2.0
 # between attempts to bring the gadget's network interface up after a bind
 NET_BACKOFF = 5.0
+# how long the cable waits for a USB Ethernet adapter that went from the port
+# before it goes back to the gadget. A re-enumeration (a USB reset, a PD sag
+# at a crank, an RTL8156's switch from its CDC configuration to r8152's) is
+# over in a second or two, and a gadget built in that gap binds the device
+# controller under the port the adapter is coming back to
+ETH_GONE_GRACE = 10.0
+# how often the adapter's link counters are read into the status record
+ETH_SAMPLE_PERIOD = 1.0
 # jetlink-root.sh rps attempts a bind before the owner stops asking (ensure_steered)
 STEER_TRIES = 6
 # between attempts to listen for borrowers after one failed
@@ -175,7 +183,7 @@ class Owner:
     self.stop = False
     self.dormant = False
     # the link mode the root tuning was applied for, None while stock
-    self.tuned: str | None = None
+    self.tuned: tuple[str, bool] | None = None
     # the tuning put back since the link was last on: None not yet asked,
     # False a restore failed (release_tuning)
     self.released: bool | None = None
@@ -200,8 +208,21 @@ class Owner:
     self.dialed = False                 # a phone dialed in since the last run
     self.built_ios: bool | None = None  # what the gadget was built for; None until looked at
     self._peer: str | None = None       # the phone published as dialed in
-    self.net_ready = False              # usb0 configured for this bind
+    self.net_ready = False              # 192.168.60.1 on whichever netdev the phone dials
     self.next_net_attempt = 0.0
+    self.eth_dev: str | None = None     # the USB Ethernet adapter's netdev, when a ready one is on the port
+    self.eth_found: ethernet.Adapter | None = None  # what the port had this step, ready or not
+    self.eth_waiting: str | None = None  # why the cable waits on the adapter this step (find_adapter)
+    self.eth_said: str | None = None    # the wait last logged, said once
+    self.eth_gone_at: float | None = None  # when the adapter carrying the cable went from the port
+    self.eth_ident: tuple[str, int | None] | None = None  # the netdev (name, ifindex) the cable was last on
+    self.eth_reenumerated = 0           # times that netdev went and another came, this owner
+    self.eth_counters: ethernet.Counters | None = None  # its link's, while the cable is on it
+    self.eth_sample: dict | None = None  # their last reading, for the status record
+    self.next_eth_sample = 0.0
+    self.eth_ready = False              # its network configured, this owner
+    self.next_eth_attempt = 0.0
+    self.link_medium: str | None = None  # what built_ios rides: 'gadget' or 'eth'
     self.steered = False                # usb0's receive work read back on core 6, since the drive started
     self.next_steer = 0.0
     self.steer_tries = 0                # this bind's, up to STEER_TRIES
@@ -243,7 +264,7 @@ class Owner:
     transport, self.transport = self.transport, None
     # the phone's network interface goes with the gadget, and its dial with it
     self.cable.close()
-    self.net_ready = False
+    self.net_ready = self.eth_ready = False
     self.publish()
     if transport is not None:
       try:
@@ -257,19 +278,26 @@ class Owner:
 
   def cable_mode(self) -> bool:
     """Is the link a phone's dial rather than the endpoint files? On a gadget
-    built for iOS, always: the host is a phone, which never reads them, so a
-    borrower listens for its dial instead (lending.Loan.accept). The build,
-    not the setting: a setting moved while somebody borrowed waits for them."""
-    return bool(self.built_ios)
+    built for iOS, always, and over an Ethernet adapter too: the host is a
+    phone, which never reads the endpoint files, so a borrower listens for its
+    dial instead (lending.Loan.accept). The build, not the setting: a setting
+    moved while somebody borrowed waits for them."""
+    return bool(self.built_ios) or self.eth_dev is not None
+
+  def on_ethernet(self) -> bool:
+    """Is the cable a USB Ethernet adapter's this step, ready or waited on
+    (find_adapter)? Then nothing of the gadget's is built or asked of the
+    port, which stays the adapter's host."""
+    return self.eth_dev is not None or self.eth_waiting is not None
 
   def publish(self, peer: str | None = None) -> None:
-    """What the gadget is, for every other process's link_kind, and on the
+    """What carries the link, for every other process's link_kind, and on the
     cable which phone dialed in."""
     self._peer = peer
-    if self.built_ios is None:
+    if self.built_ios is None and self.eth_dev is None:
       gadget.clear_link()
     else:
-      gadget.note_link('cable' if self.built_ios else 'usb', peer)
+      gadget.note_link('cable' if self.cable_mode() else 'usb', peer)
 
   def bounce_gadget(self) -> bool:
     """One unplug and replug, for a borrower whose write has no reader.
@@ -352,6 +380,7 @@ class Owner:
       return False
     self.failed_ios = None
     self.built_ios = ios
+    self.link_medium = 'gadget'
     self.publish()
     return True
 
@@ -368,12 +397,13 @@ class Owner:
     self.net_ready = gadget.net_up()
     self.steered, self.next_steer, self.steer_tries = False, 0.0, 0
 
-  def ensure_steered(self, offroad: bool) -> None:
+  def ensure_steered(self, offroad: bool, dev: str | None = None) -> None:
     """The cable's receive work onto core 6 (jetlink-root.sh rps), once a
     drive has started: net's own steer, at the bind, reads back 00 while
     hardwared has the big cores parked, and the kernel never adds them later.
     Retried on NET_BACKOFF, STEER_TRIES times a bind: a core 6 that stays
-    offline is no reason to run sudo every few seconds for a whole drive."""
+    offline is no reason to run sudo every few seconds for a whole drive.
+    `dev` is the Ethernet adapter, where the cable is one."""
     if offroad or self.steered or not self.net_ready or self.steer_tries >= STEER_TRIES:
       return
     now = time.monotonic()
@@ -381,7 +411,7 @@ class Owner:
       return
     self.next_steer = now + NET_BACKOFF
     self.steer_tries += 1
-    self.steered = root.run('rps')
+    self.steered = root.run('rps', dev) if dev else root.run('rps')
     if self.steered:
       gadget.log.warning("jetlink: the cable's receive work is on core 6")
     elif self.steer_tries == STEER_TRIES:
@@ -542,16 +572,26 @@ class Owner:
     configured = state == 'configured'
     if configured:
       self.last_configured = now
-    if self.dormant:
+    eth = self.link_medium == 'eth'
+    if eth:
+      # the adapter's carrier is the physical cable: it stays up with the
+      # phone asleep, and goes when either end is unplugged
+      present = ethernet.link_up(self.eth_dev)
+    elif self.dormant:
       # no enumeration during suspend; the CC line still tells a sleeping host from an unplugged one
       present = gadget.port_has_host()
     else:
       present = configured or now - self.last_configured < gadget.PRESENCE_HOLD
+    on_cable = bool(self.built_ios) or self.eth_dev is not None
     return {
       'pid': os.getpid(),
       'at': now,
       'mode': self.mode,
-      'link': None if self.built_ios is None else ('cable' if self.built_ios else 'usb'),
+      'link': None if self.built_ios is None and self.eth_dev is None else ('cable' if on_cable else 'usb'),
+      'medium': 'eth' if eth else ('usb' if self.built_ios is not None else None),
+      # the adapter's link, its driver and its counters, while it carries the
+      # cable or the cable waits on it: modeld logs it once a second
+      'eth': self.eth_record(now) if eth else None,
       'peer': self._peer,
       # root's jetlink-gadget and the lender's error, as gadget_error() puts
       # them together, or why a crash loop's backoff is holding this start
@@ -559,7 +599,7 @@ class Owner:
       'net': gadget.net_status(),
       'dormant': self.dormant,
       'udc': state,
-      'speed': gadget.usb_speed() if configured else None,
+      'speed': ethernet.speed(self.eth_dev) if eth else (gadget.usb_speed() if configured else None),
       'present': present,
       'server': self.server,
       'worker': self.worker is not None and self.worker.poll() is None,
@@ -568,6 +608,38 @@ class Owner:
       # an owner that was stopped, not one that died, and readers take it for none
       'stopping': self.stop,
     }
+
+  def eth_record(self, now: float) -> dict:
+    """The status record's 'eth': the adapter's link as ethernet.Counters
+    reads it, at most once an ETH_SAMPLE_PERIOD, over what this step found:
+    the netdev and its driver (the one that lost the bind race too), why the
+    cable waits on it, and how often it came back as another netdev."""
+    if self.eth_counters is None:
+      self.eth_counters = ethernet.Counters()
+    if self.eth_sample is None or now >= self.next_eth_sample:
+      self.next_eth_sample = now + ETH_SAMPLE_PERIOD
+      power = port.power_role()
+      data = port.data_role() if power in port.ATTACHED else None
+      sample = self.eth_counters.sample(self.eth_found, f"{power}/{data}" if power and data else power)
+      self.note_eth_changes(self.eth_sample, sample)
+      self.eth_sample = {**sample, 'at': now}
+    found = self.eth_found
+    return {**self.eth_sample, 'dev': found.dev if found else None, 'driver': found.driver if found else None,
+            'usb': found.usb if found else None, 'waiting': self.eth_waiting, 'reenumerations': self.eth_reenumerated}
+
+  def note_eth_changes(self, before: dict | None, now: dict) -> None:
+    """The adapter's link events in this owner's log as they happen: a
+    carrier lost, the USB PD roles changed, another line rate or USB speed.
+    Offroad nothing else logs them; onroad modeld puts the counters in the
+    drive's log too (joining's jetlinkLink)."""
+    if before is None:
+      return
+    for key, what in (('carrier_flaps', 'lost its carrier'), ('role_changes', 'changed USB PD roles')):
+      if (now.get(key) or 0) > (before.get(key) or 0):
+        gadget.log.warning("jetlink: the Ethernet adapter %s (%d so far; PD %s)", what, now[key], now.get('pd_role'))
+    for key, unit in (('speed', 'Mb/s line rate'), ('usb_speed', 'Mb/s USB')):
+      if None not in (before.get(key), now.get(key)) and now[key] != before[key]:
+        gadget.log.warning("jetlink: the Ethernet adapter's %s went from %s to %s", unit, before[key], now[key])
 
   def publish_status(self) -> None:
     """Rewrite the status record, which is the heartbeat as well. Never
@@ -635,20 +707,65 @@ class Owner:
       self.wake()
       self.release_tuning()
       return
+    # Where the iPhone is decides how the cable is carried: a USB Ethernet
+    # adapter plugged into the comma's own port (the comma hosts it, and the
+    # phone has one of its own) or the gadget's NCM function. The port says
+    # which, every step: an adapter enumerating behind it is not a guess.
+    self.find_adapter(mode == 'ios')
     # before the gadget: a host is never drawn from while the link comes up
     self.steer_draw(True)
-    self.link_step(mode == 'ios')
+    self.link_step(mode)
     self.released = None
-    if self.tuned != mode:
-      # jetlink-root.sh vm: the recording VM tuning the gadget's reads need;
-      # udc: the USB device side kept on for a host that powers the port
-      # (port.py). While the link is on. After the step, so the first gadget
-      # does not wait on them. Put back only when the link is not wanted
+    want = (mode, self.on_ethernet())
+    if self.tuned != want:
+      # jetlink-root.sh vm: the recording VM tuning the cable's reads need;
+      # udc: the USB device side, kept on only when a host is on the other end
+      # of the port — an adapter on it is the one thing that must stay the
+      # host's. While the link is on. After the step, so the first gadget does
+      # not wait on them. Put back only when the link is not wanted
       # (release_tuning)
       if self.tuned is None:
         root.run('vm', 'apply')
-        root.run('udc', 'apply')
-      self.tuned = mode
+      root.run('udc', 'restore' if want[1] else 'apply')
+      self.tuned = want
+
+  def find_adapter(self, ios: bool) -> None:
+    """Which USB Ethernet adapter carries the phone's cable this step
+    (eth_dev), or why the cable waits on one (eth_waiting), from what the
+    port has (ethernet.find). Only for iOS.
+
+    An adapter r8152 has not got (ethernet.held_back) is waited on: the cable
+    is never built on the wrong driver, and every step looks again. One that
+    went from the port while it carried the cable is waited for
+    ETH_GONE_GRACE, a re-enumeration's gap, rather than handed straight to
+    the gadget. One that comes back as another netdev (a new name or index)
+    re-enumerated: counted, and its network built again, since the address,
+    the DHCP server and the steering went with the old one."""
+    self.eth_dev = self.eth_waiting = None
+    found = self.eth_found = ethernet.find() if ios else None
+    if found is not None and found.ready:
+      self.eth_gone_at = self.eth_said = None
+      ident = (found.dev, found.ifindex)
+      if self.eth_ident is not None and ident != self.eth_ident:
+        self.eth_reenumerated += 1
+        gadget.log.warning("jetlink: the Ethernet adapter is back as %s (it was %s), re-enumeration %d; "
+                           "its network goes up again", found.dev, self.eth_ident[0], self.eth_reenumerated)
+        if self.eth_ready:
+          # its DHCP server is on a netdev that is gone, under the same name or not
+          gadget.eth_down()
+        self.eth_ready = self.net_ready = False
+        self.next_eth_attempt = 0.0
+      self.eth_ident = ident
+      self.eth_dev = found.dev
+      return
+    if found is not None:
+      self.eth_gone_at = None
+      self.eth_waiting = f"{found.dev}: {found.why}"
+    elif ios and self.link_medium == 'eth':
+      now = time.monotonic()
+      self.eth_gone_at = now if self.eth_gone_at is None else self.eth_gone_at
+      if now - self.eth_gone_at < ETH_GONE_GRACE:
+        self.eth_waiting = f"it went from the USB-C port; the gadget waits {ETH_GONE_GRACE:.0f} s for it to come back"
 
   def link_wanted(self) -> bool:
     """Is the link still wanted at a stop: set on, and no chestnut on the
@@ -682,6 +799,9 @@ class Owner:
     FunctionFS close, inside manager's 5 s. True when the draw is still cut."""
     self.steer_draw(False)
     self.port.off()
+    self.ethernet_off()
+    # an adapter seen after the link comes back on is no re-enumeration
+    self.eth_ident = None
     if self.released is None or (final and not self.released):
       vm = root.run('vm', 'restore', timeout=root.PORT_TIMEOUT)
       self.released = root.run('udc', 'restore', timeout=root.PORT_TIMEOUT) and vm
@@ -741,15 +861,33 @@ class Owner:
       self.lender_failed = True
     gadget.note_lender_error(self.lender.error)
 
-  def link_step(self, ios: bool) -> None:
-    """A step with the link on, for an iPhone or not."""
+  def link_step(self, mode: str) -> None:
+    """A step with the link on: the gadget for a Jetson or a Mac, the cable
+    over the gadget's network function for an iPhone, or over a USB Ethernet
+    adapter when one is on the comma's port."""
+    ios = mode == 'ios'
+    eth = self.on_ethernet()
     self.ensure_lender()
     # before anything is presented: a C-to-C host has to find a device here.
     # The charging param is read every step; turned off, a phone already
-    # charging keeps charging until the next plug
-    self.port.update(configured=self.configured, charge=ios and self.settings.charge_phone())
+    # charging keeps charging until the next plug. It does not apply to an
+    # Ethernet adapter, which powers itself from the port.
+    self.port.update(configured=self.configured, charge=ios and not eth and self.settings.charge_phone(),
+                     ethernet=eth)
 
     offroad = self.settings.offroad()
+    if self.eth_dev:
+      return self.ethernet_step(self.eth_dev, offroad)
+    if self.eth_waiting is not None:
+      return self.ethernet_wait(offroad)
+    if self.link_medium == 'eth':
+      # the adapter came out: the phone's cable link went with it, and the
+      # gadget path starts again from nothing
+      gadget.log.warning("jetlink: the Ethernet adapter went away, the phone's cable link with it")
+      self.ethernet_off()
+      self.built_ios = None
+      self.cable.close()
+      self.publish()
     if self.switch_mode(offroad, ios):
       return
     self.attached = gadget.host_attached()
@@ -820,6 +958,132 @@ class Owner:
     else:
       self.settle()
 
+  def ethernet_step(self, dev: str, offroad: bool) -> None:
+    """A step with the cable on a USB Ethernet adapter: the phone dials the
+    adapter's netdev, and there is no gadget anywhere — no ep0, no udc, and
+    nothing to lend but the listener. The worker gates are the cable's."""
+    self.onto_ethernet()
+    self.ensure_eth(dev)
+    # nothing enumerates on the port, so "a host turned up" is not a reason for
+    # a run: the phone's dial is (self.dialed, set by watch_the_cable)
+    self.attached = False
+    self.watch_the_cable()
+    self.ensure_steered(offroad, dev)
+
+    # A power-off request is hardwared asking the Jetson to go down; there is
+    # no host to ask here, and no run of ours to stop for it
+    if gadget.pending_shutdown() is not None:
+      return
+
+    if not offroad:
+      # the drive has started: a run of ours would hold the listener for the
+      # whole drive, and modeld's join wants it
+      self.stop_worker()
+
+    if self.lender.lent or not offroad:
+      if self.lender.lent:
+        self.lease_settled = time.monotonic() + LEASE_SETTLE
+        self.idle_since = time.monotonic()
+      return
+
+    if self.worker_running():
+      return
+
+    if time.monotonic() < max(self.next_attempt, self.lease_settled):
+      return
+
+    why = self.wanted()
+    if why is not None:
+      self.spawn_worker(why)
+
+  def ensure_eth(self, dev: str) -> None:
+    """192.168.60.1 and a DHCP server on the adapter's netdev. Idempotent and
+    retried on NET_BACKOFF: the address is what the phone dials, and the
+    listener cannot bind without it."""
+    if self.eth_ready:
+      return
+    now = time.monotonic()
+    if now < self.next_eth_attempt:
+      return
+    self.next_eth_attempt = now + NET_BACKOFF
+    self.net_ready = self.eth_ready = gadget.eth_up(dev)
+    if self.eth_ready:
+      # the receive steering is the netdev's: a new one has none yet, and
+      # onroad it is set again (ensure_steered), as after a gadget's bind
+      self.steered, self.next_steer, self.steer_tries = False, 0.0, 0
+      gadget.log.warning("jetlink: the phone's cable is the Ethernet adapter %s (%s, USB %s, %s Mb/s)",
+                         dev, ethernet.driver(dev) or 'unknown driver', ethernet.usb_ids(dev) or '?',
+                         ethernet.speed(dev) or '?')
+
+  def onto_ethernet(self) -> None:
+    """The cable is the adapter's from this step, ready or waited on: no
+    gadget. One presented before the adapter turned up (an owner's first step
+    ahead of its enumeration, or a phone on the port before it) is let go, its
+    bind with it, so the phone's network is on the adapter alone."""
+    if self.link_medium == 'eth':
+      return
+    if self.transport is not None:
+      gadget.log.warning("jetlink: an Ethernet adapter is on the USB-C port; letting the gadget go")
+      self.close_link()
+    self.link_medium = 'eth'
+    self.built_ios = True          # the link is the phone's cable, with no gadget
+    self.publish(self._peer)       # for every other process's link_kind: the cable
+
+  def ethernet_wait(self, offroad: bool) -> None:
+    """A step with the cable waiting on the adapter (find_adapter): one r8152
+    has not got, or one gone a moment. No gadget, so the port stays the
+    adapter's host, and no network on a netdev that is the wrong one or gone:
+    one that was up goes down, and the next step looks again. Onroad a run of
+    ours stops, as on the adapter (ethernet_step)."""
+    self.onto_ethernet()
+    if not offroad:
+      self.stop_worker()
+    if self.eth_ready:
+      gadget.eth_down()
+      self.eth_ready = self.net_ready = False
+      self.next_eth_attempt = 0.0
+    if self.eth_said != self.eth_waiting:
+      gadget.log.warning("jetlink: the phone's cable waits on the Ethernet adapter: %s", self.eth_waiting)
+      self.eth_said = self.eth_waiting
+
+  def ethernet_off(self) -> None:
+    """The link is not wanted (or this owner is stopping without it): stop the
+    adapter's DHCP server and drop the address. Idempotent."""
+    if self.eth_ready or self.eth_dev:
+      gadget.eth_down()
+    self.eth_ready = False
+    self.net_ready = False
+    self.next_eth_attempt = 0.0   # an adapter back later is set up at once
+    self.eth_dev = None
+    self.eth_waiting = self.eth_said = self.eth_gone_at = None
+    self.eth_counters = self.eth_sample = None
+    if self.link_medium == 'eth':
+      self.link_medium = None
+
+  def watch_the_cable(self) -> None:
+    """The phone's dial, for a link that is a network: listen for it while
+    nobody holds the loan, and take it when it comes.
+
+    A borrower listens for the phone itself, and the owner listens again once
+    the loan ends. The phone going away takes the dial with it, so the next
+    one is looked at afresh.
+    """
+    if self.net_ready and not self.cable.listening:
+      self.cable.open()   # not before: the bind to 192.168.60.1 fails without the address
+    peer = self.cable.poll()
+    if peer is not None:
+      self.publish(peer)
+      gadget.log.warning("jetlink: cable link from %s", peer)
+      self.had_host = True
+      self.idle_since = time.monotonic()
+      # a reason for a run, unless it is the phone coming back after we hung
+      # up on it, or a run is already going and its borrow will take this dial
+      running = self.worker is not None and self.worker.poll() is None
+      if self.cable.news and not running:
+        self.dialed = True
+    elif not self.cable.held and self._peer is not None:
+      self.publish()   # the phone hung up, or its borrower finished
+
   def watch_the_port(self) -> None:
     """The edges of the USB link, and for iOS the phone's dial.
 
@@ -839,23 +1103,9 @@ class Owner:
     if not self.built_ios:
       return
     self.ensure_net()
-    if self.lender.lent:
+    if self.lender.lent or self.transport is None:
       return   # the borrower listens for the phone; the port is its
-    if self.transport is not None and self.net_ready and not self.cable.listening:
-      self.cable.open()   # not before: the bind to 192.168.60.1 fails without usb0
-    peer = self.cable.poll()
-    if peer is not None:
-      self.publish(peer)
-      gadget.log.warning("jetlink: cable link from %s", peer)
-      self.had_host = True
-      self.idle_since = time.monotonic()
-      # a reason for a run, unless it is the phone coming back after we hung
-      # up on it, or a run is already going and its borrow will take this dial
-      running = self.worker is not None and self.worker.poll() is None
-      if self.cable.news and not running:
-        self.dialed = True
-    elif not self.cable.held and self._peer is not None:
-      self.publish()   # the phone hung up, or its borrower finished
+    self.watch_the_cable()
 
   def switch_mode(self, offroad: bool, ios: bool) -> bool:
     """Rebuild the gadget when the setting moved between USB and iOS: they are
@@ -932,6 +1182,12 @@ class Owner:
     gadget.set_dormant(False)
     gadget.note_lender_error(None)
     gadget.clear_leftovers(gadget.STATUS.parent)
+    # the adapter, if any, is found again on the first step: what this owner
+    # did with it is not what the last one left
+    self.eth_dev = self.eth_found = self.eth_waiting = self.eth_gone_at = None
+    self.eth_counters = self.eth_sample = None
+    self.eth_ready = False
+    self.link_medium = None
     if self.server is None:
       try:
         heard = json.loads(gadget.SERVER.read_text())

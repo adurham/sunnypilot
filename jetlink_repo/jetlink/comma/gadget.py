@@ -407,6 +407,22 @@ def net_up() -> bool:
   return status.startswith('ok')
 
 
+def eth_up(dev: str) -> bool:
+  """Bring a USB Ethernet adapter's netdev up as the cable network instead of
+  the gadget's NCM function (jetlink-root.sh eth up), for a phone on a USB
+  Ethernet adapter of its own. Same address, same DHCP, same listener."""
+  if not root.run('eth', 'up', dev):
+    return False
+  status = net_status() or ''
+  log.warning("jetlink: ethernet network: %s", status or 'no status written')
+  return status.startswith('ok')
+
+
+def eth_down() -> bool:
+  """Stop the Ethernet cable's DHCP server and drop its address."""
+  return root.run('eth', 'down')
+
+
 def link_configured() -> bool:
   """Can we even attempt a link? The gadget exists.
 

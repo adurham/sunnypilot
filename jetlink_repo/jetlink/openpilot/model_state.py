@@ -165,6 +165,9 @@ class JetlinkModelState:
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
   # the joining model's linkdiag.LinkDiag: its 1 Hz ints ride on the telemetry line
   diag = None
+  # the telemetry line's `mode`: `drive`, or `shadow` from the joining model
+  # while this runs without driving (its drive gate)
+  telemetry_mode = 'drive'
 
   def __init__(self, client, spec, warp, *, face, log, event, marks=None):
     self._log = log
@@ -258,9 +261,11 @@ class JetlinkModelState:
     second is a drive's worth of log as it is, and a frame's stages and the
     server's health are the same question asked of the same second.
 
-    `mode` says which state machine produced the record: `drive` here, `idle`
-    from the join loop's poll. The thumbs marks are logged the first time each
-    is seen, before the 1 Hz gate, so a mark never waits for the next line."""
+    `mode` says which state machine produced the record: `drive` here (or
+    `shadow`, telemetry_mode, while the joining model runs this without it
+    driving), `idle` from the join loop's poll. The thumbs marks are logged
+    the first time each is seen, before the 1 Hz gate, so a mark never waits
+    for the next line."""
     telemetry = self.client.last_state
     if telemetry and self._marks is not None:
       # A label, once: no control state, no frame timing, and the reply that
@@ -292,7 +297,7 @@ class JetlinkModelState:
     diag = self.diag
     if diag is not None:
       phone.update(diag.tel)
-    phone['mode'] = 'drive'
+    phone['mode'] = self.telemetry_mode
     try:
       self._event("jetlinkTelemetry", dead=bool(self.client.dead), **phone)
     except Exception:

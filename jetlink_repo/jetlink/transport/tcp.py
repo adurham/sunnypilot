@@ -40,7 +40,13 @@ class TcpTransport(StreamTransport):
     _tune(sock)
     # (socket connected to the server's frame port, its token); see use_datagrams
     self._udp: tuple[socket.socket, int] | None = None
-    self._drops_at = _softnet_dropped()
+    self._drops_at = softnet_dropped()
+    # What carries the comma's cable when it is not the gadget, asked at each
+    # hello: () -> the link keys of a USB Ethernet adapter (medium 'eth', its
+    # rate and driver, ethernet.hello_link), or None for the gadget's USB. The
+    # comma's connect sets it (jetlink.openpilot.link.connect); unset, the
+    # cable is the gadget's, as it always was.
+    self.cable_medium = None
 
   def on_the_cable(self) -> bool:
     """Is either end the comma's cable address? Then this is a phone's USB
@@ -52,13 +58,26 @@ class TcpTransport(StreamTransport):
       return False
 
   def link_info(self) -> dict:
-    return usb_link_info('cable', udc_speed()) if self.on_the_cable() else {'kind': 'tcp'}
+    """On the cable, its kind and how it is carried: a USB Ethernet adapter's
+    keys (cable_medium) where it is one, whose device controller is idle and
+    has no speed to say, else the speed the gadget's controller negotiated.
+    The kind stays 'cable' either way, which every server reads."""
+    if not self.on_the_cable():
+      return {'kind': 'tcp'}
+    try:
+      medium = self.cable_medium() if self.cable_medium is not None else None
+    except Exception as e:
+      log.warning("jetlink: could not tell what carries the cable (%s); saying the gadget's", e)
+      medium = None
+    if medium:
+      return {'kind': 'cable', **medium}
+    return usb_link_info('cable', udc_speed())
 
   def net_drops(self) -> int:
     """Every CPU's receive backlog drops since this link came up
     (/proc/net/softnet_stat): a receive core starved of time shows here
     before anywhere else. -1 where it cannot be read."""
-    now = _softnet_dropped()
+    now = softnet_dropped()
     return -1 if now < 0 or self._drops_at < 0 else now - self._drops_at
 
   # -- frames as datagrams ---------------------------------------------------
@@ -172,8 +191,10 @@ class TcpTransport(StreamTransport):
         pass
 
 
-def _softnet_dropped(path: str = '/proc/net/softnet_stat') -> int:
-  """The kernel's receive backlog drops, all CPUs: the second column, in hex."""
+def softnet_dropped(path: str = '/proc/net/softnet_stat') -> int:
+  """The kernel's receive backlog drops, all CPUs: the second column, in hex.
+  -1 where it cannot be read. The comma's owner counts them too, while a USB
+  Ethernet adapter carries the cable (ethernet.Counters)."""
   try:
     with open(path) as f:
       return sum(int(line.split()[1], 16) for line in f if line.strip())

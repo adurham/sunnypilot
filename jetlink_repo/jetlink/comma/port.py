@@ -230,10 +230,14 @@ class Port:
     self.said_hot = False
     self.temp: float | None = None
 
-  def update(self, now: float | None = None, configured: bool = False, charge: bool = False) -> None:
+  def update(self, now: float | None = None, configured: bool = False, charge: bool = False,
+             ethernet: bool = False) -> None:
     """configured: a host had the gadget configured at the last cycle, so the
     device side is on. charge: the link is set to iOS with phone charging on,
-    so a host that powers the comma is asked to charge from it instead."""
+    so a host that powers the comma is asked to charge from it instead.
+    ethernet: the cable is a USB Ethernet adapter the comma hosts on this
+    port, so hosting a device here is the link and none of the rules that
+    keep the port for a chestnut or a Jetson apply."""
     if not self.cleared:
       # whatever an owner killed mid-hold left behind. Not under a live link:
       # an owner started after one that died can find a borrower still on the
@@ -264,6 +268,18 @@ class Port:
       self.plugged = True
     elif self.plugged and lasted >= UNPLUGGED:
       self._unplugged()
+    if ethernet:
+      # The comma hosts the USB Ethernet adapter, which is the whole point of
+      # the port in this mode: nothing here holds it as a device, asks the far
+      # end for a host or charges a phone. A hold a previous link or owner
+      # left would keep the port at sink and the adapter off the bus, so it
+      # goes before anything else looks at the roles.
+      if self.held:
+        gadget.log.warning("jetlink: an Ethernet adapter is on the USB-C port; letting the device hold go")
+        run_script('off')
+        self.held = False
+      self.settled = True
+      return
     if role == 'sink' and data == 'ufp':
       if not configured:
         self._keep_the_device_on(now)

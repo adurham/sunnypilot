@@ -80,8 +80,60 @@ def connect(log, loan, deadline: float | None = None, name: str | None = None, w
     # the panels name the phone; the owner records it only while it holds the dial itself
     gadget.note_link('cable', peer)
     log.warning("jetlink: the phone dialed in from %s", peer)
-    return JetlinkClient.open_socket(sock, deadline=deadline, name=name)
+    client = JetlinkClient.open_socket(sock, deadline=deadline, name=name)
+    # the cable may be a USB Ethernet adapter's rather than the gadget's: the
+    # hello says so, with the adapter's rate and not the idle controller's
+    client.t.cable_medium = cable_medium
+    return client
   return JetlinkClient.open_borrowed_ffs(loan.mount, loan.udc, bounce=loan.bounce, deadline=deadline, name=name)
+
+
+def cable_medium() -> dict | None:
+  """What carries a phone's cable when it is not the gadget, for the hello
+  (TcpTransport.cable_medium): a USB Ethernet adapter's link keys
+  (ethernet.hello_link) while the owner's record says its medium is eth, None
+  while it says anything else. Without a live record (no owner since boot,
+  one that stopped or died, or one that could not write it) the port says: a
+  ready adapter on it carries the cable. Files only, at each hello."""
+  from jetlink.comma import ethernet
+  record = gadget.owner_status()
+  if record is None or not gadget.owner_alive(record):
+    dev = ethernet.adapter()
+    return ethernet.hello_link(dev) if dev else None
+  if record.get('medium') != 'eth':
+    return None
+  eth = record.get('eth')
+  return ethernet.hello_link(eth.get('dev') if isinstance(eth, dict) else None)
+
+
+def drive_gate(parts, client) -> str | None:
+  """Why the large model may not drive over `client`'s link, or None when it
+  may: the joining model's drive gate (JoiningModelState `shadow`), asked once
+  a link is ready, so the param moved mid-link counts from the next join. A
+  phone's cable on a USB Ethernet adapter, by what the hello said of it
+  (client.link) or, for a cable whose hello said no medium, by what carries
+  the cable now (cable_medium), drives only with the fork's yes: the
+  adapter's ethernet_drive() answering True when it has the member
+  (interface.ModelSide), else its param on (Settings.ethernet_drive); without
+  it the large model runs in shadow. Files only; raising is a no
+  (JoiningModelState._may_not_drive)."""
+  said = getattr(client, 'link', None)
+  said = said if isinstance(said, dict) else {}
+  eth = said.get('medium') == 'eth'
+  if not eth and said.get('kind') == 'cable':
+    eth = (cable_medium() or {}).get('medium') == 'eth'
+  if not eth:
+    return None
+  ask = getattr(parts.op, 'ethernet_drive', None)
+  if ask is not None:
+    # the adapter's own switch decides, and the param is not read
+    if ask() is True:
+      return None
+    return "the phone's cable is a USB Ethernet adapter and the fork's Ethernet drive switch (ethernet_drive) is off"
+  if parts.settings.ethernet_drive():
+    return None
+  key = parts.op.keys.ethernet_drive
+  return f"the phone's cable is a USB Ethernet adapter and {key or 'the Ethernet drive param'} is off"
 
 
 class Link:

@@ -34,14 +34,15 @@ PROGRESS_MIN_INTERVAL = 0.25
 # downloading, download and upload {got_mb, total_mb}, download_stalled
 # {retry_s}, reconnecting {why: lost, behind, load_failed or bad_output},
 # build {eta_s}. downloading is the comma fetching the model, download the
-# server fetching it itself. From download on they are stage names, and the
+# server fetching it itself. shadow is a large model that runs and may not
+# drive (joining's drive gate). From download on they are stage names, and the
 # server's stages are its own:
 # a server can add one, so a fork falls back to `msg` for a code it does not
 # know. A server message with no stage has no code
 PROGRESS_CODES = ('waiting_for_host', 'finding_model', 'model_missing', 'ready_waiting_window', 'reconnecting',
                   'connecting', 'downloading', 'download_stalled', 'download_failed', 'downloaded_waiting_host',
                   'engine_ready', 'failed', 'download', 'upload', 'patch', 'parse', 'convert', 'compile', 'build',
-                  'load', 'warm')
+                  'load', 'warm', 'shadow')
 
 
 def estimated_build_seconds(size: int) -> int:
@@ -177,7 +178,10 @@ def link_transport(mode: str | None = None, live: dict | None = None) -> str:
       # took the dial itself noted it in the link record
       peer = gadget.link_state()[1]
     if kind == 'cable':
-      return f"iOS over USB ({peer})" if peer else "iOS over USB"
+      # an iPhone's cable is a network either way; how it is carried is the
+      # owner's medium, and an adapter on the comma's port says Ethernet
+      where = 'Ethernet' if (live or {}).get('medium') == 'eth' else 'USB'
+      return f"iOS over {where} ({peer})" if peer else f"iOS over {where}"
   except Exception:
     pass
   return "USB"

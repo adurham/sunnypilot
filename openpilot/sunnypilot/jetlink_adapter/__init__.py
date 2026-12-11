@@ -47,6 +47,13 @@ _AGNOS = os.path.isfile('/AGNOS')
 # anything else: off. Read by bumpless_handback() once per modeld start, when jetlink builds its joining model (the
 # link on only), never on the frame thread: `touch` or `rm` it while parked, and the next drive has it
 BUMPLESS_FLAG = Path('/data/jetlink_bumpless_on')
+# The Ethernet drive switch (jetlink joining's drive gate, interface.ModelSide.ethernet_drive; FORK.md row 188): a file
+# and not a Params key, for the same reason. Present: the phone's large model may DRIVE when its cable is a USB
+# Ethernet adapter on the comma's port. Absent, unreadable or anything else: it runs there in shadow only (its frames
+# sent and its answers read, never published, never in control, the small model driving every frame). Read by
+# ethernet_drive() on jetlink's join thread once per link that is ready and only for a link whose hello said Ethernet,
+# never for the gadget's and never on the frame thread: `touch` or `rm` it while parked, and the next link has it
+ETHERNET_DRIVE_FLAG = Path('/data/jetlink_ethernet_drive_on')
 
 
 def _params_dir() -> Path:
@@ -199,6 +206,21 @@ def _adapter_class():
       # but True as off, and asks only while JetlinkLink is on
       try:
         return BUMPLESS_FLAG.is_file()
+      except Exception:
+        return False
+
+    def ethernet_drive(self) -> bool:
+      # jetlink.openpilot.interface.ModelSide.ethernet_drive (optional): may the phone's large model DRIVE over a USB
+      # Ethernet adapter on the comma's port (jetlink comma.ethernet; Ethernet R0)? Without a yes jetlink runs it in
+      # shadow there: swapped in only with nothing in control, every frame sent and its answer read and logged
+      # (jetlinkTelemetry mode 'shadow', jetlinkLink once a second), never published, never in control, never
+      # offered (the joining model reads 'joining', not 'ready'); the small model drives every frame. With the member
+      # jetlink reads no JetlinkEthernetDrive param, so no key is added to params_keys.h and libparams_c is not rebuilt.
+      # Off unless ETHERNET_DRIVE_FLAG exists; jetlink takes a raise or any answer but True as off (shadow), asks only
+      # for a link whose hello said Ethernet, once per ready link, on its join thread, and only while JetlinkLink is on.
+      # The gadget's cable (no adapter on the port) is never asked and drives as before
+      try:
+        return ETHERNET_DRIVE_FLAG.is_file()
       except Exception:
         return False
 

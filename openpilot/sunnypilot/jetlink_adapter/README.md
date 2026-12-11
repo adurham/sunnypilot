@@ -10,7 +10,10 @@ at 0 every hook answers as if jetlink did not exist (`tests/test_default_off.py`
 link off, by jetlink's design: hardwared binds the shutdown/alert hooks (fail-open: a jetlink failure never blocks
 a power-off), and the launch script's boot hook is skipped unless the param file is non-zero.
 
-Pins: `jetlink_repo` (adurham/jetlink, fork of zoompilot/jetlink) vendored at `8e1baf8`
+Pins: `jetlink_repo` (adurham/jetlink, fork of zoompilot/jetlink) vendored at `befc4f1`
+(`jetlink/ethernet-on-car-2026-12-10`, jetlink/ tree `ba07463c`: `8e1baf8` + `8114c04` the iPhone's cable on a USB
+Ethernet adapter + `0b41c38` Ethernet R0, the phone's big model in SHADOW over Ethernet unless
+`/data/jetlink_ethernet_drive_on` exists (`FORK.md` row 188) + `befc4f1` tests only); `8e1baf8` is
 (`lane/handback-2026-12-04`: `6745da6` + `aff4780` the bumpless hand-back, off unless `/data/jetlink_bumpless_on`
 exists, + `8e1baf8` the link-timeout diagnostics, logging only); `6745da6` is
 (`lane/marks-car-2026-12-02`: Jetlink `809da38`, the car's warm hand-back lineage, + the thumbs-marks
@@ -33,3 +36,9 @@ power port:
 3. Offroad bench first (Benchmark -> 1 Minute / 10 Minutes in the app), then a parked onroad cycle watching
    `modelV2.big`, then a short drive with the small model as fallback.
 4. Roll back: `JetlinkLink` = 0 and reboot.
+
+Over a USB Ethernet adapter on the comma's port instead of the cable (`FORK.md` row 188): no gadget, the same
+192.168.60.1 network on the adapter, nothing to change in the app. The big model runs there in SHADOW only (every
+frame sent and answered, never published, never in control; the small model drives) unless
+`/data/jetlink_ethernet_drive_on` exists: `touch` it parked to let it drive over Ethernet, `rm` it to go back to
+shadow; read once per link, no rebuild, no Params key.
