@@ -50,9 +50,13 @@ BUMPLESS_FLAG = Path('/data/jetlink_bumpless_on')
 # The Ethernet drive switch (jetlink joining's drive gate, interface.ModelSide.ethernet_drive; FORK.md row 188): a file
 # and not a Params key, for the same reason. Present: the phone's large model may DRIVE when its cable is a USB
 # Ethernet adapter on the comma's port. Absent, unreadable or anything else: it runs there in shadow only (its frames
-# sent and its answers read, never published, never in control, the small model driving every frame). Read by
-# ethernet_drive() on jetlink's join thread once per link that is ready and only for a link whose hello said Ethernet,
-# never for the gadget's and never on the frame thread: `touch` or `rm` it while parked, and the next link has it
+# sent and its answers read, never published, never in control, the small model driving every frame, its cost on that
+# frame bounded and the shadow off for the rest of the modeld run after 3 let-gos). Read by ethernet_drive() on
+# jetlink's join thread once per link that is ready, and only for a phone's cable the comma cannot say is the gadget's
+# (an adapter on the port, or no live gadget owner saying the gadget's: jetlink fails closed); never for the gadget's
+# cable and never on the frame thread. Its answer holds for that link's life: `touch` or `rm` it while parked, and the
+# next link has it. Removed while a link is up, it does not stop a large model already driving over Ethernet; that
+# goes when its link ends or it hands back
 ETHERNET_DRIVE_FLAG = Path('/data/jetlink_ethernet_drive_on')
 
 
@@ -217,8 +221,10 @@ def _adapter_class():
       # offered (the joining model reads 'joining', not 'ready'); the small model drives every frame. With the member
       # jetlink reads no JetlinkEthernetDrive param, so no key is added to params_keys.h and libparams_c is not rebuilt.
       # Off unless ETHERNET_DRIVE_FLAG exists; jetlink takes a raise or any answer but True as off (shadow), asks only
-      # for a link whose hello said Ethernet, once per ready link, on its join thread, and only while JetlinkLink is on.
-      # The gadget's cable (no adapter on the port) is never asked and drives as before
+      # for a phone's cable it cannot say is the gadget's (an adapter on the port, or no live owner saying the
+      # gadget's), once per ready link (the answer holds for that link: a removal takes effect at the next one), on
+      # its join thread, and only while JetlinkLink is on. The gadget's cable (a live owner on the gadget, nothing on
+      # the port) is never asked and drives as before
       try:
         return ETHERNET_DRIVE_FLAG.is_file()
       except Exception:

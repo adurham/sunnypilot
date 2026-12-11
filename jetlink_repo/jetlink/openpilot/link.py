@@ -18,11 +18,13 @@ ended up with.
 from __future__ import annotations
 
 import functools
+import ipaddress
 import threading
 import time
 from pathlib import Path
 
 from jetlink.comma import gadget
+from jetlink.transport.tcp import CABLE_ADDRESS
 
 # how long one attempt holds the gadget open waiting for a host. Not a deadline
 # on the large model: JoiningModelState retries for the drive, since the Jetson
@@ -94,46 +96,150 @@ def cable_medium() -> dict | None:
   (ethernet.hello_link) while the owner's record says its medium is eth, None
   while it says anything else. Without a live record (no owner since boot,
   one that stopped or died, or one that could not write it) the port says: a
-  ready adapter on it carries the cable. Files only, at each hello."""
+  ready adapter on it carries the cable. Files only, at each hello.
+
+  Never raises: a fact that does not read is left out and the next one asked
+  (a record that does not read is no record; an adapter whose rate or driver
+  does not read is still Ethernet, {'medium': 'eth'}; a port that does not
+  read says nothing), so the hello is said whatever fails. What the hello
+  says no longer decides who drives: the drive gate reads the comma's own
+  facts itself (cable_carrier)."""
   from jetlink.comma import ethernet
-  record = gadget.owner_status()
-  if record is None or not gadget.owner_alive(record):
-    dev = ethernet.adapter()
-    return ethernet.hello_link(dev) if dev else None
+  try:
+    record = gadget.owner_status()
+    live = record is not None and gadget.owner_alive(record)
+  except Exception:
+    record, live = None, False
+  if not live:
+    try:
+      dev = ethernet.adapter()
+    except Exception:
+      return None
+    return _hello_link(ethernet, dev) if dev else None
   if record.get('medium') != 'eth':
     return None
   eth = record.get('eth')
-  return ethernet.hello_link(eth.get('dev') if isinstance(eth, dict) else None)
+  return _hello_link(ethernet, eth.get('dev') if isinstance(eth, dict) else None)
+
+
+def _hello_link(ethernet, dev) -> dict:
+  """ethernet.hello_link(dev), or the medium alone where its rate or driver
+  does not read."""
+  try:
+    return ethernet.hello_link(dev)
+  except Exception:
+    return {'medium': 'eth'}
+
+
+# The cable's network, the gadget's NCM function's and a USB Ethernet
+# adapter's alike (jetlink-root.sh's COMMA_ADDR and DHCP range): a link whose
+# own socket has an address in it is a phone's cable, whatever its hello said
+CABLE_NETWORK = ipaddress.ip_network(f'{CABLE_ADDRESS}/24', strict=False)
+
+
+def on_the_cable(client) -> bool:
+  """Is `client`'s link a phone's cable, by its own socket's addresses, local
+  or peer, in CABLE_NETWORK? The gadget's cable and a USB Ethernet adapter's
+  both are: the port, not the address, tells them apart (cable_carrier). A
+  socket whose addresses do not read is taken for one, so the gate fails
+  closed; no socket at all (the gadget's FunctionFS: a Jetson, a Mac on USB)
+  is not the cable."""
+  sock = getattr(getattr(client, 't', None), 'sock', None)
+  if sock is None:
+    return False
+  try:
+    addresses = (sock.getsockname()[0], sock.getpeername()[0])
+  except Exception:
+    return True
+  return any(_on_the_cable_network(address) for address in addresses)
+
+
+def _on_the_cable_network(address) -> bool:
+  try:
+    ip = ipaddress.ip_address(address)
+  except (TypeError, ValueError):
+    return False
+  ip = getattr(ip, 'ipv4_mapped', None) or ip
+  return ip.version == 4 and ip in CABLE_NETWORK
+
+
+def cable_carrier() -> tuple[str, str]:
+  """What carries the phone's cable now, from the comma's own facts and never
+  the hello's: 'gadget' when the gadget owner's live status record says its
+  medium is the gadget's USB network and no USB Ethernet adapter is on the
+  USB-C port, ready or waited on (ethernet.find, not .adapter: one the bind
+  race left on a CDC driver counts); 'eth' when one is on the port, or the
+  owner says its cable is on one; 'unknown' when either does not read, no
+  live owner says, or it says anything else. With what it read, for the log.
+  Files only (the record, one listdir of /sys/class/net); never raises."""
+  from jetlink.comma import ethernet
+  try:
+    record = gadget.owner_status()
+    live = record is not None and gadget.owner_alive(record)
+    medium = record.get('medium') if live else None
+  except Exception as e:
+    return 'unknown', f"the owner's record did not read ({type(e).__name__}: {e})"
+  try:
+    found = ethernet.find()
+  except Exception as e:
+    return 'unknown', f"the USB-C port did not read ({type(e).__name__}: {e})"
+  if found is not None:
+    return 'eth', f"{found.dev} on {found.driver or 'no driver'} on the USB-C port"
+  if not live:
+    return 'unknown', 'no live owner record says what carries it'
+  if medium == 'usb':
+    return 'gadget', "the owner says the gadget's, and nothing is on the USB-C port"
+  if medium == 'eth':
+    return 'eth', 'the owner says one, waited for on the USB-C port'
+  return 'unknown', f"the owner's record says medium {medium!r}"
 
 
 def drive_gate(parts, client) -> str | None:
   """Why the large model may not drive over `client`'s link, or None when it
-  may: the joining model's drive gate (JoiningModelState `shadow`), asked once
-  a link is ready, so the param moved mid-link counts from the next join. A
-  phone's cable on a USB Ethernet adapter, by what the hello said of it
-  (client.link) or, for a cable whose hello said no medium, by what carries
-  the cable now (cable_medium), drives only with the fork's yes: the
-  adapter's ethernet_drive() answering True when it has the member
+  may: the joining model's drive gate (JoiningModelState `shadow`).
+
+  Asked once per link, on the join thread, when the link is ready, and the
+  answer holds for the link's life: the fork's switch read here is not read
+  again, so a switch turned off takes effect at the next link, and a large
+  model already driving over Ethernet drives on until its link ends or it
+  hands back (JoiningModelState._may_not_drive).
+
+  Fails closed on a phone's cable. A link is the cable when its own socket is
+  on the cable network (on_the_cable), or its hello said a cable or Ethernet;
+  it drives without the fork's yes only when the comma says it is the
+  gadget's (cable_carrier: the owner's live record says the gadget and no
+  USB Ethernet adapter is on the port) and its hello did not say Ethernet.
+  Anything else, an adapter on the port, a record that is missing, stale or
+  says another medium, a read that fails, is taken for a USB Ethernet
+  adapter, which drives only with the fork's yes: the adapter's
+  ethernet_drive() answering True when it has the member
   (interface.ModelSide), else its param on (Settings.ethernet_drive); without
-  it the large model runs in shadow. Files only; raising is a no
-  (JoiningModelState._may_not_drive)."""
+  it the large model runs in shadow. Every other link (the gadget's
+  FunctionFS, a LAN) drives as before and nothing is read for it. Files only;
+  a member that raises raises, which the joining model takes for a no."""
   said = getattr(client, 'link', None)
   said = said if isinstance(said, dict) else {}
-  eth = said.get('medium') == 'eth'
-  if not eth and said.get('kind') == 'cable':
-    eth = (cable_medium() or {}).get('medium') == 'eth'
-  if not eth:
+  if not (on_the_cable(client) or said.get('kind') == 'cable' or said.get('medium') == 'eth'):
     return None
+  carrier, how = cable_carrier()
+  if carrier == 'gadget':
+    if said.get('medium') != 'eth':
+      return None
+    carrier, how = 'unknown', f'its hello said a USB Ethernet adapter, the owner the gadget: {how}'
+  if carrier == 'eth':
+    what = f"the phone's cable is a USB Ethernet adapter ({how})"
+  else:
+    what = f"what carries the phone's cable is not known ({how}), so it is taken for a USB Ethernet adapter"
   ask = getattr(parts.op, 'ethernet_drive', None)
   if ask is not None:
     # the adapter's own switch decides, and the param is not read
     if ask() is True:
       return None
-    return "the phone's cable is a USB Ethernet adapter and the fork's Ethernet drive switch (ethernet_drive) is off"
+    return f"{what} and the fork's Ethernet drive switch (ethernet_drive) is off"
   if parts.settings.ethernet_drive():
     return None
   key = parts.op.keys.ethernet_drive
-  return f"the phone's cable is a USB Ethernet adapter and {key or 'the Ethernet drive param'} is off"
+  return f"{what} and {key or 'the Ethernet drive param'} is off"
 
 
 class Link:

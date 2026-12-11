@@ -31,17 +31,25 @@ drive with MADS on), which starves the driver monitoring model under
 selfdrived's frequency floor (commIssue).
 
 One exception, the drive gate (`shadow`, never without one): a link the large
-model may not drive over, a phone's cable on a USB Ethernet adapter without
-the fork's yes (link.drive_gate), still runs, in shadow, so that link can be
-measured before it ever drives. Asked on the join thread once the link is
-ready. Its large model is swapped in where any swap lands, on a frame with
-nothing in control, and then runs every frame whatever is in control and
-never takes over: its frame goes out before the small model's run and its
-answer is read after, and the small model drives every frame. That is the
-cost the paragraph above names, paid on purpose and over that link only. It
-is let go as a driving one hands back (lost, not finite, behind) and when the
-frames it costs modeld near selfdrived's lag limit (DROP_LIMIT), unpublished,
-and the small model, which ran every frame, keeps its history.
+model may not drive over, a phone's cable the comma cannot say is the
+gadget's, so a USB Ethernet adapter's, without the fork's yes
+(link.drive_gate), still runs, in shadow, so that link can be measured before
+it ever drives. Asked on the join thread once the link is ready, and once:
+its answer holds for the link's life. Its large model is swapped in where any
+swap lands, on a frame with nothing in control, and then runs every frame
+whatever is in control and never takes over: its frame goes out before the
+small model's run and its answer is read after, and the small model drives
+every frame, on what modeld handed the frame as it was handed it. That is the
+cost the paragraph above names, paid on purpose, over that link only, and
+bounded: each frame's link work and the whole frame are timed against a
+budget (SHADOW_COST_BUDGET, SHADOW_STEP_BUDGET) and its waits on the link
+held to SHADOW_IO_WAIT. It is let go as a driving one hands back (lost, not
+finite, behind), past its budget, and when the frames it costs modeld near
+selfdrived's lag limit (DROP_LIMIT), unpublished, and the small model, which
+ran every frame, keeps its history. A let-go is the shadow's own: nothing the
+driver sees or a hand-back reads moves. SHADOW_LET_GO_MAX let-gos and it is off
+until modeld restarts, and none is swapped in while modeld still drops frames
+(SHADOW_SWAP_DROP_RATIO).
 
 Two rules the swap keeps:
 
@@ -64,8 +72,10 @@ from collections import deque
 
 from jetlink import protocol as P
 from jetlink.comma import gadget
+from jetlink.openpilot.latency import percentile
 from jetlink.openpilot.linkdiag import LinkDiag, is_timeout
-from jetlink.openpilot.model_state import HOLD_WINDOW, JetlinkModelState, telemetry_fields
+from jetlink.openpilot.model_state import (HOLD_FRAME, HOLD_WINDOW, PROVING_FRAMES, SETTLING_FRAMES, JetlinkModelState,
+                                           telemetry_fields)
 from jetlink.transport.priority import background_thread
 
 # after a join fails or the large model dies mid-drive. Long enough not to
@@ -124,26 +134,73 @@ BEHIND = 'jetlink fell behind'
 # a NaN or an inf in an output: a host that answers, wrongly. A lag and not a
 # drop, the link is kept, and the next swap starts the host from a reset
 BAD_OUTPUT = 'jetlink output not finite'
+# a large model in shadow whose frames cost the small model's frame more than
+# its budget (SHADOW_COST_BUDGET, SHADOW_STEP_BUDGET). Never a driving one's
+COSTLY = 'jetlink cost the frame too much in shadow'
 # what modeld_v2 builds the frame's inputs from: the small bundle's desire
 # name and optional slots, read off the small model whichever drives
 SMALL_READS = ('desire_key', 'numpy_inputs')
 # why a built model was let go before it drove
 NOT_UP = 'could not bring up the large model'
-# and as the leave says it to the server (protocol.Msg.LEAVE)
-LEAVING = {LOST: P.LEAVE_LOST, BEHIND: P.LEAVE_BEHIND}
+# and as the leave says it to the server (protocol.Msg.LEAVE): a shadow too
+# costly for the comma is the comma falling behind the large model
+LEAVING = {LOST: P.LEAVE_LOST, BEHIND: P.LEAVE_BEHIND, COSTLY: P.LEAVE_BEHIND}
 # the demotes that count as lag, which says nothing about the cable
 LAGS = (BEHIND, BAD_OUTPUT)
 # and as the panel's one line says it while the join tries again, with the
 # `why` of its progress code (status.PROGRESS_CODES 'reconnecting')
 RECONNECTING = {LOST: ('reconnecting', 'lost'), BEHIND: ('fell behind, reconnecting', 'behind'),
                 NOT_UP: ('load failed, reconnecting', 'load_failed'),
-                BAD_OUTPUT: ('bad output, reconnecting', 'bad_output')}
+                BAD_OUTPUT: ('bad output, reconnecting', 'bad_output'),
+                COSTLY: ('too slow in shadow, reconnecting', 'behind')}
 # how long a model name the comma's index did not have stays the sha's
 NAME_RETRY = 30.0
 # how often the large model in shadow says how it is doing, and the owner's
 # USB Ethernet link counters go to the drive's log (the writer's)
 SHADOW_LOG_PERIOD = 10.0
 LINK_LOG_PERIOD = 1.0
+# What the large model in shadow may cost the small model's frame, which waits
+# on each of its calls. Timed every frame on the monotonic clock: its link
+# work (prepare and send before the small model's run, end after; a frame
+# not split, its whole run) and the whole frame (its prepare to its end, the
+# small model's run between). The comma's own numbers (F-JLSHADOW-2026-12-03,
+# the 2026-12-01 drive): the small model 33.0 ms p50 and 34.1 p95 of the
+# 50 ms frame, modeld's own work around run() the 4 ms past HOLD_FRAME; the
+# large model's warp 3.1 to 3.3 ms p50 (p95 3.4 to 3.6), its send 3.3 (3.4),
+# its parse under 1 ms. So a shadow may cost 50 - 4 - 34.1 = 11.9 ms at the
+# small model's p95 before modeld drops camera frames: its link work's budget
+# is 10 ms, and the whole frame's HOLD_FRAME. A few ms would let every shadow
+# go: its warp and send alone are ~6.6. Over either on SHADOW_OVER_IN_A_ROW
+# counted frames in a row, or either's p95 over the last SHADOW_BUDGET_WINDOW
+# frames past it, and it is let go (COSTLY), unpublished
+SHADOW_COST_BUDGET = 0.010
+SHADOW_STEP_BUDGET = HOLD_FRAME
+SHADOW_OVER_IN_A_ROW = 3
+SHADOW_BUDGET_WINDOW = 100
+# a window's p95 is judged from this many frames (a second)
+SHADOW_P95_FRAMES = PROVING_FRAMES
+# its first frames are not counted: the first carries the history reset with
+# no answer to hold in its place, and a Mac's first answer is ~100 ms of
+# CoreML warm-up (model_state forgives their holds the same way)
+SHADOW_SETTLING_FRAMES = SETTLING_FRAMES
+# the most a frame in shadow waits on the link, in its send and in its end
+# (JetlinkModelState.io_wait), on top of the hold: its answer is read after
+# the small model's ~33 ms run, by when a phone that keeps up has answered
+# (residence ~18 ms p50, wire ~2), and a reply not in by then is a held frame,
+# not the small model's frame waiting
+SHADOW_IO_WAIT = 0.005
+# let-gos of the shadow in one modeld run, whatever the reason (lost, not
+# finite, behind, costly), before it is off until modeld restarts. Each
+# let-go is followed by a swap back in after the backoff, and each swap and
+# let-go restarts modeld's dropped-frame filter (handovers): a shadow that
+# kept going would hide lag from selfdrived for as long as it flapped
+SHADOW_LET_GO_MAX = 3
+# and no shadow is swapped in again while modeld still drops camera frames
+# past half its lag limit
+SHADOW_SWAP_DROP_RATIO = DROP_LIMIT / 2
+# the panel's line for a link the large model may not drive over once the
+# shadow is off for the run
+SHADOW_OFF = 'not running in shadow again until modeld restarts'
 # The warm hand-back (JoiningModelState(warm_handback=True); off by default,
 # and off is main's frame path call for call). A hand-back resets the small
 # model, and its first frames from the reset plan whatever their empty history
@@ -228,6 +285,75 @@ def plan_point(outputs) -> tuple[float, float, float] | None:
 def said_points(points) -> str:
   """Plans as the record says them: speed now and 2.2 s ahead, lateral position 2.2 s ahead."""
   return '; '.join('no plan' if p is None else f'{p[0]:.1f}->{p[1]:.1f} m/s y {p[2]:+.2f} m' for p in points) or 'none'
+
+
+class ShadowBudget:
+  """One of the shadow's frame times against its budget (SHADOW_COST_BUDGET,
+  SHADOW_STEP_BUDGET), frame by frame: over when it is past `limit` on
+  SHADOW_OVER_IN_A_ROW frames in a row, or when the p95 of the last
+  SHADOW_BUDGET_WINDOW frames is (latency.percentile's nearest rank, judged
+  from SHADOW_P95_FRAMES on). Constant time a frame, on the frame thread: the
+  window's p95 is past the limit exactly when at least n - round(0.95 (n - 1))
+  of its n frames are."""
+
+  def __init__(self, limit: float):
+    self.limit = limit
+    self.window: deque = deque(maxlen=SHADOW_BUDGET_WINDOW)
+    self.over = 0        # frames in the window past the limit
+    self.in_a_row = 0
+
+  def add(self, value: float) -> str | None:
+    """One frame's time, in seconds: why it is over its budget, or None."""
+    window = self.window
+    if len(window) == window.maxlen and window[0] > self.limit:
+      self.over -= 1   # the oldest goes with this append
+    window.append(value)
+    past = value > self.limit
+    self.over += past
+    self.in_a_row = self.in_a_row + 1 if past else 0
+    if self.in_a_row >= SHADOW_OVER_IN_A_ROW:
+      return f"{value * 1e3:.1f} ms, past {self.limit * 1e3:.0f} ms {self.in_a_row} frames in a row"
+    n = len(window)
+    if n >= SHADOW_P95_FRAMES and self.over >= n - round(0.95 * (n - 1)):
+      return f"p95 {percentile(list(window), 0.95) * 1e3:.1f} ms over {n} frames, past {self.limit * 1e3:.0f} ms"
+    return None
+
+  def said(self) -> str:
+    """p50, p95 and max of the window, for the log (a sort: not every frame)."""
+    if not self.window:
+      return 'no frames counted yet'
+    values = list(self.window)
+    return (f"p50 {percentile(values, 0.5) * 1e3:.1f} p95 {percentile(values, 0.95) * 1e3:.1f} "
+            f"max {max(values) * 1e3:.1f} ms")
+
+  def p95_ms(self) -> float | None:
+    """The window's p95 in ms, for the runtime record: read on the writer's
+    thread, from a copy taken whole (deque.copy, under the GIL)."""
+    window = self.window.copy()
+    return round(percentile(list(window), 0.95) * 1e3, 1) if window else None
+
+
+class ShadowBuf:
+  """A camera buffer as the large model in shadow is handed it: its bytes
+  (`data`) a read-only view, so a write raises rather than reach the small
+  model's frame; anything else it has read through. JetlinkModelState reads
+  only the bytes' address (model_state._address), which is the same."""
+  __slots__ = ('_buf', 'data')
+
+  def __init__(self, buf):
+    self._buf = buf
+    self.data = memoryview(buf.data).toreadonly()
+
+  def __getattr__(self, name):
+    if name.startswith('_'):
+      raise AttributeError(name)
+    return getattr(self._buf, name)
+
+
+def _copied(values: dict) -> dict:
+  """A frame's inputs or transforms as the large model in shadow is handed
+  them: a dict of its own, every array in it a copy (a few dozen floats)."""
+  return {key: value.copy() if hasattr(value, 'copy') else value for key, value in values.items()}
 
 
 class JoiningModelState:
@@ -353,6 +479,22 @@ class JoiningModelState:
     self._shadow_frames = self._shadow_answers = self._shadow_held = 0
     self._shadow_said = 0.0
     self._shadow_error: str | None = None
+    # what its frames cost the small model's (SHADOW_COST_BUDGET: its link
+    # work; SHADOW_STEP_BUDGET: the whole frame), made afresh at each swap
+    self._shadow_cost = ShadowBudget(SHADOW_COST_BUDGET)
+    self._shadow_step = ShadowBudget(SHADOW_STEP_BUDGET)
+    # The shadow's own counts, apart from the drive's: its let-gos this run,
+    # the lost links and the rest among them, its backoff streak, and why it
+    # is off until modeld restarts (SHADOW_LET_GO_MAX), or None. _failures,
+    # _drops and _lags are the drive's: state()'s 'retrying', the panel's
+    # blame on the cable and a driving model's backoff, which a shadow, never
+    # in control, moves none of. All the frame thread's; the record writer
+    # and the join thread read them
+    self._shadow_let_gos = self._shadow_drops = self._shadow_lags = self._shadow_failures = 0
+    self._shadow_off: str | None = None
+    # whether a ready shadow held back from its swap (SHADOW_SWAP_DROP_RATIO)
+    # has been said, once a wait
+    self._shadow_wait_said = False
 
     # whether the large model has produced a frame; a first inference that
     # fails never announces readiness. Travels in modelV2.big and
@@ -539,10 +681,16 @@ class JoiningModelState:
       self._small_frames += 1
       if self._shadowing is not None:
         return self._run_shadow(bufs, transforms, inputs, after_enqueue)
-      if self._cold is not None:
-        return self._run_small_recorded(bufs, transforms, inputs, after_enqueue)
-      return self._small.run(bufs, transforms, inputs, after_enqueue)
+      return self._run_small(bufs, transforms, inputs, after_enqueue)
     return self._run_big(bufs, transforms, inputs, after_enqueue)
+
+  def _run_small(self, bufs, transforms, inputs, after_enqueue):
+    """A frame the small model drives: kept for a hand-back's record while
+    one is being taken (_cold), else its run() alone. A shadow's frames are
+    this same call, so its small model's frame is the one run() would make."""
+    if self._cold is not None:
+      return self._run_small_recorded(bufs, transforms, inputs, after_enqueue)
+    return self._small.run(bufs, transforms, inputs, after_enqueue)
 
   def _run_big(self, bufs, transforms, inputs, after_enqueue):
     big = self._big
@@ -773,27 +921,41 @@ class JoiningModelState:
     through the small model's run; one without the split runs whole, first.
     Its frames keep their own rules (model_state: HOLD_FRAME, behind), and
     its output goes nowhere. Let go unpublished when a frame fails (lost, or
-    not finite) or it falls behind, as a driving one hands back."""
+    not finite), it falls behind, or it costs the small model's frame past
+    its budget (SHADOW_COST_BUDGET, SHADOW_STEP_BUDGET), as a driving one
+    hands back.
+
+    The small model's frame is the one run() makes, by the same call
+    (_run_small), on what modeld handed this frame as it was handed it: the
+    large model gets copies of the inputs and transforms and the camera
+    buffers read-only (ShadowBuf), so nothing it does before the small
+    model's run or after it reaches what is published. Its waits on the link
+    are bounded at the swap (io_wait, SHADOW_IO_WAIT)."""
     big = self._big
     first = self._shadow_frames == 0
     split = all(callable(getattr(big, name, None)) for name in ('prepare', 'send', 'end'))
+    started = time.monotonic()
     try:
+      seen = ({name: ShadowBuf(buf) for name, buf in bufs.items()}, _copied(transforms), _copied(inputs))
       if split:
-        big.prepare(bufs, transforms, inputs)
+        big.prepare(*seen)
         big.send()
       else:
-        big.run(bufs, transforms, inputs, None)
+        big.run(*seen, None)
     except Exception as e:
       # before the small model ran this frame: it runs it now
       self._let_go_failed(e)
-      return self._run_small_recorded(bufs, transforms, inputs, after_enqueue)
-    result = self._run_small_recorded(bufs, transforms, inputs, after_enqueue)
+      return self._run_small(bufs, transforms, inputs, after_enqueue)
+    sent = time.monotonic()
+    result = self._run_small(bufs, transforms, inputs, after_enqueue)
+    ran = time.monotonic()
     if split:
       try:
         big.end()
       except Exception as e:
         self._let_go_failed(e)
         return result
+    done = time.monotonic()
     self._shadow_frames += 1
     if getattr(big, 'held', False):
       self._shadow_held += 1
@@ -806,11 +968,21 @@ class JoiningModelState:
       self._log.warning("jetlink: large model %s in shadow (%s); letting it go", behind, self._shadowing)
       self._let_go(BEHIND)
       return result
+    if self._shadow_frames > SHADOW_SETTLING_FRAMES:
+      # both counted every frame, so their windows are the same frames
+      cost = self._shadow_cost.add((sent - started) + (done - ran))
+      step = self._shadow_step.add(done - started)
+      if cost is not None or step is not None:
+        self._log.warning("jetlink: large model in shadow (%s) costs the small model's frame too much: %s; letting "
+                          "it go", self._shadowing, f'its link work {cost}' if cost else f'the frame {step}')
+        self._let_go(COSTLY)
+        return result
     now = time.monotonic()
     if first or now - self._shadow_said >= SHADOW_LOG_PERIOD:
       self._shadow_said = now
-      self._log.warning("jetlink: large model in shadow, not driving (%s): %d frames, %d answered, %d held",
-                        self._shadowing, self._shadow_frames, self._shadow_answers, self._shadow_held)
+      self._log.warning("jetlink: large model in shadow, not driving (%s): %d frames, %d answered, %d held; its link "
+                        "work %s, the frame %s", self._shadowing, self._shadow_frames, self._shadow_answers,
+                        self._shadow_held, self._shadow_cost.said(), self._shadow_step.said())
     return result
 
   def _let_go_failed(self, e: Exception) -> None:
@@ -823,23 +995,63 @@ class JoiningModelState:
     self._let_go(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST)
 
   def _let_go(self, why: str) -> None:
-    """The large model in shadow goes, unpublished, as a driving one hands
-    back: retired for the join thread to say goodbye to (a live link is kept
-    for the next attempt), counted (a lost link as a drop, a lag as a lag) and
-    backed off. The small model drove every frame of it, so its history is
-    whole and is kept: nothing is reset, recorded or faded. The frame's stall
-    is forgiven as a hand-back's (handovers)."""
+    """The large model in shadow goes, unpublished: retired for the join
+    thread to say goodbye to (a live link is kept for the next attempt) and
+    backed off on the shadow's own streak (_shadow_back_off). The small model
+    drove every frame of it, so its history is whole and is kept: nothing is
+    reset, recorded, warmed or faded, and nothing the driver or a hand-back
+    sees moves. It is counted as the shadow's own (a lost link as a drop, the
+    rest as lags), never in the drive's _drops and _lags, which name the
+    cable on the panel, nor its _failures, which read 'retrying' and back a
+    driving model off; _loading, which only a driving model's first answer
+    clears, is True throughout a shadow and left so. The frame's stall is
+    forgiven as at the shadow's swap (handovers: modeld restarts its
+    dropped-frame filter), and SHADOW_LET_GO_MAX of them in one run turn the
+    shadow off until modeld restarts, since each forgiveness would hide lag
+    from selfdrived."""
     big, self._big = self._big, None
     self._shadowing = None
-    if why in LAGS:
-      self._lags += 1
-    elif why == LOST:
-      self._drops += 1
+    self._shadow_let_gos += 1
+    if why == LOST:
+      self._shadow_drops += 1
+    else:
+      self._shadow_lags += 1
     with self._lock:
       self._retired = (big, why)
-    self._back_off()
+    self._shadow_back_off()
     self._handed_over()
-    self._loading = True
+    if self._shadow_off is None and self._shadow_let_gos >= SHADOW_LET_GO_MAX:
+      self._shadow_off = f"let go {self._shadow_let_gos} times this run, the last: {why}"
+      self._log.warning("jetlink: the large model was let go in shadow %d times this run (the last: %s); it does not "
+                        "run in shadow again until modeld restarts", self._shadow_let_gos, why)
+
+  def _shadow_back_off(self) -> None:
+    """_back_off's schedule for a shadow let go or not built, over the
+    shadow's own streak: one that held STABLE_SECONDS starts a new one. None
+    of the drive's: its failure streak, which state() and a driving model's
+    backoff read, and its replug skip are left as they are."""
+    held = time.monotonic() - self._joined_at if self._joined_at else 0.0
+    self._shadow_failures = 1 if self._joined_at and held > STABLE_SECONDS else self._shadow_failures + 1
+    self._joined_at = 0.0
+    n = self._shadow_failures
+    delay = REJOIN_DELAY_QUICK if n <= QUICK_RETRIES else min(REJOIN_DELAY * 2 ** (n - QUICK_RETRIES - 1),
+                                                              REJOIN_DELAY_MAX)
+    self._rejoin_at = time.monotonic() + delay
+    self._rejoin.set()
+    self._log.warning("jetlink: next attempt in %.0f s (shadow failure %d, held %.0f s; let go %d times this run)",
+                      delay, n, held, self._shadow_let_gos)
+
+  def _shadow_wait(self) -> str | None:
+    """Why a ready link's large model, one that may not drive, is not swapped
+    in as a shadow on this frame, or None: the shadow is off until modeld
+    restarts (SHADOW_LET_GO_MAX), or modeld still drops camera frames past
+    SHADOW_SWAP_DROP_RATIO. The link waits, pinged, as any ready link does."""
+    if self._shadow_off is not None:
+      return f'the shadow is off until modeld restarts ({self._shadow_off})'
+    if self._frame_drop_ratio > SHADOW_SWAP_DROP_RATIO:
+      return (f'modeld drops {self._frame_drop_ratio * 100:.2f} % of camera frames, over '
+              f'{SHADOW_SWAP_DROP_RATIO * 100:.2f} %')
+    return None
 
   def _maybe_swap(self) -> None:
     """Build the large model state from a join that has landed and swap it in,
@@ -852,15 +1064,33 @@ class JoiningModelState:
     swapped in the same way, on a frame with nothing in control: its first
     frame is the slow one, a reset with no answer to hold in its place. It
     then runs in shadow (_run_shadow) and the small model stays the one that
-    drives."""
+    drives. Such a link waits instead while the shadow is off for this run,
+    or modeld still drops frames (_shadow_wait); one that drives never does.
+
+    Nothing here or anywhere else takes a large model in shadow for one that
+    drives: _big set with _active the small model is a shadow exactly when
+    _shadowing is set, swapped in only from a join with nothing driving, and
+    only a gate that said None (shadow is None below) makes _active anything
+    but the small model. A shadow is never promoted: it is let go, and a
+    driving model is only ever a new link's, built afresh."""
     if self._joined is None or self._in_control or self._small_frames < SMALL_WARMUP_FRAMES:
       return
     with self._lock:
-      joined, self._joined = self._joined, None
       # the gate's answer for this link, set with it under the lock
       shadow = self._shadow_why
-      if joined is not None:
-        self._available = False
+      wait = self._shadow_wait() if shadow is not None and self._joined is not None else None
+      if wait is None:
+        joined, self._joined = self._joined, None
+        if joined is not None:
+          self._available = False
+      else:
+        joined = None
+    if wait is not None:
+      # said once a wait; the shadow turned off for the run was said as it was
+      if not self._shadow_wait_said and self._shadow_off is None:
+        self._shadow_wait_said = True
+        self._log.warning("jetlink: link ready, the large model's shadow waits: %s", wait)
+      return
     if joined is None:
       return
     client, spec = joined
@@ -873,7 +1103,11 @@ class JoiningModelState:
       self._log.exception("jetlink: could not bring up the large model, staying small")
       with self._lock:
         self._retired = (client, NOT_UP)
-      self._back_off()
+      # a shadow's on its own streak, as its let-go (_let_go)
+      if shadow is not None:
+        self._shadow_back_off()
+      else:
+        self._back_off()
       return
     self._big = big
     try:
@@ -891,10 +1125,20 @@ class JoiningModelState:
       self._shadowing = shadow
       self._shadow_frames = self._shadow_answers = self._shadow_held = 0
       self._shadow_said = 0.0
+      self._shadow_cost = ShadowBudget(SHADOW_COST_BUDGET)
+      self._shadow_step = ShadowBudget(SHADOW_STEP_BUDGET)
+      self._shadow_wait_said = False
       try:
         # its 1 Hz telemetry line says it does not drive (model_state's
         # `mode`): a drive's phone-driving time is counted from `drive` lines
         big.telemetry_mode = 'shadow'
+      except Exception:
+        pass
+      try:
+        # and no wait of its on the link holds the small model's frame past
+        # SHADOW_IO_WAIT (model_state.io_wait); a model that does not take it
+        # is held to its budget all the same (_run_shadow)
+        big.io_wait = SHADOW_IO_WAIT
       except Exception:
         pass
       self._log.warning("jetlink: the large model runs in shadow and will not drive: %s", shadow)
@@ -1192,7 +1436,13 @@ class JoiningModelState:
         self._available = shadow is None
         self._shadow_why = shadow
         self._joined = (client, spec)
-      if shadow is not None:
+      if shadow is not None and self._shadow_off is not None:
+        # nothing is offered and nothing swaps it in (_shadow_wait): pinged,
+        # it stays until it ends or modeld does
+        self._log.warning("jetlink: link ready; the large model may not drive over it (%s), and the shadow is off "
+                          "for this run (%s)", shadow, self._shadow_off)
+        self._report('connect', SHADOW_OFF, 'shadow')
+      elif shadow is not None:
         # nothing is offered: the first frame with nothing in control takes
         # it up in shadow (_maybe_swap), and it is pinged until then
         self._log.warning("jetlink: link ready, the large model will run in shadow: %s", shadow)
@@ -1206,7 +1456,16 @@ class JoiningModelState:
     """The drive gate (`shadow`) for a link that is ready: why its large
     model may not drive, or None. A gate that raises is a no, said once per
     error: the gate keeps the large model from driving, and a broken one must
-    not be what lets it."""
+    not be what lets it.
+
+    Asked once per ready link, here, and never again for it: its answer
+    holds for the link's life. A fork's switch turned off (on sunnypilot, the
+    file /data/jetlink_ethernet_drive_on removed) takes effect at the next
+    link, and a large model already driving over Ethernet drives on until its
+    link ends or it hands back; one turned on does not promote a shadow. The
+    keepalive does not ask again: what it would change is only a link still
+    waiting for its window, and it would read the gate's files every second
+    for the whole of a gadget's drive."""
     ask = self._ask_shadow
     if ask is None:
       return None
@@ -1393,17 +1652,27 @@ class JoiningModelState:
       # once per swap: the gadget the link runs on does not change under it
       kinds.clear()
       kinds[swapped_at] = gadget.link_kind()
+    active = big is not None and self._active is big
+    shadowing = self._shadowing
     return {'pid': pid, 'at': time.monotonic(), 'stopping': stopping, 'state': state,
-            'handovers': self._handovers, 'active': big is not None and self._active is big,
-            'last_output_at': self._output_at, 'held': bool(getattr(big, 'held', False)),
+            'handovers': self._handovers, 'active': active,
+            # a held frame published the one before it: only one that drives
+            'last_output_at': self._output_at, 'held': active and bool(getattr(big, 'held', False)),
             'sha256': sha, 'name': self._name_of(sha, names) if sha else None,
             'checkpoint': getattr(spec, 'checkpoint', None),
             'transport': kinds.get(swapped_at) if big is not None else None, 'drops': self._drops,
             'lags': self._lags,
             # why the large model runs in shadow and may not drive (the drive
-            # gate), and its frames there; None and zeros while it is not
-            'shadow': self._shadowing, 'shadow_frames': self._shadow_frames if self._shadowing else 0,
-            'shadow_held': self._shadow_held if self._shadowing else 0}
+            # gate), its frames there and what they cost the small model's
+            # (p95 ms over the budget's window); None and zeros while it is not
+            'shadow': shadowing, 'shadow_frames': self._shadow_frames if shadowing else 0,
+            'shadow_held': self._shadow_held if shadowing else 0,
+            'shadow_cost_p95_ms': self._shadow_cost.p95_ms() if shadowing else None,
+            'shadow_step_p95_ms': self._shadow_step.p95_ms() if shadowing else None,
+            # the shadow's own counts this run, apart from the drive's, and
+            # why it is off until modeld restarts (SHADOW_LET_GO_MAX), or None
+            'shadow_let_gos': self._shadow_let_gos, 'shadow_drops': self._shadow_drops,
+            'shadow_lags': self._shadow_lags, 'shadow_off': self._shadow_off}
 
   def _log_link(self) -> None:
     """The owner's link counters for a phone's cable on a USB Ethernet
@@ -1425,8 +1694,9 @@ class JoiningModelState:
       return
     self._link_logged_at = now
     # the line's own names (and cloudlog.event's) are never taken from the record
-    self._link_event('jetlinkLink', shadow=self._shadowing,
-                     **{k: v for k, v in eth.items() if k not in ('shadow', 'event', 'args', 'self')})
+    own = ('shadow', 'shadow_off', 'shadow_let_gos', 'event', 'args', 'self')
+    self._link_event('jetlinkLink', shadow=self._shadowing, shadow_off=self._shadow_off,
+                     shadow_let_gos=self._shadow_let_gos, **{k: v for k, v in eth.items() if k not in own})
 
   def _name_of(self, sha: str, names: dict) -> str:
     """The index's name, kept once it is one. The sha's stand-in (a model the

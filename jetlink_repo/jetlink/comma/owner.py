@@ -723,10 +723,12 @@ class Owner:
       # of the port — an adapter on it is the one thing that must stay the
       # host's. While the link is on. After the step, so the first gadget does
       # not wait on them. Put back only when the link is not wanted
-      # (release_tuning)
+      # (release_tuning). udc runs again only when an adapter came or went: a
+      # move between USB and iOS without one asks nothing, as 8e1baf8 never did
       if self.tuned is None:
         root.run('vm', 'apply')
-      root.run('udc', 'restore' if want[1] else 'apply')
+      if self.tuned is None or self.tuned[1] != want[1]:
+        root.run('udc', 'restore' if want[1] else 'apply')
       self.tuned = want
 
   def find_adapter(self, ios: bool) -> None:

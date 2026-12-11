@@ -168,6 +168,12 @@ class JetlinkModelState:
   # the telemetry line's `mode`: `drive`, or `shadow` from the joining model
   # while this runs without driving (its drive gate)
   telemetry_mode = 'drive'
+  # the most a frame waits on the link, in send() and in end(), set by the
+  # joining model while this runs in shadow (joining.SHADOW_IO_WAIT): there
+  # the small model's frame waits on every call of this one, and a reply not
+  # in by then is a held frame. None while it drives, which waits as the hold
+  # and the client's deadline say, every call as it always was
+  io_wait: float | None = None
 
   def __init__(self, client, spec, warp, *, face, log, event, marks=None):
     self._log = log
@@ -356,9 +362,12 @@ class JetlinkModelState:
     frame = self._frame
     self._frame_id += 1
     frame.telemetry = want_telemetry or time.monotonic() - self._last_logged >= TELEMETRY_PERIOD
+    # in shadow its own deadline (io_wait): a send that cannot finish in it
+    # fails the link rather than hold the small model's frame
+    bound = {} if self.io_wait is None else {'deadline': self.io_wait}
     try:
       frame.seq = self.client.infer_begin(self.warp.output, self.packed, self._frame_id, reset=self._need_reset,
-                                          want_state=frame.telemetry, skip_if_busy=self._can_hold)
+                                          want_state=frame.telemetry, skip_if_busy=self._can_hold, **bound)
     except Exception:
       self._log.warning("jetlink: frame %d send failed: %s", self._frame_id, getattr(self.client.t, 'last_send', {}))
       raise
@@ -371,12 +380,13 @@ class JetlinkModelState:
     else:
       self.latency.not_sent(self._frame_id)
 
-  def end(self, after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
+  def end(self, after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray] | None:
     """The sent frame's output, as modeld blocks on a chestnut's, but not past
     HOLD_FRAME once there is an output to publish again: a frame that long
     is a dropped camera frame. Only a stall past the client's deadline, or an
     output that is not finite, raises, into the joining state's demotion to
-    the small model."""
+    the small model. In shadow (io_wait) it waits no longer than io_wait
+    either, and a frame held before any answer came gives None."""
     frame, self._frame = self._frame, None
     # publish health while the Jetson works
     if after_enqueue is not None:
@@ -385,8 +395,14 @@ class JetlinkModelState:
     if frame.seq is None:
       model_output = None   # not sent (see send): held
     else:
+      if self.io_wait is None:
+        hold = self._hold_left(frame) if self._can_hold else None
+      else:
+        # in shadow: never past io_wait from now, nor past the hold, and a
+        # frame with no output to hold yet is held all the same
+        hold = min(self.io_wait, self._hold_left(frame)) if self._can_hold else self.io_wait
       try:
-        model_output = self.client.infer_end(frame.seq, hold=self._hold_left(frame) if self._can_hold else None)
+        model_output = self.client.infer_end(frame.seq, hold=hold)
       except NotFinite:
         # answered, so the leave's summary counts it
         self.trips.record(time.perf_counter() - frame.t0, self.client.last_timings[2])
@@ -403,7 +419,12 @@ class JetlinkModelState:
       self.latency.replied(self._frame_id, t4, waited_from=waiting_from)
     self.behind = self._note_hold(held)
     self.trips.record(t4 - frame.t0, self.client.last_timings[2])
-    outputs = self._outputs(self.client.last_output if held else model_output)
+    if held and self.client.last_output is None and self.io_wait is not None:
+      # in shadow, held before any answer came: nothing to publish again,
+      # and a shadow publishes nothing
+      outputs = None
+    else:
+      outputs = self._outputs(self.client.last_output if held else model_output)
     # modeld has its outputs: the parse, the dict, and nothing after this
     self.latency.published(self._frame_id, time.perf_counter())
     # a frame past the budget is a dropped camera frame; send against reply
