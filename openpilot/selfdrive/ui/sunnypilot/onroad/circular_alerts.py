@@ -13,6 +13,15 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiSta
 from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
+# fork (2026-12-11, owner: "the stopped timer looped around"): carState.standstill can drop for a moment while the car
+# stands still. On route 000001d7, in Park with the engine idling, it read False at 36.1 min (vEgo 0.10 -> 0.06 m/s)
+# and again at 37.1 min (0.04 -> 0.02), and upstream's clock below restarted at 0:00 on the first such frame. A
+# standstill=False run SHORTER than this many seconds of rendered frames is now a blip: the clock neither resets nor
+# pauses (it counts on through it, as if the car had stood still). A run this long is a departure and resets the clock
+# exactly as before. Frame-count based, like the clock itself. The circle's drawing is unchanged: it is still hidden
+# on the blip's frames, as upstream hides it whenever carState.standstill is False. Display only.
+STANDSTILL_BLIP_S = 1.5
+
 
 class CircularAlertsRenderer:
   def __init__(self):
@@ -25,6 +34,7 @@ class CircularAlertsRenderer:
     self._lead_depart_alert = False
     self._standstill_elapsed_time = 0.0
     self._is_standstill = False
+    self._standstill_gap_frames: int | None = None  # fork: frames since carState.standstill was last True (None: never)
     self._alert_text = ""
     self._alert_img = None
     self._allow_e2e_alerts = False
@@ -36,6 +46,14 @@ class CircularAlertsRenderer:
     self._green_light_alert = lp_sp.e2eAlerts.greenLightAlert
     self._lead_depart_alert = lp_sp.e2eAlerts.leadDepartAlert
     self._is_standstill = car_state.standstill
+
+    # fork: a standstill blip shorter than STANDSTILL_BLIP_S is not a departure (see the constant)
+    if self._is_standstill:
+      self._standstill_gap_frames = 0
+    elif self._standstill_gap_frames is not None:
+      self._standstill_gap_frames += 1
+    standstill_blip = (not self._is_standstill and self._standstill_gap_frames is not None and
+                       self._standstill_gap_frames / gui_app.target_fps < STANDSTILL_BLIP_S)
 
     if not ui_state.started:
       self._standstill_elapsed_time = 0.0
@@ -59,7 +77,7 @@ class CircularAlertsRenderer:
         self._alert_text = "LEAD VEHICLE\nDEPARTING"
         self._alert_img = self._lead_depart_alert_img
 
-    elif ui_state.standstill_timer and self._is_standstill:
+    elif ui_state.standstill_timer and (self._is_standstill or standstill_blip):
       self._alert_img = None
       self._standstill_elapsed_time += 1.0 / gui_app.target_fps
       minute = int(self._standstill_elapsed_time / 60)
@@ -69,7 +87,7 @@ class CircularAlertsRenderer:
 
     else:
       self._e2e_alert_frame = 0
-      if not self._is_standstill:
+      if not self._is_standstill and not standstill_blip:
         self._standstill_elapsed_time = 0.0
 
   def render(self, rect: rl.Rectangle) -> None:

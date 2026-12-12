@@ -14,6 +14,9 @@ countdown, alert text, priorities or timing. What these tests pin:
     reason the fork's top-right pill existed), and the pill is gone (owner,
     2026-12-11: "go back to using the stopped timer from upstream sunnypilot
     instead of the top right banner we made");
+  * the fork's one change to that circle, the blip grace: a carState.standstill
+    drop shorter than 1.5 s of rendered frames no longer restarts the clock at
+    0:00 (the owner's "looped around", route 000001d7); a longer one still does;
   * the WIRING is ordered: the base 3X view calls the SP top overlay AFTER the
     alert renderer (a full-screen alert is drawn first, then the dot on top),
     behind `gui_app.sunnypilot_ui()`.
@@ -106,7 +109,7 @@ class TestStoppedCircle(unittest.TestCase):
   """The standstill timer is upstream sunnypilot's STOPPED circle again (owner, 2026-12-11). The REAL
   CircularAlertsRenderer runs here: update() once per rendered frame (HudRendererSP calls it once per frame) and
   render() with pyray's draw calls recorded. These pin upstream's behaviour, including the part the fork's pill
-  existed for: the circle is hidden while ANY selfdrive alert is up."""
+  existed for: the circle is hidden while ANY selfdrive alert is up, and the fork's one change to it, the blip grace."""
 
   FPS = 20   # the comma 3X (tizi) renders the onroad UI at 20 fps (application._DEFAULT_FPS)
 
@@ -129,11 +132,11 @@ class TestStoppedCircle(unittest.TestCase):
       recv_frame = {"driverStateV2": 1}       # driver monitoring has published since the start, as on the road
 
     self.sm = SM(carState=self.still, selfdriveState=self.alerts["none"], longitudinalPlanSP=reader("longitudinalPlanSP"))
-    self.rl = _RlRecorder(mod.rl)
+    self.rl, self.gui = _RlRecorder(mod.rl), _GuiStub(self.FPS)
     for target, name, value in (
         (ui_state, "sm", self.sm), (ui_state, "started", True), (ui_state, "started_frame", 0),
         (ui_state, "standstill_timer", True), (ui_state, "developer_ui", DeveloperUiState.OFF),
-        (mod, "rl", self.rl), (mod, "gui_app", _GuiStub(self.FPS)),
+        (mod, "rl", self.rl), (mod, "gui_app", self.gui),
         (mod, "measure_text_cached", lambda _font, text, size, _spacing=0: self.rl.Vector2(len(text) * size / 2, size))):
       patcher = mock.patch.object(target, name, value)
       patcher.start()
@@ -186,12 +189,73 @@ class TestStoppedCircle(unittest.TestCase):
     self.run_frames(10 * self.FPS)
     self.assertEqual((self.render(), self.rl.calls), ([], []))
 
-  def test_one_frame_that_is_not_standstill_restarts_the_clock(self):
-    """Upstream's reset: the first update() with carState.standstill False zeroes the clock, so a speed-signal blip
-    restarts a long stop at 0:00 (the owner's "looped around", route 000001d7)."""
+  # --- the blip grace (fork, 2026-12-11: "the stopped timer looped around") ---------------------------------------------
+  # Upstream's clock restarted at 0:00 on the first frame with carState.standstill False. A False run shorter than
+  # STANDSTILL_BLIP_S (1.5 s of rendered frames: 30 at the 3X's 20 fps) is now a blip the clock counts through; a run that
+  # long is a departure and resets it as before.
+
+  def test_the_grace_is_one_and_a_half_seconds_of_rendered_frames(self):
+    self.assertEqual(self.mod.STANDSTILL_BLIP_S, 1.5)
+
+  def test_a_blip_shorter_than_the_grace_neither_resets_nor_pauses_the_clock(self):
+    for fps, blip in ((20, 29), (60, 89)):              # the longest blip: 1.45 s at 20 fps, 1.483 s at 60 fps
+      with self.subTest(fps=fps):
+        self.gui.target_fps = fps
+        self.circle = self.mod.CircularAlertsRenderer()
+        self.run_frames(60 * fps)
+        self.run_frames(blip, standstill=False)
+        self.assertEqual(self.render(), [], "the circle itself still hides while carState.standstill is False")
+        self.run_frames(fps // 2)
+        self.assertAlmostEqual(self.circle._standstill_elapsed_time, (60 * fps + blip + fps // 2) / fps, places=6)
+        self.assertEqual(self.render(), ["STOPPED", "1:01"])
+
+  def test_a_drop_as_long_as_the_grace_is_a_departure_and_resets_the_clock(self):
+    for fps, drop in ((20, 30), (60, 90)):              # exactly 1.5 s
+      with self.subTest(fps=fps):
+        self.gui.target_fps = fps
+        self.circle = self.mod.CircularAlertsRenderer()
+        self.run_frames(60 * fps)
+        self.run_frames(drop, standstill=False)
+        self.assertEqual(self.circle._standstill_elapsed_time, 0.0)
+        self.run_frames(fps // 2)
+        self.assertEqual(self.render(), ["STOPPED", "0:00"])
+
+  def test_tonights_stop_does_not_loop_around(self):
+    """Route 000001d7: in Park, carState.standstill True from 0.1 to 36.1 min, then False for a moment at 36.1 min and
+    again at 37.1 min. Upstream's clock restarted at 0:00 at 36.1 min; with the grace the clock never goes backwards and
+    reads the whole stop."""
+    for blip in (1, self.FPS):                          # a one-frame blip, and a whole second
+      with self.subTest(blip_frames=blip):
+        self.circle = self.mod.CircularAlertsRenderer()
+        shown, frames = [], 0
+        # ends on a half second: the clock is a float sum, so a whole second can read as the one before it
+        for standstill, n in ((True, 36 * 60 * self.FPS), (False, blip), (True, 60 * self.FPS), (False, blip),
+                              (True, 60 * self.FPS + self.FPS // 2)):
+          self.sm["carState"] = self.still if standstill else self.moving
+          for _ in range(n):
+            self.circle.update()
+            minute, second = self.circle._alert_text.split(":")
+            shown.append(int(minute) * 60 + int(second))
+          frames += n
+        backwards = [i for i in range(1, len(shown)) if shown[i] < shown[i - 1]]
+        self.assertEqual(backwards, [], "the clock went backwards (looped around)")
+        self.assertAlmostEqual(self.circle._standstill_elapsed_time, frames / self.FPS, places=3)
+        total = frames // self.FPS
+        self.assertEqual(self.render(), ["STOPPED", f"{total // 60}:{total % 60:02d}"])
+        self.assertGreaterEqual(total, 38 * 60)
+
+  def test_every_blip_gets_its_own_grace(self):
     self.run_frames(60 * self.FPS)
-    self.run_frames(1, standstill=False)
-    self.assertEqual(self.render(), [], "no circle while carState.standstill is False")
+    for _ in range(3):
+      self.run_frames(self.FPS, standstill=False)       # a 1 s blip ...
+      self.run_frames(10 * self.FPS)                    # ... and standing again: the grace re-arms
+    self.run_frames(self.FPS // 2)                      # 60 + 3 x 11 + 0.5 s
+    self.assertEqual(self.render(), ["STOPPED", "1:33"])
+
+  def test_the_grace_only_follows_a_standstill(self):
+    # a drive that starts while moving has nothing to bridge: the clock stays at 0, and the first stop starts at 0:00
+    self.run_frames(self.FPS // 2, standstill=False)
+    self.assertEqual(self.circle._standstill_elapsed_time, 0.0)
     self.run_frames(self.FPS // 2)
     self.assertEqual(self.render(), ["STOPPED", "0:00"])
 
