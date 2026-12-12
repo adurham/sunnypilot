@@ -235,6 +235,11 @@ class CarStateSP:
   # fca11Unavailable (fca11_long.update). Observability ONLY — it gates no send and changes no byte on the wire.
   # Coupled with custom.capnp CarStateSP.fca11CutSource (@22).
   fca11CutSource: int = auto_field()
+  # L5 C: WHICH branch raised fca11Unavailable and the frame data behind it (fca11_long FCA11_LATCH_REASON_*), written
+  # at the raise / clear edges only. Observability ONLY. Coupled with custom.capnp CarStateSP.fca11LatchReason (@23) /
+  # fca11LatchDetail (@24).
+  fca11LatchReason: int = auto_field()
+  fca11LatchDetail: int = auto_field()
   # 0053: TRANSIENT - the stock camera is BRAKING (braking-class FCA11 frame within the last ~1.5 s of camera frames):
   # openpilot braking is paused and resumes on its own when the camera stops. Coupled with custom.capnp CarStateSP.
   fca11CameraBraking: bool = auto_field()

@@ -608,6 +608,15 @@ struct CarStateSP @0xb86e6369214c01c8 {
                                  # 1 = pedal-fault latch, 2 = echo-confirmed refusal wall, 3 = both; 0 = not unavailable.
                                  # Written at the SAME site as fca11Unavailable; observability only, it changes no
                                  # byte on the wire.
+  fca11LatchReason @23 :UInt8;   # fork (L5 C): WHICH branch raised fca11Unavailable (fca11_long FCA11_LATCH_REASON_*):
+                                 # 1 pedal STATE fault (deployed any-frame rule), 2 pedal fault through a 0045 guard,
+                                 # 3 echo-confirmed refusal wall, 4 0053 probation, 5 restored in a restarted card; on
+                                 # the clear 0x20 (camera hand-back) / 0x40 (healed: accepted actuating echo) /
+                                 # 0x80 (requalified: the L5 panda re-arm ACK) is OR-ed in. Written at the edges only and
+                                 # kept in between; 0 = never latched. Observability only.
+  fca11LatchDetail @24 :UInt16;  # fork (L5 C): the frame data behind it: pedal = STATE nibble << 8 | fault frames (or
+                                 # the trailing run with a guard); refusal wall / probation = refused echoes; restored
+                                 # = the stored cut source. Observability only.
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

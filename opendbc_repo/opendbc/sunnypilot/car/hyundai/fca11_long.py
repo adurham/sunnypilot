@@ -59,6 +59,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from opendbc.car import structs
+from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.hyundai import cal_mode, driver_mark
@@ -177,6 +178,23 @@ FCA11_REFUSED_STREAK_CUT = 3
 FCA11_CUT_SOURCE_NONE = 0      # not unavailable
 FCA11_CUT_SOURCE_PEDAL = 1     # the pedal-fault latch (_pedal_cut): pedal STATE not in {0,4,5}
 FCA11_CUT_SOURCE_REFUSED = 2   # the echo-confirmed refusal wall (_refused_cut)
+
+# *** L5 C (2026-12-12): the LATCH REASON (observability only) ***
+# fca11CutSource says which SOURCE holds the latch now; this says which BRANCH raised it and with what frame data, so a
+# qlog alone answers "why did it latch" (route d7 needed the rlog: one STATE-3 0x701 frame at 31:27.105 in Park).
+# Published as CarStateSP.fca11LatchReason / fca11LatchDetail, written at the raise / clear EDGES only (it keeps its
+# value in between, so the qlog's 0.1 Hz sampling still sees it), and logged once per edge (carlog -> cloudlog). It
+# gates no send and changes no byte on the wire. The braking alerts that are NOT this latch (brakeNow: ESC
+# non-response; fca11Divergence: a Python <-> panda disagreement) keep their own flags and never set a reason here.
+FCA11_LATCH_REASON_NONE = 0
+FCA11_LATCH_REASON_PEDAL = 1           # pedal STATE fault, the deployed any-frame rule. detail = STATE << 8 | fault frames
+FCA11_LATCH_REASON_PEDAL_GUARDED = 2   # pedal STATE fault through a 0045 guard. detail = STATE << 8 | trailing run
+FCA11_LATCH_REASON_REFUSED = 3         # echo-confirmed refusal wall. detail = consecutive refused actuating echoes
+FCA11_LATCH_REASON_PROBATION = 4       # 0053 probation: cumulative refusals after a resume. detail = refused count
+FCA11_LATCH_REASON_RESTORED = 5        # re-raised in a card restarted inside the session. detail = the stored cut source
+FCA11_LATCH_REASON_CAMERA = 0x20       # OR-ed in on the clear: the wall was the panda's camera hand-back (divergence)
+FCA11_LATCH_REASON_HEALED = 0x40       # OR-ed in on the clear: an accepted actuating echo proved the panda clear
+FCA11_LATCH_REASON_REQUALIFIED = 0x80  # OR-ed in on the clear: the L5 panda re-arm was acknowledged
 
 # *** 0045 (PROPOSAL, OWNER DECISION): the car-layer half of the pedal-fault guards ***
 # Mirrors safety/modes/hyundai.h exactly (the 0042 design rule: the two layers must not drift). Off unless the owner sets
@@ -2017,6 +2035,11 @@ class Fca11LongBrake:
     # 0044: WHY it is unavailable (FCA11_CUT_SOURCE_*). Written at the same site as fca11_unavailable so the two can
     # never disagree; CarStateExt publishes it as CarStateSP.fca11CutSource for the qlog. Observability only.
     self.fca11_cut_source = FCA11_CUT_SOURCE_NONE
+    # L5 C: which branch raised the latch and its frame data (FCA11_LATCH_REASON_*), written at the edges only.
+    self.fca11_latch_reason = FCA11_LATCH_REASON_NONE
+    self.fca11_latch_detail = 0
+    self._latch_prev = False                        # fca11_unavailable on the previous update(), for the edges
+    self._latch_clear_why = FCA11_LATCH_REASON_HEALED   # set by the path that clears a source (heal / camera / re-arm)
     # 0030 (D2-iii): echo-confirmation of the passive close frame. The panda only CLOSES its FCA11-long episode on an
     # ACCEPTED passive 0x38D (hyundai.h:1027-1030); if the close frame was REFUSED (engage/disengage edge), the
     # episode never closes. The car layer sees the pandad echo of every 0x38D it sends (src 128 = sent, 192 = REJECTED)
@@ -2642,6 +2665,7 @@ class Fca11LongBrake:
       self._refused_streak = 0
       self._refused_cut = False
       self._pedal_cut = False
+      self._latch_clear_why = FCA11_LATCH_REASON_HEALED   # L5 C: log-only
     elif refused and self._actuating:
       # 16a: `refused` is zero here whenever the camera owns the tick's refusals (see _camera_owns_refusal, which also
       # zeroes the streak), so this increment can only ever count refusals the hand-back does NOT explain.
@@ -2720,7 +2744,45 @@ class Fca11LongBrake:
     self.fca11_unavailable = True
     self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
                              (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
+    # L5 C: the reason says it was restored (not raised by a frame of this instance); no second edge on the first update
+    self.fca11_latch_reason = FCA11_LATCH_REASON_RESTORED
+    self.fca11_latch_detail = int(cut_source) & 0xFFFF
+    self._latch_prev = True
+    carlog.warning(f"fca11 latch RESTORED in a restarted card: cut_source={self.fca11_cut_source}")
     return True
+
+  def _latch_edges(self, CC, CS, frame: int) -> None:
+    """L5 C: write the latch REASON at the raise / clear edges of fca11_unavailable and log each edge once (carlog ->
+    cloudlog, so the rlog carries the window evidence). Observability only: it reads the state, never writes a source."""
+    now = bool(self.fca11_unavailable)
+    if now and not self._latch_prev:
+      if self._pedal_cut:
+        # the STATE nibble of the first fault frame of the window (carstate_ext; the last STATE as a fallback)
+        state = int(getattr(CS, "interceptor_fault_state", 0) or getattr(CS, "interceptor_state", 0) or 0)
+        if self.pedal_guard:
+          reason, n = FCA11_LATCH_REASON_PEDAL_GUARDED, int(getattr(CS, "interceptor_fault_run", 0) or 0)
+        else:
+          reason, n = FCA11_LATCH_REASON_PEDAL, int(getattr(CS, "interceptor_fault_frames", 0) or 0) or 1
+        detail = ((state & 0xF) << 8) | min(max(n, 0), 0xFF)
+      elif self._probation_cut:
+        reason, detail = FCA11_LATCH_REASON_PROBATION, min(int(self._probation_refused), 0xFFFF)
+      else:
+        reason, detail = FCA11_LATCH_REASON_REFUSED, min(int(self._refused_streak), 0xFFFF)
+      self.fca11_latch_reason, self.fca11_latch_detail = reason, detail
+      carlog.warning(" ".join([
+        "fca11 latch RAISED", f"reason={reason}", f"detail=0x{detail:04x}", f"cut_source={self.fca11_cut_source}",
+        f"frame={frame}", f"pedal_state={int(getattr(CS, 'interceptor_state', 0) or 0)}",
+        f"fault_frames={int(getattr(CS, 'interceptor_fault_frames', 0) or 0)}",
+        f"fault_run={int(getattr(CS, 'interceptor_fault_run', 0) or 0)}", f"guard={self.pedal_guard}",
+        f"vEgo={float(CS.out.vEgo):.2f}", f"gear={CS.out.gearShifter}", f"enabled={bool(CC.enabled)}",
+        f"longActive={bool(CC.longActive)}", f"refused_streak={self._refused_streak}"]))
+    elif self._latch_prev and not now:
+      self.fca11_latch_reason = (self.fca11_latch_reason & 0x1F) | self._latch_clear_why
+      carlog.warning(" ".join([
+        "fca11 latch CLEARED", f"reason={self.fca11_latch_reason}", f"detail=0x{self.fca11_latch_detail:04x}",
+        f"frame={frame}", f"vEgo={float(CS.out.vEgo):.2f}", f"gear={CS.out.gearShifter}"]))
+    self._latch_clear_why = FCA11_LATCH_REASON_HEALED
+    self._latch_prev = now
 
   def _divergence_event(self) -> None:
     """The panda refused passive frames while we believed the camera was not braking: adopt the panda's view (the
@@ -2731,6 +2793,7 @@ class Fca11LongBrake:
     self._attrib_hold = 0
     self._refused_streak = 0             # the refusals were the panda's hand-back, not a wall
     self._refused_cut = False
+    self._latch_clear_why = FCA11_LATCH_REASON_CAMERA   # L5 C: log-only
     self.cam_brake = True
     self._cam_quiet = 0
     if self._div_events >= FCA11_DIVERGENCE_LATCH_EVENTS:
@@ -4476,6 +4539,9 @@ class Fca11LongBrake:
       # 0042: and nothing is UNAVAILABLE while the feature is off (the surfaced flag is the OR of the cut sources).
       self.fca11_unavailable = False
       self.fca11_cut_source = FCA11_CUT_SOURCE_NONE   # 0044: same write site as the flag
+      self.fca11_latch_reason = FCA11_LATCH_REASON_NONE   # L5 C: a disable is a fresh start for the reason too
+      self.fca11_latch_detail = 0
+      self._latch_prev = False
       # 0042 (B): clear the echo-confirmed refusal wall too.
       self._refused_streak = 0
       self._refused_cut = False
@@ -4608,6 +4674,7 @@ class Fca11LongBrake:
     if self.fca11_unavailable:
       self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
                                (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
+    self._latch_edges(CC, CS, frame)   # L5 C: the latch reason (log-only)
 
     # 0040: this frame's speed (km/h); the alert state machine + logger both read it.
     v_kph_now = float(CS.out.vEgo) * 3.6

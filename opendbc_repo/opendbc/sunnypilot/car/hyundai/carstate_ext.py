@@ -52,6 +52,8 @@ class CarStateExt:
     # The pedal-fault guards read this instead of the any-frame flag: a fault frame the post-init grace suppressed then
     # cannot latch later on a stale 1 s window, while a persisting fault keeps the run alive at the window's end.
     self.interceptor_fault_run = 0
+    self.interceptor_fault_state = 0    # L5 C (log-only): the STATE of the window's first fault frame (0 = none)
+    self.interceptor_fault_frames = 0   # L5 C (log-only): the number of fault frames in the window
     self.pedal_fault_monitor = PedalFaultMonitor()
     # fork: FCA11 long braking (HyundaiFca11Brake) inputs the controller reads off CS: the freshest raw bus-2 camera
     # 0x38D frame (t_nanos, dat) for the byte-exact mirror, and the "now" the freshness check compares it against
@@ -219,6 +221,11 @@ class CarStateExt:
       # True if any frame in the window is a fault, False when the window carried no 0x701 frame.
       state_frames = cp_gas.vl_all[sensor_msg].get("STATE", []) if sensor_msg in cp_gas.vl_all else []
       self.interceptor_fault_seen = any(int(s) not in HYUNDAI_FCA11_PEDAL_STATE_OK for s in state_frames)
+      # L5 C (log-only): the STATE of the window's first fault frame and how many fault frames it carried - the frame
+      # data behind CarStateSP.fca11LatchDetail. Read by nothing that controls.
+      faults = [int(s) for s in state_frames if int(s) not in HYUNDAI_FCA11_PEDAL_STATE_OK]
+      self.interceptor_fault_state = faults[0] if faults else 0
+      self.interceptor_fault_frames = len(faults)
       # 0045 (PROPOSAL): the TRAILING consecutive fault run (newest first), the evidence the pedal-fault guards read.
       # A persisting fault ends the window in a fault state, so the run grows tick after tick; a recovered pedal ends it
       # at 0. Cheap: the window is ~50 frames and the loop stops at the first accepted state.
@@ -305,6 +312,10 @@ class CarStateExt:
     # 0044: WHY it is unavailable (bitfield 1 pedal / 2 refusal wall / 3 both), same armed gate and same 1-frame
     # pattern. Observability only - read from a qlog; nothing consumes it.
     ret_sp.fca11CutSource = int(getattr(self, "fca11_cut_source", 0)) if bool(self.CP_SP.fca11Brake) else 0
+    # L5 C: WHICH branch raised it and the frame data behind it (FCA11_LATCH_REASON_*), same armed gate and same 1-frame
+    # pattern; kept between the edges so a qlog sample still sees it. Observability only - nothing consumes it.
+    ret_sp.fca11LatchReason = int(getattr(self, "fca11_latch_reason", 0)) if bool(self.CP_SP.fca11Brake) else 0
+    ret_sp.fca11LatchDetail = int(getattr(self, "fca11_latch_detail", 0)) if bool(self.CP_SP.fca11Brake) else 0
     # 0053: the transient camera hand-back and the Python <-> panda divergence fault (same 1-frame pattern).
     ret_sp.fca11CameraBraking = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_camera_braking", False))
     ret_sp.fca11Divergence = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_divergence", False))

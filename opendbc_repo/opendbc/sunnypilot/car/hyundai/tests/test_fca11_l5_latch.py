@@ -20,6 +20,7 @@ from opendbc.car.hyundai.values import CAR
 from opendbc.sunnypilot.car.hyundai import fca11_long as fl
 from opendbc.sunnypilot.car.hyundai import gas_interceptor as gi
 from opendbc.sunnypilot.car.hyundai.tests.test_fca11_long import _CS, _cam
+from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _sensor_frame_state
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
 CAR_UNDER_TEST = CAR.HYUNDAI_ELANTRA_2022_NON_SCC
@@ -94,6 +95,113 @@ class TestRestore(unittest.TestCase):
     self.assertFalse(b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL))
     b.update(_cc(), _CS(cam=_cam()), 0)
     self.assertFalse(b.fca11_unavailable)
+
+
+def _brake_guard(guard):
+  cp_sp = structs.CarParamsSP()
+  cp_sp.fca11Brake = True
+  cp_sp.enableGasInterceptor = True
+  cp_sp.fca11PedalGuard = guard
+  return fl.Fca11LongBrake(structs.CarParams(), cp_sp)
+
+
+def _wall(b, start=0):
+  """Brake until the law is actuating, then FCA11_REFUSED_STREAK_CUT refused actuating echoes, then one update."""
+  f = start
+  for f in range(start, start + 30):
+    b.update(_cc(), _CS(cam=_cam()), f)
+  assert b._actuating, "control: refusals only count while braking"
+  for _ in range(fl.FCA11_REFUSED_STREAK_CUT):
+    b.observe_echo([(192, _act())])
+  b.update(_cc(), _CS(cam=_cam()), f + 1)
+  return f + 2
+
+
+class TestReasonCode(unittest.TestCase):
+  """L5 C: WHICH branch raised the latch and the frame data behind it, at the edges; log-only."""
+
+  def test_pedal_state_fault_names_the_state_and_the_frames(self):
+    b = _brake()
+    cs = _CS(state=5, cam=_cam(), fault_seen=True)   # the window's last frame is clean; a STATE-6 frame sat inside it
+    cs.interceptor_fault_state, cs.interceptor_fault_frames = 6, 2
+    b.update(_cc(), cs, 0)
+    self.assertTrue(b.fca11_unavailable)
+    self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL, b.fca11_latch_reason)
+    self.assertEqual((6 << 8) | 2, b.fca11_latch_detail)
+
+  def test_route_d7_single_state3_frame(self):
+    b = _brake()
+    b.update(_cc(long_active=False, engaged=False), _CS(v_ego=0., state=3, cam=_cam(),
+                                                         gear=structs.CarState.GearShifter.park), 0)
+    self.assertEqual((fl.FCA11_LATCH_REASON_PEDAL, (3 << 8) | 1), (b.fca11_latch_reason, b.fca11_latch_detail))
+
+  def test_guarded_pedal_fault_names_the_trailing_run(self):
+    b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_FRAMES)
+    b.update(_cc(), _CS(state=3, cam=_cam(), fault_seen=True, fault_run=4), 0)
+    self.assertTrue(b.fca11_unavailable)
+    self.assertEqual((fl.FCA11_LATCH_REASON_PEDAL_GUARDED, (3 << 8) | 4), (b.fca11_latch_reason, b.fca11_latch_detail))
+
+  def test_refusal_wall_names_the_streak(self):
+    b = _brake()
+    _wall(b)
+    self.assertTrue(b.fca11_unavailable)
+    self.assertEqual((fl.FCA11_LATCH_REASON_REFUSED, fl.FCA11_REFUSED_STREAK_CUT), (b.fca11_latch_reason, b.fca11_latch_detail))
+
+  def test_the_heal_marks_the_clear_and_keeps_the_raise(self):
+    b = _brake()
+    b.update(_cc(), _CS(state=3, cam=_cam()), 0)
+    for f in range(1, 4):
+      b.update(_cc(), _CS(cam=_cam()), f)
+      self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL, b.fca11_latch_reason, "kept between the edges")
+    b.observe_echo([(128, _act())])
+    b.update(_cc(), _CS(cam=_cam()), 5)
+    self.assertFalse(b.fca11_unavailable)
+    self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL | fl.FCA11_LATCH_REASON_HEALED, b.fca11_latch_reason)
+    self.assertEqual((3 << 8) | 1, b.fca11_latch_detail)
+
+  def test_a_wall_given_back_to_the_camera_says_so(self):
+    b = _brake()
+    f = _wall(b)
+    b._divergence_event()                     # the 0053 attribution gave the refusals to the panda's cam_brake
+    b.update(_cc(), _CS(cam=_cam()), f)
+    self.assertFalse(b.fca11_unavailable)
+    self.assertEqual(fl.FCA11_LATCH_REASON_REFUSED | fl.FCA11_LATCH_REASON_CAMERA, b.fca11_latch_reason)
+
+  def test_a_new_latch_after_a_clear_overwrites_it(self):
+    b = _brake()
+    b.update(_cc(), _CS(state=3, cam=_cam()), 0)
+    b.observe_echo([(128, _act())])
+    b.update(_cc(), _CS(cam=_cam()), 1)
+    b.update(_cc(), _CS(state=1, cam=_cam()), 2)
+    self.assertEqual((fl.FCA11_LATCH_REASON_PEDAL, (1 << 8) | 1), (b.fca11_latch_reason, b.fca11_latch_detail))
+
+  def test_restore_says_restored_and_raises_no_second_edge(self):
+    b = _brake()
+    b.restore_session_latch(fl.FCA11_CUT_SOURCE_REFUSED)
+    b.update(_cc(), _CS(state=3, cam=_cam()), 0)
+    self.assertEqual((fl.FCA11_LATCH_REASON_RESTORED, fl.FCA11_CUT_SOURCE_REFUSED),
+                     (b.fca11_latch_reason, b.fca11_latch_detail))
+
+  def test_feature_off_never_sets_a_reason(self):
+    b = _brake(fca11=False)
+    b.update(_cc(), _CS(state=3, cam=_cam()), 0)
+    self.assertEqual((0, 0), (b.fca11_latch_reason, b.fca11_latch_detail))
+
+  def test_it_is_log_only(self):
+    """The same frames with the reason writer stubbed out: identical fca11_unavailable and cutSource on every frame."""
+    def run(stub):
+      b = _brake()
+      if stub:
+        b._latch_edges = lambda *a: None
+      seq = []
+      for f in range(60):
+        state = 3 if f in (5, 40) else 0
+        b.update(_cc(), _CS(state=state, cam=_cam()), f)
+        if f == 20:
+          b.observe_echo([(128, _act())])
+        seq.append((b.fca11_unavailable, b.fca11_cut_source))
+      return seq
+    self.assertEqual(run(False), run(True))
 
 
 def _get_ci_fca11(fca11="1"):
@@ -173,6 +281,72 @@ class TestActuatorGate(unittest.TestCase):
     cs = _GasCS(state=3)                      # a fault frame with FCA11 braking off: no latch, the pedal law as before
     self.assertGreater(self._engaged_throttle(ci, cs), 0.)
     self.assertFalse(ci.CC.fca11_brake.fca11_unavailable)
+
+
+def _ci_remapped(fca11="1", extra=None):
+  """The car's own pedal dialect (GAS_SENSOR_R 0x701) through the REAL CarInterface.update -> CarState -> CarStateExt."""
+  fingerprint = {i: {} for i in range(8)}
+  fingerprint[0] = {**BASE_FINGERPRINT, 0x701: 6}
+  CarInterface = interfaces[CAR_UNDER_TEST]
+  CP = CarInterface.get_params(CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release=False, docs=False)
+  CP_SP = CarInterface.get_params_sp(CP, CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release_sp=False, docs=False)
+  setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": fca11}] + (extra or []))
+  return CarInterface(CP, CP_SP)
+
+
+def _pedal_window(CI, t, states, counter0):
+  """One CAN window carrying len(states) 0x701 frames with consecutive counters from counter0."""
+  frames = [(*_sensor_frame_state(gi.REMAPPED_IDS, 0, counter0 + i, s), 0) for i, s in enumerate(states)]
+  return CI.update([(t, frames)])
+
+
+class TestReasonPlumbing(unittest.TestCase):
+  """L5 C: the reason's inputs and outputs on the real paths (CarStateExt window code, its publish gate, the relay from
+  the controller to CS) and the probation branch."""
+
+  def test_carstate_ext_names_the_first_fault_state_and_counts_the_fault_frames(self):
+    CI = _ci_remapped()
+    t, c = 0, 0
+    for _ in range(4):
+      t += int(0.01e9)
+      _pedal_window(CI, t, [0], c)
+      c += 1
+    self.assertEqual((0, 0), (CI.CS.interceptor_fault_state, CI.CS.interceptor_fault_frames))
+    t += int(0.01e9)
+    _pedal_window(CI, t, [5, 3, 6, 5], c)    # two fault frames inside an otherwise clean window, the first a STATE 3
+    c += 4
+    self.assertEqual((3, 2), (CI.CS.interceptor_fault_state, CI.CS.interceptor_fault_frames))
+    t += int(0.01e9)
+    _pedal_window(CI, t, [0], c)
+    self.assertEqual((0, 0), (CI.CS.interceptor_fault_state, CI.CS.interceptor_fault_frames), "per window, not sticky")
+
+  def test_the_reason_is_published_only_when_armed(self):
+    for fca11, want in (("1", (3, 0x0301)), ("0", (0, 0))):
+      CI = _ci_remapped(fca11)
+      CI.CS.fca11_latch_reason, CI.CS.fca11_latch_detail = 3, 0x0301   # as the controller leaves them on CS
+      ret_sp = _pedal_window(CI, int(0.01e9), [0], 0)[1]
+      self.assertEqual(want, (ret_sp.fca11LatchReason, ret_sp.fca11LatchDetail), fca11)
+
+  def test_the_controller_relays_the_reason_to_carstate(self):
+    ci = _get_ci_fca11()
+    cs = _GasCS(state=3)
+    ci.CC.create_gas_command(_gcc(-1.0), cs, 0, 0)
+    b = ci.CC.fca11_brake
+    self.assertTrue(b.fca11_unavailable)
+    self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL, cs.fca11_latch_reason)
+    self.assertEqual((b.fca11_latch_reason, b.fca11_latch_detail), (cs.fca11_latch_reason, cs.fca11_latch_detail))
+
+  def test_a_probation_trip_says_probation(self):
+    b = _brake()
+    for f in range(30):
+      b.update(_cc(), _CS(cam=_cam()), f)
+    self.assertTrue(b._actuating, "control: the law is braking")
+    b._start_probation()
+    b.observe_echo([(192, _act())] * fl.FCA11_PROBATION_REFUSED_CUT)
+    b.update(_cc(), _CS(cam=_cam()), 30)
+    self.assertTrue(b._probation_cut and b.fca11_unavailable)
+    self.assertEqual((fl.FCA11_LATCH_REASON_PROBATION, fl.FCA11_PROBATION_REFUSED_CUT),
+                     (b.fca11_latch_reason, b.fca11_latch_detail))
 
 
 if __name__ == "__main__":
