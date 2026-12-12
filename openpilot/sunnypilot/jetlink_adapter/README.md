@@ -10,7 +10,10 @@ at 0 every hook answers as if jetlink did not exist (`tests/test_default_off.py`
 link off, by jetlink's design: hardwared binds the shutdown/alert hooks (fail-open: a jetlink failure never blocks
 a power-off), and the launch script's boot hook is skipped unless the param file is non-zero.
 
-Pins: `jetlink_repo` (adurham/jetlink, fork of zoompilot/jetlink) vendored at `48be013`
+Pins: `jetlink_repo` (adurham/jetlink, fork of zoompilot/jetlink) vendored at `ca02c05`
+(`jetlink/ethernet-join-2026-12-11`, jetlink/ tree `996d68dc`: `48be013` + `57dabf7` modeld joins a phone's cable on
+a USB Ethernet adapter + `ca02c05` `jetlink-root.sh udc` skips FunctionFS's log switch while FunctionFS has made
+none); `48be013` is
 (`jetlink/ethernet-harden-2026-12-10`, jetlink/ tree `6acd24a6`: `befc4f1` + `30cc8df` no udc step on a USB/iOS
 move without an adapter + `4f0a943` the drive gate decides a phone's cable from the comma and fails closed +
 `48be013` the shadow's cost bounded and latched, its let-go its own, what it is handed copied); `befc4f1` is
@@ -41,7 +44,9 @@ power port:
 4. Roll back: `JetlinkLink` = 0 and reboot.
 
 Over a USB Ethernet adapter on the comma's port instead of the cable (`FORK.md` row 188): no gadget, the same
-192.168.60.1 network on the adapter, nothing to change in the app. The big model runs there in SHADOW only (every
+192.168.60.1 network on the adapter, nothing to change in the app. modeld joins it when jetlinkd's live record says
+the cable is on an adapter whose network is up (asked once, at modeld's start, as for the gadget: a modeld that starts
+before then stays on the small model for that run and logs why). The big model runs there in SHADOW only (every
 frame sent and answered, never published, never in control; the small model drives) unless
 `/data/jetlink_ethernet_drive_on` exists: `touch` it parked to let it drive over Ethernet, `rm` it to go back to
 shadow; no rebuild, no Params key. Jetlink fails closed: a phone's cable it cannot positively say is the gadget's (a

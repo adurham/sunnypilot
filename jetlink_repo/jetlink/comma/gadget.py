@@ -424,7 +424,11 @@ def eth_down() -> bool:
 
 
 def link_configured() -> bool:
-  """Can we even attempt a link? The gadget exists.
+  """Can we even attempt a link over the gadget? The gadget exists.
+
+  The gadget's question, and the owner's (ensure_gadget, switch_mode,
+  setup_gadget): it knows nothing of a USB Ethernet adapter. modeld asks
+  link_usable(), which is this or a phone's cable up on an adapter.
 
   Not host_attached(): the UDC only binds when something opens ep0, and nothing
   opens ep0 unless the link looks usable. Waiting for a host deadlocks.
@@ -439,6 +443,82 @@ def link_configured() -> bool:
   except OSError:
     # a root-only mount raises PermissionError from stat; unusable either way
     return False
+
+
+# -- a phone's cable on a USB Ethernet adapter, as modeld sees it ----------
+# The cable can be a USB Ethernet adapter the comma hosts on its USB-C port
+# (jetlink.comma.ethernet) instead of the gadget's NCM function. Then there is
+# no gadget at all: no ep0, no UDC, and link_configured() is False for good.
+# What says a link can be attempted over it is the owner, whose cable it is
+# (its status record: medium 'eth' and the adapter it found), and the cable
+# network up on the adapter's netdev (jetlink-root.sh eth up: NET_STATUS
+# "ok 192.168.60.1 <netdev>"), the address the phone dials and a borrower
+# listens on. The phone need not be there yet, as a Jetson need not be for
+# the gadget: the join waits for its dial.
+# How ethernet_cable() starts the reason for a cable that is not up yet, which
+# status.Status.reason_code reads it by
+ETHERNET_DOWN = "the Ethernet adapter has no network yet"
+
+
+def _cable_network_on(dev: str) -> str | None:
+  """Why NET_STATUS does not say the cable network is up on `dev`, or None
+  when it says exactly that: "ok 192.168.60.1 <dev>". A status of another
+  netdev's (the gadget's NCM one, an adapter that came back under another
+  name) is no network on this one."""
+  net = net_status()
+  if net is not None and net.split() == ['ok', CABLE_ADDRESS, dev]:
+    return None
+  return f"{ETHERNET_DOWN} ({dev}: {net or 'no network status'})"
+
+
+def ethernet_cable(record: dict | None) -> tuple[bool, str | None]:
+  """Can a link be attempted over a phone's cable on a USB Ethernet adapter
+  now? (True, None) when it can; (False, why) when the owner says the cable
+  is on an adapter and it is not up; (False, None) when the gadget's answer
+  (link_configured, gadget_error) stands: the owner does not say so, or the
+  gadget's own build failed.
+
+  `record` is the owner's status record as owner_status() read it, None
+  without one. Files only, as the owner left them (modeld is another
+  process), and closed: a yes needs all of
+  - a live record (owner_alive): the owner is what lends the cable, and an
+    absent or stale one says nothing of where its cable is now;
+  - its cable's medium 'eth', and its 'eth' naming the adapter it found
+    ready on the USB-C port at its last step ('dev', and no 'waiting');
+  - the cable network up on that netdev (NET_STATUS "ok 192.168.60.1 <dev>");
+  - no gadget build error (build_error).
+  Anything else, a fact that does not read included, is no yes. Never raises."""
+  try:
+    if record is None or record.get('medium') != 'eth' or build_error() is not None:
+      return False, None
+    if not owner_alive(record):
+      return False, "the owner of the phone's Ethernet cable stopped (its status record is stale)"
+    eth = record.get('eth')
+    eth = eth if isinstance(eth, dict) else {}
+    if eth.get('waiting'):
+      return False, f"{ETHERNET_DOWN} (it waits on the adapter: {eth['waiting']})"
+    dev = eth.get('dev')
+    if not isinstance(dev, str) or not dev:
+      return False, f"{ETHERNET_DOWN} (the owner's record names no adapter)"
+    why = _cable_network_on(dev)
+    return why is None, why
+  except Exception as e:
+    return False, f"could not tell whether the phone's cable is a USB Ethernet adapter's ({type(e).__name__}: {e})"
+
+
+def link_usable() -> tuple[bool, str | None]:
+  """modeld's question (jetlink.openpilot.Jetlink.prepare): can a link be
+  attempted at all, and if not, why not? The gadget is there
+  (link_configured), or a phone's cable is up on a USB Ethernet adapter
+  (ethernet_cable). Why not: the adapter's reason while the owner says the
+  cable is on one, else the gadget's, word for word as modeld has always said
+  it. The owner never asks this: its question is the gadget's alone."""
+  if link_configured():
+    return True, None
+  up, why = ethernet_cable(owner_status())
+  if up:
+    return True, None
+  return False, why or f"no usable gadget ({gadget_error() or 'not set up'})"
 
 
 def set_dormant(on: bool) -> None:

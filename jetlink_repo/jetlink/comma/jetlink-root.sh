@@ -674,13 +674,19 @@ cmd_udc() {
 }
 
 # The compliance modes to $1 and FunctionFS's debug log switch to $2, each on
-# its own, so one the kernel lacks does not keep the others.
+# its own, so one the kernel lacks does not keep the others. FunctionFS makes
+# its debug log, the switch's directory with it, when the first ffs function
+# is made: with no gadget made since boot (the cable on a USB Ethernet
+# adapter, the link off, a build refused before it) there is no log to switch,
+# and that is no failure. A switch whose directory is there still has to take.
 udc_set() {
   local failed=0 knob
   for knob in "$PE_PARAMS/usb_compliance_mode" "$UDC_GLUE/usb_compliance_mode"; do
     put "$1" "$knob" "could not set $knob" || failed=1
   done
-  put "$2" "$FFS_LOG_OFF" "could not set $FFS_LOG_OFF" || failed=1
+  if [[ -d "${FFS_LOG_OFF%/*}" ]]; then
+    put "$2" "$FFS_LOG_OFF" "could not set $FFS_LOG_OFF" || failed=1
+  fi
   return $failed
 }
 

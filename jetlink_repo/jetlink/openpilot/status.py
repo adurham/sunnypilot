@@ -204,20 +204,27 @@ NO_WARP = "no warp built for this camera"
 # how a failed snapshot starts its reason (the owner's backoff: gadget.BACKING_OFF)
 STATUS_FAILED = "jetlink status failed"
 # Status.reason_code: the reason's kind, for a fork with its own words. Any
-# reason that is none of the others is the gadget's, its text the detail
-REASON_CODES = ('no_warp', 'service_stopped', 'backing_off', 'status_failed', 'gadget')
+# reason that is none of the others is the gadget's, its text the detail;
+# 'ethernet' is a phone's cable on a USB Ethernet adapter whose network is not
+# up yet (gadget.ETHERNET_DOWN)
+REASON_CODES = ('no_warp', 'service_stopped', 'backing_off', 'status_failed', 'gadget', 'ethernet')
 
 
 def unavailable(parts, record: dict | None) -> str | None:
   """Why an enabled link cannot run the large model, or None: files only.
   `record` is the owner's status record: its error when it is live, STOPPED
-  when its heartbeat is not, and the gadget's own files without one."""
+  when its heartbeat is not, and the gadget's own files without one. A live
+  record whose cable is a USB Ethernet adapter's ('medium' 'eth') has no
+  gadget to fail: there the reason is the adapter's while its cable network
+  is not up (gadget.ethernet_cable), the one modeld's prepare() gives."""
   if record is None:
     error = gadget.gadget_error()
   elif not gadget.owner_alive(record):
     return STOPPED
   else:
     error = record.get('error')
+    if not error and record.get('medium') == 'eth':
+      error = gadget.ethernet_cable(record)[1]
   if error:
     return str(error)
   return None if parts.warps.built() else NO_WARP
@@ -339,6 +346,8 @@ class Status(NamedTuple):
       return 'service_stopped'
     if reason.startswith(gadget.BACKING_OFF):
       return 'backing_off'
+    if reason.startswith(gadget.ETHERNET_DOWN):
+      return 'ethernet'
     return 'status_failed' if reason.startswith(STATUS_FAILED) else 'gadget'
 
   @property

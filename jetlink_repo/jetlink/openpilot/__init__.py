@@ -144,10 +144,13 @@ class Jetlink:
       return False
     # the link is not worth waiting for: attach() joins in the background.
     # enabled() is the setting alone, so this is where a device that cannot
-    # present a gadget at all says so; nothing here would ever reach a Jetson
-    if not gadget.link_configured():
-      self._log.warning("jetlink: no usable gadget (%s), staying on the small model",
-                        gadget.gadget_error() or 'not set up')
+    # present a gadget at all says so; nothing here would ever reach a Jetson.
+    # A phone's cable on a USB Ethernet adapter has no gadget: there it is the
+    # cable network up on the adapter (gadget.link_usable), and its reason
+    # when it is not. Asked once, at modeld's start, like the gadget
+    usable, why = gadget.link_usable()
+    if not usable:
+      self._log.warning("jetlink: %s, staying on the small model", why)
       return False
     # the warp is a build product and nothing compiles one at runtime, so one
     # missing now stays missing, and saying no keeps modeld on the plain small

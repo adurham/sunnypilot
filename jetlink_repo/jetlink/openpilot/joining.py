@@ -356,6 +356,21 @@ def _copied(values: dict) -> dict:
   return {key: value.copy() if hasattr(value, 'copy') else value for key, value in values.items()}
 
 
+def ethernet_carrier() -> bool | None:
+  """Whether the USB Ethernet adapter that carries a phone's cable has its
+  carrier (the wire to the phone's own adapter), as the owner's live status
+  record has it; None while the record says no adapter, is not live, or does
+  not read. One tmpfs read, for a link loss's line; never raises."""
+  try:
+    record = gadget.owner_status()
+    if record is None or not gadget.owner_alive(record) or record.get('medium') != 'eth':
+      return None
+    eth = record.get('eth')
+    return bool(eth.get('carrier')) if isinstance(eth, dict) else None
+  except Exception:
+    return None
+
+
 class JoiningModelState:
   """Duck-types openpilot's modeld ModelState, with a second one inside.
 
@@ -1335,9 +1350,15 @@ class JoiningModelState:
   def _note_link_loss(self, why: str) -> None:
     """Off the frame thread: what the comma's USB-C port sees now, next to the
     failure (gadget.cc_orientation). A host still on the cable means the data
-    link alone went; the kernel logs the same edge as a Type-C disconnect."""
-    cc = gadget.cc_orientation()
-    if cc is None:
+    link alone went; the kernel logs the same edge as a Type-C disconnect.
+    On a phone's cable that is a USB Ethernet adapter's the pin is the
+    adapter's, which the comma hosts, so the adapter's carrier (the wire to
+    the phone) is said instead, as the owner's live record has it."""
+    carrier = ethernet_carrier()
+    cc = gadget.cc_orientation() if carrier is None else None
+    if carrier is not None:
+      port = f"the Ethernet adapter's carrier is {'up' if carrier else 'down'}"
+    elif cc is None:
       port = "port state unknown"
     else:
       port = f"port sees a host (cc {cc})" if cc else "port sees no host (cc 0)"
