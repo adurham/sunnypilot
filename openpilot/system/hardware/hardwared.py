@@ -3,6 +3,8 @@ import fcntl
 import math
 import os
 import queue
+import re
+import signal
 import struct
 import subprocess
 import sys
@@ -45,6 +47,14 @@ DISCONNECT_TIMEOUT = 5.  # wait 5 seconds before going offroad after disconnect 
 PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)  # 1.5x the expected pandaState frequency
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
 SLOW_ITERATION_S = 0.3  # a deviceState iteration slower than this is cloudlogged with its slowest step
+# StallWatch (diagnostic only): an operation still running after this long gets its thread's kernel state sampled
+STALL_WATCH_AFTER_S = 0.4
+STALL_WATCH_PERIOD_S = 0.1
+STALL_WATCH_MAX_SAMPLES = 120
+STALL_WATCH_ROOT_PERIOD_S = 10.   # the root-only stack / thread grab (two sudo processes): at most this often per watch
+STALL_WATCH_ROOT_TIMEOUT_S = 1.   # one root command may take this long; then its whole process group is killed
+# syscall numbers whose first argument is an fd: read, readv, pread64, ioctl (aarch64 = the comma; x86_64 = a PC)
+FD_SYSCALLS = {"aarch64": ("63", "65", "67", "29"), "x86_64": ("0", "19", "17", "16")}.get(os.uname().machine, ())
 # the longest a shutdown waits on a Jetlink accelerator that is on its own supply: jetlink's SHUTDOWN_TIMEOUT (25 s) and 5 s,
 # written out so it holds without jetlink, so a jetlink regression can never keep a comma on
 JETLINK_SHUTDOWN_CAP_S = 30.
@@ -77,24 +87,197 @@ class StepTimer:
     self.threshold = threshold
     self.start_t = self.last_t = time.monotonic()
     self.steps: list[tuple[str, float]] = []
+    self.last_name = "start"     # the step in progress is the one after this mark (read by StallWatch)
+    self.running = False
+    self.watch: StallWatch | None = None
 
   def start(self) -> None:
     self.start_t = self.last_t = time.monotonic()
     self.steps = []
+    self.last_name = "start"
+    if self.watch is not None:
+      self.watch.reset()
+    self.running = True
 
   def mark(self, name: str) -> None:
     now = time.monotonic()
     self.steps.append((name, now - self.last_t))
     self.last_t = now
+    self.last_name = name
 
   def finish(self, count: int) -> float:
     total = time.monotonic() - self.start_t
+    self.running = False
     if total > self.threshold and self.steps:
       slowest, slowest_dt = max(self.steps, key=lambda s: s[1])
+      extra = self.watch.report() if self.watch is not None else {}
       cloudlog.event("hardwared slow iteration", count=count, duration=round(total, 3), slowest_step=slowest,
                      slowest_duration=round(slowest_dt, 3), steps={n: round(dt, 3) for n, dt in self.steps if dt > 0.01},
-                     error=True)
+                     **extra, error=True)
     return total
+
+  def in_progress(self) -> tuple[str, float] | None:
+    """For StallWatch: the step in progress (named by the mark before it) and when it began."""
+    return (f"after {self.last_name}", self.last_t) if self.running else None
+
+
+def run_bounded(argv: list[str], timeout: float) -> str | None:
+  """argv's stdout, or None. Never raises, and never waits much past 2 x `timeout` (review D9): the command runs in its
+  own session, and once `timeout` has passed its whole process group - sudo and what sudo started, e.g. a `ps` stuck
+  reading /proc - is SIGKILLed, the pipe is closed unread and even the reap is bounded, so neither a grandchild that
+  still holds the pipe nor a kill the kernel refuses can hold the caller. (subprocess.run's timeout kills only the
+  direct child, and its TimeoutExpired does not carry the pid a group kill needs.)"""
+  try:
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+  except Exception:
+    return None
+  try:
+    return proc.communicate(timeout=timeout)[0]
+  except Exception:   # TimeoutExpired (or anything else): the group goes, nothing more is read, the reap is bounded
+    try:
+      os.killpg(proc.pid, signal.SIGKILL)   # proc.pid leads the new session's group and is not reaped yet
+    except Exception:
+      pass
+    try:
+      if proc.stdout is not None:
+        proc.stdout.close()
+      proc.wait(timeout)
+    except Exception:
+      pass
+    return None
+
+
+class StallWatch:
+  """DIAGNOSTIC ONLY, no behaviour change (2026-12-12; FINDINGS hardwared-stall section 6, PROPOSED-stallwatch.diff
+  adapted to SensorSampler).
+
+  While an operation of the watched thread overruns STALL_WATCH_AFTER_S - a SensorSampler read, or a deviceState step -
+  sample that thread's kernel state from /proc/self/task/<tid> every STALL_WATCH_PERIOD_S: scheduler state (R = runnable
+  but not running -> CPU starvation; S/D = blocked in the kernel), the CPU it is on, wchan (the kernel function it sleeps
+  in), the syscall line and the file its fd argument points at (e.g. /sys/class/power_supply/bms/current_now), and
+  schedstat run_delay. Once per overrun longer than 1 s (and at most every STALL_WATCH_ROOT_PERIOD_S) it also grabs the
+  root-only kernel stack (sudo -n, so it can never wait on a prompt; run_bounded, so a hung command can never hold this
+  watch) and the box's R/D threads with their CPU and RT priority. It all rides on the line the slow operation
+  logs anyway ('hardwared sensor read slow' / 'hardwared slow iteration'). If this thread itself could not run during the
+  overrun (watch_max_cadence_gap ~ the overrun), the whole interpreter was stopped, i.e. another thread held the GIL - the
+  one mechanism /proc cannot show directly. Inert while nothing overruns; reset() and report() never raise.
+  """
+
+  def __init__(self, probe: Callable[[], tuple[str, float] | None], tid: int, name: str,
+               after: float = STALL_WATCH_AFTER_S, period: float = STALL_WATCH_PERIOD_S):
+    self.probe, self.tid, self.after, self.period = probe, tid, after, period
+    self.base = f"/proc/self/task/{tid}"
+    self._lock = threading.Lock()
+    self._samples: list[dict] = []
+    self._cadence_gap = 0.0
+    self._stack: str | None = None
+    self._threads: str | None = None
+    self._root_t = -math.inf   # last root grab: a sensor that stays slow must not turn into a stream of sudo processes
+    self._end = threading.Event()
+    self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+    self._thread.start()
+
+  def stop(self) -> None:
+    self._end.set()
+
+  def reset(self) -> None:
+    try:
+      with self._lock:
+        self._samples, self._cadence_gap, self._stack, self._threads = [], 0.0, None, None
+    except Exception:
+      pass
+
+  def _run(self) -> None:
+    last = time.monotonic()
+    failed = False
+    while not self._end.wait(self.period):
+      try:
+        now = time.monotonic()
+        gap, last = now - last, now
+        op = self.probe()
+        if op is None or now - op[1] < self.after:
+          continue
+        at, since = op
+        sample = self._sample(now - since, at)
+        with self._lock:
+          self._cadence_gap = max(self._cadence_gap, gap)
+          if len(self._samples) < STALL_WATCH_MAX_SAMPLES:
+            self._samples.append(sample)
+          want_stack = self._stack is None and now - since > 1.0 and now - self._root_t >= STALL_WATCH_ROOT_PERIOD_S
+        if want_stack:
+          self._root_t = now
+          stack, threads = self._run_root(["cat", f"/proc/{os.getpid()}/task/{self.tid}/stack"]), \
+                           self._run_root(["ps", "-eLo", "tid,psr,stat,rtprio,ni,wchan:28,comm"], keep=r"^\s*\d+\s+\d+\s+[RD]")
+          with self._lock:
+            self._stack, self._threads = stack or "", threads
+      except Exception:
+        if not failed:   # a diagnostic must never become the problem: say so once, keep watching
+          failed = True
+          cloudlog.exception("hardwared stall watch failed")
+
+  def _sample(self, in_op: float, at: str) -> dict:
+    out: dict = {"t": round(in_op, 2), "at": at}
+    try:
+      with open(self.base + "/stat") as f:
+        rest = f.read().rsplit(")", 1)[1].split()
+      out["state"], out["cpu"] = rest[0], int(rest[36])   # /proc/<tid>/stat fields 3 and 39
+    except (OSError, ValueError, IndexError):
+      pass
+    for name in ("wchan", "syscall"):
+      try:
+        with open(f"{self.base}/{name}") as f:
+          out[name] = f.read().strip()[:96]
+      except OSError:
+        pass
+    try:
+      with open(self.base + "/schedstat") as f:
+        out["run_delay_ms"] = round(int(f.read().split()[1]) / 1e6, 1)
+    except (OSError, ValueError, IndexError):
+      pass
+    parts = out.get("syscall", "").split()
+    if len(parts) > 1 and parts[0] in FD_SYSCALLS:   # only syscalls whose first argument is an fd
+      try:
+        out["fd"] = os.readlink(f"/proc/self/fd/{int(parts[1], 16)}")
+      except (OSError, ValueError):
+        pass
+    return out
+
+  @staticmethod
+  def _run_root(cmd: list[str], keep: str | None = None) -> str | None:
+    text = run_bounded(["sudo", "-n", *cmd], STALL_WATCH_ROOT_TIMEOUT_S)
+    if text is None:
+      return None
+    if keep is not None:
+      text = "\n".join(line for line in text.splitlines() if re.match(keep, line))
+    return text[-2000:]
+
+  def report(self) -> dict:
+    """The samples of the overrun in progress, for the slow line (consecutive equal samples collapse into one run)."""
+    try:
+      return self._report()
+    except Exception as e:
+      return {"watch_error": repr(e)[:200]}
+
+  def _report(self) -> dict:
+    with self._lock:
+      samples, gap, stack, threads = list(self._samples), self._cadence_gap, self._stack, self._threads
+    if not samples:
+      return {"watch_samples": 0, "watch_max_cadence_gap": round(gap, 2)}
+    runs: list[dict] = []   # consecutive samples with the same (at, state, cpu, wchan, syscall nr, fd) collapse into one
+    for s in samples:
+      key = (s.get("at"), s.get("state"), s.get("cpu"), s.get("wchan"), (s.get("syscall") or "").split(" ")[0], s.get("fd"))
+      if runs and runs[-1]["key"] == key:
+        runs[-1]["n"] += 1
+        runs[-1]["t_last"] = s["t"]
+        runs[-1]["run_delay_ms_last"] = s.get("run_delay_ms")
+      else:
+        runs.append({"key": key, "n": 1, "t_first": s["t"], "t_last": s["t"], "run_delay_ms_first": s.get("run_delay_ms"),
+                     "run_delay_ms_last": s.get("run_delay_ms"), "syscall": s.get("syscall")})
+    for r in runs:
+      at, state, cpu, wchan, _, fd = r.pop("key")
+      r.update(at=at, state=state, cpu=cpu, wchan=wchan, fd=fd)
+    return {"watch_samples": len(samples), "watch_max_cadence_gap": round(gap, 2), "kernel_wait": runs[:12],
+            "kernel_stack": stack, "rd_threads": threads}
 
 
 class Chestnut:
@@ -232,14 +415,19 @@ class SensorSampler:
     self._stale_next = 0.
     self._first = threading.Event()
     self._end = threading.Event()
+    self.watch: StallWatch | None = None
     self._thread = threading.Thread(target=self._run, name="hardwared-sensors", daemon=True)
     self._thread.start()
+    # diagnostic only: a read that overruns gets this thread's kernel wait sampled onto its 'read slow' line
+    self.watch = StallWatch(self.in_progress, self._thread.native_id or 0, "hardwared-sensors-watch")
     # like ParamsWorker's synchronous fill, the first iteration normally sees real values; a first sample that is itself
     # stuck delays startup by at most SENSOR_STALE_S, and the loop then starts with nothing cached (the conservative path)
     self._first.wait(SENSOR_STALE_S if first_wait is None else first_wait)
 
   def stop(self) -> None:
     self._end.set()
+    if self.watch is not None:
+      self.watch.stop()
 
   # ---------------- publisher side: never touches sysfs, never raises ----------------
 
@@ -256,6 +444,11 @@ class SensorSampler:
       if self._reading is None:
         return None, 0.
       return self._reading[0], now - self._reading[1]
+
+  def in_progress(self) -> tuple[str, float] | None:
+    """For StallWatch: the read in progress and when it began."""
+    with self._lock:
+      return self._reading
 
   def log_staleness(self, now: float) -> None:
     """Once per deviceState frame: one line when any value goes stale, one when a hold runs out, a reminder every
@@ -296,6 +489,8 @@ class SensorSampler:
 
   def _sample(self, name: str, read: Callable[[], Any]) -> None:
     t0 = time.monotonic()
+    if self.watch is not None:
+      self.watch.reset()
     with self._lock:
       self._reading = (name, t0)
     try:
@@ -312,7 +507,9 @@ class SensorSampler:
       if t1 - t0 > SENSOR_SLOW_READ_S:
         skipped = self._may_log(f"slow {name}", t1)
         if skipped is not None:
-          cloudlog.event("hardwared sensor read slow", read=name, duration=round(t1 - t0, 3), not_logged=skipped, error=True)
+          extra = self.watch.report() if self.watch is not None else {}
+          cloudlog.event("hardwared sensor read slow", read=name, duration=round(t1 - t0, 3), not_logged=skipped, **extra,
+                         error=True)
     with self._lock:
       self._values[name], self._read_t[name] = value, t1
 
@@ -494,6 +691,9 @@ def hardware_thread(end_event, hw_queue) -> None:
   build_metadata = get_build_metadata()
   is_unsupported_combo = COMMA_HARDWARE and HARDWARE.get_device_type() == "tici" and build_metadata.channel_type != "tici"
   timer = StepTimer()
+  # diagnostic only: names the kernel wait of a future stall of this thread (state / CPU / wchan / syscall + file /
+  # run_delay / stack); SensorSampler's reads carry their own
+  timer.watch = StallWatch(timer.in_progress, threading.get_native_id(), "hardwared-stallwatch")
 
   while not end_event.is_set():
     sm.update(PANDA_STATES_TIMEOUT)
@@ -845,6 +1045,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   # end_event set: persist whatever the loop queued last (Uptime*, IsEngaged...) before the thread exits
   params.stop()
   sensors.stop()
+  timer.watch.stop()
 
 
 def main():
