@@ -11,7 +11,6 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.ui_state import UIStatus, ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.sunnypilot.onroad.confidence_meter import ConfidenceMeter
-from openpilot.selfdrive.ui.sunnypilot.onroad.hold_timer import HoldTimerOverlay
 
 BORDER_COLORS_SP = {
   UIStatus.LAT_ONLY: rl.Color(0x00, 0xC8, 0xC8, 0xFF),  # Cyan for lateral-only state
@@ -23,10 +22,9 @@ class AugmentedRoadViewSP:
   def __init__(self):
     self._fade_texture = gui_app.texture("icons_mici/onroad/onroad_fade.png")
     self._fade_alpha_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
-    # comma 3X additions: the confidence dot (the mici confidence ball) and the
-    # standstill hold timer that has to stay visible while an alert is up.
+    # comma 3X addition: the confidence dot (the mici confidence ball).  The
+    # standstill timer is upstream's STOPPED circle again (CircularAlertsRenderer).
     self._confidence_meter = ConfidenceMeter()
-    self._hold_timer = HoldTimerOverlay()
     self._top_overlay_errors_logged: set[str] = set()
 
   def update_fade_out_bottom_overlay(self, _content_rect):
@@ -40,25 +38,26 @@ class AugmentedRoadViewSP:
                           rl.Color(255, 255, 255, int(255 * fade_alpha)))
 
   def render_top_overlays(self, content_rect: rl.Rectangle) -> None:
-    """Draw the 3X additions that must sit ON TOP of the alert layer.
+    """Draw the 3X addition that must sit ON TOP of the alert layer: the confidence dot.
 
     Called by AugmentedRoadView._render at the end of its overlay stack (after the
-    HUD, the alert renderer and the driver-state renderer), so neither element can
-    be covered by an alert box or a full-screen banner.
+    HUD, the alert renderer and the driver-state renderer), so it cannot be covered
+    by an alert box.
 
     * The confidence dot (the comma 4's confidence ball) on the right edge - off
       while a FULL alert is up: an urgent takeover screen is not the place for it,
       and mici's own full alert covers the ball the same way.
-    * The standstill hold timer as a small pill in the top-right corner.  It is the
-      ONLY standstill timer on the 3X now (owner, 2026-11-25: "two stop timers ...
-      one of them needs to be removed"): the old STOPPED circle in
-      CircularAlertsRenderer no longer draws the clock, so the time shows in one
-      place, always the same place, whether an alert is up or not.
 
-    Each element is drawn under its OWN guard (review fix, 2026-11-20): these run every frame in the process that also
-    draws the alert layer, and the pill runs through every openpilot hold (an alert is up from the dead stop), so a
-    raise here must never end the UI process. A failing element skips that frame, its first failure is logged once, and
-    it is tried again on the next frame. Only these two calls are guarded - the alert renderer and the HUD are not.
+    No standstill timer is drawn here (owner, 2026-12-11: "can we go back to using the
+    stopped timer from upstream sunnypilot instead of the top right banner we made?").
+    The fork's top-right pill is gone; the timer is upstream's STOPPED circle again,
+    drawn by CircularAlertsRenderer inside the HUD, and like every circular alert it
+    shows only while no selfdrive alert is up.
+
+    The dot is drawn under its OWN guard (review fix, 2026-11-20): this runs every frame in the process that also draws
+    the alert layer, so a raise here must never end the UI process. A failure skips that frame, its first failure is
+    logged once, and it is tried again on the next frame. Only this call is guarded - the alert renderer and the HUD
+    are not.
     """
     if not ui_state.started:
       return
@@ -70,12 +69,6 @@ class AugmentedRoadViewSP:
         self._confidence_meter.render(content_rect)
       except Exception:
         self._top_overlay_failed("confidence meter")
-
-    if ui_state.standstill_timer and ui_state.sm['carState'].standstill:
-      try:
-        self._hold_timer.render(content_rect, self._hud_renderer.standstill_elapsed_time)
-      except Exception:
-        self._top_overlay_failed("hold timer")
 
   def _top_overlay_failed(self, element: str) -> None:
     """Log the first failure of one top-overlay element, with its traceback; never raises."""

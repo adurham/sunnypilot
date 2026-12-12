@@ -1,27 +1,30 @@
-"""fork: the comma 3X onroad additions of 2026-11-20 -- the confidence dot and the
-standstill hold timer that stays visible while an alert is up.
+"""fork: the comma 3X onroad additions of 2026-11-20 -- the confidence dot -- and,
+since 2026-12-11, upstream sunnypilot's STOPPED circle as the ONE standstill timer.
 
-The two screens are pure display: nothing here touches the brake law, the 2:00
+The screens are pure display: nothing here touches the brake law, the 2:00
 countdown, alert text, priorities or timing. What these tests pin:
 
   * the confidence number means what the mici ball means: the product of "the
     model does not expect a brake takeover" and "it does not expect a steer
     override", with an empty prediction list failing towards LOW confidence;
   * the colour zones and the dot's bottom-to-top travel are the mici ones;
-  * the hold clock formats exactly the way the existing "STOPPED" circle does
-    (m:ss, no cap), its amber/red thresholds sit on the fork's own 60/90 s
-    countdown tiers, and the progress bar saturates at 2:00;
-  * the pill sits in the top-right corner, clear of the full-alert title band
-    (which starts 200 px down), so a full-screen banner cannot cover it;
+  * the standstill timer is upstream's STOPPED circle (CircularAlertsRenderer,
+    driven for real with pyray's draw calls recorded): "STOPPED" over m:ss, no
+    minute cap, hidden while ANY selfdrive alert is up (upstream's gate -- the
+    reason the fork's top-right pill existed), and the pill is gone (owner,
+    2026-12-11: "go back to using the stopped timer from upstream sunnypilot
+    instead of the top right banner we made");
   * the WIRING is ordered: the base 3X view calls the SP top overlay AFTER the
-    alert renderer (a full-screen alert is drawn first, then the pill on top),
+    alert renderer (a full-screen alert is drawn first, then the dot on top),
     behind `gui_app.sunnypilot_ui()`.
 """
 import ast
+import importlib
 import math
 import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("SCALE", "1.0")  # no auto-scale probing of a monitor in tests
 
@@ -30,10 +33,6 @@ BASE_VIEW = REPO / "openpilot" / "selfdrive" / "ui" / "onroad" / "augmented_road
 
 from openpilot.selfdrive.ui.sunnypilot.onroad.confidence_meter import (  # noqa: E402
   CONFIDENCE_HIGH, CONFIDENCE_LOW, confidence_tier, disengage_confidence, dot_y,
-)
-from openpilot.selfdrive.ui.sunnypilot.onroad.hold_timer import (  # noqa: E402
-  HOLD_TIMER_AMBER_S, HOLD_TIMER_RED_S, HOLD_TIMER_TOTAL_S, PILL_HEIGHT, PILL_MARGIN, PILL_WIDTH,
-  format_hold_time, hold_progress, hold_timer_color, pill_rect,
 )
 
 
@@ -75,47 +74,153 @@ class TestConfidence(unittest.TestCase):
     self.assertAlmostEqual(dot_y(2.0, top, bottom), top)
 
 
-class TestHoldTimer(unittest.TestCase):
-  def test_clock_is_the_same_m_ss_the_stopped_circle_shows(self):
-    for seconds, expected in ((0, "0:00"), (10, "0:10"), (60, "1:00"), (90, "1:30"),
-                              (110, "1:50"), (120, "2:00"), (3661, "61:01")):
-      self.assertEqual(format_hold_time(seconds), expected)
+class _RlRecorder:
+  """pyray with every draw_* call recorded instead of drawn: no window or GL context is needed."""
 
-  def test_clock_truncates_and_never_goes_negative(self):
-    self.assertEqual(format_hold_time(59.99), "0:59")
-    self.assertEqual(format_hold_time(-3.0), "0:00")
+  def __init__(self, real):
+    self._real, self.calls = real, []
 
-  def test_progress_is_scaled_to_the_2_minute_release(self):
-    self.assertEqual(HOLD_TIMER_TOTAL_S, 120.0)
-    self.assertAlmostEqual(hold_progress(0.0), 0.0)
-    self.assertAlmostEqual(hold_progress(60.0), 0.5)
-    self.assertAlmostEqual(hold_progress(120.0), 1.0)
-    self.assertAlmostEqual(hold_progress(600.0), 1.0)   # saturates, never overflows the bar
+  def __getattr__(self, name):
+    if name.startswith("draw_"):
+      return lambda *a, **_k: self.calls.append((name, a))
+    return getattr(self._real, name)
 
-  def test_colour_follows_the_fork_countdown_tiers(self):
-    self.assertEqual(HOLD_TIMER_AMBER_S, 60.0)
-    self.assertEqual(HOLD_TIMER_RED_S, 90.0)
-    def rgb(c):
-      return tuple(c)[:3] if isinstance(c, tuple) else (c.r, c.g, c.b)
+  def texts(self):
+    return [a[1] for name, a in self.calls if name == "draw_text_ex"]
 
-    self.assertEqual(rgb(hold_timer_color(59.9)), (255, 255, 255))
-    self.assertEqual(rgb(hold_timer_color(60.0)), (255, 175, 3))
-    self.assertEqual(rgb(hold_timer_color(90.0)), (255, 64, 64))
-    self.assertEqual(rgb(hold_timer_color(600.0)), (255, 64, 64))
 
-  def test_pill_sits_in_the_top_right_corner_and_clears_the_alert_title_band(self):
-    class Rect:
-      def __init__(self, x, y, width, height):
-        self.x, self.y, self.width, self.height = x, y, width, height
+class _GuiStub:
+  """What circular_alerts.py takes from gui_app: the frame rate, a font and its two textures (no window here)."""
 
-    rect = Rect(20.0, 20.0, 2120.0, 1040.0)
-    box = pill_rect(rect)
-    self.assertAlmostEqual(box.x + box.width, rect.x + rect.width - PILL_MARGIN)
-    self.assertAlmostEqual(box.y, rect.y + PILL_MARGIN)
-    self.assertEqual((box.width, box.height), (PILL_WIDTH, PILL_HEIGHT))
-    # Full alerts draw their title at y + 200 (base AlertRenderer._draw_text);
-    # the pill has to end above that so it never lands on the title.
-    self.assertLess(box.y + box.height, rect.y + 200)
+  def __init__(self, fps):
+    self.target_fps = fps
+
+  def font(self, *_a, **_k):
+    return None
+
+  def texture(self, *_a, **_k):
+    return None
+
+
+class TestStoppedCircle(unittest.TestCase):
+  """The standstill timer is upstream sunnypilot's STOPPED circle again (owner, 2026-12-11). The REAL
+  CircularAlertsRenderer runs here: update() once per rendered frame (HudRendererSP calls it once per frame) and
+  render() with pyray's draw calls recorded. These pin upstream's behaviour, including the part the fork's pill
+  existed for: the circle is hidden while ANY selfdrive alert is up."""
+
+  FPS = 20   # the comma 3X (tizi) renders the onroad UI at 20 fps (application._DEFAULT_FPS)
+
+  def setUp(self):
+    from openpilot.cereal import messaging
+    import openpilot.selfdrive.ui.sunnypilot.onroad.circular_alerts as mod
+    from openpilot.selfdrive.ui.ui_state import ui_state
+    self.mod, self.ui_state = mod, ui_state
+
+    def reader(service, **fields):
+      msg = messaging.new_message(service)
+      for key, value in fields.items():
+        setattr(getattr(msg, service), key, value)
+      return getattr(msg.as_reader(), service)
+
+    self.still, self.moving = reader("carState", standstill=True), reader("carState", standstill=False)
+    self.alerts = {size: reader("selfdriveState", alertSize=size) for size in ("none", "small", "mid", "full")}
+
+    class SM(dict):
+      recv_frame = {"driverStateV2": 1}       # driver monitoring has published since the start, as on the road
+
+    self.sm = SM(carState=self.still, selfdriveState=self.alerts["none"], longitudinalPlanSP=reader("longitudinalPlanSP"))
+    self.rl = _RlRecorder(mod.rl)
+    for target, name, value in (
+        (ui_state, "sm", self.sm), (ui_state, "started", True), (ui_state, "started_frame", 0),
+        (ui_state, "standstill_timer", True), (ui_state, "developer_ui", DeveloperUiState.OFF),
+        (mod, "rl", self.rl), (mod, "gui_app", _GuiStub(self.FPS)),
+        (mod, "measure_text_cached", lambda _font, text, size, _spacing=0: self.rl.Vector2(len(text) * size / 2, size))):
+      patcher = mock.patch.object(target, name, value)
+      patcher.start()
+      self.addCleanup(patcher.stop)
+    self.circle = mod.CircularAlertsRenderer()
+
+  def run_frames(self, n, standstill=True, alert="none"):
+    self.sm["carState"] = self.still if standstill else self.moving
+    self.sm["selfdriveState"] = self.alerts[alert]
+    for _ in range(n):
+      self.circle.update()
+
+  def render(self):
+    self.rl.calls.clear()
+    self.circle.render(self.rl.Rectangle(30, 30, 2100, 1020))
+    return self.rl.texts()
+
+  def test_the_circle_shows_stopped_over_the_clock_when_no_alert_is_up(self):
+    self.run_frames(int(30.5 * self.FPS))
+    self.assertEqual(self.render(), ["STOPPED", "0:30"])
+    drawn = [name for name, _ in self.rl.calls]
+    self.assertEqual((drawn.count("draw_circle_v"), drawn.count("draw_ring")), (1, 1))
+    stopped = next(a for name, a in self.rl.calls if name == "draw_text_ex" and a[1] == "STOPPED")
+    self.assertEqual((stopped[5].r, stopped[5].g, stopped[5].b, stopped[5].a), (255, 175, 3, 240))   # upstream's amber
+
+  def test_the_clock_reads_m_ss_and_minutes_are_not_capped(self):
+    for seconds, text in ((0.5, "0:00"), (10.5, "0:10"), (60.5, "1:00"), (90.5, "1:30"), (120.5, "2:00")):
+      with self.subTest(seconds=seconds):
+        self.circle = self.mod.CircularAlertsRenderer()
+        self.run_frames(round(seconds * self.FPS))
+        self.assertEqual(self.render(), ["STOPPED", text])
+    self.circle._standstill_elapsed_time = 3660.5       # an hour-long stop: the minutes are neither capped nor wrapped
+    self.run_frames(self.FPS)
+    self.assertEqual(self.render(), ["STOPPED", "61:01"])
+
+  def test_the_circle_is_hidden_while_any_selfdrive_alert_is_up(self):
+    """Upstream's gate (`_allow_e2e_alerts` needs selfdriveState.alertSize == none). During an engaged FCA11 hold an alert
+    is up from the dead stop to the end, so the circle is hidden for most of an openpilot hold: the reason the fork's
+    pill existed. The owner chose upstream's behaviour anyway (2026-12-11). The clock keeps running while it is hidden."""
+    for size in ("small", "mid", "full"):
+      with self.subTest(alert=size):
+        self.circle = self.mod.CircularAlertsRenderer()
+        self.run_frames(10 * self.FPS, alert=size)
+        self.assertEqual((self.render(), self.rl.calls), ([], []), "nothing of the circle draws while an alert is up")
+        self.run_frames(self.FPS // 2)                    # the alert clears, the car still standing
+        self.assertEqual(self.render(), ["STOPPED", "0:10"])
+
+  def test_the_standstill_timer_setting_off_draws_no_timer(self):
+    self.ui_state.standstill_timer = False
+    self.run_frames(10 * self.FPS)
+    self.assertEqual((self.render(), self.rl.calls), ([], []))
+
+  def test_one_frame_that_is_not_standstill_restarts_the_clock(self):
+    """Upstream's reset: the first update() with carState.standstill False zeroes the clock, so a speed-signal blip
+    restarts a long stop at 0:00 (the owner's "looped around", route 000001d7)."""
+    self.run_frames(60 * self.FPS)
+    self.run_frames(1, standstill=False)
+    self.assertEqual(self.render(), [], "no circle while carState.standstill is False")
+    self.run_frames(self.FPS // 2)
+    self.assertEqual(self.render(), ["STOPPED", "0:00"])
+
+
+def _code_names(path):
+  """every identifier the module's CODE uses (names, attributes, defs, imports), not its comments or docstrings."""
+  names = set()
+  for node in ast.walk(ast.parse(path.read_text())):
+    if isinstance(node, ast.Name):
+      names.add(node.id)
+    elif isinstance(node, ast.Attribute):
+      names.add(node.attr)
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+      names.add(node.name)
+    elif isinstance(node, ast.ImportFrom):
+      names.add(node.module or "")
+      names.update(alias.name for alias in node.names)
+    elif isinstance(node, ast.Import):
+      names.update(alias.name for alias in node.names)
+  return names
+
+
+def _string_constants(path):
+  """every string literal in the module's code (a docstring is one literal, so a word inside it does not count)."""
+  try:
+    tree = ast.parse(path.read_text())
+  except (SyntaxError, UnicodeDecodeError):
+    return set()
+  return {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)}
 
 
 class TestWiring(unittest.TestCase):
@@ -141,30 +246,38 @@ class TestWiring(unittest.TestCase):
     self.assertGreater(overlay_call, guard)
     self.assertLess(overlay_call - guard, 120, "overlay call should sit inside the sunnypilot_ui() block")
 
-  def test_hold_timer_and_confidence_are_wired_into_the_sp_mixin(self):
+  def test_confidence_is_wired_into_the_sp_mixin(self):
     sp_view = (REPO / "openpilot" / "selfdrive" / "ui" / "sunnypilot" / "onroad" / "augmented_road_view.py").read_text()
     self.assertIn("render_top_overlays", sp_view)
-    self.assertIn("self._hold_timer.render(", sp_view)
     self.assertIn("self._confidence_meter.render(", sp_view)
-    self.assertIn("ui_state.standstill_timer", sp_view)
 
   def test_there_is_exactly_one_stop_timer(self):
-    """Owner, 2026-11-25: two stop timers on the 3X, one had to go.
+    """Owner, 2026-12-11: "can we go back to using the stopped timer from upstream sunnypilot instead of the top right
+    banner we made?"
 
-    The pill has to be the ONLY standstill timer: not gated on an alert being up
-    (that gate is what let the circle and the pill alternate on one stop), and the
-    circular-alerts renderer must no longer draw a STOPPED timer of its own.
+    The ONE standstill timer is upstream's STOPPED circle in CircularAlertsRenderer (drawn for real in
+    TestStoppedCircle); the fork's top-right pill (hold_timer.py, HoldTimerOverlay) is gone, and nothing feeds or draws
+    a second one. (From 2026-11-25 to 2026-12-11 this test asserted the opposite: the pill as the only timer and a
+    circle that drew none.)
     """
-    sp_view = (REPO / "openpilot" / "selfdrive" / "ui" / "sunnypilot" / "onroad" / "augmented_road_view.py").read_text()
-    gate_start = sp_view.index("if ui_state.standstill_timer")
-    pill_gate = sp_view[gate_start:sp_view.index("self._hold_timer.render(")]
-    self.assertNotIn("AlertSize", pill_gate, "the pill must draw on every standstill, not only while an alert is up")
-    self.assertIn("carState'].standstill", pill_gate)
+    onroad = REPO / "openpilot" / "selfdrive" / "ui" / "sunnypilot" / "onroad"
+    self.assertFalse((onroad / "hold_timer.py").exists(), "the pill's module must be gone")
+    with self.assertRaises(ModuleNotFoundError):
+      importlib.import_module("openpilot.selfdrive.ui.sunnypilot.onroad.hold_timer")
 
-    circular = CIRCULAR.read_text()
-    self.assertNotIn("alert_alt_text", circular, "the circle must not draw a second standstill timer")
-    self.assertIn("_standstill_elapsed_time += 1.0 / gui_app.target_fps", circular,
-                  "the shared clock must keep running - the pill reads it")
+    # names in the CODE (comments and docstrings may tell the history)
+    for path in (onroad / "augmented_road_view.py", onroad / "hud_renderer.py"):
+      for banned in ("hold_timer", "HoldTimer", "standstill_elapsed_time", "standstill_timer_running"):
+        self.assertFalse([n for n in _code_names(path) if banned in n], f"{path.name} still references {banned}")
+    self.assertFalse([n for n in _code_names(onroad / "augmented_road_view.py") if "standstill" in n],
+                     "the top overlay must not draw a standstill timer")
+
+    # exactly one module of the UI draws a "STOPPED" label: upstream's circle
+    ui = REPO / "openpilot" / "selfdrive" / "ui"
+    labels = sorted(p.relative_to(ui).as_posix() for p in ui.rglob("*.py")
+                    if "tests" not in p.parts and "STOPPED" in _string_constants(p))
+    self.assertEqual(labels, ["sunnypilot/onroad/circular_alerts.py"])
+    self.assertIn('alert_alt_text = "STOPPED"', CIRCULAR.read_text())
 
   def test_confidence_has_a_toggle_and_defaults_on(self):
     keys = (REPO / "openpilot" / "common" / "params_keys.h").read_text()
@@ -227,8 +340,8 @@ class TestDotClearsTheDeveloperColumn(unittest.TestCase):
 
 
 class TestTopOverlayGuard(unittest.TestCase):
-  """A raise in either new element skips that frame only: render_top_overlays never raises, each element logs its first
-  failure once, and both draw again on the next frame (retry, not a latch)."""
+  """A raise in the dot skips that frame only: render_top_overlays never raises, the first failure is logged once, and
+  the dot draws again on the next frame (retry, not a latch). The overlay draws no stop timer (owner, 2026-12-11)."""
 
   def setUp(self):
     from openpilot.cereal import messaging
@@ -268,24 +381,24 @@ class TestTopOverlayGuard(unittest.TestCase):
         drawn.append((self.name, self.calls))
 
     view = object.__new__(self.mod.AugmentedRoadViewSP)    # no textures/fonts: only the overlay path is under test
-    view._confidence_meter, view._hold_timer = Flaky("dot"), Flaky("pill")
-    view._hud_renderer = type("H", (), {"standstill_elapsed_time": 12.0})()
-    view._top_overlay_errors_logged = set()
+    vars(view).update(_confidence_meter=Flaky("dot"), _top_overlay_errors_logged=set())
     return view, drawn
 
   def test_a_raise_skips_one_frame_logs_once_and_the_next_frame_draws(self):
     view, drawn = self._view(fail_frames={1, 3})
     for _ in range(4):
       view.render_top_overlays(None)                     # must never raise
-    self.assertEqual(drawn, [("dot", 2), ("pill", 2), ("dot", 4), ("pill", 4)])
-    self.assertEqual(sorted(self.logged), ["confidence meter", "hold timer"])   # once per element, not per frame
+    self.assertEqual(drawn, [("dot", 2), ("dot", 4)])
+    self.assertEqual(self.logged, ["confidence meter"])  # once, not per frame
 
-  def test_one_element_failing_does_not_stop_the_other(self):
-    view, drawn = self._view(fail_frames={1})
-    view._hold_timer.calls = 1                           # the pill is past its failing frame: only the dot raises
+  def test_the_overlay_draws_no_stop_timer_at_a_held_stop(self):
+    # setUp is a held stop (carState.standstill, StandstillTimer on, the small hold alert up): exactly where the pill
+    # used to draw. This view has no pill and no HUD clock, so an overlay that still tried to draw a timer would log a
+    # failure or raise.
+    view, drawn = self._view(fail_frames=set())
     view.render_top_overlays(None)
-    self.assertEqual(drawn, [("pill", 2)])
-    self.assertEqual(self.logged, ["confidence meter"])
+    self.assertEqual(drawn, [("dot", 1)])
+    self.assertEqual(self.logged, [])
 
 
 if __name__ == "__main__":
