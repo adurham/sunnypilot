@@ -24,7 +24,7 @@ from opendbc.car.toyota.values import ToyotaSafetyFlags
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP, HYUNDAI_FCA11_PEDAL_GUARD_GRACE, \
-  HYUNDAI_FCA11_PEDAL_GUARD_FRAMES, HYUNDAI_FCA11_PEDAL_GUARD_MASK
+  HYUNDAI_FCA11_PEDAL_GUARD_FRAMES, HYUNDAI_FCA11_PEDAL_GUARD_MASK, HYUNDAI_FCA11_PEDAL_GUARD_REARM
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
@@ -198,8 +198,11 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
   # the OLD-LAW). Junk / missing key / any bit outside the mask -> 0, never raises. Each enabled bit also sets its panda
   # safetyParam mirror bit, so the two layers cannot disagree about whether a guard is in force. Next ignition to apply.
   if CP_SP.fca11Brake and not shadow:
-    guard = _param_int(params_dict.get("HyundaiFca11PedalGuard")) & HYUNDAI_FCA11_PEDAL_GUARD_MASK
-    CP_SP.fca11PedalGuard = guard
+    raw_guard = _param_int(params_dict.get("HyundaiFca11PedalGuard"))
+    guard = raw_guard & HYUNDAI_FCA11_PEDAL_GUARD_MASK
+    # L5 B+E (OWNER DECISION, default OFF): bit 2 = the FCA11 latch re-arm recovery. Carried to the car layer ONLY - it
+    # has no panda mirror bit, so the safetyParam below is identical with it on or off.
+    CP_SP.fca11PedalGuard = guard | (raw_guard & HYUNDAI_FCA11_PEDAL_GUARD_REARM)
     if guard & HYUNDAI_FCA11_PEDAL_GUARD_GRACE:
       CP_SP.safetyParam |= HyundaiSafetyFlagsSP.PEDAL_FAULT_GRACE
     if guard & HYUNDAI_FCA11_PEDAL_GUARD_FRAMES:

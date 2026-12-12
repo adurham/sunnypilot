@@ -1,4 +1,7 @@
 #include "selfdrive/pandad/pandad.h"
+
+#include <cstdlib>
+
 #include "openpilot/cereal/messaging/messaging.h"
 #include "common/swaglog.h"
 
@@ -12,12 +15,79 @@ void PandaSafety::configureSafetyMode(bool is_onroad) {
       LOGW("got %lu bytes CarParamsSP", car_params[1].size());
       setSafetyMode(car_params);
       safety_configured_ = true;
+      // fork (L5 B, OWNER DECISION, default OFF): the FCA11 latch re-arm flag, read once with the session's safety mode
+      fca11_rearm_allowed_ = (std::atoi(params_.get("HyundaiFca11PedalGuard").c_str()) & 4) != 0;
     }
   } else if (!is_onroad) {
     initialized_ = false;
     safety_configured_ = false;
     log_once_ = false;
+    // fork (L5 B): a new onroad session starts with no re-arm state (its own setSafetyMode runs hyundai_init anyway)
+    fca11_rearm_allowed_ = false;
+    fca11_rearm_pending_ = 0;
+    fca11_rearm_done_ = 0;
+    fca11_rearm_ack_ = 0;
   }
+}
+
+// fork (L5 B, OWNER DECISION, default OFF: HyundaiFca11PedalGuard bit 2): the FCA11 braking-unavailable latch re-arm.
+// The car layer (opendbc fca11_long.py) asks for it in carStateSP.fca11RearmRequest only while latched, parked at a dead
+// stop with nothing engaged, after 5 s of a healthy pedal and CAN. Re-running setSafetyMode is the call every onroad
+// start makes: set_safety_hooks -> hyundai_init clears hyundai_fca11_long_cut (and controls_allowed and the driver cut;
+// a resume edge is needed again). Done only while the panda allows NO control (controls_allowed, lateral and
+// longitudinal all clear) and runs the safety model this session configured; one 10 Hz tick later the panda must still
+// report that model and param with no control allowed, and only then is the request acknowledged
+// (pandaStates.fca11RearmAck). Each request is acted on at most once. The panda firmware is untouched.
+void PandaSafety::serviceFca11Rearm(uint32_t request) {
+  if (!fca11_rearm_allowed_ || !safety_configured_) {
+    return;
+  }
+  auto health_opt = panda_->get_state();
+  if (!health_opt) {
+    return;
+  }
+  const health_t &h = *health_opt;
+  const bool no_long = ((h.flags_pkt & HEALTH_FLAG_CONTROLS_ALLOWED) == 0U) && ((h.controls_allowed_sp_pkt & 2U) == 0U);
+  const bool no_control = no_long && ((h.controls_allowed_sp_pkt & 1U) == 0U);
+
+  if (fca11_rearm_pending_ != 0U) {
+    const uint32_t pending = fca11_rearm_pending_;
+    fca11_rearm_pending_ = 0U;
+    // The verification ignores the LATERAL bit: right after hyundai_init the panda's MADS re-learns acc_main_on from the
+    // next EMS16 frame, reads it as a main-cruise edge and grants lateral by itself for ~2-3 s, until the heartbeat says
+    // MADS is off - exactly as after every onroad start (compiled-libsafety replay of d7, l5-latch/proofs/REPORT.md;
+    // the car's own panda showed it at d7's arm). Requiring it clear here failed 95 % of the re-arms. The pre-check
+    // below, before any re-arm, still requires every control bit clear.
+    if (no_long && (h.safety_mode_pkt == fca11_rearm_mode_) && (h.safety_param_pkt == fca11_rearm_param_)) {
+      fca11_rearm_ack_ = pending;
+      LOGW("fca11 re-arm %u acknowledged", pending);
+    } else {
+      LOGE("fca11 re-arm %u NOT acknowledged: mode %d param %d no_long %d", pending, (int)h.safety_mode_pkt,
+           (int)h.safety_param_pkt, (int)no_long);
+    }
+    return;
+  }
+
+  if ((request == 0U) || (request == fca11_rearm_done_)) {
+    return;
+  }
+  fca11_rearm_done_ = request;
+  const bool car_mode = (h.safety_mode_pkt != (uint8_t)cereal::CarParams::SafetyModel::SILENT) &&
+                        (h.safety_mode_pkt != (uint8_t)cereal::CarParams::SafetyModel::NO_OUTPUT) &&
+                        (h.safety_mode_pkt != (uint8_t)cereal::CarParams::SafetyModel::ELM327);
+  if (!no_control || !car_mode) {
+    LOGW("fca11 re-arm %u refused: no_control %d mode %d", request, (int)no_control, (int)h.safety_mode_pkt);
+    return;
+  }
+  auto car_params = fetchCarParams();
+  if (car_params.empty()) {
+    return;
+  }
+  fca11_rearm_mode_ = h.safety_mode_pkt;
+  fca11_rearm_param_ = h.safety_param_pkt;
+  LOGW("fca11 re-arm %u: re-running setSafetyMode (hyundai_init clears the FCA11 cut)", request);
+  setSafetyMode(car_params);
+  fca11_rearm_pending_ = request;
 }
 
 void PandaSafety::updateMultiplexingMode() {

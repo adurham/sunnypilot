@@ -575,6 +575,12 @@ struct PandaState @0xa7649e2575e4591e {
   nmiReset @40 :Bool;
   hardfaultReset @41 :Bool;
 
+  # fork (L5 B, OWNER DECISION, default OFF: HyundaiFca11PedalGuard bit 2): the last FCA11 re-arm request
+  # (carStateSP.fca11RearmRequest) pandad executed - it re-ran setSafetyMode (hyundai_init clears the panda's
+  # hyundai_fca11_long_cut) while the panda allowed no control, verified one tick later. 0 = none this onroad session;
+  # a pandad binary built without it leaves it 0, and the car layer then never clears the latch on its own.
+  fca11RearmAck @42 :UInt32;
+
   enum FaultStatus {
     none @0;
     faultTemp @1;

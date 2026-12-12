@@ -233,6 +233,8 @@ class Car:
     # record at burst close. Two dict lookups per frame when nothing is pressed; the record path is the law's.
     now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
     self.driver_mark_hook.step(self.sm, self.CI, CS, now_nanos)
+    # L5 B (OWNER DECISION, default OFF): the panda's FCA11 re-arm ACK to the car layer (inert without the flag)
+    self.fca11_latch_hook.feed_rearm_ack(self.sm, self.CI)
 
     self.v_cruise_helper.update_speed_limit_assist(self.is_metric, self.sm['longitudinalPlanSP'])
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)

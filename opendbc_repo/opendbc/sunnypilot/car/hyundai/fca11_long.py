@@ -68,7 +68,7 @@ from opendbc.sunnypilot.car.hyundai.values import (HYUNDAI_FCA11_LONG_MAX_DEC, H
                                                    HYUNDAI_FCA11_CAM_WARN_MASK, HYUNDAI_FCA11_CAM_QUIET_FRAMES,
                                                    HYUNDAI_FCA11_PEDAL_FAULT_GRACE_US, HYUNDAI_FCA11_PEDAL_FAULT_FRAMES,
                                                    HYUNDAI_FCA11_PEDAL_GUARD_GRACE, HYUNDAI_FCA11_PEDAL_GUARD_FRAMES,
-                                                   HYUNDAI_FCA11_PEDAL_GUARD_MASK)
+                                                   HYUNDAI_FCA11_PEDAL_GUARD_REARM, HYUNDAI_FCA11_PEDAL_GUARD_MASK)
 from opendbc.sunnypilot.car.hyundai import fca11_log
 
 FCA11_ADDR = 0x38D
@@ -195,6 +195,29 @@ FCA11_LATCH_REASON_RESTORED = 5        # re-raised in a card restarted inside th
 FCA11_LATCH_REASON_CAMERA = 0x20       # OR-ed in on the clear: the wall was the panda's camera hand-back (divergence)
 FCA11_LATCH_REASON_HEALED = 0x40       # OR-ed in on the clear: an accepted actuating echo proved the panda clear
 FCA11_LATCH_REASON_REQUALIFIED = 0x80  # OR-ed in on the clear: the L5 panda re-arm was acknowledged
+
+# *** L5 B+E (2026-12-12, OWNER DECISION, default OFF): re-qualify the latch by re-arming BOTH layers ***
+# HyundaiFca11PedalGuard bit 2 (HYUNDAI_FCA11_PEDAL_GUARD_REARM = 4; it has no panda mirror bit - the panda's latch rule is
+# untouched). After FCA11_REARM_HEALTHY_FRAMES of a healthy pedal (every 0x701 STATE in {0,4,5}, no counter skip, no
+# gap) and valid CAN while the car is PARKED at a dead stop with NOTHING engaged (no long, no lateral, no gas), the car
+# layer publishes a re-arm request (CarStateSP.fca11RearmRequest). pandad re-runs setSafetyMode - hyundai_init clears
+# hyundai_fca11_long_cut - only while the panda allows no control at all, and acknowledges (pandaStates.fca11RearmAck).
+# The car layer clears its sources ONLY on that ACK, so the two layers clear together; a car-layer-only timer would
+# recreate route 156 (the panda refusing while the car layer plans stops). Any fault frame, counter skip, pedal gap,
+# motion, gear change or engagement restarts the window and withdraws a pending request: it never re-qualifies while
+# moving or engaged. E: with the flag on, the proof-heal counts only an accepted echo that BYTE-MATCHES one of OUR OWN
+# recent actuating frames (a src-128 0x38D can also be the panda FORWARDING a camera frame - route d7: one every 20 ms
+# while openpilot sent none). Flag off: none of this runs and the deployed code is untouched.
+# DEPLOY NOTE: the pandad half is C++ (selfdrive/pandad/panda_safety.cc); a tree whose pandad BINARY was not rebuilt
+# never acknowledges, so the request times out and the latch stays (fail-closed, = flag off plus E).
+FCA11_REARM_HEALTHY_FRAMES = 500       # N = 5 s @ 100 Hz of healthy, parked, disengaged frames before a request
+FCA11_REARM_ACK_TIMEOUT_FRAMES = 300   # 3 s without the ACK: withdraw the request, restart the window
+FCA11_REARM_PEDAL_GAP_FRAMES = 5       # more than 5 controller frames (50 ms) without a 0x701 frame = a pedal gap
+# |vEgo| below this counts as stopped (with Park and standstill also required). Not 0: on route d7 carState.vEgo read
+# 0.01-0.18 m/s for 1.6 s in Park after the car stopped (a 0.01 limit stretched the d7 re-qualification to 6.9 s and the
+# corpus p90 to 12.7 s; replay/REPORT.md). The car is in Park, so a reading below 0.3 m/s is not motion.
+FCA11_REARM_STOPPED_V_MS = 0.3
+FCA11_ECHO_MATCH_FRAMES = 10           # E: an accepted echo must match one of our actuating frames of the last 100 ms
 
 # *** 0045 (PROPOSAL, OWNER DECISION): the car-layer half of the pedal-fault guards ***
 # Mirrors safety/modes/hyundai.h exactly (the 0042 design rule: the two layers must not drift). Off unless the owner sets
@@ -1970,6 +1993,16 @@ class Fca11LongBrake:
     # ONCE here. Masked, so an unknown bit / a hand-built CP_SP / a test double is the deployed rule (0). Mirrors the
     # panda's safetyParam bits PEDAL_FAULT_GRACE / PEDAL_FAULT_FRAMES - the two layers must not drift.
     self.pedal_guard = int(getattr(CP_SP, "fca11PedalGuard", 0) or 0) & HYUNDAI_FCA11_PEDAL_GUARD_MASK
+    # L5 B+E (OWNER DECISION, default OFF): the re-arm recovery and the byte-matched proof-heal (see FCA11_REARM_*).
+    self.rearm_enabled = bool(int(getattr(CP_SP, "fca11PedalGuard", 0) or 0) & HYUNDAI_FCA11_PEDAL_GUARD_REARM)
+    self.rearm_request = 0              # CarStateSP.fca11RearmRequest: the re-arm wanted NOW (0 = none)
+    self.rearm_ack = 0                  # pandaStates.fca11RearmAck, fed by card every frame (observe_rearm_ack)
+    self._rearm_ack_at_issue = 0        # the ACK value when the request went out: only a CHANGE to the request counts
+    self._rearm_issued_frame = 0
+    self._rearm_healthy = 0             # consecutive healthy frames (FCA11_REARM_HEALTHY_FRAMES)
+    self._rearm_gap = 0                 # consecutive controller frames without a 0x701 frame
+    self._rearm_timeouts = 0
+    self._sent_act: deque = deque(maxlen=16)   # E: (frame, payload) of our own recent ACTUATING 0x38D frames
     # The grace anchor: the first frame this ENABLED instance processed (the ignition's arm on the real path).
     self._pedal_arm_frame: int | None = None
     # 0041: the params-gated AFFINE command law (HyundaiFca11AffineGain, DEFAULT OFF). Read ONCE here, never per
@@ -2613,7 +2646,14 @@ class Fca11LongBrake:
     # rides on this: refused frames never reach the car, so keeping our sends live keeps the ground truth flowing with
     # zero deadlock. (A refused PASSIVE close frame is the separate re-owe path below, not counted here.)
     refused = sum(1 for src, dat in echoes if int(src) == 192 and len(dat) == 8 and dat[1] != 0)
-    accepted = sum(1 for src, dat in echoes if int(src) == 128 and len(dat) == 8 and dat[1] != 0)
+    if self.rearm_enabled:
+      # L5 E (flag): only an accepted echo that BYTE-MATCHES one of OUR OWN actuating frames of the last
+      # FCA11_ECHO_MATCH_FRAMES counts (alive counter + checksum make ours unique); a src-128 0x38D can also be the panda
+      # FORWARDING a camera frame, which proves nothing about our stream (route d7: one every 20 ms, none of ours).
+      ours = {d for f, d in self._sent_act if self._frame_last - f <= FCA11_ECHO_MATCH_FRAMES}
+      accepted = sum(1 for src, dat in echoes if int(src) == 128 and len(dat) == 8 and dat[1] != 0 and bytes(dat) in ours)
+    else:
+      accepted = sum(1 for src, dat in echoes if int(src) == 128 and len(dat) == 8 and dat[1] != 0)
     # 0053: refusals that land while the camera hand-back is active are the hand-back doing its job, not a wall - see
     # _camera_owns_refusal. They are EXPECTED and say nothing about a wall or a divergence, so they feed neither the
     # refusal streak, the probation, nor the guard. (`_refused_streak` is zeroed too: a wall cannot be "in progress"
@@ -2750,6 +2790,67 @@ class Fca11LongBrake:
     self._latch_prev = True
     carlog.warning(f"fca11 latch RESTORED in a restarted card: cut_source={self.fca11_cut_source}")
     return True
+
+  def observe_rearm_ack(self, ack: int) -> None:
+    """L5 B: pandaStates.fca11RearmAck, fed by card every frame (always 0 from a pandad without the L5 re-arm)."""
+    self.rearm_ack = int(ack) & 0xFFFFFFFF
+
+  def _rearm_healthy_frame(self, CC, CS) -> bool:
+    """L5 B: one frame of the re-qualification window - parked at a dead stop, NOTHING engaged, no gas, valid CAN, and a
+    healthy pedal (every 0x701 STATE of the window in {0,4,5}, no counter skip, no gap > FCA11_REARM_PEDAL_GAP_FRAMES)."""
+    out = CS.out
+    ws = out.wheelSpeeds
+    frames = int(getattr(CS, "interceptor_frames", 1))
+    self._rearm_gap = 0 if frames > 0 else self._rearm_gap + 1
+    return bool(out.gearShifter == structs.CarState.GearShifter.park and out.standstill and
+                abs(float(out.vEgo)) < FCA11_REARM_STOPPED_V_MS and
+                max(abs(ws.fl), abs(ws.fr), abs(ws.rl), abs(ws.rr)) == 0.0 and
+                not (CC.enabled or CC.latActive or CC.longActive) and not out.gasPressed and out.canValid and
+                int(getattr(CS, "interceptor_state", 0)) in HYUNDAI_FCA11_PEDAL_STATE_OK and
+                not getattr(CS, "interceptor_fault_seen", False) and not getattr(CS, "interceptor_counter_skip", False) and
+                self._rearm_gap <= FCA11_REARM_PEDAL_GAP_FRAMES)
+
+  def _rearm_step(self, CC, CS, frame: int) -> None:
+    """L5 B (flag): the healthy window, the request and the ACK. The sources clear ONLY on the panda's ACK of THIS
+    request (pandad re-ran hyundai_init while nothing was engaged), and only on a frame that is itself healthy: any
+    unhealthy frame between the request and the ACK (a fault frame, a counter skip - a pedal frame the panda saw and we
+    did not - a gap, motion, an engagement) withdraws the request, so an ACK that arrives after it is ignored and the
+    car layer stays latched (the panda may have re-latched on that frame). pandad publishes the ACK no sooner than one
+    10 Hz tick after the re-arm, so every pedal frame of that interval has reached this check first. An ACK that already
+    equalled the request when it went out (a stale value from an earlier card instance) never counts."""
+    if not (self.rearm_enabled and self.enabled and (self._pedal_cut or self._refused_cut)):
+      self.rearm_request = 0
+      self._rearm_healthy = 0
+      return
+    if not self._rearm_healthy_frame(CC, CS):
+      self._rearm_healthy = 0
+      self.rearm_request = 0            # withdrawn: never re-arm once the car moves, anything engages or the pedal faults
+      return
+    if self.rearm_request and self.rearm_ack == self.rearm_request and self._rearm_ack_at_issue != self.rearm_request:
+      self._pedal_cut = False
+      self._refused_cut = False
+      self._refused_streak = 0
+      self._probation_cut = False
+      self._latch_clear_why = FCA11_LATCH_REASON_REQUALIFIED
+      self.rearm_request = 0
+      self._rearm_healthy = 0
+      return
+    self._rearm_healthy += 1
+    if self.rearm_request:
+      if frame - self._rearm_issued_frame > FCA11_REARM_ACK_TIMEOUT_FRAMES:
+        if self._rearm_timeouts == 0:
+          carlog.warning("fca11 re-arm requested, no ACK in 3 s (a pandad without the L5 re-arm?): the latch stays")
+        self._rearm_timeouts += 1
+        self.rearm_request = 0
+        self._rearm_healthy = 0
+      return
+    if self._rearm_healthy >= FCA11_REARM_HEALTHY_FRAMES:
+      seq = (int(time.monotonic() * 1000) & 0xFFFFFFFF) or 1   # unique across card instances of this boot
+      if seq == self.rearm_ack:
+        seq = ((seq + 1) & 0xFFFFFFFF) or 1
+      self.rearm_request = seq
+      self._rearm_ack_at_issue = self.rearm_ack
+      self._rearm_issued_frame = frame
 
   def _latch_edges(self, CC, CS, frame: int) -> None:
     """L5 C: write the latch REASON at the raise / clear edges of fca11_unavailable and log each edge once (carlog ->
@@ -4256,6 +4357,10 @@ class Fca11LongBrake:
     self._ask_last = float(min(float(CC.actuators.accel), FCA11_A_MAX_MSS2))
     self._personality_last = int(personality)
     sends = self._update_law(CC, CS, frame, personality)
+    if self.rearm_enabled:   # L5 E (flag): remember our own ACTUATING 0x38D payloads for the byte-matched proof-heal
+      for s in sends:
+        if s.address == FCA11_ADDR and len(s.dat) == 8 and s.dat[1] != 0:
+          self._sent_act.append((int(frame), bytes(s.dat)))
     if self.shadow:   # 0045 SEAM: capture the V3 inputs only; V3 runs in v3_post_send() AFTER the send, never on the wire
       self._v3_pending = (float(CC.actuators.accel), bool(CC.enabled), bool(CC.longActive), CS, int(frame), personality, tuple(sends))
     return sends
@@ -4665,6 +4770,7 @@ class Fca11LongBrake:
     # 0042: surface the fail-closed loss. _pedal_cut (pedal fault) is the hyundai_fca11_long_cut latch source and
     # _refused_cut (B) is the echo-confirmed refusal wall. 0053: these two - and ONLY these two - own the PERMANENT
     # "unavailable until restart" alert; the camera owns the transient camera_braking_alert instead.
+    self._rearm_step(CC, CS, frame)   # L5 B (flag, default OFF): may clear the sources, ONLY on the panda's re-arm ACK
     self.fca11_unavailable = bool(self.enabled and (self._pedal_cut or self._refused_cut))
     # 0044: the SOURCE bitfield, at the same write site so the two can never disagree. 1 = pedal-fault latch,
     # 2 = echo-confirmed refusal wall, 3 = both (0 = not unavailable). Published as CarStateSP.fca11CutSource so the
