@@ -124,11 +124,14 @@ class TestFca11CameraHandbackEvents:
     assert ET.WARNING in EVENTS_SP[EventNameSP.fca11CameraBraking]
     assert ET.PERMANENT in EVENTS_SP[EventNameSP.fca11Divergence]
     # drive 16a (2026-10-25): the condition cleared itself 170.5 s later on the SAME ignition, so the old second line
-    # ("off until restart") over-claimed. The text must now scope the loss to the time the banner is up.
+    # ("off until restart") over-claimed and became "openpilot braking is off while this shows". L5 (2026-12-12): the
+    # latch now lasts the whole onroad session (an engagement interlock that cannot self-heal), so the second line names
+    # the only remedy, the existing Settings action.
     unavailable = EVENTS_SP[EventNameSP.fca11Unavailable][ET.PERMANENT]
     assert isinstance(unavailable, Alert)  # a plain alert, not a callback: the text is fixed at import
-    assert unavailable.alert_text_2 == "openpilot braking is off while this shows"
-    assert "until restart" not in unavailable.alert_text_2
+    t2 = unavailable.alert_text_2.lower()
+    for word in ("park", "settings > device > reboot"):
+      assert word in t2, (word, t2)
 
 
 class TestFca11SuperviseStopRemoved:

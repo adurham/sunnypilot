@@ -446,6 +446,9 @@ struct OnroadEventSP @0xda96579883444c35 {
     fca11HoldNagLoud @39;  # fork (0043): hold countdown 2/4 - audible and CONTINUOUS from 90 s (soundd loops warningSoft)
     fca11HoldExpired @40;  # fork (0043): hold countdown 4/4 - 120 s: the brakes ARE released (PERMANENT + NO_ENTRY until brake)
     fca11HoldNagFinal @41;  # fork (0043): hold countdown 3/4 - warningImmediate at 110 s ("brakes release in 10 s")
+    fca11LongDropped @42;  # fork (L5): the FCA11 braking-unavailable latch dropped an ENGAGED longitudinal - long-only takeover
+    fca11EngageRefused @43;  # fork (L5): an engage request refused while FCA11 braking is unavailable (the reason + what to do)
+    fca11UnavailableReminder @44;  # fork (L5): the braking-unavailable banner re-announced when the car leaves Park
   }
 }
 

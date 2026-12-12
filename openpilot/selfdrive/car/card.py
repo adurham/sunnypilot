@@ -23,6 +23,7 @@ from openpilot.selfdrive.car.cruise import VCruiseHelper
 from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_capnp
 
 from openpilot.sunnypilot.fork.fca11_shadow_hook import fca11_shadow_post_send
+from openpilot.sunnypilot.fork.fca11_latch_hook import Fca11LatchHook
 from openpilot.sunnypilot.fork.driver_mark_hook import DriverMarkHook
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
@@ -197,6 +198,11 @@ class Car:
     # by the FCA11 law (one writer per path) and the 2 s confirmation rides CarStateSP.driverMark.
     self.driver_mark_hook = DriverMarkHook()
 
+    # L5 A: a card restarted inside the onroad session gets the FCA11 braking-unavailable latch back here, before its
+    # first frame (fork/fca11_latch_hook.py; a no-op without a record of THIS session, off under REPLAY).
+    self.fca11_latch_hook = Fca11LatchHook(self.params, enabled=not REPLAY)
+    self.fca11_latch_hook.restore(self.CI)
+
   def state_update(self) -> tuple[car.CarState, custom.CarStateSP, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
 
@@ -206,6 +212,8 @@ class Car:
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
     CS_SP = convert_to_capnp(CS_SP)
+    # L5 A: record the FCA11 braking-unavailable latch for this onroad session on its edges (never raises)
+    self.fca11_latch_hook.step(CS_SP)
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)

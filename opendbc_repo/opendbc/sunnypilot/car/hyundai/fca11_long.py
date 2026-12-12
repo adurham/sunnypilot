@@ -2702,6 +2702,26 @@ class Fca11LongBrake:
     self._probation_refused = 0
     self._probation_cut = False
 
+  def restore_session_latch(self, cut_source: int = FCA11_CUT_SOURCE_PEDAL) -> bool:
+    """L5 A (2026-12-12): re-raise the latch in a NEW controller instance of the SAME onroad session - card restarted
+    while the panda's hyundai_fca11_long_cut (cleared only by hyundai_init, i.e. the next onroad session) may still be
+    latched; without this the new instance starts clean and would let long engage into a panda that refuses every
+    brake frame. Called once by the superproject before the first frame (fork/fca11_latch_hook.py, keyed on the
+    session). It sets the SOURCES the record names (_pedal_cut / _refused_cut; a record without one -> the pedal
+    source), so the restored latch clears exactly like an original one: on an accepted actuating echo only. It only
+    ever ADDS a latch; a feature-off instance ignores it. Returns True when the latch was raised."""
+    if not self.enabled:
+      return False
+    src = int(cut_source) & (FCA11_CUT_SOURCE_PEDAL | FCA11_CUT_SOURCE_REFUSED)
+    if src & FCA11_CUT_SOURCE_REFUSED:
+      self._refused_cut = True
+    if src & FCA11_CUT_SOURCE_PEDAL or not src:
+      self._pedal_cut = True
+    self.fca11_unavailable = True
+    self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
+                             (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
+    return True
+
   def _divergence_event(self) -> None:
     """The panda refused passive frames while we believed the camera was not braking: adopt the panda's view (the
     stricter direction), raise the alert, latch on the FCA11_DIVERGENCE_LATCH_EVENTS-th event this ignition."""

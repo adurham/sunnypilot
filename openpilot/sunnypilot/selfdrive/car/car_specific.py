@@ -23,6 +23,7 @@ class CarSpecificEventsSP:
     self.CP_SP = CP_SP
 
     self.low_speed_alert = False
+    self.fca11_prev_park = False   # L5 transitions: was the car in Park on the previous frame (the re-announce edge)
 
   def update(self, CS: structs.CarState, CS_SP: structs.CarStateSP, events: Events, long_active: bool):
     events_sp = EventsSP()
@@ -125,8 +126,37 @@ class CarSpecificEventsSP:
         # fork (adurham), patch 0030: FCA11-long is unavailable for the rest of this ignition (the panda has
         # handed FCA11 back to the camera / latched a pedal fault). Surfaced from CarStateSP.fca11Unavailable
         # (the opendbc half, CarStateExt): without it, openpilot silently plans stops it cannot execute.
+        # L5 A(a) (2026-12-12, UNCONDITIONAL, no param): it is also an ENGAGEMENT INTERLOCK. Route d7 sat 54 min behind
+        # this banner with selfdriveState.engageable True for 90.7 s and nothing to stop a RES press from engaging pedal
+        # long with throttle and no brakes (route 1a0 did: 3.7 s engaged, 187/187 brake frames refused). So while it is
+        # latched, exactly like the hold expiry above: pcmDisable drops an engaged LONGITUDINAL on this frame, and
+        # buttonEnable / pcmEnable are removed so a new engage cannot happen; MADS strips pcmDisable (mads.py
+        # update_events), so lateral stays engaged, and the LKAS button still engages lateral. It follows the car
+        # layer's flag frame for frame: that flag only clears on proof the panda is taking our brake frames again (an
+        # accepted actuating echo - which cannot happen while long is held off - or the L5 re-arm ACK), and a card
+        # restarted inside the session gets it back from fork/fca11_latch_hook.py.
+        # L5 transitions: leaving Park is tracked on every frame (latched or not), so the edge is a real P -> other edge
+        in_park = getattr(CS, "gearShifter", None) == GearShifter.park
+        left_park = self.fca11_prev_park and not in_park and getattr(CS, "gearShifter", None) is not None
+        self.fca11_prev_park = in_park
         if self.CP_SP.fca11Brake and CS_SP.fca11Unavailable:
           events_sp.add(EventNameSP.fca11Unavailable)
+          # L5 transitions (never silent at an edge; all three are PERMANENT-type alerts, which neither state machine
+          # acts on - MADS reads events_sp - so lateral is untouched):
+          #   * an ENGAGED longitudinal is being dropped this frame (carControl.longActive of the previous frame):
+          #     the loud long-only takeover (pcmDisable's own disengage alert is stripped by MADS with lateral on);
+          #   * an engage request this frame (RES = buttonEnable on this car): the reason and the remedy, not a
+          #     swallowed press;
+          #   * the car just left Park: the banner is re-announced with a chime.
+          if long_active:
+            events_sp.add(EventNameSP.fca11LongDropped)
+          if events.has(EventName.buttonEnable) or events.has(EventName.pcmEnable):
+            events_sp.add(EventNameSP.fca11EngageRefused)
+          if left_park:
+            events_sp.add(EventNameSP.fca11UnavailableReminder)
+          events.add(EventName.pcmDisable)
+          events.remove(EventName.buttonEnable)
+          events.remove(EventName.pcmEnable)
         # fork (adurham), patch 0053: the camera hand-back is no longer a latch. While the stock camera is BRAKING the
         # driver sees a TRANSIENT notice that clears on its own when openpilot resumes; a Python <-> panda
         # disagreement on that hand-back raises its own alert (the divergence guard, fca11_long.py).

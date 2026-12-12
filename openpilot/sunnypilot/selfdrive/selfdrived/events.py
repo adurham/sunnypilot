@@ -9,6 +9,7 @@ import time
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Priority, ET, Alert, \
   NoEntryAlert, ImmediateDisableAlert, EngagementAlert, NormalPermanentAlert, AlertCallbackType, wrong_car_mode_alert
@@ -57,6 +58,27 @@ def fca11_stop_complete_alert(CP: car.CarParams, CS: car.CarState, sm: messaging
   if (CS.leftBlinker or CS.rightBlinker) and blinker_hold_banner_enabled():
     return FCA11_STOP_COMPLETE_BLINKER_ALERT
   return FCA11_STOP_COMPLETE_ALERT
+
+
+# L5 (2026-12-12): with longitudinal held off nothing can prove the panda clear again before the next onroad session, so
+# every alert about the FCA11 braking-unavailable latch names the remedy: an offroad -> onroad cycle, here the existing
+# Settings action (Device > Reboot).
+# Widths (Inter, alert_renderer.py sizes; scripts/alert_text_width.py): every mid-size line fits 1660 px, i.e. even with
+# a 300 px sidebar showing, because _draw_centered does not wrap.
+FCA11_REMEDY_TEXT = "To restore: park, then Settings > Device > Reboot"
+FCA11_LONG_DROPPED_LATERAL_ALERT = Alert("TAKE CONTROL OF SPEED", "FCA11 braking failed, steering stays on",
+                                         AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
+                                         AudibleAlert.warningImmediate, 4.)
+FCA11_LONG_DROPPED_ALL_ALERT = Alert("TAKE CONTROL IMMEDIATELY", "FCA11 braking failed: openpilot is off",
+                                     AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
+                                     AudibleAlert.warningImmediate, 4.)
+
+
+def fca11_long_dropped_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  """Long-only takeover when MADS keeps lateral (CarParams.alternativeExperience carries ENABLE_MADS, set by card from the
+  Mads toggle); without MADS the same pcmDisable drops lateral too, and the text must not promise steering."""
+  mads = bool(int(getattr(CP, "alternativeExperience", 0) or 0) & ALTERNATIVE_EXPERIENCE.ENABLE_MADS)
+  return FCA11_LONG_DROPPED_LATERAL_ALERT if mads else FCA11_LONG_DROPPED_ALL_ALERT
 
 
 # fork (lane TA, 2026-12-05): turn assist ending. The model keeps the turn desire for 100 model frames (5.00 s) after it
@@ -420,8 +442,35 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # 0042 v2: the pedal-fault mirror is ALERT-ONLY (it never gates a send) and self-heals on an accepted ACTUATING
   # echo (proof the panda is not latched), so a pre-arm blip shows this alert only until the first echoed actuating
   # frame proves the panda is clear.
+  # L5 (2026-12-12): no longer alert-only. While it is up openpilot LONGITUDINAL is dropped and cannot be engaged
+  # (car_specific.py, the hold-expiry idiom; lateral/MADS is untouched) and the pedal command is held at 0
+  # (gas_interceptor.py). The self-heal is unchanged but can no longer fire in practice: it needs an accepted ACTUATING
+  # frame, and with long held off none is sent. So, like the panda's own cut that only hyundai_init clears, it lasts
+  # until the next offroad -> onroad cycle, and the second line names that remedy: the existing Settings action
+  # (Device > Reboot; an Always Offroad on/off cycle does the same). A card restarted inside the session gets the latch
+  # back (fork/fca11_latch_hook.py). The engaged -> dropped edge, a refused engage and leaving Park get their own
+  # alerts below.
   EventNameSP.fca11Unavailable: {
-    ET.PERMANENT: NormalPermanentAlert("FCA11 Braking Unavailable", "openpilot braking is off while this shows"),
+    ET.PERMANENT: NormalPermanentAlert("FCA11 Braking Unavailable", FCA11_REMEDY_TEXT),
+  },
+
+  # L5: the latch dropped an ENGAGED longitudinal. pcmDisable alone is silent here (MADS strips it before the alerts are
+  # built) and with lateral still steering a silent drop reads as "still engaged", so this is the loud long-only takeover.
+  EventNameSP.fca11LongDropped: {
+    ET.PERMANENT: fca11_long_dropped_alert,
+  },
+
+  # L5: an engage request (RES) refused while braking is unavailable - the reason and the remedy, not a swallowed press.
+  EventNameSP.fca11EngageRefused: {
+    ET.PERMANENT: Alert("openpilot Unavailable", FCA11_REMEDY_TEXT, AlertStatus.normal, AlertSize.mid, Priority.LOW,
+                        VisualAlert.none, AudibleAlert.refuse, 3.),
+  },
+
+  # L5: the banner re-announced (with a chime) when the car leaves Park - a latch set while parked must not be news to a
+  # driver who is about to drive off expecting openpilot to brake.
+  EventNameSP.fca11UnavailableReminder: {
+    ET.PERMANENT: Alert("FCA11 Braking Still Unavailable", "Speed control is off: openpilot cannot brake",
+                        AlertStatus.userPrompt, AlertSize.mid, Priority.MID, VisualAlert.none, AudibleAlert.prompt, 4.),
   },
 
   # fork (adurham), patch 0053: TRANSIENT - the stock camera is sending actual BRAKE commands (braking-class FCA11), so

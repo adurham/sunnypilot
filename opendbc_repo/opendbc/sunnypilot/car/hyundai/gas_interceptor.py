@@ -1156,7 +1156,14 @@ class GasInterceptorCarController:
     accel_raw = CC.actuators.accel
     accel = ask
     coast_zero = bool(active) and self._coast_zero(accel_raw, CS.out.vEgo)
-    if self.fca11_brake.cam_brake or coast_zero:
+    # L5 A (2026-12-12, UNCONDITIONAL): the ACTUATOR GATE. While FCA11 braking is unavailable (fca11_unavailable, the
+    # latch set above in update()) openpilot has no brakes, so it must not throttle either: the pedal command is
+    # held at exactly 0 (pass-through, the driver's own pedal) on this very frame, before selfdrived's interlock
+    # (car_specific.py) has dropped longitudinal - not only through the engagement state machine. The panda's own cut
+    # never refuses GAS_COMMAND (compiled-libsafety probe: 20/20 non-zero GAS_COMMAND accepted while latched), so this
+    # is the only throttle gate. The zero stream keeps flowing (fault-clear path).
+    fca11_latched = bool(self.fca11_brake.fca11_unavailable)
+    if self.fca11_brake.cam_brake or coast_zero or fca11_latched:
       self.gas_launching = False
     elif active and not self.fca11_brake.gas_hold and not self.fca11_brake._cal_active:
       # 0042-Z: the pedal law below consumes the (optionally) lagged ask; ALL THREE latch decisions (over-speed release
