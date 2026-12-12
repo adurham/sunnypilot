@@ -43,7 +43,9 @@ class PowerMonitoring:
     self.car_battery_capacity_uWh = max((CAR_BATTERY_CAPACITY_uWh / 10), car_battery_capacity_uWh)
 
   # Calculation tick
-  def calculate(self, voltage: float | None, ignition: bool):
+  # current_power: the device's draw in W as the caller last read it. hardwared passes its SensorSampler's INA231 reading
+  # so its 2 Hz deviceState thread never reads sysfs here (2026-12-12 fork); None reads it here, as before.
+  def calculate(self, voltage: float | None, ignition: bool, current_power: float | None = None):
     try:
       now = time.monotonic()
 
@@ -84,7 +86,8 @@ class PowerMonitoring:
           self.last_measurement_time = now
       else:
         # Get current power draw somehow
-        current_power = HARDWARE.get_current_power_draw()
+        if current_power is None:
+          current_power = HARDWARE.get_current_power_draw()
 
         # Do the integration
         self._perform_integration(now, current_power)

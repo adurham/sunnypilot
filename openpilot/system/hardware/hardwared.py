@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import fcntl
+import math
 import os
 import queue
 import struct
@@ -8,6 +9,8 @@ import sys
 import threading
 import time
 from collections import OrderedDict, namedtuple
+from collections.abc import Callable
+from typing import Any
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
@@ -19,7 +22,8 @@ from openpilot.common.realtime import DT_HW
 from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.git import get_short_branch
-from openpilot.common.hardware.usb import CHESTNUT_FW_VERSION, CHESTNUT_USB_PRODUCT, get_usb_state, get_usb_topology, is_chestnut_usb_id, set_usb_state
+from openpilot.common.hardware.usb import CHESTNUT_FW_VERSION, CHESTNUT_USB_PRODUCT, cable_connected, get_usb_state, get_usb_topology, \
+                                          is_chestnut_usb_id, set_usb_state
 from openpilot.common.linux import LinuxSystemStats
 from openpilot.system.loggerd.config import get_available_percent
 from openpilot.common.swaglog import cloudlog
@@ -45,6 +49,13 @@ SLOW_ITERATION_S = 0.3  # a deviceState iteration slower than this is cloudlogge
 # written out so it holds without jetlink, so a jetlink regression can never keep a comma on
 JETLINK_SHUTDOWN_CAP_S = 30.
 JETLINK_REASON_PERIOD_S = 5.
+# SensorSampler (2026-12-12): the loop's blocking sysfs reads run on their own thread, the loop publishes their cache
+SENSOR_PERIOD_S = DT_HW     # one sample per deviceState frame (2 Hz)
+SENSOR_SLOW_READ_S = 0.5    # a read slower than this is cloudlogged ("hardwared sensor read slow") ...
+SENSOR_LOG_PERIOD_S = 10.   # ... at most once per read per this many seconds, failed reads alike (the next line counts the rest)
+SENSOR_STALE_S = 2.0        # older than this a value is stale: cloudlogged, and stale temperatures run the fan at 100 %
+SENSOR_HOLD_S = 30.         # how long a stale value is held before its conservative fallback (see hardware_thread)
+SENSOR_STALE_REMIND_S = 60.  # while anything stays stale, the stale line repeats this often
 
 # Every param the publish loop (and PowerMonitoring) reads. They are read by ParamsWorker off-thread; the loop only sees
 # the cached values. A key missing here raises KeyError on first use, so a new read can't silently go back to /data.
@@ -177,6 +188,142 @@ class SlowHardware:
 
   def stop(self) -> None:
     self._end.set()
+
+
+class SensorSampler:
+  """2026-12-12 fork: the deviceState loop's last blocking reads, on their own thread (the #112/#131 pattern).
+
+  Route 000001d9 (2026-12-11): deviceState went silent four times for 1.6-5.9 s, each time while the 2 Hz publish thread
+  sat in a kernel sysfs read it still made itself - three times the PMIC fuel gauge (/sys/class/power_supply/bms/
+  voltage_now and current_now, step som_power_draw), once a thermal zone's temp. Two soft-disabled openpilot at 53-54 mph
+  (commIssue, deviceState not alive); the 5.84 s one came within 0.8 s of a forced disengage. FORK #131 had left these
+  reads on the thread because they are fast on average (<= 1.7 ms); their tail is seconds.
+
+  This thread reads each file once per sample, every SENSOR_PERIOD_S, in this order:
+    thermal         every zone of HARDWARE.get_thermal_config() (thermal_zoneN/temp, the PMIC zones included)
+    power_draw      the INA231 power monitor (HARDWARE.get_current_power_draw: hwmon1/power1_input)
+    som_power_draw  the PMIC fuel gauge (HARDWARE.get_som_power_draw: bms/voltage_now x bms/current_now)
+    usb_connected   the USB-C cable (usb.cable_connected: typec_cc_orientation)
+  and keeps the last good value of each with the monotonic time its read returned. The publish loop only reads this
+  cache (get()), so a blocked read costs freshness, never a deviceState frame. What a stale value does is decided in
+  hardware_thread: held for SENSOR_HOLD_S, then a conservative fallback; a failed or slow read never makes a temperature
+  read cooler than the last real reading (a zone file that does not exist still reads 0 C in ThermalZone.read and counts
+  as a fresh sample: inherited, unchanged here). A read slower than SENSOR_SLOW_READ_S and a read that raises are
+  cloudlogged (rate limited); a raising read keeps its last good value, which then ages into stale. Nothing here raises
+  into the publish loop.
+  """
+
+  def __init__(self, thermal_config, first_wait: float | None = None):
+    self._reads: tuple[tuple[str, Callable[[], Any]], ...] = (
+      ("thermal", thermal_config.get_msg),
+      ("power_draw", lambda: HARDWARE.get_current_power_draw()),
+      ("som_power_draw", lambda: HARDWARE.get_som_power_draw()),
+      ("usb_connected", lambda: cable_connected()),
+    )
+    self._lock = threading.Lock()
+    self._values: dict[str, Any] = {}
+    self._read_t: dict[str, float] = {}
+    self._reading: tuple[str, float] | None = None   # (name, start) of the read in progress
+    self._log_t: dict[str, float] = {}               # sampler thread only: rate limit of the slow/failed-read lines
+    self._log_skipped: dict[str, int] = {}
+    self._stale_since: float | None = None           # publisher only: the stale episode in progress
+    self._stale_max = 0.
+    self._stale_held_out = False
+    self._stale_next = 0.
+    self._first = threading.Event()
+    self._end = threading.Event()
+    self._thread = threading.Thread(target=self._run, name="hardwared-sensors", daemon=True)
+    self._thread.start()
+    # like ParamsWorker's synchronous fill, the first iteration normally sees real values; a first sample that is itself
+    # stuck delays startup by at most SENSOR_STALE_S, and the loop then starts with nothing cached (the conservative path)
+    self._first.wait(SENSOR_STALE_S if first_wait is None else first_wait)
+
+  def stop(self) -> None:
+    self._end.set()
+
+  # ---------------- publisher side: never touches sysfs, never raises ----------------
+
+  def get(self, name: str, now: float) -> tuple[Any, float]:
+    """The last good value of `name` (None if never read) and its age in seconds (inf if never read)."""
+    with self._lock:
+      if name not in self._read_t:
+        return None, math.inf
+      return self._values[name], now - self._read_t[name]
+
+  def reading(self, now: float) -> tuple[str | None, float]:
+    """The read in progress and how long it has been running (None, 0 between reads)."""
+    with self._lock:
+      if self._reading is None:
+        return None, 0.
+      return self._reading[0], now - self._reading[1]
+
+  def log_staleness(self, now: float) -> None:
+    """Once per deviceState frame: one line when any value goes stale, one when a hold runs out, a reminder every
+    SENSOR_STALE_REMIND_S while it stays stale, and one on recovery."""
+    try:
+      ages = {name: self.get(name, now)[1] for name, _ in self._reads}
+      stale = {n: (round(a, 1) if a != math.inf else None) for n, a in ages.items() if a > SENSOR_STALE_S}
+      if not stale:
+        if self._stale_since is not None:
+          cloudlog.event("hardwared sensor recovered", stale_for=round(now - self._stale_since, 1), max_age=round(self._stale_max, 1))
+          self._stale_since = None
+        return
+      if self._stale_since is None:
+        self._stale_since, self._stale_max, self._stale_held_out, self._stale_next = now, 0., False, now
+      self._stale_max = max([self._stale_max] + [a for a in ages.values() if a != math.inf])
+      held_out = max(ages.values()) > SENSOR_HOLD_S
+      if now >= self._stale_next or (held_out and not self._stale_held_out):
+        reading, reading_for = self.reading(now)
+        cloudlog.event("hardwared sensor stale", stale=stale, hold_expired=held_out, reading=reading,
+                       reading_for=round(reading_for, 1), error=True)
+        self._stale_next = now + SENSOR_STALE_REMIND_S
+        self._stale_held_out = self._stale_held_out or held_out
+    except Exception:
+      cloudlog.exception("hardwared sensor staleness log failed")
+
+  # ---------------- sampler thread ----------------
+
+  def _run(self) -> None:
+    while not self._end.is_set():
+      t0 = time.monotonic()
+      for name, read in self._reads:
+        try:
+          self._sample(name, read)
+        except Exception:   # only the logging around a read can land here: it must not end the thread
+          pass
+      self._first.set()
+      self._end.wait(max(0., SENSOR_PERIOD_S - (time.monotonic() - t0)))
+
+  def _sample(self, name: str, read: Callable[[], Any]) -> None:
+    t0 = time.monotonic()
+    with self._lock:
+      self._reading = (name, t0)
+    try:
+      value = read()
+    except Exception:
+      skipped = self._may_log(f"failed {name}", t0)
+      if skipped is not None:
+        cloudlog.exception(f"hardwared sensor read failed: {name} (last value kept; {skipped} failures not logged)")
+      return
+    finally:
+      t1 = time.monotonic()
+      with self._lock:
+        self._reading = None
+      if t1 - t0 > SENSOR_SLOW_READ_S:
+        skipped = self._may_log(f"slow {name}", t1)
+        if skipped is not None:
+          cloudlog.event("hardwared sensor read slow", read=name, duration=round(t1 - t0, 3), not_logged=skipped, error=True)
+    with self._lock:
+      self._values[name], self._read_t[name] = value, t1
+
+  def _may_log(self, key: str, now: float) -> int | None:
+    """None while `key` logged within SENSOR_LOG_PERIOD_S (counted), else how many lines were held back since."""
+    last = self._log_t.get(key)
+    if last is not None and now - last < SENSOR_LOG_PERIOD_S:
+      self._log_skipped[key] = self._log_skipped.get(key, 0) + 1
+      return None
+    self._log_t[key] = now
+    return self._log_skipped.pop(key, 0)
 
 
 ThermalBand = namedtuple("ThermalBand", ['min_temp', 'max_temp'])
@@ -334,6 +481,9 @@ def hardware_thread(end_event, hw_queue) -> None:
 
   HARDWARE.initialize_hardware()
   thermal_config = HARDWARE.get_thermal_config()
+  # 2026-12-12 fork: the loop's sysfs reads (thermal zones, INA231, PMIC fuel gauge, USB-C) run on this thread; the loop
+  # publishes their cached values - see SensorSampler
+  sensors = SensorSampler(thermal_config)
 
   fan_controller = FanController(int(1./DT_HW))
   slow_hw = SlowHardware()
@@ -378,8 +528,15 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     timer.start()
     msg = messaging.new_message('deviceState', valid=True)
-    msg.deviceState = thermal_config.get_msg()
+    # the temperatures SensorSampler read last: held while stale, never replaced by a default (that would read as cool)
+    now = time.monotonic()
+    temps, temps_age = sensors.get("thermal", now)
+    thermal_stale = temps_age > SENSOR_STALE_S   # also true before the first reading (age inf)
+    thermal_blind = temps_age > SENSOR_HOLD_S
+    if temps is not None:
+      msg.deviceState = temps
     msg.deviceState.deviceType = HARDWARE.get_device_type()
+    sensors.log_staleness(now)
     timer.mark("thermal")
 
     try:
@@ -409,7 +566,10 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     msg.deviceState.screenBrightnessPercent = slow_hw.screen_brightness_percent
 
-    set_usb_state(msg.deviceState, last_hw_state.usb_state)
+    # the cable state is SensorSampler's too: held for SENSOR_HOLD_S, then "not connected", which is what a failed
+    # typec read has always published (usb.read_int's 0)
+    usb_connected, usb_connected_age = sensors.get("usb_connected", now)
+    set_usb_state(msg.deviceState, last_hw_state.usb_state, connected=bool(usb_connected) and usb_connected_age <= SENSOR_HOLD_S)
     chestnut.update(started_ts is None, last_hw_state.usb_state)
     chestnut_state = sm["chestnutState"]
     chestnut_valid = sm.alive["chestnutState"] and sm.valid["chestnutState"]
@@ -418,20 +578,32 @@ def hardware_thread(end_event, hw_queue) -> None:
                            chestnut_state if chestnut_valid else None, params.set_alert,
                            channel=build_metadata.channel, big_model_available=params.probe("big_model_available"))
     timer.mark("chestnut")
-    # this subset is only used for offroad
-    temp_sources = [
-      msg.deviceState.memoryTempC,
-      max(msg.deviceState.cpuTempC, default=0.),
-      max(msg.deviceState.gpuTempC, default=0.),
-    ]
-    offroad_comp_temp = offroad_temp_filter.update(max(temp_sources))
+    if temps is not None:
+      # this subset is only used for offroad
+      temp_sources = [
+        msg.deviceState.memoryTempC,
+        max(msg.deviceState.cpuTempC, default=0.),
+        max(msg.deviceState.gpuTempC, default=0.),
+      ]
+      offroad_comp_temp = offroad_temp_filter.update(max(temp_sources))
 
-    # this drives the thermal status while onroad
-    temp_sources.append(max(msg.deviceState.pmicTempC, default=0.))
-    all_comp_temp = all_temp_filter.update(max(temp_sources))
+      # this drives the thermal status while onroad
+      temp_sources.append(max(msg.deviceState.pmicTempC, default=0.))
+      all_comp_temp = all_temp_filter.update(max(temp_sources))
+    else:
+      # no temperature read yet: nothing to filter (zeros would read as cool); thermal_blind takes the safe path below
+      offroad_comp_temp, all_comp_temp = offroad_temp_filter.x, all_temp_filter.x
     msg.deviceState.maxTempC = all_comp_temp
 
-    msg.deviceState.fanSpeedPercentDesired = fan_controller.update(all_comp_temp, onroad_conditions["ignition"])
+    if temps is None:
+      # no temperature read yet: the fan PID is not fed the filter's unread 0.0 C (review D4), it waits for the first
+      # real reading, which is then its first input; meanwhile the fan runs at its fail-safe 100 %
+      msg.deviceState.fanSpeedPercentDesired = 100
+    else:
+      msg.deviceState.fanSpeedPercentDesired = fan_controller.update(all_comp_temp, onroad_conditions["ignition"])
+      if thermal_stale:
+        # the fan is the only thermal actuator: while the temperatures are not current it runs at its fail-safe 100 %
+        msg.deviceState.fanSpeedPercentDesired = 100
 
     is_offroad_for_5_min = (started_ts is None) and ((not started_seen) or (off_ts is None) or (time.monotonic() - off_ts > 60 * 5))
     if is_offroad_for_5_min and offroad_comp_temp > OFFROAD_DANGER_TEMP:
@@ -445,6 +617,15 @@ def hardware_thread(end_event, hw_queue) -> None:
         thermal_status = list(THERMAL_BANDS.keys())[band_idx - 1]
       elif current_band.max_temp is not None and all_comp_temp > current_band.max_temp:
         thermal_status = list(THERMAL_BANDS.keys())[band_idx + 1]
+    if thermal_blind and thermal_status < ThermalStatus.overheated:
+      # no temperature for SENSOR_HOLD_S (or none read yet): assume overheated - no engagement, a soft disable if engaged,
+      # fan at 100 %. Not critical: that would end the drive on a missing number rather than a measured one. A fresh
+      # reading drops the floor and the bands carry on from overheated (below 88 C, ok again on the next frame).
+      # On screen (review D1): selfdrived's overheat alert (events.py overheat_alert) still reads "System Overheated"
+      # with the max of the HELD cpu/gpu/memory temperatures, or 0 C when none was ever read, because deviceState has
+      # no slot for "temperature sensor blind" and the schema is not changed here. The record of a blind spell is the
+      # 'hardwared sensor stale' line with hold_expired: true; the offroad alert names the sensor (extra_text below).
+      thermal_status = ThermalStatus.overheated
 
     # **** starting logic ****
 
@@ -494,7 +675,8 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     # if the temperature enters the danger zone, go offroad to cool down
     onroad_conditions["device_temp_good"] = thermal_status < ThermalStatus.critical
-    extra_text = f"{offroad_comp_temp:.1f}C"
+    # blind (no temperature for SENSOR_HOLD_S, or none read yet): the alert names the sensor, not a held or unread number
+    extra_text = "temperature sensor" if thermal_blind else f"{offroad_comp_temp:.1f}C"
     show_alert = (not onroad_conditions["device_temp_good"] or not startup_conditions["device_temp_engageable"]) and onroad_conditions["ignition"]
     params.set_alert("Offroad_TemperatureTooHigh", show_alert, extra_text=extra_text)
     timer.mark("startup_logic")
@@ -557,16 +739,24 @@ def hardware_thread(end_event, hw_queue) -> None:
     # will rarely exceed 5V so 9V is set as our buffer between desk use and car use.
     params.put_bool("GithubRunnerSufficientVoltage", bool((voltage or 0) and voltage > 9000), dedupe=True)
 
-    power_monitor.calculate(voltage, onroad_conditions["ignition"])
+    # the INA231 reading SensorSampler took last. The offroad energy budget integrates it even past the hold: 0 W there
+    # would stop the virtual battery draining while the device still draws (the last real draw is the car-battery-safe
+    # number). Before the sampler's first INA231 value (None: a first sample still stuck, or a sampler dead at start)
+    # PowerMonitoring makes its own read, as it always did, instead of integrating an invented 0 W (review D3); it reads
+    # only offroad (with ignition it integrates the charging rate). powerDrawW / somPowerDrawW are telemetry only: held
+    # for SENSOR_HOLD_S, then 0 W, which is what a failed read has always published (HardwareBase.read_param_file).
+    power_draw, power_draw_age = sensors.get("power_draw", now)
+    power_monitor.calculate(voltage, onroad_conditions["ignition"], current_power=power_draw)
     timer.mark("power_monitor")
     msg.deviceState.offroadPowerUsageUwh = power_monitor.get_power_used()
     msg.deviceState.carBatteryCapacityUwh = max(0, power_monitor.get_car_battery_capacity())
-    current_power_draw = HARDWARE.get_current_power_draw()
+    current_power_draw = power_draw if power_draw_age <= SENSOR_HOLD_S else 0
     statlog.sample("power_draw", current_power_draw)
     msg.deviceState.powerDrawW = current_power_draw
     timer.mark("power_draw")
 
-    som_power_draw = HARDWARE.get_som_power_draw()
+    som_power_draw, som_power_draw_age = sensors.get("som_power_draw", now)
+    som_power_draw = som_power_draw if som_power_draw_age <= SENSOR_HOLD_S else 0
     statlog.sample("som_power_draw", som_power_draw)
     msg.deviceState.somPowerDrawW = som_power_draw
     timer.mark("som_power_draw")
@@ -654,6 +844,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
   # end_event set: persist whatever the loop queued last (Uptime*, IsEngaged...) before the thread exits
   params.stop()
+  sensors.stop()
 
 
 def main():
