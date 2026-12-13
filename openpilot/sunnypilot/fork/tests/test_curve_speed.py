@@ -186,6 +186,15 @@ def test_stops_and_intersection_turns_are_not_curves():
   assert c.a_pred == 0.0
 
 
+def test_a_garbage_plan_with_negative_speeds_is_not_a_curve():
+  """a sane plan has vx >= 0 (there V_PLAN_MIN is implied by KAPPA_MAX and A_MODEL_LAT_MIN: vx < 5 and |kappa| <= 0.04
+  give < 1.0 m/s^2). On a garbage frame with vx < 0, kappa = wz / max(vx, 1) is wz itself and vx^2*kappa passes the
+  model-lateral filter: V_PLAN_MIN is what drops it."""
+  c = core()
+  c.evaluate(25.0, 25.0 * T, np.full(len(T), 0.02), np.full(len(T), -20.0), False)
+  assert c.a_pred == 0.0 and c.a_req == 0.0
+
+
 def test_peak_projection_uses_the_cap():
   c1, c2 = core(1), core(2)
   px, wz, vx, lc = plan(27.0, 120.0, 1.0 / 128.0)
@@ -314,6 +323,20 @@ def test_falling_a_req_is_followed_slowly():
   drive(c, 30, 27.0, a_pred=5.0, a_req=1.4)              # at -1.4
   outs = drive(c, 20, 27.0, a_pred=4.0, a_req=0.9)       # the model's demand dips for 1 s
   assert outs[-1] < -1.2                                  # the brake target decays with TAU_REQ_DOWN, not at once
+
+
+def test_brake_release_rate_bounded_even_with_a_fast_a_req_filter(monkeypatch):
+  """in BRAKING the J_RELEASE limit backs up the slow a_req filter: with the filter made instant, a demand that falls
+  from 1.4 to 0.5 (still a brake demand) is released at <= J_RELEASE per frame, never in one step."""
+  monkeypatch.setattr(cs, "TAU_REQ_DOWN", 1e-3)
+  c = armed()
+  drive(c, 40, 27.0, a_pred=5.0, a_req=1.4)
+  assert c.output == pytest.approx(-1.4)
+  outs = drive(c, 30, 27.0, a_pred=4.0, a_req=0.5)
+  assert c.state == cs.BRAKING
+  d = np.diff([-1.4] + outs)
+  assert np.max(d) <= cs.J_RELEASE * DT + 1e-9
+  assert outs[-1] == pytest.approx(-0.5)                  # it did release, at the bounded rate
 
 
 # --- episode end, hand-back guard ---------------------------------------------------------------------------------------
