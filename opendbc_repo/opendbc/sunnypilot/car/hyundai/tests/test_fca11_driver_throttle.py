@@ -505,6 +505,11 @@ class TestGateOnTheLaw(unittest.TestCase):
     self.assertTrue(g.hard(cs(MOVING_V), HARD_ASK), "at the hard ask and at the moving speed: hard")
     self.assertFalse(g.hard(cs(MOVING_V), HARD_ASK + 1e-9), "just above the hard ask: not hard")
     self.assertFalse(g.hard(cs(MOVING_V - 1e-9), HARD_ASK), "just below the moving speed: not moving, not hard")
+    self.assertTrue(g._in_range(cs(MOVING_V)), "at the moving speed: in range (the gate may act)")
+    self.assertFalse(g._in_range(cs(MOVING_V - 1e-9)), "just below it: never")
+    n = dt.DriverThrottleGate(dt.FCA11_DT_NARROW)
+    self.assertTrue(n._in_range(cs(NARROW_V - 1e-9)), "narrow: just below 2.0 m/s")
+    self.assertFalse(n._in_range(cs(NARROW_V)), "narrow: not at 2.0 m/s")
     self.assertTrue(g.hard(cs(3.0, (8.0, -2.0)), -0.3), "TTC exactly 4.0 s: hard")
     self.assertFalse(g.hard(cs(3.0, (8.0 + 1e-6, -2.0)), -0.3), "TTC just above 4.0 s: not hard")
 
