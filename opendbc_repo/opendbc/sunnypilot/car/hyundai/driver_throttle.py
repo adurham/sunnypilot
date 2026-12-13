@@ -20,6 +20,9 @@ clears - ONLY while every one of these holds:
     alive-counter rules (hyundai.h hyundai_compute_checksum / hyundai_get_counter, address 0x260) and carried a defined
     value, and the newest one reads exactly 1. A tick without a frame, a bad checksum, a counter break or a value 2/3
     reads as NOT pressed - today's behaviour, the brake keeps working;
+  * v2 (review D4): the DRIVER's own pedal sensor agrees - the interceptor ADC (the reading gasPressed compares to 420)
+    is at or above 395 - and flag AND reading have held for 3 consecutive frames (isolated 1-2 frame flag blips, 280 of
+    them below ADC 395 in 23.7 h of corpus, never count);
   * OUR pedal command has been ENABLE=0 for >= 0.2 s. The pedal drives the ECU with max(driver, our command), so while
     we throttle the flag is ours; the car layer knows every pedal frame it sent (note_pedal). An instance that never
     saw a pedal frame never acts;
@@ -67,8 +70,15 @@ FCA11_DT_CLOSING_MPS = 0.05      # m/s: a lead is closing when vRel is below min
 FCA11_DT_PEDAL_OFF_FRAMES = 20   # 100 Hz controller frames our pedal must have been ENABLE=0 (0.2 s)
 FCA11_DT_PEDAL_ENABLE = 0.001    # create_gas_interceptor_command sets ENABLE for gas_amount above this
 FCA11_DT_HOLDOFF_FRAMES = 50     # 0.5 s after the flag clears (= fca11_long.GAS_HOLDOFF_FRAMES, pinned by a test)
-FCA11_DT_EXCL_FRAMES = 10        # 0.1 s after OUR last ENABLE frame (the length of the panda's 100 ms exclusion, which
-                                 # refuses OUR throttle after a brake frame - never a brake frame after our throttle)
+# v2 (review D4): the flag is plausible only with the DRIVER's own pedal reading behind it, and only once it persists.
+# 23.7 h of corpus had 280 trusted flag frames with the driver's interceptor ADC below 395 (78 < 380, 86 at 380-390,
+# 116 at 390-395), in 269 runs of at most 2 frames, none within 0.85 s of our own pedal: blips. Each one closed an open
+# brake episode for at least the 0.5 s hold-off.
+FCA11_DT_ADC_MIN = 395           # driver ADC counts (the same reading gasPressed compares to 420): the flag counts at/above
+FCA11_DT_PERSIST_FRAMES = 3      # consecutive 100 Hz frames of (trusted flag AND ADC >= 395) before the foot counts
+# 0.1 s after OUR last ENABLE frame: the length of the panda's 100 ms exclusion, which refuses OUR throttle after a brake
+# frame - never a brake frame after our throttle (review D3)
+FCA11_DT_EXCL_FRAMES = 10
 FCA11_DT_LOG_MAX = 30            # carlog lines per controller (the build line is extra)
 
 # ---- EMS16 (hyundai_kia_generic BO_ 608, Intel): the production decode, re-checked the panda's way ----
@@ -204,7 +214,8 @@ class DriverThrottleGate:
   frame and never changes a decision, so the law is today's byte for byte.
 
   `pressed` is THE predicate (set by step, every frame): the gate acts on the driver's light throttle this frame - the
-  trusted flag with our pedal off, the mode's range, not a hard request. fca11_ok refuses on exactly these frames
+  trusted flag backed by the driver's ADC >= 395 for 3 frames, with our pedal off, the mode's range, not a hard
+  request. fca11_ok refuses on exactly these frames
   ("driver_light_gas"), and every hold layer that disarms on gasPressed disarms on it too, through
   Fca11LongBrake._driver_gas: the 0056 standstill clamp, the 0057 strong hold - and the 0070 engage-hold floor on a tree
   that has it - so none of them can come back at the panda's +4 per sent frame after the hold-off while the foot is
@@ -217,6 +228,7 @@ class DriverThrottleGate:
     self._pedal_on_frame: int | None = None   # last frame a pedal frame with ENABLE went out
     self._light_prev = False
     self._acting_prev = False
+    self._run = 0                             # v2 (D4): consecutive frames of (trusted flag AND driver ADC >= 395)
     self._release_frame: int | None = None    # frame the light throttle last cleared while acting (the hold-off clock)
     self._veto_prev = False
     self._log_n = 0
@@ -245,10 +257,12 @@ class DriverThrottleGate:
     frame, longActive or not, before fca11_ok. Never raises: anything it cannot judge reads as no light throttle and a
     hard request (today's law)."""
     try:
-      light = bool(self.mode != FCA11_DT_OFF and getattr(CS, "fca11_acl_act", False) is True and self.pedal_off(frame))
+      self._run = self._run + 1 if self._foot_plausible(CS) else 0
+      light = bool(self.mode != FCA11_DT_OFF and self._run >= FCA11_DT_PERSIST_FRAMES and self.pedal_off(frame))
       hard = self._hard_safe(CS, ask)
       acting = bool(self.mode != FCA11_DT_OFF and self._in_range(CS) and not hard)
     except Exception:  # cannot judge: no light throttle, a hard request (today's law)
+      self._run = 0
       light, hard, acting = False, True, False
     if self._light_prev and not light and self._acting_prev:
       self._release_frame = int(frame)
@@ -269,6 +283,19 @@ class DriverThrottleGate:
     self.light = light
     self.pressed = bool(light and acting)
     return light
+
+  @staticmethod
+  def _foot_plausible(CS) -> bool:
+    """v2 (review D4): this frame's ECU flag is the DRIVER's foot only if it is TRUSTED (exactly True: Ems16AclAct) AND
+    the driver's own pedal sensor agrees - the interceptor ADC (CS.fca11_driver_adc, the reading gasPressed compares to
+    420) at or above FCA11_DT_ADC_MIN. A missing, non-finite or unreadable reading is not a foot."""
+    if getattr(CS, "fca11_acl_act", False) is not True:
+      return False
+    adc = getattr(CS, "fca11_driver_adc", None)
+    if adc is None or isinstance(adc, bool):
+      return False
+    adc = float(adc)
+    return bool(math.isfinite(adc) and adc >= FCA11_DT_ADC_MIN)
 
   def _in_range(self, CS) -> bool:
     """The mode's speed range: every speed (broad), below FCA11_DT_NARROW_V (narrow). Unreadable speed: no."""

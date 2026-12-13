@@ -103,6 +103,10 @@ class CarStateExt:
     # not pressed, no frame, or untrusted. Armed only with FCA11 braking on.
     self.fca11_acl_act = False
     self._fca11_acl_reader: Ems16AclAct | None = None
+    self._fca11_acl_reader_failed = False   # 0074 v2 (review D6.2): a reader that cannot be built is never retried
+    # 0074 v2 (review D4): the DRIVER's own pedal reading (interceptor ADC, the value gasPressed compares to 420), so the
+    # gate can require the ECU's flag to be backed by it; None without the interceptor.
+    self.fca11_driver_adc: float | None = None
     # pause/resume button (gas interceptor only). pedal_long_engaged = CarControl.enabled, written by the CarController
     # every frame (this CarState instance is the CS it receives), so it is the engagement state BEFORE a new press.
     self.pause_resume = PauseResumeTracker()
@@ -236,6 +240,7 @@ class CarStateExt:
       cp_gas = can_parsers[GAS_INTERCEPTOR_BUS_KEY]
       sensor_msg = get_interceptor_ids(self.CP_SP).sensor_msg  # GAS_SENSOR (0x201) or GAS_SENSOR_R (0x701)
       ret.gasPressed = get_interceptor_gas(cp_gas, sensor_msg) > HYUNDAI_GAS_INTERCEPTOR_THRESHOLD
+      self.fca11_driver_adc = float(get_interceptor_gas(cp_gas, sensor_msg))   # 0074 v2 (D4): the same driver reading
       # 0029 CAL: during a scripted CAL hold the commanded pedal is forced to 0, so the bus pedal the
       # car layer parses IS the driver's own input here. gasPressed is therefore left reporting the
       # driver's pedal HONESTLY (not forced False): mid-hold the driver's foot is off (fca11_ok), and a
@@ -276,9 +281,13 @@ class CarStateExt:
         # 0053: EVERY camera 0x38D of this tick, in order (the hand-back counts camera frames, like the panda)
         self.fca11_cam_frames = list(can_parsers[Bus.cam].captured_all.get(FCA11_ADDR, ()))
         if self.CP_SP.fca11Brake:   # 0074 (F3): this tick's trusted EMS16 accelerator flag, off the parser's own decode
-          if self._fca11_acl_reader is None:
-            self._fca11_acl_reader = Ems16AclAct(cp.dbc_name)
-          self.fca11_acl_act = self._fca11_acl_reader.update(cp)
+          try:   # v2 (review D6.2): building the reader can never raise out of a CarState update - not pressed instead
+            if self._fca11_acl_reader is None and not self._fca11_acl_reader_failed:
+              self._fca11_acl_reader = Ems16AclAct(cp.dbc_name)
+            self.fca11_acl_act = bool(self._fca11_acl_reader is not None and self._fca11_acl_reader.update(cp))
+          except Exception:
+            self._fca11_acl_reader_failed = True
+            self.fca11_acl_act = False
         # 18x (b): the driveline's creep torque, TCU_DCT13 0x162 Clutch_Driving_Tq. The DBC applies the 10-bit raw's
         # -512 Nm offset, so this is Nm as measured (+26 Nm = creep torque live, -20 Nm = clutch OPEN). Read from the
         # all-frames view of THIS tick: no frame -> None, and a value outside a plausible driveline range (a silent bus

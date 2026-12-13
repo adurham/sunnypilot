@@ -60,6 +60,9 @@ HARD_ASK = -1.2       # m/s^2: a planner ask at/below this while moving is a har
 HARD_TTC = 4.0        # s: a closing lead at/below this TTC while moving is a hard request
 MOVING_V = 0.3        # m/s
 NARROW_V = 2.0        # m/s
+ADC_MIN = 395         # v2 (D4): the driver's own ADC at/above which the ECU flag counts
+PERSIST = 3           # v2 (D4): consecutive frames of flag AND ADC before the foot counts
+ADC_LIGHT = 405.0     # a light foot (the ECU flag is set from ~400; gasPressed waits for 420)
 CRAWL = dict(v=0.66, accel=-0.30, lead=(6.7, -0.56))   # route 1dc 4:59.55
 
 
@@ -114,7 +117,7 @@ class _Drive:
     self.prev = []
 
   def step(self, accel, v, acl=False, gas=False, brake=False, standstill=None, lead=None, pedal=0.0, long_active=True,
-           a_ego=0.0, gear=D):
+           a_ego=0.0, gear=D, adc=ADC_LIGHT):
     cs = _CS(v_ego=v, cam=_cam(), a_ego=a_ego, gear=gear, brake=brake, gas=gas,
              standstill=(v < 0.05) if standstill is None else standstill)
     cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = cs.fca11_lead_one = None
@@ -123,6 +126,7 @@ class _Drive:
       cs.fca11_lead_one = SimpleNamespace(status=True, dRel=lead[0], vRel=lead[1], vLead=v + lead[1], aLeadK=0.0,
                                           modelProb=1.0, radar=False)
     cs.fca11_acl_act = acl
+    cs.fca11_driver_adc = adc
     cs.fca11_esc_ack = True
     cs.fca11_esc_standstill = bool(cs.out.standstill)
     cs.fca11_wheel_max_kph = v * 3.6
@@ -411,13 +415,14 @@ class TestGateOnTheLaw(unittest.TestCase):
     d = _Drive("1").run(150, **CRAWL)
     self.assertTrue(d.actuating(100), "activity: the episode must be open before the flag")
     n = d.f
-    d.step(**CRAWL, acl=True)
-    d.step(**CRAWL, acl=True)
-    slot = n + (n % 2)
+    for _ in range(PERSIST + 1):
+      d.step(**CRAWL, acl=True)
+    counts = n + PERSIST - 1                 # v2 (D4): the foot counts on its PERSIST-th frame
+    slot = counts + (counts % 2)
     self.assertIn(slot, d.at, "the next send slot must carry the close frame")
     self.assertFalse(d.act[slot], "the close frame is PASSIVE")
     d.run(60, **CRAWL, acl=True)
-    self.assertEqual([], d.actuating(n), "nothing actuating while the flag is on")
+    self.assertEqual([], d.actuating(slot), "nothing actuating while the foot counts")
 
   def test_the_hold_off_after_the_flag_clears(self):
     d = _Drive("1").run(40, **CRAWL, acl=True)
@@ -429,11 +434,16 @@ class TestGateOnTheLaw(unittest.TestCase):
     self.assertEqual("driver_light_gas_holdoff", d.why[clear])
     self.assertEqual("driver_light_gas_holdoff", d.why[clear + HOLDOFF - 1])
     self.assertNotIn(d.why[clear + HOLDOFF], ("driver_light_gas", "driver_light_gas_holdoff"))
-    # a flicker restarts the clock
-    d2 = _Drive("1").run(40, **CRAWL, acl=True).run(30, **CRAWL).run(1, **CRAWL, acl=True)
+    # a flicker that persists (PERSIST frames) restarts the clock; a shorter blip is not a foot (v2, D4) and does not
+    d2 = _Drive("1").run(40, **CRAWL, acl=True).run(30, **CRAWL).run(PERSIST, **CRAWL, acl=True)
     again = d2.f
     d2.run(120, **CRAWL)
     self.assertGreaterEqual(d2.actuating(again)[0], again + HOLDOFF)
+    ref = _Drive("1").run(40, **CRAWL, acl=True).run(30 + PERSIST - 1, **CRAWL).run(120, **CRAWL)
+    d3 = _Drive("1").run(40, **CRAWL, acl=True).run(30, **CRAWL).run(PERSIST - 1, **CRAWL, acl=True)
+    d3.run(120, **CRAWL)
+    self.assertEqual(ref.at, d3.at, "a blip must not restart the hold-off (the wire is the no-blip wire)")
+    self.assertLess(d3.actuating(40)[0], 70 + HOLDOFF, "activity: braking resumed from the FIRST clear")
 
   def test_a_hard_ask_while_moving_is_never_touched(self):
     for v in (MOVING_V, 3.0, 15.0):
@@ -505,7 +515,8 @@ class TestGateOnTheLaw(unittest.TestCase):
     self.assertGreaterEqual(max(d.wire(100)), 30, "activity: today's standstill hold")
     n = d.f
     d.run(40, -2.0, 0.0, standstill=True, acl=True)
-    self.assertEqual([], d.actuating(n), "owner: the carve-out is for MOVING; a hold the driver presses out of releases")
+    self.assertEqual([], d.actuating(n + PERSIST - 1),
+                     "owner: the carve-out is for MOVING; a hold the driver presses out of releases")
     for v, kept in ((MOVING_V - 0.01, False), (MOVING_V, True)):
       with self.subTest(v=v):
         r = _twin(lambda d, v=v: d.run(120, -1.5, v, acl=True, standstill=False))
@@ -570,15 +581,19 @@ class TestGateOnTheLaw(unittest.TestCase):
     g.note_pedal(0, 0.0)
     cs = _CS(v_ego=1.0)
     cs.fca11_acl_act = True
-    g.step(cs, 100, -0.3)
+    cs.fca11_driver_adc = ADC_LIGHT
+    for f in range(100 - PERSIST + 1, 101):
+      g.step(cs, f, -0.3)
     self.assertEqual("driver_light_gas", g.veto(cs, 100, -0.3), "activity")
     for v, ask, lead in ((float("nan"), -0.3, None), (1.0, float("nan"), None), (1.0, -0.3, (float("nan"), -1.0)),
                          (1.0, -0.3, (5.0, float("inf"))), (float("inf"), -0.3, None)):
       with self.subTest(v=v, ask=ask, lead=lead):
         cs = _CS(v_ego=v)
         cs.fca11_acl_act = True
+        cs.fca11_driver_adc = ADC_LIGHT
         cs.fca11_lead_drel_m, cs.fca11_lead_vrel_mps = lead if lead else (None, None)
         g.step(cs, 101, ask)
+        self.assertTrue(g._run >= PERSIST, "activity: the foot itself still counts")
         self.assertEqual("", g.veto(cs, 101, ask))
 
   def test_gas_pressed_keeps_its_own_reason(self):
@@ -607,8 +622,8 @@ class TestGateOnTheLaw(unittest.TestCase):
         with self.subTest(mode=mode, seed=seed):
           d = _Drive(mode)
           seen = 0
-          for v, ask, acl, gas, lead, pedal in _scenario(seed):
-            d.step(ask, v, acl=acl, gas=gas, lead=lead, pedal=pedal)
+          for v, ask, acl, gas, lead, pedal, adc in _scenario(seed):
+            d.step(ask, v, acl=acl, gas=gas, lead=lead, pedal=pedal, adc=adc)
             f = d.f - 1
             pressed = d.b.dt.pressed
             seen += pressed
@@ -659,19 +674,21 @@ class TestGateOnTheLaw(unittest.TestCase):
     whose hold layers ignore the predicate shows the clamp coming back (the test can see it)."""
     def script(d, foot):
       d.run(100, -1.0, 3.0)                                       # moving: the clamp arms for the next stop
-      d.run(40, -1.0, 0.0, standstill=True, **{foot: True})       # the stop, foot on from its first frame
+      if foot == "gas":                                           # v2 (D4): the light foot counts on its PERSIST-th
+        d.run(PERSIST - 1, -1.0, 0.0, standstill=True)            # frame, so the gas twin presses from that frame
+      d.run(40 - (PERSIST - 1 if foot == "gas" else 0), -1.0, 0.0, standstill=True, **{foot: True})   # the stop
       d.run(300, -1.0, 0.0, standstill=True)                      # foot gone, the planner still asks to stop
       return d
 
     light = script(_Drive("1"), "acl")
     gas = script(_Drive("1"), "gas")
     self.assertTrue(light.actuating(200), "activity: the law brakes again after the hold-off")
-    self.assertEqual(0, light.b.ss_clamp_engagements)
+    self.assertLessEqual(light.b.ss_clamp_engagements, 1, "at most the stop's first frames, before the foot counts")
     self.assertEqual((gas.b.ss_clamp_engagements, gas.b.sh_engagements), (light.b.ss_clamp_engagements, light.b.sh_engagements))
     self.assertEqual(gas.wire(140), light.wire(140), "a light press is gas for the brake: the same wire after it")
     with _blind_predicate():
       broken = script(_Drive("1"), "acl")
-    self.assertEqual(1, broken.b.ss_clamp_engagements, "the unwired variant: the clamp comes back after the hold-off")
+    self.assertGreaterEqual(broken.b.ss_clamp_engagements, 1, "the unwired variant: the clamp holds through the foot")
     self.assertNotEqual(light.wire(140), broken.wire(140), "and the hold layers put the brake back under the foot")
 
   def test_our_pedal_never_ends_a_driver_episode(self):
@@ -715,7 +732,9 @@ class TestGateOnTheLaw(unittest.TestCase):
     b.dt.note_pedal(0, 0.0)
     cs = _CS(v_ego=0.66, cam=None)
     cs.fca11_acl_act = True
-    b.dt.step(cs, 10, -0.3)
+    cs.fca11_driver_adc = ADC_LIGHT
+    for f in range(10 - PERSIST + 1, 11):
+      b.dt.step(cs, f, -0.3)
     b._planner_ask = -0.3
     self.assertEqual((False, "driver_light_gas"), b.fca11_ok(cs, 10))
     cs.fca11_acl_act = False
@@ -763,6 +782,83 @@ class TestGateOnTheLaw(unittest.TestCase):
     self.assertEqual([], r["1"].actuating(), "a log failure never changes a frame")
 
 
+def _real_ci(params):
+  """The REAL CarInterface of the car's configuration (gas interceptor, standard sensor dialect) with these params."""
+  from opendbc.car.car_helpers import interfaces
+  from opendbc.sunnypilot.car.interfaces import setup_interfaces
+  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import BASE_FINGERPRINT, STD as STD_PEDAL
+  fp = {i: {} for i in range(8)}
+  fp[0] = {**BASE_FINGERPRINT, **STD_PEDAL}
+  CarInterface = interfaces[CAR.HYUNDAI_ELANTRA_2022_NON_SCC]
+  CP = CarInterface.get_params(CAR.HYUNDAI_ELANTRA_2022_NON_SCC, fp, [], alpha_long=False, is_release=False, docs=False)
+  CP_SP = CarInterface.get_params_sp(CP, CAR.HYUNDAI_ELANTRA_2022_NON_SCC, fp, [], alpha_long=False, is_release_sp=False,
+                                     docs=False)
+  setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, *[{k: v} for k, v in params.items()]])
+  return CarInterface(CP, CP_SP)
+
+
+class TestFootPlausibility(unittest.TestCase):
+  """v2 (review D4): the ECU's flag counts only with the DRIVER's own pedal reading behind it (interceptor ADC >= 395,
+  the reading gasPressed compares to 420) and only once flag AND reading have held for PERSIST frames. The review's
+  corpus had 280 trusted flag frames below ADC 395 in 23.7 h, in runs of at most 2 frames; each closed a brake episode
+  for >= 0.5 s."""
+
+  def test_the_drivers_reading_must_back_the_flag(self):
+    for adc, acts in ((None, False), (360.0, False), (ADC_MIN - 1.0, False), (ADC_MIN - 0.01, False),
+                      (float(ADC_MIN), True), (ADC_LIGHT, True), (419.0, True), (float("nan"), False),
+                      (float("inf"), False), (True, False), ("x", False)):
+      with self.subTest(adc=adc):
+        r = _twin(lambda d, adc=adc: d.run(150, **CRAWL, acl=True, adc=adc))
+        self.assertTrue(r["0"].actuating(), "activity: today's law brakes here")
+        if acts:
+          self.assertEqual([], r["1"].actuating(), "a backed, persisting flag is the driver's foot")
+        else:
+          self.assertEqual((r["0"].at, r["0"].act), (r["1"].at, r["1"].act), "no reading behind it: today's law")
+          self.assertFalse(any(w.startswith("driver_light_gas") for w in r["1"].why.values()))
+
+  def test_a_blip_is_not_a_foot(self):
+    """isolated 1-2 frame flag runs (the corpus shape; there below ADC 395) never withhold a frame, at a light reading
+    or below it; PERSIST frames below the reading neither. PERSIST frames at a light reading do (the test can see it)."""
+    def script(d, n_on, adc):
+      for k in range(400):
+        d.step(**CRAWL, acl=(k % 25) < n_on, adc=adc)
+    for n_on, adc in ((1, ADC_LIGHT), (PERSIST - 1, ADC_LIGHT), (1, 380.0), (PERSIST - 1, 390.0), (PERSIST, 394.0),
+                      (25, 380.0)):
+      with self.subTest(n_on=n_on, adc=adc):
+        r = _twin(lambda d, n_on=n_on, adc=adc: script(d, n_on, adc))
+        self.assertTrue(r["0"].actuating(), "activity")
+        self.assertEqual((r["0"].at, r["0"].act), (r["1"].at, r["1"].act), "a blip must not withhold a frame")
+        self.assertFalse(any(w.startswith("driver_light_gas") for w in r["1"].why.values()))
+    r = _twin(lambda d: script(d, PERSIST, ADC_LIGHT))
+    self.assertNotEqual(r["0"].at, r["1"].at, "positive control: a persisting, backed flag is a foot")
+
+  def test_the_reading_end_to_end_through_the_real_car_interface(self):
+    """carstate_ext publishes the gasPressed reading itself (get_interceptor_gas off the sensor frame) as
+    CS.fca11_driver_adc, every tick"""
+    from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _sensor_frame
+    CI = _real_ci({"HyundaiFca11Brake": "1"})
+    self.assertIsNone(CI.CS.fca11_driver_adc, "no reading before the first tick")
+    t = 0
+    for i, adc in enumerate((350, 394, 395, 405, 419, 420, 421, 380)):
+      t += 10_000_000
+      ret = CI.update([(t, [(*_sensor_frame(gi.STANDARD_IDS, adc, i), 0), (0x260, _ems16(1, i), 0)])])[0]
+      self.assertEqual(float(adc), CI.CS.fca11_driver_adc)
+      self.assertEqual(adc > 420, bool(ret.gasPressed), "the same reading as gasPressed")
+
+  def test_a_reader_that_cannot_be_built_never_raises(self):
+    """review D6.2: the EMS16 reader is built inside the CarState update; if it ever raised, every update would raise"""
+    import opendbc.sunnypilot.car.hyundai.carstate_ext as cse
+    with unittest.mock.patch.object(cse, "Ems16AclAct", side_effect=RuntimeError("dbc")) as ctor:
+      CI = _real_ci({"HyundaiFca11Brake": "1"})
+      t = 0
+      for i in range(5):
+        t += 10_000_000
+        CI.update([(t, [(0x260, _ems16(1, i), 0)])])
+        self.assertFalse(CI.CS.fca11_acl_act)
+    self.assertEqual(1, ctor.call_count, "built once, never retried per tick")
+    self.assertIsNone(CI.CS._fca11_acl_reader)
+
+
 # ---------------------------------------------------------------------------------------------------------------- (d)
 class _GasPath:
   """The REAL GasInterceptorCarController (+ its Fca11LongBrake) of the car's configuration, frame by frame into the REAL
@@ -789,6 +885,7 @@ class _GasPath:
     f = len(self.rows)
     self.cs.out.vEgo = v
     self.cs.fca11_acl_act = acl
+    self.cs.fca11_driver_adc = ADC_LIGHT if acl else 360.0   # v2 (D4): the driver's reading behind the flag
     self.cs.fca11_lead_drel_m, self.cs.fca11_lead_vrel_mps = lead if lead else (None, None)
     self.cs.fca11_lead_one = object() if lead else None
     self.cs.fca11_now_nanos = f * 10_000_000
@@ -893,13 +990,15 @@ class TestRealGasPathAndPanda(unittest.TestCase):
 def _replay_dc(mode):
   """The car's own logged inputs (V.ROWS) through the real law: the PRODUCTION parser + the lane's reader on the logged
   EMS16 bytes, the logged camera frames, the logged pedal frames (production pedal decode) reported to the gate in the
-  real order (after the decision of the frame they belong to). Returns per row (tr, level sent or None, actuating,
-  trusted flag, reason)."""
+  real order (after the decision of the frame they belong to); v2 (D4): the driver's ADC off the logged GAS_SENSOR_R
+  frames through the production pedal decode (get_interceptor_gas, the gasPressed reading). Returns per row (tr, level
+  sent or None, actuating, trusted flag, reason, the gate's foot (light), driver ADC)."""
   b = _brake(mode)
   ems = CANParser(PT_DBC, [], 0)
   _ = ems.vl["EMS16"]
   reader = dt.Ems16AclAct(PT_DBC)
   ped = CANParser(gi.GAS_INTERCEPTOR_DBC, [("GAS_COMMAND_R", 0)], 0)
+  sens = CANParser(gi.GAS_INTERCEPTOR_DBC, [("GAS_SENSOR_R", 0)], 0)
   cam = None
   prev, out = [], []
   for i, r in enumerate(V.ROWS):
@@ -907,6 +1006,9 @@ def _replay_dc(mode):
     t = int(round((tr + 1000.0) * 1e9))
     ems.update([(t, [(0x260, bytes.fromhex(h), 0) for h in e16])])
     acl = reader.update(ems)
+    if gs:
+      sens.update([(t, [(0x701, bytes.fromhex(h), 0) for h in gs])])
+    adc = float(gi.get_interceptor_gas(sens, "GAS_SENSOR_R"))
     if camf:
       cam = (t, bytes.fromhex(camf[-1]))
     cs = _CS(v_ego=v, a_ego=a, gas=bool(gasp), brake=bool(brk), standstill=bool(sst), gear=D if gear == 2 else P,
@@ -916,6 +1018,7 @@ def _replay_dc(mode):
     cs.fca11_lead_one = SimpleNamespace(status=True, dRel=lead[0], vRel=lead[1], vLead=v + lead[1], aLeadK=0.0,
                                         modelProb=1.0, radar=False) if lead else None
     cs.fca11_acl_act = acl
+    cs.fca11_driver_adc = adc
     cs.fca11_esc_ack = True
     cs.fca11_esc_standstill = bool(sst)
     cs.fca11_wheel_max_kph = v * 3.6
@@ -930,7 +1033,7 @@ def _replay_dc(mode):
       ped.update([(t, [(0x700, bytes.fromhex(h), 0)])])
       g = ped.vl["GAS_COMMAND_R"]
       b.dt.note_pedal(i, g["GAS_COMMAND"] / 255.0 if g["ENABLE"] else 0.0)
-    out.append((tr, lvl, act, acl, b._last_why))
+    out.append((tr, lvl, act, acl, b._last_why, b.dt.light, adc))
   return out
 
 
@@ -955,7 +1058,9 @@ class TestLoggedDc(unittest.TestCase):
       with self.subTest(mode=mode):
         out = _replay_dc(mode)
         self.assertEqual([], [x[0] for x in self._rows(out, 299.40, 300.04) if x[2]], "a brake frame under the flag")
-        self.assertEqual([], [x[0] for x in out if x[3] and x[2]], "an actuating frame on a trusted-flag row")
+        self.assertEqual([], [x[0] for x in out if x[5] and x[2]], "an actuating frame on a row the foot counts")
+        # v2 (D4): the foot counts on the PERSIST-th consecutive trusted-flag row with the driver's ADC >= 395
+        self.assertTrue(all(x[6] >= ADC_MIN for x in out if x[5]), "the foot counted without the driver's reading")
         reasons = {x[4] for x in self._rows(out, 299.41, 300.03)}
         self.assertIn("driver_light_gas", reasons)
 
@@ -1008,6 +1113,7 @@ class _Model:
   def __init__(self, mode):
     self.mode, self.on_frame, self.light_prev, self.acting_prev, self.release = mode, None, False, False, None
     self.wired = False
+    self.run = 0                 # v2 (D4): consecutive frames of (flag AND driver ADC >= ADC_MIN)
 
   def hard(self, v, ask, lead):
     if v < MOVING_V:
@@ -1016,9 +1122,10 @@ class _Model:
       return True
     return bool(lead is not None and lead[1] < -0.05 and lead[0] / -lead[1] <= HARD_TTC)
 
-  def frame(self, f, v, ask, acl, lead):
+  def frame(self, f, v, ask, acl, lead, adc):
     pedal_off = self.wired and (self.on_frame is None or f - self.on_frame >= PEDAL_OFF)
-    light = self.mode != "0" and acl and pedal_off
+    self.run = self.run + 1 if (acl is True and adc is not None and adc >= ADC_MIN) else 0
+    light = self.mode != "0" and self.run >= PERSIST and pedal_off
     hard = self.hard(v, ask, lead)
     in_range = self.mode == "1" or v < NARROW_V
     acting = self.mode != "0" and in_range and not hard
@@ -1048,11 +1155,12 @@ def _scenario(seed, n_seg=40):
     v = rng.choice((0.0, 0.0, 0.2, 0.3, 0.66, 1.5, 1.99, 2.0, 3.0, 8.0, 20.0))
     ask = rng.choice((-2.0, -1.5, -1.2, -1.19, -0.8, -0.3, 0.0, 0.5))
     lead = rng.choice((None, None, (6.7, -0.56), (12.0, -3.0), (30.0, -2.0), (5.0, 1.0)))
+    adc = rng.choice((None, 360.0, ADC_MIN - 1.0, float(ADC_MIN), ADC_LIGHT, ADC_LIGHT, 419.0))   # v2 (D4)
     for _ in range(rng.randrange(5, 70)):
       acl = rng.random() < (0.85 if rng.random() < 0.5 else 0.15)
       gas = rng.random() < 0.02
       pedal = 0.05 if rng.random() < 0.03 else 0.0
-      out.append((v, ask, acl, gas, lead, pedal))
+      out.append((v, ask, acl, gas, lead, pedal, adc))
   return out
 
 
@@ -1067,9 +1175,9 @@ def _lockstep(seed, mode, gate_cls=None, law_patch=None):
     if gate_cls is not None:
       d.b.dt.__class__ = gate_cls
     m = _Model(mode)
-    for f, (v, ask, acl, gas, lead, pedal) in enumerate(sc):
-      want = m.frame(f, v, ask, acl, lead)
-      d.step(ask, v, acl=acl, gas=gas, lead=lead, pedal=pedal)
+    for f, (v, ask, acl, gas, lead, pedal, adc) in enumerate(sc):
+      want = m.frame(f, v, ask, acl, lead, adc)
+      d.step(ask, v, acl=acl, gas=gas, lead=lead, pedal=pedal, adc=adc)
       if f % 2 == 0:
         m.pedal(f, pedal)
       got = d.why[f]
@@ -1125,12 +1233,21 @@ class TestLockstep(unittest.TestCase):
           self._release_frame = frame
         return r
 
+    class NoAdc(dt.DriverThrottleGate):   # v2 (D4): the flag alone, the driver's reading ignored
+      @staticmethod
+      def _foot_plausible(CS):
+        return getattr(CS, "fca11_acl_act", False) is True
+
     def no_veto():
       return unittest.mock.patch.object(dt.DriverThrottleGate, "veto", lambda self, CS, frame, ask: "")
 
+    def no_persist():                     # v2 (D4): a single flag frame counts
+      return unittest.mock.patch.object(dt, "FCA11_DT_PERSIST_FRAMES", 1)
+
     for name, mode, cls, patch in (("hard", "1", NoHard, None), ("pedal", "1", NoPedal, None),
                                    ("holdoff", "1", NoHoldoff, None), ("range", "2", NoRange, None),
-                                   ("holdoff_always", "1", HoldoffAlways, None), ("no_veto", "1", None, no_veto)):
+                                   ("holdoff_always", "1", HoldoffAlways, None), ("no_veto", "1", None, no_veto),
+                                   ("adc", "1", NoAdc, None), ("persist", "1", None, no_persist)):
       with self.subTest(broken=name):
         self.assertTrue(any(_lockstep(seed, mode, cls, patch) for seed in self.SEEDS), f"{name}: the property held")
 
