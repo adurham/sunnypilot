@@ -5,6 +5,8 @@ Pure-function tests on cruise_delivery.py and gas_interceptor.get_cruise_deliver
 OFF is the deployed controller bit for bit, launches (< 8 m/s) are untouched, a negative ask is untouched, brake and
 throttle never overlap and the pedal is exactly 0 at a standstill, with the param ON as well as OFF.
 """
+import collections
+
 import numpy as np
 import pytest
 
@@ -375,6 +377,17 @@ class TestController:
       ro, rn = off.step(0.3, 15., rpm=104. * 15.), on.step(0.3, 15., rpm=104. * 15.)
     assert rn["gas"] > ro["gas"] + 0.01
 
+  def test_gear_term_reaches_the_published_pedal(self):
+    # the controller passes CarStateExt's engine_rpm into BOTH law evaluations: a 2nd-gear pull-away at 11.6 m/s commands
+    # less pedal than the same ask in the table's mix (no rpm), and the OFF controller never reads the rpm at all
+    a, v = 1.66, 11.6
+    no_rpm, second, off_2nd, off_none = _Arm(True), _Arm(True), _Arm(False), _Arm(False)
+    for _ in range(400):
+      r0, r2 = no_rpm.step(a, v, rpm=None), second.step(a, v, rpm=258. * v)
+      o2, o0 = off_2nd.step(a, v, rpm=258. * v), off_none.step(a, v, rpm=None)
+    assert r2["gas"] < r0["gas"] - 0.002, (r0["gas"], r2["gas"])
+    assert o2["sends"] == o0["sends"], "the OFF controller must not depend on the rpm"
+
   @pytest.mark.parametrize("cruise", [False, True])
   @pytest.mark.parametrize("seed", [21, 22, 23, 24])
   def test_property_no_overlap_and_zero_at_standstill(self, cruise, seed):
@@ -432,3 +445,27 @@ class TestCarStateRpm:
 
   def test_default_off(self):
     assert CarStateExt(structs.CarParams(), structs.CarParamsSP()).engine_rpm is None
+
+  @pytest.mark.parametrize("flag", [False, True])
+  def test_update_reads_rpm_only_with_the_param(self, flag):
+    # through CarStateExt.update itself (the per-frame entry): a valid TCU_DCT13 rpm on the bus is read with the param
+    # ON and never with it OFF (the OFF car layer must not even parse the gear term's input)
+    cp_sp = structs.CarParamsSP()
+    cp_sp.enableGasInterceptor = True
+    cp_sp.cruiseDeliveryMap = flag
+    ext = CarStateExt(structs.CarParams(), cp_sp)
+    p = _AnyParser({"TCU_DCT13": {"Cluster_Engine_RPM": [2000.]}})
+    ext.update(structs.CarState(), structs.CarStateSP(), collections.defaultdict(lambda: p), 1.0)
+    assert ext.engine_rpm == (2000. if flag else None)
+
+
+class _AnyParser:
+  """Every signal reads 0 / no frames, except the all-frames values given (enough for CarStateExt.update's reads)."""
+  def __init__(self, vl_all):
+    self.vl = collections.defaultdict(lambda: collections.defaultdict(float))
+    self.vl_all = collections.defaultdict(lambda: collections.defaultdict(list))
+    for msg, sigs in vl_all.items():
+      self.vl_all[msg].update(sigs)
+    self.captured = {}
+    self.captured_all = {}
+    self.ts_nanos = collections.defaultdict(lambda: collections.defaultdict(int))

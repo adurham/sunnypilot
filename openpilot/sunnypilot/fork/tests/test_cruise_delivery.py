@@ -113,10 +113,10 @@ class _RngNeutral(OpenpilotTestCase):
 
   def setUp(self):
     super().setUp()
-    self._np_rng_state = np.random.get_state()
+    self._np_rng_state = np.random.get_state()  # noqa: NPY002  (GasTrim draws from the LEGACY global generator)
 
   def tearDown(self):
-    np.random.set_state(self._np_rng_state)
+    np.random.set_state(self._np_rng_state)  # noqa: NPY002
     super().tearDown()
 
 
