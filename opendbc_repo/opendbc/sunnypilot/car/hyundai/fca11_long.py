@@ -4176,7 +4176,7 @@ class Fca11LongBrake:
         self._eh_why = "speed"
         return
       go = float(self._planner_ask) > 0.0
-      if go or bool(CS.out.gasPressed) or bool(CS.out.brakePressed):
+      if go or self._driver_gas(CS) or bool(CS.out.brakePressed):   # 0074 x 0070: + the driver's light throttle (D9)
         if self._eh_armed or self._eh_latched or self._eh_decay:
           self._eh_why = "go" if go else "pedal"
         self._eh_armed = self._eh_latched = self._eh_decay = False

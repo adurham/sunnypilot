@@ -1696,33 +1696,39 @@ class TestStopDemandGap(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+def _floor_lines(info):
+  """the floor's own carlog lines (the shared carlog also carries other layers' lines, e.g. 0074's build line)"""
+  return [c.args[0] for c in info.call_args_list if c.args and "fca11 0070 " in c.args[0]]
+
+
 class TestLog(unittest.TestCase):
   """(h3) D6: log only (carlog -> cloudlog on the car), rate limited; a failing log never changes a frame."""
 
   def test_construction_logs_the_mode_once(self):
     with unittest.mock.patch.object(fl.carlog, "info") as info:
       _brake()
-    self.assertEqual(info.call_count, 1)
-    self.assertIn("engage-hold floor ON", info.call_args.args[0])
-    self.assertIn("absent", info.call_args.args[0])
+    lines = _floor_lines(info)
+    self.assertEqual(len(lines), 1)
+    self.assertIn("engage-hold floor ON", lines[0])
+    self.assertIn("absent", lines[0])
     with unittest.mock.patch.object(fl.carlog, "info") as info:
       _brake(eh=False)
-    self.assertIn("engage-hold floor OFF", info.call_args.args[0])
-    self.assertIn("present", info.call_args.args[0])
+    self.assertIn("engage-hold floor OFF", _floor_lines(info)[-1])
+    self.assertIn("present", _floor_lines(info)[-1])
     with unittest.mock.patch.object(fl.carlog, "info") as info, unittest.mock.patch.object(fl, "FCA11_EH_ENABLED", False):
       _brake()
-    self.assertIn("OFF: build switch False", info.call_args.args[0])
+    self.assertIn("OFF: build switch False", _floor_lines(info)[-1])
     with unittest.mock.patch.object(fl.carlog, "info") as info:
       fl.Fca11LongBrake(structs.CarParams(), fl._shadow_core_params(), core=True)
       _brake(aff=False)
-    self.assertEqual(info.call_count, 0)                            # no floor on those instances: no line
+    self.assertEqual(_floor_lines(info), [])                        # no floor on those instances: no line
 
   def test_each_ended_engagement_is_logged_with_its_numbers(self):
     with unittest.mock.patch.object(fl.carlog, "info") as info:
       d = _Drive()
       d.engage(60)
       d.run(3, 0.0, 0.0, standstill=True, long_active=False)
-    lines = [c.args[0] for c in info.call_args_list]
+    lines = _floor_lines(info)
     self.assertEqual(len(lines), 2)
     want = "fca11 0070 engage-hold floor engagement: 24 sent frames, max level 30, "
     want += "first frame 120 ms and 30 260 ms after the engage, ended: reset"
@@ -1736,7 +1742,7 @@ class TestLog(unittest.TestCase):
         for k in range(40):
           d.step(_ramp(k), 0.0, standstill=True)
         d.run(4, 0.0, 0.0, standstill=True, long_active=False)
-    lines = [c.args[0] for c in info.call_args_list][1:]
+    lines = _floor_lines(info)[1:]
     self.assertEqual(d.b.eh_engagements, 4)
     self.assertEqual(len(lines), 3)
     self.assertIn("suppressed", lines[2])
