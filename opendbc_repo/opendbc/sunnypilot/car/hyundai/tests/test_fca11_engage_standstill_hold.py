@@ -1810,6 +1810,20 @@ class TestLog(unittest.TestCase):
       d.run(3, 0.0, 0.0, standstill=True, long_active=False)
     self.assertEqual((d.b.eh_engagements, warn.call_count), (1, 0))
 
+  def test_echoes_that_come_after_the_floor_waited_for_them_log_no_warning(self):
+    # D15, the other side: CC.enabled led longActive by E frames (the wait was over at the engage), so the floor waited at
+    # its proof gate before ANY echo of ours had come (the law's first actuating frame, echoed 1-3 frames later); then the
+    # echoes came and it served the stop. Echoes were observed: no warning at this engagement's end, nor at a later one's
+    for lat in (1, 3):
+      with unittest.mock.patch.object(fl.carlog, "warning") as warn:
+        d = _Drive(lat=lat)
+        for _ in range(2):
+          d.run(E, 0.0, 0.0, standstill=True, long_active=False, enabled=True)
+          for k in range(60):
+            d.step(_ramp(k), 0.0, standstill=True)
+          d.run(3, 0.0, 0.0, standstill=True, long_active=False)
+      self.assertEqual((d.b.eh_engagements, max(d.seq(E, E + 60)), warn.call_count), (2, HOLD, 0), lat)
+
   def test_a_failing_log_never_changes_a_frame(self):
     def script(d):
       d.engage(60)
