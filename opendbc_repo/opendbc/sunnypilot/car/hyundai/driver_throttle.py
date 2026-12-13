@@ -61,6 +61,7 @@ FCA11_DT_CLOSING_MPS = 0.05      # m/s: a lead is closing when vRel is below min
 FCA11_DT_PEDAL_OFF_FRAMES = 20   # 100 Hz controller frames our pedal must have been ENABLE=0 (0.2 s)
 FCA11_DT_PEDAL_ENABLE = 0.001    # create_gas_interceptor_command sets ENABLE for gas_amount above this
 FCA11_DT_HOLDOFF_FRAMES = 50     # 0.5 s after the flag clears (= fca11_long.GAS_HOLDOFF_FRAMES, pinned by a test)
+FCA11_DT_EXCL_FRAMES = 10        # 0.1 s: the panda's HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US after OUR throttle frame
 FCA11_DT_LOG_MAX = 30            # carlog lines per controller (the build line is extra)
 
 # ---- EMS16 (hyundai_kia_generic BO_ 608, Intel): the production decode, re-checked the panda's way ----
@@ -189,9 +190,10 @@ class DriverThrottleGate:
 
   The hold-off is armed only when the light throttle clears while the gate was ACTING on it (it was holding the brake
   off), and any hard request cancels it: the brake a hard request puts on is not a brake/gas fight to debounce, so a
-  hard -> soft ask change never drops it. A running hold-off does not run out while OUR pedal is throttling (it runs
-  from our pedal's 0.2 s off): our throttle can never end an episode the driver started. OFF (mode FCA11_DT_OFF)
-  answers '' on every frame and never changes a decision, so the law is today's byte for byte.
+  hard -> soft ask change never drops it. A running hold-off does not run out while OUR pedal is throttling (it lasts
+  until 0.1 s after our last ENABLE frame, the panda's own brake/throttle exclusion): our throttle can never end an
+  episode the driver started. OFF (mode FCA11_DT_OFF) answers '' on every frame and never changes a decision, so the
+  law is today's byte for byte.
 
   `pressed` is THE predicate (set by step, every frame): the gate acts on the driver's light throttle this frame - the
   trusted flag with our pedal off, the mode's range, not a hard request. fca11_ok refuses on exactly these frames
@@ -243,12 +245,13 @@ class DriverThrottleGate:
     if self._light_prev and not light and self._acting_prev:
       self._release_frame = int(frame)
     if (self._release_frame is not None and (frame - self._release_frame) < FCA11_DT_HOLDOFF_FRAMES and
-        not self.pedal_off(frame)):
+        self._pedal_on_frame is not None and (frame - self._pedal_on_frame) < FCA11_DT_EXCL_FRAMES):
       # our own pedal is throttling inside a running hold-off (a launch the driver's light foot was part of): the
-      # episode the DRIVER started cannot be ended by our throttle - its 0.5 s run from our pedal's 0.2 s off, so no
-      # brake frame is offered under our own throttle (the panda's 100 ms exclusion would refuse it) or under the foot.
-      # Our pedal still never STARTS an episode (light needs it off).
-      self._release_frame = int(frame)
+      # episode the DRIVER started does not run out under our throttle - it lasts at least until the panda's own 100 ms
+      # brake/throttle exclusion after our last ENABLE frame (a brake frame before that would be refused, and under
+      # the foot). Never shortened, never longer than that; our pedal still never STARTS an episode (light needs it off).
+      self._release_frame = max(int(self._release_frame),
+                                int(self._pedal_on_frame) + FCA11_DT_EXCL_FRAMES - FCA11_DT_HOLDOFF_FRAMES)
     if hard:
       self._release_frame = None
     self._light_prev = light

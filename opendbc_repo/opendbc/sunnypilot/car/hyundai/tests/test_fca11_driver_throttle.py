@@ -55,6 +55,7 @@ PT_DBC = DBC[CAR.HYUNDAI_ELANTRA_2022_NON_SCC][Bus.pt]
 # the rule as LITERALS, so a positive control that moves a module constant is still judged against the design
 HOLDOFF = 50          # frames of hold-off after the light throttle clears (0.5 s, = the 0038 gas hold-off)
 PEDAL_OFF = 20        # frames our pedal must have been ENABLE=0 (0.2 s)
+EXCL = 10             # frames: the panda's brake/throttle exclusion after our throttle frame (100 ms)
 HARD_ASK = -1.2       # m/s^2: a planner ask at/below this while moving is a hard request
 HARD_TTC = 4.0        # s: a closing lead at/below this TTC while moving is a hard request
 MOVING_V = 0.3        # m/s
@@ -654,8 +655,9 @@ class TestGateOnTheLaw(unittest.TestCase):
 
   def test_our_pedal_never_ends_a_driver_episode(self):
     """the stacked replay's 1ba 19:36.84 case: the driver's light foot at a held stop, then OUR launch (our pedal ENABLE,
-    the flag now ours). The episode the driver started must not run out under our throttle - the hold-off runs from our
-    pedal's 0.2 s off - so no brake frame is offered under our own throttle (the panda would refuse it) or the foot"""
+    the flag now ours). The episode the driver started must not run out under our throttle - the hold-off lasts to the
+    panda's own 100 ms exclusion after our last ENABLE frame, no longer - so no brake frame is offered under our own
+    throttle (the panda would refuse it) or the foot, and none is delayed past that exclusion"""
     d = _Drive("1").run(150, -2.0, 0.0, standstill=True)
     self.assertGreaterEqual(max(d.wire()), 30, "activity: the stop is held")
     d.run(30, -0.5, 0.0, standstill=True, acl=True)                  # the driver's light foot: released
@@ -665,9 +667,9 @@ class TestGateOnTheLaw(unittest.TestCase):
     last_on = d.b.dt._pedal_on_frame                                   # our last ENABLE frame
     off = d.f
     d.run(120, -0.5, 1.0, standstill=False)                            # our pedal off, the flag gone, a soft stop ask
-    end = last_on + PEDAL_OFF - 1 + HOLDOFF                            # frozen through our 0.2 s off, then the 0.5 s
+    end = last_on + EXCL                                               # the panda's 100 ms after our last ENABLE frame
     held = [f for f in range(off, d.f) if d.why[f] == "driver_light_gas_holdoff"]
-    self.assertEqual(list(range(off, end)), held, "0.5 s from our pedal's 0.2 s off, not before, not after")
+    self.assertEqual(list(range(off, end)), held, "to 0.1 s after our last throttle frame, not before, not after")
     self.assertEqual([], d.actuating(start, end), "no brake frame under our throttle or its tail")
     self.assertTrue(d.actuating(end), "activity: the soft stop brakes after it")
 
@@ -957,9 +959,12 @@ class TestPins(unittest.TestCase):
   def test_the_panda_hold_off_and_the_enable_threshold(self):
     here = os.path.dirname(__file__)
     with open(os.path.join(here, "../../../../safety/modes/hyundai.h")) as fh:
-      m = re.search(r"#define HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US (\d+)U", fh.read())
-    assert m is not None
+      src = fh.read()
+    m = re.search(r"#define HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US (\d+)U", src)
+    x = re.search(r"#define HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US (\d+)U", src)
+    assert m is not None and x is not None
     self.assertEqual(HOLDOFF * 10_000, int(m.group(1)))
+    self.assertEqual((EXCL * 10_000, EXCL), (int(x.group(1)), dt.FCA11_DT_EXCL_FRAMES), "the panda's 100 ms exclusion")
     from opendbc.sunnypilot.car import create_gas_interceptor_command
     pk = CANPacker(gi.GAS_INTERCEPTOR_DBC)
     for gas in (0.0, dt.FCA11_DT_PEDAL_ENABLE, dt.FCA11_DT_PEDAL_ENABLE * 1.5, 0.05):
@@ -997,8 +1002,8 @@ class _Model:
     acting = self.mode != "0" and in_range and not hard
     if self.light_prev and not light and self.acting_prev:
       self.release = f
-    if self.release is not None and f - self.release < HOLDOFF and not pedal_off:
-      self.release = f                       # our own throttle never ends a running hold-off
+    if self.release is not None and f - self.release < HOLDOFF and self.on_frame is not None and f - self.on_frame < EXCL:
+      self.release = max(self.release, self.on_frame + EXCL - HOLDOFF)   # it lasts to 0.1 s after our last ENABLE
     if hard:
       self.release = None
     self.light_prev, self.acting_prev = light, acting
