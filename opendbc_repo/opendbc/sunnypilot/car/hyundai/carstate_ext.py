@@ -21,6 +21,7 @@ from opendbc.sunnypilot.car.hyundai.fca11_long import FCA11_ADDR
 from opendbc.sunnypilot.car.hyundai.pause_resume import PauseResumeTracker
 from opendbc.sunnypilot.car.hyundai.wheel_consent import WheelConsentDetector, WheelGesture
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HYUNDAI_FCA11_PEDAL_STATE_OK
+from opendbc.sunnypilot.car.hyundai.driver_throttle import Ems16AclAct   # 0074: the ECU's own accelerator flag (F3)
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -97,6 +98,11 @@ class CarStateExt:
     self.fca11_wheel_max_kph: float | None = None
     self.fca11_esc_ack = False
     self.fca11_esc_standstill = False
+    # 0074 (F3): the ECU's own accelerator flag (EMS16 CF_Ems_AclAct) as this tick's TRUSTED verdict (checksum, alive
+    # counter, defined value - driver_throttle.Ems16AclAct). Read only by the FCA11 law's driver-throttle gate; False =
+    # not pressed, no frame, or untrusted. Armed only with FCA11 braking on.
+    self.fca11_acl_act = False
+    self._fca11_acl_reader: Ems16AclAct | None = None
     # pause/resume button (gas interceptor only). pedal_long_engaged = CarControl.enabled, written by the CarController
     # every frame (this CarState instance is the CS it receives), so it is the engagement state BEFORE a new press.
     self.pause_resume = PauseResumeTracker()
@@ -269,6 +275,10 @@ class CarStateExt:
           self.fca11_cam_frame = (cap[0], bytes(cap[1]))
         # 0053: EVERY camera 0x38D of this tick, in order (the hand-back counts camera frames, like the panda)
         self.fca11_cam_frames = list(can_parsers[Bus.cam].captured_all.get(FCA11_ADDR, ()))
+        if self.CP_SP.fca11Brake:   # 0074 (F3): this tick's trusted EMS16 accelerator flag, off the parser's own decode
+          if self._fca11_acl_reader is None:
+            self._fca11_acl_reader = Ems16AclAct(cp.dbc_name)
+          self.fca11_acl_act = self._fca11_acl_reader.update(cp)
         # 18x (b): the driveline's creep torque, TCU_DCT13 0x162 Clutch_Driving_Tq. The DBC applies the 10-bit raw's
         # -512 Nm offset, so this is Nm as measured (+26 Nm = creep torque live, -20 Nm = clutch OPEN). Read from the
         # all-frames view of THIS tick: no frame -> None, and a value outside a plausible driveline range (a silent bus

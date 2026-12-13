@@ -1294,6 +1294,7 @@ class GasInterceptorCarController:
     if send_slot:
       can_sends.append(create_gas_interceptor_command(self.interceptor_packer, 0. if clear else self.gas, frame // 2,
                                                      self.interceptor_ids.command_msg))
+      self.fca11_brake.dt.note_pedal(frame, 0. if clear else self.gas)   # 0074 (F3): what our pedal frame carried
 
     # 0038-excl (lane F): a SUB-BITE brake frame is never offered alongside throttle. The pedal frame above is what the
     # panda judges first, so the value it will carry is already known here: if this slot commands gas and the brake

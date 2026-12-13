@@ -63,6 +63,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.hyundai import cal_mode, driver_mark
+from opendbc.sunnypilot.car.hyundai.driver_throttle import fca11_dt_gate   # 0074: the driver's light throttle (F3)
 from opendbc.sunnypilot.car.hyundai.values import (HYUNDAI_FCA11_LONG_MAX_DEC, HYUNDAI_FCA11_LONG_RATE_STEP,
                                                    HYUNDAI_FCA11_PEDAL_STATE_OK, HYUNDAI_FCA11_CAM_BRAKE_MASK,
                                                    HYUNDAI_FCA11_CAM_WARN_MASK, HYUNDAI_FCA11_CAM_QUIET_FRAMES,
@@ -2174,6 +2175,10 @@ class Fca11LongBrake:
     # clear it (it just ages out), and gas is NOT part of _driver_cut any more.
     self._gas_release_frame: int | None = None
     self._gas_prev = False
+    # 0074 (F3): the DRIVER's light throttle - the ECU's own accelerator flag below the 420 gasPressed line - counts as
+    # gas for braking (driver_throttle.py). Its mode FILE is read here, once per controller build; OFF on a disabled
+    # law or a Shadow core.
+    self.dt = fca11_dt_gate(self.enabled and not self._core)
     # 0030 (D1-b) / 0042: surface the fail-closed loss. The panda's hyundai_fca11_long_cut is fail-closed for the
     # REST OF THE IGNITION and cannot be cleared, so while FCA11-long is armed it refuses EVERY actuating frame for
     # the whole drive - and that failure was otherwise SILENT (the driver just sees openpilot plan stops it cannot
@@ -2581,6 +2586,11 @@ class Fca11LongBrake:
       return False, "gas_pressed"
     if not self._gas_holdoff_ok(frame):
       return False, "gas_holdoff"
+    # 0074 (F3): the same for the driver's LIGHT throttle (the ECU's own accelerator flag, trusted, our pedal off 0.2 s)
+    # and its 0.5 s hold-off - never on a hard request while moving (driver_throttle.py).
+    why = self.dt.veto(CS, frame, getattr(self, "_planner_ask", 0.0))
+    if why:
+      return False, why
     # 0040: the speed floor ("below_floor") is DELETED. There is NO minimum speed to request FCA11 braking; the car
     # layer commands through zero and holds at a stop. See the FCA11_SUPERVISE_KPH block above.
     # pedal STATE 0 = NO_FAULT only. 4 STARTUP / 5 TIMEOUT are boot states the panda also accepts,
@@ -5248,6 +5258,7 @@ class Fca11LongBrake:
     if self._gas_prev and not gas_now:
       self._gas_release_frame = frame
     self._gas_prev = gas_now
+    self.dt.step(CS, frame, CC.actuators.accel)   # 0074 (F3): the driver's light throttle + its hold-off, for fca11_ok
     # 0042: surface the fail-closed loss. _pedal_cut (pedal fault) is the hyundai_fca11_long_cut latch source and
     # _refused_cut (B) is the echo-confirmed refusal wall. 0053: these two - and ONLY these two - own the PERMANENT
     # "unavailable until restart" alert; the camera owns the transient camera_braking_alert instead.
