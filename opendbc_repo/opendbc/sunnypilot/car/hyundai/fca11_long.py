@@ -2592,8 +2592,9 @@ class Fca11LongBrake:
       return False, "gas_pressed"
     if not self._gas_holdoff_ok(frame):
       return False, "gas_holdoff"
-    # 0074 (F3): the same for the driver's LIGHT throttle (the ECU's own accelerator flag, trusted, our pedal off 0.2 s)
-    # and its 0.5 s hold-off - never on a hard request while moving (driver_throttle.py).
+    # 0074 (F3 v2): the driver's LIGHT throttle (the ECU's own accelerator flag, trusted, backed by the driver's ADC,
+    # our pedal off 0.2 s) keeps a brake from STARTING for at most 0.3 s of demand per press - moving only, never with
+    # an episode open, never while a stop is needed (driver_throttle.py).
     why = self.dt.veto(CS, frame, getattr(self, "_planner_ask", 0.0))
     if why:
       return False, why
@@ -5265,7 +5266,7 @@ class Fca11LongBrake:
     if self._gas_prev and not gas_now:
       self._gas_release_frame = frame
     self._gas_prev = gas_now
-    self.dt.step(CS, frame, CC.actuators.accel)   # 0074 (F3): the driver's light throttle + its hold-off, for fca11_ok
+    self.dt.step(CS, frame, CC.actuators.accel, self)   # 0074 (F3 v2): the driver's light throttle, for fca11_ok
     # 0042: surface the fail-closed loss. _pedal_cut (pedal fault) is the hyundai_fca11_long_cut latch source and
     # _refused_cut (B) is the echo-confirmed refusal wall. 0053: these two - and ONLY these two - own the PERMANENT
     # "unavailable until restart" alert; the camera owns the transient camera_braking_alert instead.

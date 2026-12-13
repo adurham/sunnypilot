@@ -13,9 +13,10 @@ two lines the FCA11 law kept braking and could even START a brake: route 1dc 4:5
 0.66 m/s with AclAct 1 and TPS 1.9 %. The owner's rule is that brake and throttle are never on together; this was the
 driver's throttle, below our line.
 
-THE FIX, car layer only (no panda / safety change, no Params key, no schema). The FCA11 law treats the ECU's own flag
-like gasPressed - no new episode, an open one closes with its passive frame, and the same 0.5 s hold-off after the flag
-clears - ONLY while every one of these holds:
+THE FIX, car layer only (no panda / safety change, no Params key). v2 (REVIEW-f3-driver-throttle.md D1 / D2): the
+FCA11 law keeps a brake from STARTING under the ECU's own flag - for at most 0.3 s of brake demand per foot press (the
+0.5 s hold-off after the flag clears included), never cutting an episode already open, never below 0.3 m/s, never while
+a stop is needed (latched for that brake episode) - ONLY while every one of these holds:
   * the flag is TRUSTED this tick (Ems16AclAct): every EMS16 frame of the tick passed the panda's own checksum and
     alive-counter rules (hyundai.h hyundai_compute_checksum / hyundai_get_counter, address 0x260) and carried a defined
     value, and the newest one reads exactly 1. A tick without a frame, a bad checksum, a counter break or a value 2/3
@@ -26,9 +27,13 @@ clears - ONLY while every one of these holds:
   * OUR pedal command has been ENABLE=0 for >= 0.2 s. The pedal drives the ECU with max(driver, our command), so while
     we throttle the flag is ours; the car layer knows every pedal frame it sent (note_pedal). An instance that never
     saw a pedal frame never acts;
-  * it is not a HARD brake request while moving (owner: fail toward braking when a stop is genuinely needed): at
-    >= 0.3 m/s a planner ask <= -1.2 m/s^2 (FCA11_ONSET_BYPASS_ACCEL, the law's own "genuine hard demand"), or a lead
-    closing with a TTC <= 4.0 s, keeps today's braking - and the flag's hold-off does not apply then either;
+  * no stop is NEEDED (owner: fail toward braking when a stop is genuinely needed): a planner ask <= -1.2 m/s^2
+    (FCA11_ONSET_BYPASS_ACCEL, the law's own "genuine hard demand"), a lead closing with a TTC <= 4.0 s, or v2 (review
+    B2) a stopped or slower lead that needs >= 0.5 m/s^2 to stop 4 m short of it (inside 4 m any closing lead) keeps
+    today's braking - latched for the whole brake episode it starts (v2, review D2: no chatter at the boundary), and
+    the flag's hold-off does not apply then either;
+  * the car moves (>= 0.3 m/s; v2: a hold is never released, nor a new one withheld, by a light foot), the law has no
+    episode open (v2: braking in progress is never cut), and the press has grace left (v2: <= 0.3 s of brake demand);
   * the mode switch allows it (below).
 gasPressed itself, openpilot's override line, the panda's 420 line and every other fca11_ok rule are untouched. The
 panda needs nothing: withholding a brake frame is always legal.
@@ -63,7 +68,7 @@ FCA11_DT_MODE_MAX_BYTES = 16                    # more than this is not a mode w
 
 # ---- the gate ----
 FCA11_DT_NARROW_V = 2.0          # m/s: the narrow variant acts only below this (the root-cause replay's V3)
-FCA11_DT_MOVING_V = 0.3          # m/s: "moving" for the hard-request carve-out (below it a hold is not a hard brake)
+FCA11_DT_MOVING_V = 0.3          # m/s: v2 - below this the gate never acts (no hold released, none withheld)
 FCA11_DT_HARD_ASK = -1.2         # m/s^2: planner ask at/below this while moving = a hard request (= FCA11_ONSET_BYPASS_ACCEL)
 FCA11_DT_HARD_TTC_S = 4.0        # s: a lead closing with a time-to-collision at/below this while moving = a hard request
 FCA11_DT_CLOSING_MPS = 0.05      # m/s: a lead is closing when vRel is below minus this
@@ -76,6 +81,13 @@ FCA11_DT_HOLDOFF_FRAMES = 50     # 0.5 s after the flag clears (= fca11_long.GAS
 # brake episode for at least the 0.5 s hold-off.
 FCA11_DT_ADC_MIN = 395           # driver ADC counts (the same reading gasPressed compares to 420): the flag counts at/above
 FCA11_DT_PERSIST_FRAMES = 3      # consecutive 100 Hz frames of (trusted flag AND ADC >= 395) before the foot counts
+# v2 (review D1 / D2 / B1 / B2): fail toward braking when a stop is needed.
+# GRACE: brake-demand frames one foot press may withhold (0.3 s, the hold-off included); then the brake wins under the
+# foot. Below the law's own 0.5 s gas hold-off; the review's bar is first-brake lateness p95 <= 0.5 s with a foot
+# resting through a real stop.
+FCA11_DT_GRACE_FRAMES = 30
+FCA11_DT_STOP_GAP_M = 4.0        # m: the gap a stop defends (= fca11_long.FCA11_AEB_GAP_M, pinned by a test)
+FCA11_DT_STOP_DECEL = 0.5        # m/s^2: a stopped/slower lead needing this to stop STOP_GAP short of it = needed (B2)
 # 0.1 s after OUR last ENABLE frame: the length of the panda's 100 ms exclusion, which refuses OUR throttle after a brake
 # frame - never a brake frame after our throttle (review D3)
 FCA11_DT_EXCL_FRAMES = 10
@@ -201,25 +213,40 @@ def fca11_dt_gate(armed: bool, path: str | None = None) -> "DriverThrottleGate":
 class DriverThrottleGate:
   """Controller side (Fca11LongBrake.dt). Three calls per controller frame, all from the existing call sites:
 
-    note_pedal(frame, gas)    - gas_interceptor.create_gas_command, after each pedal frame it SENT (what it carried)
-    step(CS, frame, ask)      - Fca11LongBrake.update, beside the 0038 gas release tracker (before fca11_ok)
-    veto(CS, frame, ask)      - Fca11LongBrake.fca11_ok, right after the gas rules: '' or the reason it refuses
+    note_pedal(frame, gas)        - gas_interceptor.create_gas_command, after each pedal frame it SENT (what it carried)
+    step(CS, frame, ask, brake)   - Fca11LongBrake._update_law, beside the 0038 gas release tracker (before fca11_ok);
+                                    `brake` is the law itself: its open episode and its own closing-lead demand
+    veto(CS, frame, ask)          - Fca11LongBrake.fca11_ok, right after the gas rules: '' or the reason it refuses
+
+  v2 (REVIEW-f3-driver-throttle.md D1 / D2; owner: never brake and throttle together, BUT fail toward braking when a
+  real stop is needed). The gate may only keep a brake from STARTING under the driver's light foot, briefly, while the
+  car moves and nothing says a stop is needed - everywhere else it is today's law:
+    * never below FCA11_DT_MOVING_V (0.3 m/s): no hold is released and no new hold withheld by a light foot, so the
+      0056 / 0057 (/ 0070) hold layers never see it either (`pressed` stays False there);
+    * never while the law has an episode OPEN (braking, or ramping a release): braking in progress is never cut;
+    * never while a stop is NEEDED (see `needed`), and that verdict is LATCHED for the brake episode it starts: it is
+      released only after the law has been idle with nothing needed for FCA11_DT_HOLDOFF_FRAMES (0.5 s). A hard ask or a
+      TTC jittering across its line can no longer toggle the brake (the review's 38 passive closes in 4 s);
+    * at most FCA11_DT_GRACE_FRAMES (0.3 s) of brake DEMAND (the law's own fca11_cont_brake_need > 0) per foot press,
+      the hold-off included: if the foot stays, braking wins and overlaps the foot (owner rule 2 over rule 1). A press
+      ends once the foot has been gone for the hold-off (0.5 s); the next press gets a new grace. The car layer cannot
+      tell the start of a real stop from a gap trim (the review's 165 real stops: at OFF's first final-run brake 139 of
+      143 had a closing lead at TTC 7-40 s and needed p50 0.07 m/s^2 - the same as 61 of v1's 89 corpus firings), so the
+      withholding is bounded in TIME instead, below the law's own 0.5 s gas hold-off.
 
   The hold-off is armed only when the light throttle clears while the gate was ACTING on it (it was holding the brake
-  off), and any hard request cancels it: the brake a hard request puts on is not a brake/gas fight to debounce, so a
-  hard -> soft ask change never drops it. A running hold-off does not run out while OUR pedal is throttling (it lasts
-  until 0.1 s after our last ENABLE frame - the length of the panda's 100 ms exclusion, which refuses OUR throttle
-  after a brake frame and never a brake frame after our throttle, so a brake frame there would have been accepted):
-  our own launch throttle can never end an episode the driver started. OFF (mode FCA11_DT_OFF) answers '' on every
-  frame and never changes a decision, so the law is today's byte for byte.
+  off), and any needed / latched request cancels it. A running hold-off does not run out while OUR pedal is throttling
+  (it lasts until 0.1 s after our last ENABLE frame - the length of the panda's 100 ms exclusion, which refuses OUR
+  throttle after a brake frame and never a brake frame after our throttle, so a brake frame there would have been
+  accepted): our own launch throttle can never end an episode the driver started. OFF (mode FCA11_DT_OFF) answers ''
+  on every frame and never changes a decision, so the law is today's byte for byte.
 
   `pressed` is THE predicate (set by step, every frame): the gate acts on the driver's light throttle this frame - the
-  trusted flag backed by the driver's ADC >= 395 for 3 frames, with our pedal off, the mode's range, not a hard
-  request. fca11_ok refuses on exactly these frames
-  ("driver_light_gas"), and every hold layer that disarms on gasPressed disarms on it too, through
-  Fca11LongBrake._driver_gas: the 0056 standstill clamp, the 0057 strong hold - and the 0070 engage-hold floor on a tree
-  that has it - so none of them can come back at the panda's +4 per sent frame after the hold-off while the foot is
-  still there (they stay disarmed for the stop, exactly as after gasPressed).
+  trusted flag backed by the driver's ADC >= 395 for 3 frames, with our pedal off, moving in the mode's range, nothing
+  needed or latched, no episode open, grace left. fca11_ok refuses on exactly these frames ("driver_light_gas"), and
+  every hold layer that disarms on gasPressed disarms on it too, through Fca11LongBrake._driver_gas (0056, 0057, and the
+  0070 floor where that lane is present). v2: those layers act at a standstill, where `pressed` is never True.
+  `withheld` (set by veto): this frame refused a frame with a brake demand - the driver cue.
   """
 
   def __init__(self, mode: int):
@@ -228,14 +255,23 @@ class DriverThrottleGate:
     self._pedal_on_frame: int | None = None   # last frame a pedal frame with ENABLE went out
     self._light_prev = False
     self._acting_prev = False
+    self._acting = False                      # v2: this frame the gate may refuse (computed in step, used by veto)
+    self._demand = False                      # v2: this frame the law's own brake need is > 0 (the grace counts these)
     self._run = 0                             # v2 (D4): consecutive frames of (trusted flag AND driver ADC >= 395)
     self._release_frame: int | None = None    # frame the light throttle last cleared while acting (the hold-off clock)
+    self._latched = False                     # v2 (D2): a stop was needed - out of the way until the episode is over
+    self._latch_idle = 0                      # v2: frames the law has been idle with nothing needed, while latched
+    self._press = False                       # v2: a foot press is in progress (the foot, or its hold-off running)
+    self._grace_used = 0                      # v2: brake-demand frames refused in this press
+    self._spent_logged = False
     self._veto_prev = False
     self._log_n = 0
     self.light = False                        # this frame: the driver's light throttle, trusted, our pedal off
-    self.pressed = False                      # this frame: the gate ACTS on it (light, in range, not hard) - THE predicate
+    self.pressed = False                      # this frame: the gate ACTS on it - THE predicate
+    self.withheld = False                     # this frame: a frame with a brake demand was refused (the driver cue)
     self.vetoes = 0                           # frames refused (diagnostic)
     self.episodes = 0                         # refusals that started on a light-throttle frame (diagnostic, logged)
+    self.spent = 0                            # presses whose grace ran out with the foot still there (diagnostic)
 
   def note_pedal(self, frame: int, gas: float) -> None:
     """The pedal frame we just sent carried `gas` (pedal fraction). ENABLE is set above FCA11_DT_PEDAL_ENABLE; a value
@@ -252,18 +288,28 @@ class DriverThrottleGate:
     return bool(self._pedal_wired and (self._pedal_on_frame is None or
                                        (frame - self._pedal_on_frame) >= FCA11_DT_PEDAL_OFF_FRAMES))
 
-  def step(self, CS, frame: int, ask: float) -> bool:
-    """The driver's light throttle this frame and the hold-off clock. Mirrors 0038's gas tracker: runs on every enabled
-    frame, longActive or not, before fca11_ok. Never raises: anything it cannot judge reads as no light throttle and a
-    hard request (today's law)."""
+  def step(self, CS, frame: int, ask: float, brake=None) -> bool:
+    """The driver's light throttle this frame, the needed latch, the press and its grace, and the hold-off clock.
+    Mirrors 0038's gas tracker: runs on every enabled frame, longActive or not, before fca11_ok. `brake` is the law
+    (Fca11LongBrake) or None. Never raises: anything it cannot judge reads as no light throttle and a needed stop
+    (today's law)."""
+    self.withheld = False
     try:
       self._run = self._run + 1 if self._foot_plausible(CS) else 0
       light = bool(self.mode != FCA11_DT_OFF and self._run >= FCA11_DT_PERSIST_FRAMES and self.pedal_off(frame))
-      hard = self._hard_safe(CS, ask)
-      acting = bool(self.mode != FCA11_DT_OFF and self._in_range(CS) and not hard)
-    except Exception:  # cannot judge: no light throttle, a hard request (today's law)
+      if light and not self._press:
+        self._press, self._grace_used, self._spent_logged = True, 0, False   # a new press: a new grace, from now
+      accel = self._law_accel(CS, ask, brake)
+      needed = self._needed_safe(CS, ask)
+      open_ep = bool(brake is not None and getattr(brake, "_actuating", False))
+      self._latch_step(needed, open_ep)
+      demand = self._demand_of(CS, accel)
+      acting = bool(self.mode != FCA11_DT_OFF and self._in_range(CS) and not needed and not self._latched and
+                    not open_ep and self._grace_used < FCA11_DT_GRACE_FRAMES)
+    except Exception:  # cannot judge: no light throttle, a needed stop (today's law)
       self._run = 0
-      light, hard, acting = False, True, False
+      light, needed, acting, demand = False, True, False, False
+      self._latched, self._latch_idle = True, 0
     if self._light_prev and not light and self._acting_prev:
       self._release_frame = int(frame)
     if (self._release_frame is not None and (frame - self._release_frame) < FCA11_DT_HOLDOFF_FRAMES and
@@ -273,13 +319,18 @@ class DriverThrottleGate:
       # ENABLE frame (the length of the panda's own brake/throttle exclusion; the panda would ACCEPT a brake frame
       # there - its rule refuses OUR throttle after a brake frame, never the reverse - so this is a comfort rule: no
       # brake re-applied in the tail of our own throttle under the foot). Never shortened, never longer than that; our
-      # pedal still never STARTS an episode (light needs it off).
+      # pedal still never STARTS an episode (light needs it off). v2: the press's grace still bounds what it withholds.
       self._release_frame = max(int(self._release_frame),
                                 int(self._pedal_on_frame) + FCA11_DT_EXCL_FRAMES - FCA11_DT_HOLDOFF_FRAMES)
-    if hard:
+    if needed or self._latched:
       self._release_frame = None
+    holdoff = self._release_frame is not None and (frame - self._release_frame) < FCA11_DT_HOLDOFF_FRAMES
+    if not light and not holdoff:
+      self._press = False                     # the press is over once the foot is gone and no hold-off runs
     self._light_prev = light
     self._acting_prev = acting
+    self._acting = acting
+    self._demand = demand
     self.light = light
     self.pressed = bool(light and acting)
     return light
@@ -298,11 +349,53 @@ class DriverThrottleGate:
     return bool(math.isfinite(adc) and adc >= FCA11_DT_ADC_MIN)
 
   def _in_range(self, CS) -> bool:
-    """The mode's speed range: every speed (broad), below FCA11_DT_NARROW_V (narrow). Unreadable speed: no."""
+    """v2: MOVING (>= FCA11_DT_MOVING_V) and in the mode's range - every speed (broad), below FCA11_DT_NARROW_V
+    (narrow). Below 0.3 m/s the gate never acts: a hold is never released toward a lead by a light foot (review B2).
+    Unreadable or non-finite speed: no."""
     try:
-      return bool(self.mode == FCA11_DT_BROAD or float(CS.out.vEgo) < FCA11_DT_NARROW_V)
-    except Exception:  # an unreadable speed is outside the narrow range
+      v = float(CS.out.vEgo)
+      return bool(math.isfinite(v) and v >= FCA11_DT_MOVING_V and (self.mode == FCA11_DT_BROAD or v < FCA11_DT_NARROW_V))
+    except Exception:  # an unreadable speed is outside every range
       return False
+
+  @staticmethod
+  def _law_accel(CS, ask: float, brake) -> float:
+    """The demand the law brakes to: the planner ask, deepened by the law's OWN closing-lead demand where that is live
+    (Fca11LongBrake._closing_demand - the `accel` of _update_law)."""
+    a = float(ask)
+    if brake is not None and hasattr(brake, "_closing_demand"):
+      a = min(a, float(brake._closing_demand(CS, a)))
+    return a
+
+  @staticmethod
+  def _demand_of(CS, accel: float) -> bool:
+    """The law's own definition of a brake demand: the friction brake must add something beyond engine braking
+    (fca11_cont_brake_need > 0). Frames without one withhold nothing, so they never spend a press's grace."""
+    from opendbc.sunnypilot.car.hyundai.fca11_long import fca11_cont_brake_need   # imported at call time: no cycle
+    v = float(CS.out.vEgo)
+    a = float(accel)
+    if not (math.isfinite(v) and math.isfinite(a)):
+      return True
+    return bool(fca11_cont_brake_need(max(0.0, -a), max(0.0, v)) > 0.0)
+
+  def _latch_step(self, needed: bool, open_ep: bool) -> None:
+    """v2 (review D2 / B1): a needed stop latches the gate out for its whole brake episode; the latch clears only after
+    the law has been idle (no episode open) with nothing needed for FCA11_DT_HOLDOFF_FRAMES."""
+    if needed:
+      self._latched, self._latch_idle = True, 0
+    elif self._latched:
+      if open_ep:
+        self._latch_idle = 0
+      else:
+        self._latch_idle += 1
+        if self._latch_idle >= FCA11_DT_HOLDOFF_FRAMES:
+          self._latched, self._latch_idle = False, 0
+
+  def _needed_safe(self, CS, ask: float) -> bool:
+    try:
+      return self.needed(CS, ask)
+    except Exception:  # cannot judge: a needed stop (keep today's braking)
+      return True
 
   def _hard_safe(self, CS, ask: float) -> bool:
     try:
@@ -310,8 +403,35 @@ class DriverThrottleGate:
     except Exception:  # cannot judge: treat as hard (keep today's braking)
       return True
 
+  def needed(self, CS, ask: float) -> bool:
+    """v2 (review B2): a stop is NEEDED - the gate must not touch it. A hard request (`hard`), or a stopped or slower
+    lead inside the stopping distance: closing (vRel below -FCA11_DT_CLOSING_MPS) and needing at least
+    FCA11_DT_STOP_DECEL to stop FCA11_DT_STOP_GAP_M short of it (closing^2 / 2 (dRel - gap)); at or inside that gap any
+    closing lead. This also covers the law's own closing-lead demand (D6.1): wherever that demand reaches -1.2 m/s^2
+    the required decel here is >= 0.5 (pinned by a test over the law's own _closing_demand). Non-finite inputs: needed."""
+    if self.hard(CS, ask):
+      return True
+    v = float(CS.out.vEgo)
+    if v < FCA11_DT_MOVING_V:
+      return False
+    d = getattr(CS, "fca11_lead_drel_m", None)
+    vr = getattr(CS, "fca11_lead_vrel_mps", None)
+    if d is None or vr is None:
+      return False
+    d, vr = float(d), float(vr)
+    if not (math.isfinite(d) and math.isfinite(vr)):
+      return True
+    closing = -vr
+    if closing <= FCA11_DT_CLOSING_MPS:
+      return False
+    room = d - FCA11_DT_STOP_GAP_M
+    if room <= 0.0:
+      return True
+    return bool(closing * closing / (2.0 * room) >= FCA11_DT_STOP_DECEL)
+
   def hard(self, CS, ask: float) -> bool:
-    """A HARD brake request while moving: the gate must not touch it. Non-finite inputs read as hard."""
+    """A HARD brake request while moving: the planner ask <= -1.2 m/s^2 or a closing lead at TTC <= 4.0 s. Non-finite
+    inputs read as hard."""
     v = float(CS.out.vEgo)
     a = float(ask)
     if not (math.isfinite(v) and math.isfinite(a)):
@@ -331,11 +451,12 @@ class DriverThrottleGate:
 
   def veto(self, CS, frame: int, ask: float) -> str:
     """'' or the fca11_ok reason: "driver_light_gas" while the light throttle is on, "driver_light_gas_holdoff" for
-    FCA11_DT_HOLDOFF_FRAMES after it clears. Never in mode OFF, outside the narrow variant's speed range, or on a hard
-    request (then neither the flag nor its hold-off counts). Any exception answers '' (today's law)."""
+    FCA11_DT_HOLDOFF_FRAMES after it clears - only on frames step() found the gate ACTING (moving, in range, nothing
+    needed or latched, no episode open, grace left). A refused frame with a brake demand spends one grace frame and is
+    `withheld` (the driver cue). Any exception answers '' (today's law)."""
     why = ""
     try:
-      if self.mode != FCA11_DT_OFF and self._in_range(CS) and not self._hard_safe(CS, ask):
+      if self._acting and self.mode != FCA11_DT_OFF:
         if self.light:
           why = "driver_light_gas"
         elif self._release_frame is not None and (frame - self._release_frame) < FCA11_DT_HOLDOFF_FRAMES:
@@ -344,22 +465,30 @@ class DriverThrottleGate:
       why = ""
     if why:
       self.vetoes += 1
+      if self._demand:
+        self._grace_used += 1
+        self.withheld = True
+        if self._grace_used >= FCA11_DT_GRACE_FRAMES and not self._spent_logged:
+          self._spent_logged = True
+          self.spent += 1
+          self._log(CS, frame, ask, "grace used, braking resumes under the foot")
       if why == "driver_light_gas" and not self._veto_prev:
         self.episodes += 1
-        self._log(CS, frame, ask)
+        self._log(CS, frame, ask, "brake withheld (driver throttle, ECU AclAct)")
     self._veto_prev = bool(why)
     return why
 
-  def _log(self, CS, frame: int, ask: float) -> None:
-    """One carlog line per refusal that starts on a light-throttle frame, at most FCA11_DT_LOG_MAX per controller."""
+  def _log(self, CS, frame: int, ask: float, what: str) -> None:
+    """At most FCA11_DT_LOG_MAX carlog lines per controller: one per refusal that starts on a light-throttle frame, and
+    one per press whose grace runs out."""
     try:
       self._log_n += 1
       if self._log_n <= FCA11_DT_LOG_MAX:
         d = getattr(CS, "fca11_lead_drel_m", None)
         vr = getattr(CS, "fca11_lead_vrel_mps", None)
         lead = "none" if d is None or vr is None else f"{float(d):.1f} m / {float(vr):+.2f} m/s"
-        what = f"v {float(CS.out.vEgo):.2f} ask {float(ask):+.2f} lead {lead} mode {FCA11_DT_MODE_NAMES[self.mode]}"
-        carlog.info(f"fca11 0074 driver-throttle: brake withheld (driver throttle, ECU AclAct) frame {frame} {what}")
+        info = f"v {float(CS.out.vEgo):.2f} ask {float(ask):+.2f} lead {lead} mode {FCA11_DT_MODE_NAMES[self.mode]}"
+        carlog.info(f"fca11 0074 driver-throttle: {what} frame {frame} {info}")
       elif self._log_n == FCA11_DT_LOG_MAX + 1:
         carlog.info("fca11 0074 driver-throttle: further lines suppressed for this controller")
     except Exception:  # a log failure never changes a frame
