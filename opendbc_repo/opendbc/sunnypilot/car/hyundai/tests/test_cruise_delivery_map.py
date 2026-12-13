@@ -602,3 +602,98 @@ class _AnyParser:
     self.captured = {}
     self.captured_all = {}
     self.ts_nanos = collections.defaultdict(lambda: collections.defaultdict(int))
+
+
+# ---------------------------------------------------------------- review D4: what the lane's first tests left unpinned
+# Expectations here are LITERALS (or come from a different function than the one under test), never the constant under
+# test itself, so changing a constant has to change a number written in this file.
+
+AGGRESSIVE_SCALE, RELAXED_SCALE = 0.35 / 0.30, 0.85    # personality_scale: aggressive 1.2 capped at 0.35 / 0.30
+
+
+class TestReviewGaps:
+  @pytest.mark.parametrize("v", [15., 25., 31.])
+  @pytest.mark.parametrize("ask", [0.2, 0.3])
+  def test_personality_scales_the_map_ask(self, v, ask):
+    # relaxed / aggressive ask the map for 0.85 / 1.1667 x the standard ask above the blend (0060's convention)
+    std = gi.get_cruise_delivery_command(ask, v, 1, True, None)
+    agg = gi.get_cruise_delivery_command(ask, v, 0, True, None)
+    rel = gi.get_cruise_delivery_command(ask, v, 2, True, None)
+    assert agg == pytest.approx(gi.get_cruise_delivery_command(ask * AGGRESSIVE_SCALE, v, 1, True, None), abs=1e-9)
+    assert rel == pytest.approx(gi.get_cruise_delivery_command(ask * RELAXED_SCALE, v, 1, True, None), abs=1e-9)
+    assert rel < std < agg
+
+  def test_personality_ceiling_clips_the_map_below_11_mps(self):
+    # 8-11.2 m/s: the launch ceilings differ by personality; a maxed ask publishes THAT personality's ceiling
+    # (aggressive 0.3329 / standard 0.3214 / relaxed 0.3157 at 10 m/s), never the standard one for everybody
+    for pers, want in ((0, 0.3329), (1, 0.3214), (2, 0.3157)):
+      got = gi.get_cruise_delivery_command(2.0 if pers != 2 else 2.5, 10.0, pers, True, None)
+      assert got == pytest.approx(want, abs=1e-4), (pers, got)
+      assert got == pytest.approx(gi.get_personality_ceiling(10.0, pers), abs=1e-12)
+
+  @pytest.mark.parametrize("v, w", [(8.5, 0.15625), (9.0, 0.5), (9.5, 0.84375)])
+  def test_blend_is_a_smoothstep(self, v, w):
+    # inside 8-10 m/s the command is (1 - w) * deployed + w * map with w = smoothstep((v - 8) / 2): 0.15625 at 8.5 m/s
+    # (a linear blend would be 0.25), 0.5 at 9, 0.84375 at 9.5
+    for ask in (0.2, 0.5, 0.9):
+      dep = gi.get_pedal_command(ask, v, 1, True)
+      mapped = min(max(cd.cruise_map_pedal(ask, v, gi.get_hold_command(v, 1, True), None), 0.), gi.get_personality_ceiling(v, 1))
+      assert gi.get_cruise_delivery_command(ask, v, 1, True, None) == pytest.approx((1. - w) * dep + w * mapped, abs=1e-9)
+
+  def test_ceiling_floor_clears_the_overspeed_exit(self):
+    # the largest positive ask the lane lets the planner publish must still break the car layer's latched over-speed
+    # release (exit at an ask >= OVERSPEED_EXIT_ACCEL): asserted on the REAL constants, margin today 0.512 - 0.5 = 0.012
+    assert gi.OVERSPEED_EXIT_ACCEL == 0.5
+    assert min(cd.CRUISE_CEIL_A) - gi.OVERSPEED_EXIT_ACCEL >= 0.01
+    for v in np.arange(0., 45.01, 0.25):
+      assert cd.cruise_delivery_ceiling(v) >= gi.OVERSPEED_EXIT_ACCEL + 0.01, v
+
+  @pytest.mark.parametrize("v", [29., 31., 33., 35., 40.])
+  def test_the_capped_ask_still_breaks_the_overspeed_latch(self, v):
+    # through the REAL controller: latch the over-speed release (2 m/s above the set speed, ask <= 0), then ask exactly
+    # what the lane's planner ceiling allows at this speed - the latch must let go
+    on = _Arm(True)
+    vc = (v - 2.) * 3.6
+    for _ in range(20):
+      on.step(-0.1, v, vc=vc, rpm=56. * v)
+    assert on.CI.CC.overspeed_released
+    on.step(cd.cruise_delivery_ceiling(v), v, vc=vc, rpm=56. * v)
+    assert not on.CI.CC.overspeed_released
+
+  def test_gear_factor_values(self):
+    # literal: one gear ratio 1.5x the mix delivers (1/1.5)^0.372 -> g = 0.860; 3x the mix is floored at 0.80
+    for v, p0 in ((25.0, 0.25), (15.0, 0.20)):
+      rbar = cd._bilinear(v, p0, cd.CRUISE_MAP_V, cd.CRUISE_GEAR_RBAR_PEDAL, cd.CRUISE_GEAR_RBAR)
+      assert cd.gear_factor(v, p0, 1.5 * rbar * v) == pytest.approx(0.8600, abs=5e-4)
+      assert cd.gear_factor(v, p0, 3.0 * rbar * v) == pytest.approx(0.80, abs=1e-9)
+      assert cd.gear_factor(v, p0, 4.0 * rbar * v) == pytest.approx(0.80, abs=1e-9)
+      assert cd.gear_factor(v, p0, 0.5 * rbar * v) == pytest.approx(1.0, abs=1e-12)    # a higher gear never adds
+
+  @pytest.mark.parametrize("v", [15., 25.])
+  def test_ask_ramp_ends_at_0_1(self, v):
+    # literal 0.1 m/s^2: half way up the ramp at ask 0.05, the plain map from ask 0.15 on
+    h = gi.get_hold_command(v, 1, True)
+    top = max(h, cd.map_pedal(0.1, v))
+    assert cd.cruise_map_pedal(0.05, v, h) == pytest.approx(h + 0.5 * (top - h), abs=1e-12)
+    assert cd.cruise_map_pedal(0.15, v, h) == pytest.approx(max(h, cd.map_pedal(0.15, v)), abs=1e-12)
+    assert cd.cruise_map_pedal(0.0, v, h) == pytest.approx(h, abs=1e-12)
+
+  def test_stale_rpm_is_held_exactly_ten_ticks(self):
+    cp_sp = structs.CarParamsSP()
+    cp_sp.cruiseDeliveryMap = True
+    ext, cp = CarStateExt(structs.CarParams(), cp_sp), _FakeParser()
+    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = [1800.]
+    assert ext.update_engine_rpm(cp) == 1800.
+    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = []
+    for _ in range(10):
+      assert ext.update_engine_rpm(cp) == 1800.
+    assert ext.update_engine_rpm(cp) is None
+
+  @pytest.mark.parametrize("rpm, ok", [(299., False), (300., True), (7999., True), (8000., True), (8001., False),
+                                       (9000., False), (1e9, False)])
+  def test_rpm_range_is_300_to_8000(self, rpm, ok):
+    cp_sp = structs.CarParamsSP()
+    cp_sp.cruiseDeliveryMap = True
+    ext, cp = CarStateExt(structs.CarParams(), cp_sp), _FakeParser()
+    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = [rpm]
+    assert ext.update_engine_rpm(cp) == (rpm if ok else None)
