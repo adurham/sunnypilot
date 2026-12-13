@@ -631,6 +631,22 @@ class TestGateOnTheLaw(unittest.TestCase):
     self.assertFalse(b._driver_gas(_CS(v_ego=0.0, standstill=True)))
     self.assertTrue(b._driver_gas(_CS(v_ego=0.0, standstill=True, gas=True)))
 
+  def test_every_hold_layer_that_yields_to_gas_yields_to_the_light_throttle(self):
+    """Merge tripwire (L4(ii) delta review D9): a hold-layer watcher (Fca11LongBrake._<x>_watch) that lets the driver's
+    gas disarm it must consult the light-throttle predicate too, or it re-applies its brake at +4 per frame after the
+    0.5 s hold-off while the driver's foot rests below 420. A lane merged onto this one with such a watcher (the 0070
+    floor's _eh_watch reads gasPressed only) fails here until it reads self._driver_gas(CS) - a clean textual merge can
+    never ship the overlap silently. On this lane alone: the 0056 / 0057 watchers."""
+    import inspect
+    watchers = {n: inspect.getsource(f) for n, f in inspect.getmembers(fl.Fca11LongBrake, inspect.isfunction)
+                if re.fullmatch(r"_[a-z0-9]+_watch", n)}
+    self.assertLessEqual({"_ss_watch", "_sh_watch"}, set(watchers), "activity: the 0056 / 0057 watchers are found")
+    for name, src in sorted(watchers.items()):
+      with self.subTest(watcher=name):
+        if "CS.out.gasPressed" in src or "_driver_gas" in src:
+          self.assertTrue("self._driver_gas(CS)" in src or "self.dt.pressed" in src,
+                          f"{name} yields to gasPressed but not to the driver's light throttle (FORK 202 / D9)")
+
   def test_a_light_press_at_a_stop_is_gas_for_the_hold_layers(self):
     """A stop reached with the driver's light throttle on: after the flag clears and the 0.5 s hold-off ends, the planner
     still asks to stop. The standstill clamp must stay disarmed for the stop - exactly as after a gasPressed press of the
