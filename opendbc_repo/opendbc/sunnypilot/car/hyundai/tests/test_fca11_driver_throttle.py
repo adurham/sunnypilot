@@ -154,6 +154,18 @@ class _Drive:
             for f in range(since, self.f if until is None else until, fl.FCA11_SEND_EVERY)]
 
 
+def _blind_predicate():
+  """the deliberately broken variant of round 2: the gate still vetoes, but its predicate (`pressed`) never fires - every
+  hold layer that should disarm on it (0056, 0057, and 0070 where present) is blind to the light throttle"""
+  step = dt.DriverThrottleGate.step
+
+  def blind(self, CS, frame, ask):
+    r = step(self, CS, frame, ask)
+    self.pressed = False
+    return r
+  return unittest.mock.patch.object(dt.DriverThrottleGate, "step", blind)
+
+
 def _twin(script, modes=("0", "1"), **kw):
   """Run the same input script through one _Drive per mode; script(d) drives it."""
   out = {}
@@ -635,10 +647,10 @@ class TestGateOnTheLaw(unittest.TestCase):
     self.assertEqual(0, light.b.ss_clamp_engagements)
     self.assertEqual((gas.b.ss_clamp_engagements, gas.b.sh_engagements), (light.b.ss_clamp_engagements, light.b.sh_engagements))
     self.assertEqual(gas.wire(140), light.wire(140), "a light press is gas for the brake: the same wire after it")
-    with unittest.mock.patch.object(fl.Fca11LongBrake, "_driver_gas", lambda self, CS: bool(CS.out.gasPressed)):
+    with _blind_predicate():
       broken = script(_Drive("1"), "acl")
     self.assertEqual(1, broken.b.ss_clamp_engagements, "the unwired variant: the clamp comes back after the hold-off")
-    self.assertNotEqual(light.wire(140), broken.wire(140))
+    self.assertNotEqual(light.wire(140), broken.wire(140), "and the hold layers put the brake back under the foot")
 
   def test_the_reason_order(self):
     """the driver's inputs are judged before the car's own vetoes (a stale camera here), like gasPressed: the episode's

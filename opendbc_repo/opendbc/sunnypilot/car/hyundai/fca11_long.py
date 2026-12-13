@@ -3823,7 +3823,8 @@ class Fca11LongBrake:
           self._sh_handback = True
       move_ask = fca11_cont_brake_need(max(0.0, -float(accel)), max(0.0, v)) <= 0.0
       soft_ask = float(self._planner_ask) > FCA11_SH_HOLD_ASK_MPS2
-      pedal = self._driver_gas(CS) or bool(CS.out.brakePressed)   # 0074 (F3): + the driver's light throttle
+      pedal = bool(CS.out.gasPressed) or bool(CS.out.brakePressed)
+      pedal = pedal or bool(self.dt.pressed)   # 0074 (F3): + the driver's light throttle (the _driver_gas predicate)
       if standstill and (move_ask or pedal):
         self._sh_armed = False
       if self._sh_engaged and (move_ask or soft_ask or pedal):
