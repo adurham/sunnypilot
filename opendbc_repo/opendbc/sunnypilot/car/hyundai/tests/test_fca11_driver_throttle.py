@@ -10,8 +10,8 @@ a real pedal as 0); EMS16 checksums are judged against the panda's own RX hook (
 frame the host sends is offered to the panda's own TX hook and a refused frame is counted; each property is also run
 against a deliberately broken variant that must FAIL it.
 
-  (a) the switch file: absent -> broad; the words; everything else -> off; read once per controller build; a disabled
-      law / a Shadow core never reads it; the build line is logged
+  (a) the switch file: absent -> OFF (the default); the words; everything else -> off; read once per controller
+      build; a disabled law / a Shadow core never reads it; the build line is logged
   (b) the EMS16 verdict on the production decode: the car's real frames round-trip decode -> pack byte for byte; the
       panda's RX hook accepts them and rejects every corrupted copy exactly where our checksum disagrees; on / off /
       missing / checksum / counter / value / first frame; end to end through the real CarInterface
@@ -179,10 +179,15 @@ def _twin(script, modes=("0", "1"), **kw):
 
 # ---------------------------------------------------------------------------------------------------------------- (a)
 class TestSwitchFile(unittest.TestCase):
-  def test_absent_is_the_broad_default(self):
+  def test_absent_is_off_the_default(self):
+    """review (F3, 2026-12-13): no mode is on until its closed-loop bar is met - no file is today's law"""
     with _mode_file(None):
-      self.assertEqual(dt.FCA11_DT_BROAD, dt.fca11_dt_read_mode())
-    self.assertEqual(dt.FCA11_DT_BROAD, dt.FCA11_DT_MODE_DEFAULT)
+      self.assertEqual(dt.FCA11_DT_OFF, dt.fca11_dt_read_mode())
+      self.assertEqual(dt.FCA11_DT_OFF, fl.Fca11LongBrake(structs.CarParams(), _cp_sp()).dt.mode)
+    self.assertEqual(dt.FCA11_DT_OFF, dt.FCA11_DT_MODE_DEFAULT)
+    r = _twin(lambda d: d.run(150, **CRAWL, acl=True), modes=("0", None))
+    self.assertTrue(r["0"].actuating(), "activity: today's law brakes here")
+    self.assertEqual((r["0"].at, r["0"].act), (r[None].at, r[None].act), "no file: frame for frame today's law")
 
   def test_the_words(self):
     for content, want in (("1", dt.FCA11_DT_BROAD), ("broad", dt.FCA11_DT_BROAD), ("BROAD\n", dt.FCA11_DT_BROAD),
@@ -671,9 +676,10 @@ class TestGateOnTheLaw(unittest.TestCase):
 
   def test_our_pedal_never_ends_a_driver_episode(self):
     """the stacked replay's 1ba 19:36.84 case: the driver's light foot at a held stop, then OUR launch (our pedal ENABLE,
-    the flag now ours). The episode the driver started must not run out under our throttle - the hold-off lasts to the
-    panda's own 100 ms exclusion after our last ENABLE frame, no longer - so no brake frame is offered under our own
-    throttle (the panda would refuse it) or the foot, and none is delayed past that exclusion"""
+    the flag now ours). The episode the driver started must not run out under our throttle - the hold-off lasts to
+    0.1 s after our last ENABLE frame (the length of the panda's 100 ms exclusion), no longer - so no brake frame is
+    offered under our own throttle or the foot (the panda would ACCEPT such a frame: its exclusion refuses OUR throttle
+    after a brake frame, never the reverse - this is a comfort rule), and none is delayed past that"""
     d = _Drive("1").run(150, -2.0, 0.0, standstill=True)
     self.assertGreaterEqual(max(d.wire()), 30, "activity: the stop is held")
     d.run(30, -0.5, 0.0, standstill=True, acl=True)                  # the driver's light foot: released

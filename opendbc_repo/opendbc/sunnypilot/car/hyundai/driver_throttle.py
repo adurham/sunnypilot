@@ -30,10 +30,16 @@ clears - ONLY while every one of these holds:
 gasPressed itself, openpilot's override line, the panda's 420 line and every other fca11_ok rule are untouched. The
 panda needs nothing: withholding a brake frame is always legal.
 
+THE PANDA'S 100 ms RULE, the right way round (review D3): hyundai.h (HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US,
+hyundai.h:1408-1417) refuses OUR non-zero GAS_COMMAND within 100 ms AFTER an actuating 0x38D. It never refuses a brake
+frame because of our throttle: the 0x38D accept rule (hyundai.h:1185-1284) has no term on our gas at all. So every brake
+frame this gate withholds is one the panda would have ACCEPTED - nothing it withholds was "refused anyway".
+
 THE SWITCH: the FILE /data/fca11_driver_throttle, read ONCE when the controller is built (a card start; a Params key
-would change libparams_c.so, which must stay byte-identical). No file: BROAD (the default, every speed). "2" or
-"narrow": only below 2.0 m/s. "1" or "broad": every speed. "0", "off", an empty file (`touch`), any other content, an
-over-long or unreadable file: OFF - today's law byte for byte.
+would change libparams_c.so, which must stay byte-identical). No file: OFF (the default - today's law; review: no mode
+is switched on before its closed-loop bar is met). "1" or "broad": every speed. "2" or "narrow": only below 2.0 m/s.
+"0", "off", an empty file (`touch`), any other content, an over-long or unreadable file: OFF - today's law byte for
+byte.
 """
 import math
 import os
@@ -46,7 +52,7 @@ FCA11_DT_MODE_FILE = "/data/fca11_driver_throttle"
 FCA11_DT_OFF = 0
 FCA11_DT_BROAD = 1
 FCA11_DT_NARROW = 2
-FCA11_DT_MODE_DEFAULT = FCA11_DT_BROAD          # no file: the broad variant (owner decision, default ON)
+FCA11_DT_MODE_DEFAULT = FCA11_DT_OFF            # no file: OFF = today's law (review: default OFF until the bar is met)
 FCA11_DT_MODE_NAMES = {FCA11_DT_OFF: "off", FCA11_DT_BROAD: "broad", FCA11_DT_NARROW: "narrow"}
 _FCA11_DT_WORDS = {"0": FCA11_DT_OFF, "off": FCA11_DT_OFF, "1": FCA11_DT_BROAD, "broad": FCA11_DT_BROAD,
                    "2": FCA11_DT_NARROW, "narrow": FCA11_DT_NARROW}
@@ -61,7 +67,8 @@ FCA11_DT_CLOSING_MPS = 0.05      # m/s: a lead is closing when vRel is below min
 FCA11_DT_PEDAL_OFF_FRAMES = 20   # 100 Hz controller frames our pedal must have been ENABLE=0 (0.2 s)
 FCA11_DT_PEDAL_ENABLE = 0.001    # create_gas_interceptor_command sets ENABLE for gas_amount above this
 FCA11_DT_HOLDOFF_FRAMES = 50     # 0.5 s after the flag clears (= fca11_long.GAS_HOLDOFF_FRAMES, pinned by a test)
-FCA11_DT_EXCL_FRAMES = 10        # 0.1 s: the panda's HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US after OUR throttle frame
+FCA11_DT_EXCL_FRAMES = 10        # 0.1 s after OUR last ENABLE frame (the length of the panda's 100 ms exclusion, which
+                                 # refuses OUR throttle after a brake frame - never a brake frame after our throttle)
 FCA11_DT_LOG_MAX = 30            # carlog lines per controller (the build line is extra)
 
 # ---- EMS16 (hyundai_kia_generic BO_ 608, Intel): the production decode, re-checked the panda's way ----
@@ -191,9 +198,10 @@ class DriverThrottleGate:
   The hold-off is armed only when the light throttle clears while the gate was ACTING on it (it was holding the brake
   off), and any hard request cancels it: the brake a hard request puts on is not a brake/gas fight to debounce, so a
   hard -> soft ask change never drops it. A running hold-off does not run out while OUR pedal is throttling (it lasts
-  until 0.1 s after our last ENABLE frame, the panda's own brake/throttle exclusion): our throttle can never end an
-  episode the driver started. OFF (mode FCA11_DT_OFF) answers '' on every frame and never changes a decision, so the
-  law is today's byte for byte.
+  until 0.1 s after our last ENABLE frame - the length of the panda's 100 ms exclusion, which refuses OUR throttle
+  after a brake frame and never a brake frame after our throttle, so a brake frame there would have been accepted):
+  our own launch throttle can never end an episode the driver started. OFF (mode FCA11_DT_OFF) answers '' on every
+  frame and never changes a decision, so the law is today's byte for byte.
 
   `pressed` is THE predicate (set by step, every frame): the gate acts on the driver's light throttle this frame - the
   trusted flag with our pedal off, the mode's range, not a hard request. fca11_ok refuses on exactly these frames
@@ -247,9 +255,11 @@ class DriverThrottleGate:
     if (self._release_frame is not None and (frame - self._release_frame) < FCA11_DT_HOLDOFF_FRAMES and
         self._pedal_on_frame is not None and (frame - self._pedal_on_frame) < FCA11_DT_EXCL_FRAMES):
       # our own pedal is throttling inside a running hold-off (a launch the driver's light foot was part of): the
-      # episode the DRIVER started does not run out under our throttle - it lasts at least until the panda's own 100 ms
-      # brake/throttle exclusion after our last ENABLE frame (a brake frame before that would be refused, and under
-      # the foot). Never shortened, never longer than that; our pedal still never STARTS an episode (light needs it off).
+      # episode the DRIVER started does not run out under our throttle - it lasts at least until 0.1 s after our last
+      # ENABLE frame (the length of the panda's own brake/throttle exclusion; the panda would ACCEPT a brake frame
+      # there - its rule refuses OUR throttle after a brake frame, never the reverse - so this is a comfort rule: no
+      # brake re-applied in the tail of our own throttle under the foot). Never shortened, never longer than that; our
+      # pedal still never STARTS an episode (light needs it off).
       self._release_frame = max(int(self._release_frame),
                                 int(self._pedal_on_frame) + FCA11_DT_EXCL_FRAMES - FCA11_DT_HOLDOFF_FRAMES)
     if hard:
