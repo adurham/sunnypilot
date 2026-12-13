@@ -166,18 +166,6 @@ class _Drive:
             for f in range(since, self.f if until is None else until, fl.FCA11_SEND_EVERY)]
 
 
-def _blind_predicate():
-  """the deliberately broken variant of round 2: the gate still vetoes, but its predicate (`pressed`) never fires - every
-  hold layer that should disarm on it (0056, 0057, and 0070 where present) is blind to the light throttle"""
-  step = dt.DriverThrottleGate.step
-
-  def blind(self, CS, frame, ask):
-    r = step(self, CS, frame, ask)
-    self.pressed = False
-    return r
-  return unittest.mock.patch.object(dt.DriverThrottleGate, "step", blind)
-
-
 def _twin(script, modes=("0", "1"), **kw):
   """Run the same input script through one _Drive per mode; script(d) drives it."""
   out = {}
@@ -689,8 +677,58 @@ class TestGateOnTheLaw(unittest.TestCase):
         self.assertTrue(r["0"].actuating(), "activity")
         if acts:
           self.assertGreaterEqual(_first(r["1"]), COUNTS + GRACE)
+          self.assertGreater(_first(r["1"]), _first(r["0"]), "at 0.3 m/s the first brake is later than today's")
+          self.assertTrue(any(w.startswith("driver_light_gas") for w in r["1"].why.values()), "the gate acted")
         else:
           self.assertEqual((r["0"].at, r["0"].act), (r["1"].at, r["1"].act))
+
+  def test_an_expired_hold_off_is_never_revived_by_our_throttle(self):
+    """the hold-off after the light foot runs 0.5 s from the foot's release and is extended by our own throttle only
+    while it is still running; once expired, our later throttle never brings it back (the reviewer's mutant R3)"""
+    d = _Drive("1").run(20, 0.5, 3.0, acl=True)                    # the foot, acting, no demand (nothing withheld)
+    d.run(HOLDOFF + 20, 0.5, 3.0)                                   # it lifts; its hold-off runs out
+    d.run(10, 0.5, 3.0, pedal=0.05)                                 # our own throttle, well after
+    at = d.f
+    d.run(40, -0.8, 3.0)                                            # a soft demand right after our last ENABLE
+    self.assertFalse(any(d.why[f].startswith("driver_light_gas") for f in range(at, d.f)), "no revived hold-off")
+    self.assertTrue(d.actuating(at), "activity: the law brakes")
+
+  def test_a_needed_stop_ends_the_hold_off_for_good(self):
+    """a needed stop clears a running hold-off (and our throttle after it never keeps it alive): after the stop's latch
+    clears, a soft demand right after our own relaunch throttle is today's law, not the old press's hold-off"""
+    def script(d):
+      d.run(20, 0.5, 3.0, acl=True)                                 # the foot, acting, nothing withheld
+      d.run(3, 0.5, 3.0)                                            # it lifts: the hold-off starts
+      d.run(20, -2.0, 3.0, pedal=0.05)                              # a needed (hard) stop; our pedal noted throughout
+      d.run(90, 0.5, 3.0, pedal=0.05)                               # released; the latch idles out under our throttle
+      d.run(40, -0.8, 3.0)                                          # a soft demand right after our last ENABLE
+    r = _twin(script)
+    at = 133
+    self.assertTrue(r["1"].actuating(20, 43), "activity: the needed stop braked")
+    self.assertFalse(r["1"].b.dt._latched, "activity: the latch has cleared")
+    self.assertTrue(r["0"].actuating(at), "activity: today's law brakes the soft demand")
+    self.assertFalse(any(r["1"].why[f].startswith("driver_light_gas") for f in range(at, r["1"].f)), "no stale hold-off")
+    self.assertEqual(r["0"].wire(at), r["1"].wire(at), "today's law")
+
+  def test_the_grace_counts_the_laws_own_closing_demand(self):
+    """a brake demand is the law's OWN demand - the planner ask deepened by its closing-lead demand (_closing_demand,
+    live on the car's DynamicBrakes / shaped-law instance), not the ask alone: a coasting ask that the law deepens to
+    -0.33 m/s^2 spends the grace (and runs it out); the same ask without that demand spends nothing"""
+    law = SimpleNamespace(_actuating=False, _closing_demand=lambda CS, a: min(a, -0.33))
+    idle = SimpleNamespace(_actuating=False, _closing_demand=lambda CS, a: a)
+    for name, brake, spent, refused_want in (("law", law, GRACE, GRACE), ("idle", idle, 0, GRACE + 20)):
+      with self.subTest(brake=name):
+        g = dt.DriverThrottleGate(dt.FCA11_DT_BROAD)
+        g.note_pedal(0, 0.0)
+        cs = _CS(v_ego=3.0, cam=_cam())
+        cs.fca11_acl_act, cs.fca11_driver_adc = True, ADC_LIGHT
+        cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = None
+        refused = 0
+        for f in range(COUNTS + GRACE + 20):          # the foot counts from frame COUNTS on
+          g.step(cs, f, 0.0, brake)
+          refused += bool(g.veto(cs, f, 0.0))
+        self.assertEqual(refused_want, refused, "the law's demand runs the grace out; no demand refuses on")
+        self.assertEqual(spent, g._grace_used)
 
   def test_our_own_pedal_never_counts(self):
     on = 40
@@ -947,6 +985,7 @@ class TestGateOnTheLaw(unittest.TestCase):
     self.assertEqual(dt.FCA11_DT_LOG_MAX + 3, d.b.dt.episodes)
     self.assertEqual(0, d.b.dt.spent)
     self.assertIn("lead 6.7 m / -0.56 m/s", lines[0])
+    self.assertIn("ask -0.30", lines[0], "the line carries the planner's ask")
     self.assertEqual(1, sum("suppressed" in c.args[0] for c in info.call_args_list))
     with unittest.mock.patch.object(dt.carlog, "info") as info:
       _Drive("1").run(COUNTS + GRACE + 10, **CRAWL, acl=True)
@@ -1020,6 +1059,20 @@ class TestFootPlausibility(unittest.TestCase):
       ret = CI.update([(t, [(*_sensor_frame(gi.STANDARD_IDS, adc, i), 0), (0x260, _ems16(1, i), 0)])])[0]
       self.assertEqual(float(adc), CI.CS.fca11_driver_adc)
       self.assertEqual(adc > 420, bool(ret.gasPressed), "the same reading as gasPressed")
+
+  def test_the_cue_reaches_carstatesp(self):
+    """review D5: carstate_ext copies the controller's CS.fca11_driver_throttle into CarStateSP.fca11DriverThrottle on
+    every tick - only with FCA11 braking armed"""
+    for armed, params in ((True, {"HyundaiFca11Brake": "1"}), (False, {})):
+      with self.subTest(armed=armed):
+        CI = _real_ci(params)
+        self.assertEqual(armed, bool(CI.CP_SP.fca11Brake), "activity: the arming the test means")
+        t = 0
+        for i, cue in enumerate((False, True, True, False, True)):
+          t += 10_000_000
+          CI.CS.fca11_driver_throttle = cue
+          ret_sp = CI.update([(t, [(0x260, _ems16(0, i), 0)])])[1]
+          self.assertEqual(cue and armed, bool(ret_sp.fca11DriverThrottle))
 
   def test_a_reader_that_cannot_be_built_never_raises(self):
     """review D6.2: the EMS16 reader is built inside the CarState update; if it ever raised, every update would raise"""

@@ -401,12 +401,6 @@ class DriverThrottleGate:
     except Exception:  # cannot judge: a needed stop (keep today's braking)
       return True
 
-  def _hard_safe(self, CS, ask: float) -> bool:
-    try:
-      return self.hard(CS, ask)
-    except Exception:  # cannot judge: treat as hard (keep today's braking)
-      return True
-
   def needed(self, CS, ask: float) -> bool:
     """v2 (review B2): a stop is NEEDED - the gate must not touch it. A hard request (`hard`), or a stopped or slower
     lead inside the stopping distance: closing (vRel below -FCA11_DT_CLOSING_MPS) and needing at least
