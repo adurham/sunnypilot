@@ -634,6 +634,110 @@ def test_lateral_lag_at_the_binding_point_is_not_a_phantom():
   assert c.stopping == "" and c.state == cs.BRAKING
 
 
+# --- the new rules' clocks and constants, pinned with literal inputs (review D-D: the delta reviewer's N01-N25) ---------
+def test_the_confirm_window_is_0p3_s():
+  """the demand gone on 2 frames whose second frame is at 0.25 s aborts; at 0.30 s it is too late (the brake may bite
+  through the 0.33 s dead time), the application holds (kills a window of 0.35 s or 0.25 s)."""
+  c = armed()
+  drive(c, 4, 27.0, a_pred=4.0, a_req=1.6)                # the start + 3 frames
+  drive(c, 2, 27.0, a_pred=3.0, a_req=0.1)                # gone at 0.20 and 0.25 s
+  assert c.state in (cs.RELEASING, cs.ARMED)
+  c = armed()
+  drive(c, 5, 27.0, a_pred=4.0, a_req=1.6)                # the start + 4 frames
+  drive(c, 2, 27.0, a_pred=3.0, a_req=0.1)                # gone at 0.25 and 0.30 s
+  assert c.state == cs.BRAKING and c.applied
+
+
+def reentry_chain(c, s_bind=math.nan, cycles=20, cur_lat=0.0):
+  """a demand that keeps coming back: brake 1.2 s, gone 0.5 s (released), 10 frames into the release ramp it is back
+  (a re-entry), 1.2 s of brake, ... Returns per frame (state, stopping)."""
+  kw = {"a_pred": 4.0, "k_bind": 0.01, "s_bind": s_bind, "cur_lat": cur_lat}
+  seen = []
+
+  def run(n, a_req):
+    for _ in range(n):
+      drive(c, 1, 27.0, a_req=a_req, **kw)
+      seen.append((c.state, c.stopping))
+  run(25, 1.0)                                            # the start + 24 frames of brake
+  for _ in range(cycles):
+    if c.stopping:
+      break
+    run(10, 0.1)                                          # released at the 10th frame below 0.3
+    run(3, 0.1)                                           # 3 frames into the release ramp (from about -0.84)
+    assert c.state == cs.RELEASING or c.stopping
+    run(1, 1.0)                                           # back: a re-entry
+    run(23, 1.0)
+  return seen
+
+
+def test_the_time_cap_counts_braking_across_re_entries_but_not_the_release():
+  """an unconfirmed demand that keeps re-entering (no lateral, no binding point) is capped after exactly 240 frames in
+  BRAKING (12.0 s): a re-entry does not restart the clock (the delta reviewer's N07 braked 30.7 s with no cap) and the
+  release ramps between are not counted (N06 capped after 12.3 s of elapsed time instead of 14.3 s)."""
+  c = armed()
+  seen = reentry_chain(c)
+  i = next(k for k, (_, st) in enumerate(seen) if st == "time_cap")
+  assert sum(1 for st, _ in seen[:i] if st == cs.BRAKING) == 240
+  assert sum(1 for st, _ in seen[:i] if st == cs.RELEASING) > 0       # ramps were in between, not counted
+
+
+def test_the_phantom_clock_runs_through_the_release_ramp():
+  """a phantom 100 m ahead that keeps receding, its demand dipping so the application releases and re-enters: arrival
+  is s0 + 1 s of travel = 127 m at 27 m/s = 1.35 m per frame, i.e. the 95th frame after the start whatever the state
+  (BRAKING or RELEASING; the delta reviewer's N12 stopped counting in RELEASING: verdict 7.05 s instead of 5.10 s)."""
+  c = armed()
+  seen = reentry_chain(c, s_bind=100.0)
+  i = next(k for k, (_, st) in enumerate(seen) if st == "phantom")
+  assert i == 95                                          # seen[0] is the start frame
+
+
+def test_a_re_entry_restarts_the_off_count():
+  """after a re-entry, one frame of low demand neither aborts nor releases: the off count restarts at the re-entry (the
+  delta reviewer's N25 kept the release's count and let go a frame later... earlier)."""
+  c = armed()
+  drive(c, 40, 27.0, a_pred=4.0, a_req=1.0)
+  drive(c, 11, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.state == cs.RELEASING
+  drive(c, 1, 27.0, a_pred=4.0, a_req=1.0)
+  assert c.state == cs.BRAKING
+  drive(c, 1, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.state == cs.BRAKING
+
+
+@pytest.mark.parametrize("share,verdict", [(0.40, ""), (0.30, "phantom")])
+def test_the_lateral_share_that_confirms_a_curve_is_35_percent(share, verdict):
+  """a binding point that stays 100 m ahead: the car realising 40 % of the predicted v^2*k near it (0.40 * 27^2 * 0.01 =
+  2.92 m/s^2) is in a real curve -- no verdict in 8 s; 30 % (2.19) is not enough -- a phantom (kills 0.45 / 0.25)."""
+  c = armed()
+  v, k = 27.0, 0.01
+  for n in range(160):
+    lat = share * v * v * k if n * v * DT > 100.0 - v * 0.5 else 0.0
+    drive(c, 1, v, a_pred=4.0, a_req=1.0, k_bind=k, s_bind=100.0, cur_lat=lat)
+  assert c.stopping == verdict
+
+
+def test_an_imminent_phantom_is_released_2_s_after_arrival():
+  """a curve that stays 36 m (1.33 s, < 1.5 s) ahead and never brings any lateral: arrival at 36 + 27 = 63 m, the 47th
+  frame after the start (1.35 m each); the verdict exactly 40 frames (2.0 s) later, the 87th (kills a grace of 2.5 s,
+  an imminence of 1.2 s and an arrival margin of 0.8 s: verdicts at the 97th, 47th and 83rd frames)."""
+  c = armed()
+  seen = []
+  for _ in range(120):
+    drive(c, 1, 27.0, a_pred=4.0, a_req=1.0, k_bind=0.01, s_bind=36.0)
+    seen.append(c.stopping)
+  assert seen.index("phantom") == 87                      # seen[0] is the start frame (frame 0)
+
+
+def test_the_v_off_band_is_1_m_per_s():
+  """after the car dropped below 8.0 m/s the stage stays without effect at 8.6 m/s and takes the curve back at 9.0 m/s
+  (literal speeds: the delta reviewer's N24, a 0.5 m/s band, re-took it at 8.6)."""
+  c = armed(stage=1)
+  drive(c, 5, 27.0, a_pred=4.0, a_req=1.6)
+  drive(c, 5, 7.9, a_pred=4.0, a_req=1.6)
+  assert drive(c, 3, 8.6, a_pred=4.0, a_req=1.6)[-1] == math.inf
+  assert drive(c, 3, 9.0, a_pred=4.0, a_req=1.6)[-1] < 0.0
+
+
 def test_a_phantom_verdict_keeps_a_running_alert_while_the_car_turns():
   """review D-A: the warning is never dropped while the car is visibly turning -- a verdict releases the brake, but a
   running alert stays until the projection drops below 2.6 (its own hysteresis); a gas press still ends it at once."""
