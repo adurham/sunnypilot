@@ -11,9 +11,12 @@ ON sends on slots where the law alone does not yet).
 
 Round 2 (REVIEW-engage-hold.md): the panda refuses every actuating 0x38D until pandad's 10 Hz heartbeat says engaged
 (p50 45 / max 89 ms after the engage on the car), so the floor sends nothing until CC.enabled is 11 frames old and then
-rises from the level on the wire: 30 at +26 frames (0.26 s; the bar is re-registered at 0.30 s). The harness models that
-panda (`_Drive(hb_ms=...)`, `TestLoggedD9._replay(hb_ms=...)`): a refused frame is echoed back as refused, which is what
-the round-1 suite never did.
+rises from the level on the wire: 30 at +26 frames (0.26 s; the bar is re-registered at 0.30 s).
+Round 3 (REVIEW-engage-hold-delta.md D8): the floor's first frame also waits for pandad's echo of one of OUR OWN
+actuating frames, ACCEPTED, since the CC.enabled edge, and every step is +4 over a level the panda is proven to hold
+(`_eh_ref`). Every drive here has a PANDA in the loop (`_Panda`, D10: the heartbeat, the +4 onset / rate gate from the
+last accepted frame with its 100 ms stale rule, echoes 1-3 frames late, one queue per arm) - without its echo the floor
+never acts (`echo=False`).
 
   (a) wiring: ON by default on the continuous-law instance only; the kill file and the build switch turn it off; the
       kill file is read once, when the controller is built
@@ -23,7 +26,11 @@ the round-1 suite never did.
       never below the law; retires without a step when the law arrives
   (c2) D1 the heartbeat: a simulated panda refusing actuating frames until its heartbeat (0-100 ms) never refuses a floor
       frame, never sets fca11_unavailable, and the accepted 30 comes at <= +26 frames; already engaged (CC.enabled) when
-      longActive rises, the floor needs no wait; a refusal while it is on the wire ends it for that engagement
+      longActive rises, the floor needs no wait (only the proof); a refusal while it is on the wire ends it for that
+      engagement; D8: no echo, no floor; a forwarded camera frame proves nothing; nothing while a refusal cut stands
+      (the 0053 probation, streak 0)
+  (c3) D8 / D10 the review's sweep: heartbeat 0-250 ms, CC.enabled with longActive or 5 / 10 / 12 frames ahead, both send
+      phases, echoes 1-3 frames late: no refused floor frame, no wall OFF does not have; the D8a / D8b / prob@20 cases
   (d) the "never" table: gas, brake, gear, the planner asking to move, a zero ask, rolling without the flag, the flag at
       0.09 m/s, a non-finite speed, a camera dropout, and every stop openpilot DROVE into (Firm Hold and the clamp on, as
       the car runs them: byte-identical)
@@ -40,7 +47,8 @@ the round-1 suite never did.
   (h2) the law under the floor never sees it: its own reference, accumulator and wire level at every entry are the
       killed run's, frame for frame (synthetic engages, an early launch, the logged 1d9 inputs)
   (h3) D6 the log: one line at construction (mode + kill file), one per ended engagement (numbers + reason), rate
-      limited; a log failure never changes a frame
+      limited; D11: a stop's first line at once, then at most one a minute and 10 per stop (the rest folded in), so
+      one flickering stop cannot spend the budget; a log failure never changes a frame
   (i) through the REAL gas path: the pedal frames are identical ON vs OFF and exactly 0 while held (decoded with the
       parser's own GAS_COMMAND decode), and no pedal frame carries throttle within 100 ms of an actuating 0x38D (the
       panda's own overlap rule) on an early launch or a driver override
@@ -56,8 +64,10 @@ Run from the opendbc root:  PYTHONPATH=. python -m pytest -q opendbc/sunnypilot/
 """
 import contextlib
 import inspect
+import math
 import os
 import random
+import re
 import struct
 import tempfile
 import unittest
@@ -129,27 +139,65 @@ def _actuating(dat):
   return bool(dat[1] != 0 or (dat[2] >> 4) & 1 or (dat[3] >> 7) & 1 or dat[0] & 1)
 
 
+class _Panda:
+  """D10 (the delta review's model, hyundai.h hyundai_tx_hook, 0x38D, FCA11-long branch): one per arm, with its own echo
+  queue. Every frame we send is judged when it leaves and echoed back `lat` frames later (pandad's echo: 1 frame 69 %, 2
+  frames 31 %, 3 frames 0.0014 % of the car's sends), src 128 accepted / 192 refused. It refuses an ACTUATING frame
+    * sent before its heartbeat says engaged: `hb_ms` after the CC.enabled edge, a frame of row k leaving
+      (k - edge) * 10 + 3.7 ms after it (route 1d9's first send left 3.7 ms after its longActive frame);
+    * above its onset / rate gate: +4 over the last frame it ACCEPTED, the reference 0 when there is none yet, the last
+      one was passive (level 0) or the stream is stale (> 100 ms since it accepted one) - l.1263-1276;
+    * on a frame in `refuse` (an injected refusal);
+  and accepts everything else (a passive frame too: it refreshes the stream at level 0)."""
+
+  def __init__(self, hb_ms=0.0, lat=1, refuse=()):
+    self.hb_ms, self.lat, self.refuse = float(hb_ms), int(lat), set(refuse)
+    self.q = []             # (frame due, [(src, dat)]): the echoes in flight
+    self.last = -1          # the rate reference: the last ACCEPTED level (-1: none yet)
+    self.ts = None          # ... and when it was accepted (ms)
+
+  def due(self, frame):
+    out = [e for f, es in self.q if f <= frame for e in es]
+    self.q = [x for x in self.q if x[0] > frame]
+    return out
+
+  def judge(self, frame, en_since, dat):
+    t = frame * 10.0 + 3.7
+    lvl = int(dat[1])
+    ok = lvl <= 46
+    if ok and _actuating(dat):
+      late = en_since is None or (frame - en_since) * 10.0 + 3.7 < self.hb_ms
+      stale = self.ts is None or t - self.ts > 100.0
+      ref = 0 if (self.last < 0 or stale) else self.last
+      ok = not (late or lvl > ref + STEP or frame in self.refuse)
+    if ok:
+      self.last, self.ts = lvl, t
+    return ok
+
+  def send(self, frame, echoes):
+    if echoes:
+      self.q.append((frame + self.lat, echoes))
+
+
 class _Drive:
   """Feeds one input frame at a time; records every SENT 0x38D level and the pedal-side gas_hold per frame.
 
   CC.enabled follows longActive unless given (an engage raises both, as openpilot does - the panda's heartbeat clock).
-  hb_ms (D1): None = no echo is fed (the original harness); a number = a simulated PANDA that echoes every frame back
-  through observe_echo, REFUSING (src 192) an actuating one sent before its heartbeat says engaged - `hb_ms` after the
-  CC.enabled edge, a frame sent at (frame - edge) * 10 + 3.7 ms (the reviewer's timing: route 1d9's first send left
-  3.7 ms after its longActive frame) - and accepting (src 128) everything else. `refuse` = frames on which that panda
-  refuses whatever actuating frame we send (an injected refusal; it implies the echo model, with hb_ms 0 if unset)."""
+  The PANDA in the loop (`_Panda`, this drive's own, D10): hb_ms its heartbeat after the CC.enabled edge (0: at once),
+  lat the echo latency in frames (1-3), refuse the frames on which it refuses whatever actuating frame we send. Its echo
+  reaches observe_echo every frame, before update(), as on the car (create_gas_command). echo=False: no panda at all (no
+  echo is ever fed - the floor then has no proof of an accepted frame and must stay off, D8)."""
 
-  def __init__(self, eh=True, cls=fl.Fca11LongBrake, hb_ms=None, refuse=(), **kw):
+  def __init__(self, eh=True, cls=fl.Fca11LongBrake, hb_ms=0.0, lat=1, refuse=(), echo=True, **kw):
     self.b = _brake(eh, cls, **kw)
     self.f = 0
     self.wire = []          # (frame, level) for every SENT 0x38D
     self.at = {}            # frame -> level SENT on it
     self.gh = []            # (frame, level on the wire, gas_hold) for every controller frame
-    self.refuse = set(refuse)
-    self.hb_ms = 0.0 if (hb_ms is None and self.refuse) else hb_ms
-    self.prev = []          # last frame's sends as the panda echoed them
+    self.p = _Panda(0.0 if hb_ms is None else hb_ms, lat, refuse) if echo else None
     self.en_since = None    # the CC.enabled edge frame
     self.refused = []       # (frame, level) of every actuating frame the simulated panda refused
+    self.floor_refused = []   # ... of those, the floor's own (engaged, and the level on the wire its own)
     self.accepted = {}      # frame -> level of every frame the simulated panda accepted
     self.unavailable = []   # frames with fca11_unavailable set (the refusal wall surfaced)
 
@@ -168,24 +216,26 @@ class _Drive:
     cs.fca11_esc_ack = ack
     cs.fca11_esc_standstill = standstill
     cs.fca11_wheel_max_kph = v * 3.6           # the hold countdown's dead-stop rule reads it (the replay harness's value)
-    if self.hb_ms is not None:
-      self.b.observe_echo(self.prev)
+    if self.p is not None:
+      self.b.observe_echo(self.p.due(self.f))
     out = None
-    prev = []
+    echoes = []
     for s in self.b.update(_cc(accel, long_active, enabled), cs, self.f, STD):
       dat = bytes(s.dat)
       out = fl._get_bits(s.dat, 8, 8)
       self.wire.append((self.f, out))
       self.at[self.f] = out
-      if self.hb_ms is not None:
-        late = self.en_since is None or (self.f - self.en_since) * 10.0 + 3.7 < self.hb_ms
-        refused = _actuating(dat) and (late or self.f in self.refuse)
-        prev.append((192 if refused else 128, dat))
-        if refused:
-          self.refused.append((self.f, out))
-        else:
+      if self.p is not None:
+        ok = self.p.judge(self.f, self.en_since, dat)
+        echoes.append((128 if ok else 192, dat))
+        if ok:
           self.accepted[self.f] = out
-    self.prev = prev
+        elif _actuating(dat):
+          self.refused.append((self.f, out))
+          if getattr(self.b, "_eh_engaged", False) and out == getattr(self.b, "_eh_wire", -1) and out > 0:
+            self.floor_refused.append((self.f, out))
+    if self.p is not None:
+      self.p.send(self.f, echoes)
     if self.b.fca11_unavailable:
       self.unavailable.append(self.f)
     last = self.wire[-1] if self.wire else (-10, 0)
@@ -305,6 +355,7 @@ class TestOffIdentity(unittest.TestCase):
                        (False, False, False, 0, 0))
       self.assertEqual((d.b.eh_engagements, d.b.eh_frames, d.b.eh_faults), (0, 0, 0))
       self.assertEqual((d.b._eh_enabled_since, d.b._eh_gap, d.b._eh_decay, d.b._eh_log_n), (None, 0, False, 0))
+      self.assertEqual((d.b._eh_tx, d.b._eh_ack, d.b._eh_proof_at, d.b._eh_log_stop_n), ([], None, None, 0))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -535,6 +586,21 @@ class TestHandBack(unittest.TestCase):
     self.assertEqual(on.wire, off.wire)
     self.assertEqual(on.b.eh_engagements, 0)
 
+  def test_a_go_with_a_closing_lead_still_hands_back(self):
+    # delta N1: the go is the planner's RAW ask, not the merged stop demand. A positive ask while a lead is reported
+    # closing (6 m at -1 m/s: the law's own closing-lead demand keeps braking under it) disarms the floor on that frame
+    # like any go - the wire is the law's own from the go on
+    def script(d):
+      d.engage(40)                                                    # the floor at 30
+      d.run(60, 0.4, 0.0, standstill=True, lead=(6.0, -1.0))
+    off, on = _pair(script)
+    t_go = E + 40
+    self.assertEqual(on.seq(E + T30, t_go), [HOLD] * len(on.seq(E + T30, t_go)))
+    self.assertGreater(max(off.seq(t_go)), 0)                         # the law still brakes for the closing lead ...
+    self.assertLess(max(off.seq(t_go)), HOLD)
+    self.assertEqual(on.seq(t_go), off.seq(t_go))                     # ... and that is all that is on the wire
+    self.assertFalse(on.b._eh_armed)
+
   def test_fast_launch_release_after_an_engaged_hold_is_unchanged(self):
     def script(d):
       d.engage(400)
@@ -712,6 +778,27 @@ class TestMotion(unittest.TestCase):
     join = _walk_down(self, on, off, t_fast)                     # one frame was the round-1 hand-back
     self.assertGreater(join, 5)
 
+  def test_the_walk_down_is_the_laws_down_slew_rounded_to_nearest(self):
+    # delta N5: the D3 sequence itself, not only its bounds. From the floor's 30 every sent frame takes the law's own
+    # down-slew (its jerk-limited step, <= FCA11_CONT_DOWN_STEP_LSB) off a FLOAT level and puts it on the wire rounded to
+    # the NEAREST integer, until the law under it reaches it
+    off, on = _pair(self._roll)
+    t_fast = E + 80
+    lvl, want, floats = float(HOLD), [], []
+    for lo in off.seq(t_fast):
+      lvl -= min(float(STEP), fl.FCA11_CONT_JERK_DOWN_MULT * fl.FCA11_CONT_JERK * fl.FCA11_SHAPE_SENT_DT /
+                 fl.fca11_cont_slope(lvl), float(DOWN))
+      out = int(math.floor(lvl + 0.5))
+      if out <= lo:
+        break
+      want.append(out)
+      floats.append(lvl)
+    self.assertGreater(len(want), 5)
+    self.assertTrue(any(math.ceil(x) != math.floor(x + 0.5) for x in floats))   # the rounding really matters here
+    self.assertEqual(on.seq(t_fast)[:len(want)], want)
+    t_join = t_fast + 2 * len(want)
+    self.assertEqual(on.seq(t_join), off.seq(t_join))
+
   def test_a_go_a_gas_or_a_brake_during_the_walk_down_hands_back_at_once(self):
     t = E + 86                                                   # 3 send slots into the walk-down
     for kw in (dict(accel=0.4), dict(gas=True), dict(brake=True)):
@@ -865,17 +952,21 @@ class TestRealGasPath(unittest.TestCase):
   def _run(self, eh, script):
     """Step the car's CarInterface gas path over `script` [(accel, v, standstill, longActive[, gas])]; CC.enabled follows
     longActive. Returns (pedal frames [(frame, bytes)], 0x38D level per frame, overlap frames by the PANDA's own rule:
-    a pedal frame with any non-zero GAS byte (0-3) within 100 ms of an actuating 0x38D - hyundai.h l.1412-1416)."""
+    a pedal frame with any non-zero GAS byte (0-3) within 100 ms of an actuating 0x38D - hyundai.h l.1412-1416). The
+    previous frame's 0x38D frames come back as pandad's echo, accepted (CS.fca11_echoes, what CarInterface.update
+    collects on the car): the floor needs that proof (D8)."""
     from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
     CI = self._ci(eh)
     self.assertEqual(CI.CC.fca11_brake.eh_on, eh)
-    pedal, lv, overlap, last_act = [], {}, [], -10 ** 9
+    pedal, lv, overlap, last_act, echo = [], {}, [], -10 ** 9, []
     for f, st in enumerate(script):
       accel, v, ss, la = st[:4]
       cs = _Fca11CS(v_ego=v, cam=(0, _fca11_cam_frame(alive=f % 16)), gas=bool(st[4]) if len(st) > 4 else False)
       cs.out.standstill = ss
       cs.out.aEgo = 0.0
+      cs.fca11_echoes = echo
       sends = CI.CC.create_gas_command(_cc(accel, la, la), cs, f, STD)
+      echo = [(128, bytes(d)) for a, d, _s in sends if a == 0x38D]
       for a, d, _s in sends:
         if a == 0x38D:
           lv[f] = d[1]
@@ -959,15 +1050,17 @@ class TestLoggedD9(unittest.TestCase):
     assert all(len(c) == V.N for c in cls.cols.values()) and len(cls.sent_next) == V.N and V.ROW0 % 2 == 0
     assert cls.cols["longact"][cls.ENGAGE] and not cls.cols["longact"][cls.ENGAGE - 1]
 
-  def _replay(self, eh, cls=fl.Fca11LongBrake, hb_ms=None, stats=None):
-    """hb_ms (D1): the panda's heartbeat gate - an actuating frame sent before it lands (row 24 = the engage is sent
-    3.7 ms after its longActive frame, every row 10 ms later) is echoed REFUSED (src 192); `stats` (a dict) collects the
-    refused rows and the rows with fca11_unavailable set."""
+  def _replay(self, eh, cls=fl.Fca11LongBrake, hb_ms=None, stats=None, lat=1):
+    """The panda in the loop (`_Panda`, D10): hb_ms (D1) its heartbeat after the CC.enabled edge (row 24 = the engage,
+    its frame sent 3.7 ms after its row, every row 10 ms later; None = at once), lat its echo latency, its +4 rate gate
+    from the last accepted frame; `stats` (a dict) collects the refused rows (and the floor's own among them) and the
+    rows with fca11_unavailable set."""
     b = _brake(eh, cls)
     c = self.cols
-    sent, gh, prev = {}, [], []
+    sent, gh = {}, []
+    p, en_since = _Panda(0.0 if hb_ms is None else hb_ms, lat), None
     if stats is not None:
-      stats.update(refused=[], unavailable=[])
+      stats.update(refused=[], floor_refused=[], unavailable=[])
     for i in range(V.N):
       frame = V.ROW0 + i
       out = structs.CarState()
@@ -992,16 +1085,22 @@ class TestLoggedD9(unittest.TestCase):
       cc.enabled = cc.latActive = c["en"][i] > 0
       cc.longActive = c["longact"][i] > 0
       cc.actuators.accel = c["ask"][i]
+      en_since = (i if en_since is None else en_since) if cc.enabled else None
       b.ingest_camera(cs, frame)
-      b.observe_echo(prev)
+      b.observe_echo(p.due(i))
       sends = b.update(cc, cs, frame, STD)
-      late = hb_ms is not None and i >= self.ENGAGE and (i - self.ENGAGE) * 10.0 + 3.7 < hb_ms
-      prev = [(192 if late and _actuating(bytes(s.dat)) else 128, bytes(s.dat)) for s in sends]
+      echoes = []
       for s in sends:
         if s.address == fl.FCA11_ADDR:
-          sent[i] = int(s.dat[1])
-          if stats is not None and late and _actuating(bytes(s.dat)):
+          dat = bytes(s.dat)
+          sent[i] = int(dat[1])
+          ok = p.judge(i, en_since, dat)
+          echoes.append((128 if ok else 192, dat))
+          if stats is not None and not ok and _actuating(dat):
             stats["refused"].append((i, sent[i]))
+            if b._eh_engaged and sent[i] == b._eh_wire:
+              stats["floor_refused"].append((i, sent[i]))
+      p.send(i, echoes)
       if stats is not None and b.fca11_unavailable:
         stats["unavailable"].append(i)
       last = max((k for k in sent if k <= i), default=-10)
@@ -1058,19 +1157,20 @@ class TestLoggedD9(unittest.TestCase):
       self.assertEqual(b.eh_engagements, 1, hb)
 
   def test_positive_control_round_one_timing_is_refused(self):
-    # the closed-loop test above can see D1: without the heartbeat wait (a 4 on the engage frame) the floor's first
-    # frame IS refused at the measured 57.8 ms (and the refusal back-off then ends it: 1 refused frame) ...
+    # the closed-loop test above can see D1: without the heartbeat wait and the proof (a 4 on the engage frame) the
+    # floor's first frame IS refused at the measured 57.8 ms (and the refusal back-off then ends it: 1 refused frame) ...
     s_off, s_on = {}, {}
-    with unittest.mock.patch.object(fl, "FCA11_EH_HB_WAIT_FRAMES", 0):
-      self._replay(eh=False, hb_ms=57.8, stats=s_off)
-      self._replay(eh=True, hb_ms=57.8, stats=s_on)
+    NoGates = _broken("_eh_step_checked", "if since is None or (frame - since) < FCA11_EH_HB_WAIT_FRAMES:",
+                      "if since is None:", more=(("if proof is None or proof < since:", "if False:"),))
+    self._replay(eh=False, hb_ms=57.8, stats=s_off)
+    self._replay(eh=True, cls=NoGates, hb_ms=57.8, stats=s_on)
     self.assertEqual(s_off["refused"], [])
     self.assertEqual(s_on["refused"], [(self.ENGAGE, 4)])
+    self.assertEqual(s_on["floor_refused"], [(self.ENGAGE, 4)])
     # ... and without the back-off too (the round-1 floor) it re-opens at 4 after every refusal: >= 2 refused at
     # 57.8 ms, and at a late (89 ms) heartbeat the third refusal is the wall - fca11_unavailable, which the law alone
     # never reaches on this engage
-    Round1 = _broken("_eh_step_checked", "if self._refused_streak or self._refused_cut:", "if False:",
-                     more=(("if since is None or (frame - since) < FCA11_EH_HB_WAIT_FRAMES:", "if False:"),))
+    Round1 = _round1()
     s_r1 = {}
     self._replay(eh=True, cls=Round1, hb_ms=57.8, stats=s_r1)
     self.assertGreaterEqual(len(s_r1["refused"]), 2)
@@ -1124,18 +1224,29 @@ class TestHeartbeatGate(unittest.TestCase):
       self.assertEqual(on.b.eh_engagements, 1, hb)
 
   def test_positive_control_no_wait_is_refused(self):
+    # D8: the two gates are independent. Without the 11-frame wait the PROOF alone still holds the floor until the law's
+    # own first frame (+8) has come back accepted: nothing refused, the floor starts at +10 ...
     with unittest.mock.patch.object(fl, "FCA11_EH_HB_WAIT_FRAMES", 0):
       off, on = _pair(lambda d: d.engage(120), hb_ms=57.8)
+    self.assertEqual((off.refused, on.refused), ([], []))
+    self.assertEqual(on.seq(E)[:7], [0, 0, 0, 0, 1, 5, 9])
+    # ... and without the proof as well, the 4 on the engage frame is refused (the round-1 timing), and the back-off ends
+    # the floor there
+    NoGates = _broken("_eh_step_checked", "if since is None or (frame - since) < FCA11_EH_HB_WAIT_FRAMES:",
+                      "if since is None:", more=(("if proof is None or proof < since:", "if False:"),))
+    off, on = _Drive(eh=False, hb_ms=57.8), _Drive(cls=NoGates, hb_ms=57.8)
+    for d in (off, on):
+      d.engage(120)
     self.assertEqual(off.refused, [])
     self.assertEqual(on.refused, [(E, 4)])                           # the 4 on the engage frame: refused
+    self.assertEqual(on.floor_refused, [(E, 4)])
     self.assertEqual(on.b.eh_engagements, 1)
     self.assertFalse(on.b._eh_armed)                                 # ... and the back-off ended the floor there
 
   def test_positive_control_round_one_floor_feeds_the_refusal_wall(self):
-    # neither the wait nor the back-off (the round-1 floor): it re-opens at 4 after every refusal, and at a late (89 ms)
-    # heartbeat the third consecutive refusal is the wall (fca11_unavailable) - the law alone never gets there
-    Round1 = _broken("_eh_step_checked", "if self._refused_streak or self._refused_cut:", "if False:",
-                     more=(("if since is None or (frame - since) < FCA11_EH_HB_WAIT_FRAMES:", "if False:"),))
+    # neither the wait, the proof nor the back-off (the round-1 floor): it re-opens at 4 after every refusal, and at a
+    # late (89 ms) heartbeat the third consecutive refusal is the wall (fca11_unavailable) - the law alone never gets there
+    Round1 = _round1()
     off, on = _Drive(eh=False, hb_ms=89.0), _Drive(cls=Round1, hb_ms=89.0)
     for d in (off, on):
       d.engage(120)
@@ -1145,14 +1256,60 @@ class TestHeartbeatGate(unittest.TestCase):
 
   def test_already_engaged_when_longactive_rises_needs_no_wait(self):
     # CC.enabled (the heartbeat's `engaged`) true for E frames with longActive off - an override, or engaged before the
-    # long half - then longActive rises at the standstill: the panda already accepts, so the floor starts at once
+    # long half - then longActive rises at the standstill: the 11-frame wait has long run, so the floor starts on the
+    # first send slot after the panda has accepted a frame of ours (D8: the law's own first one, +8, echoed at +9)
     def script(d):
       d.run(E, 0.0, 0.0, standstill=True, long_active=False, enabled=True)
       for k in range(60):
         d.step(_ramp(k), 0.0, standstill=True)
     off, on = _pair(script, hb_ms=89.0)
-    self.assertEqual(on.seq(E)[:8], [4, 8, 12, 16, 20, 24, 28, 30])
+    self.assertEqual(off.seq(E)[:6], [0, 0, 0, 0, 1, 1])
+    self.assertEqual(on.seq(E)[:13], [0, 0, 0, 0, 1, 5, 9, 13, 17, 21, 25, 29, 30])
     self.assertEqual(on.refused, [])
+
+  def test_a_proof_from_the_previous_engagement_does_not_count(self):
+    # D8: the proof belongs to THIS CC.enabled period, and a PASSIVE frame proves nothing (the panda takes it without the
+    # heartbeat). Disengaged mid-hold (the interrupted episode owes its passive close: it goes out at the re-engage and
+    # is accepted at once) and re-engaged with the heartbeat 150 ms late: nothing of the floor's before the panda has
+    # accepted an actuating frame of the new engagement
+    def script(d):
+      d.engage(60)                                                    # the floor at 30 (accepted, proven)
+      d.run(10, 0.0, 0.0, standstill=True, long_active=False)         # disengaged (CC.enabled with it)
+      for k in range(80):
+        d.step(_ramp(k), 0.0, standstill=True)
+    off, on = _pair(script, hb_ms=150.0)
+    t_re = E + 70
+    self.assertEqual(off.at.get(t_re), 0)                             # the owed passive close, on the re-engage
+    self.assertEqual(on.floor_refused, [])
+    self.assertEqual(on.refused, off.refused)
+    self.assertGreaterEqual(len([f for f, _lv in off.refused if f >= t_re]), 3)   # the law's own, again
+    self.assertEqual(on.b.eh_engagements, 2)                         # ... and the new engagement is served
+
+  def test_no_echo_no_floor(self):
+    # D8: without pandad's echo there is no proof the panda ever accepted a frame of ours: the floor never acts (today's
+    # law, frame for frame) - it fails toward the law, never toward a guess
+    off, on = _pair(lambda d: d.engage(300), echo=False)
+    self.assertEqual(on.wire, off.wire)
+    self.assertEqual(on.b.eh_engagements, 0)
+    self.assertTrue(on.b._eh_latched)                                # latched, waiting for the proof
+
+  def test_a_forwarded_camera_frame_proves_nothing(self):
+    # D8: the panda FORWARDING the camera's own 0x38D comes back as src 128 too. An actuating one on every frame while
+    # every frame of ours is still refused (heartbeat 150 ms late) must not start the floor: only an echo that matches
+    # one of OUR frames byte for byte is proof
+    foreign = bytearray(_cam()[1])
+    foreign[1] = 1                                                    # an actuating camera frame at our own first level
+    off, on = _Drive(eh=False, hb_ms=150.0), _Drive(hb_ms=150.0)
+    for d in (off, on):
+      due = d.p.due
+      d.p.due = lambda f, due=due: due(f) + [(128, bytes(foreign))]
+      d.engage(120)
+    self.assertEqual(on.floor_refused, [])
+    self.assertEqual(on.refused, off.refused)
+    self.assertGreaterEqual(len(off.refused), 3)                      # our own frames really were refused meanwhile
+    # served from the first ACCEPTED frame of ours (the law's +16, sent 163.7 ms after the edge): the floor from +18
+    self.assertEqual(min(f for f, lv in on.wire if lv > off.at.get(f, 0)), E + 18)
+    self.assertEqual(_first(on, HOLD, since=E) - E, 30)
 
   def test_a_refusal_of_its_own_frame_ends_the_floor_for_the_engagement(self):
     # a frame of the floor's refused mid-hold (E + 40): it never sends again in this engagement, so it can never be the
@@ -1178,6 +1335,132 @@ class TestHeartbeatGate(unittest.TestCase):
       off, on = _pair(lambda d: d.engage(120), hb_ms=hb)
       self.assertEqual(on.refused, off.refused, hb)
       self.assertGreaterEqual(len(off.refused), 1, hb)              # the law's first frame (+8, 83.7 ms) is refused
+
+  def test_no_floor_frame_while_a_refusal_cut_stands(self):
+    # delta N2 / N9: the 0053 probation (5 refusals within the first 50 echoes of an engage) keeps `_refused_cut` set
+    # while accepted echoes zero the streak. A heartbeat 170 ms late refuses the law's first five frames, so the floor -
+    # latched, its heartbeat proven by the sixth, not yet on the wire - would be free to climb; it must add nothing
+    # while the cut stands (here the law itself reaches 30 just as the cut clears, +0.9 s later)
+    off, on = _Drive(eh=False, hb_ms=170.0), _Drive(hb_ms=170.0)
+    for d in (off, on):
+      d.run(E, 0.0, 0.0, standstill=True, long_active=False)
+    cut = []
+    for k in range(260):
+      for d in (off, on):
+        d.step(_ramp(k), 0.0, standstill=True)
+      if on.b._refused_cut and not on.b._refused_streak and on.b._eh_proof_at is not None and on.b._eh_latched:
+        cut.append(on.f - 1)
+    self.assertEqual([f for f, _lv in off.refused[:6]], [E + 8, E + 10, E + 12, E + 14, E + 16])
+    self.assertGreater(len(cut), 50)                                 # the cut stood, streak 0, latched and proven
+    self.assertLess(off.at.get(cut[0] + cut[0] % 2, 0), HOLD - 20)    # with the law far below the hold
+    self.assertEqual([f for f in cut if on.at.get(f, 0) != off.at.get(f, 0)], [])   # ... and the floor added nothing
+    self.assertEqual(on.refused, off.refused)
+    self.assertEqual(on.wire, off.wire)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+class TestPandaSweep(unittest.TestCase):
+  """D8 / D10: the delta review's closed-loop sweep (its cl_synth.py) on this suite's panda (`_Panda`): an engage at a
+  standstill under the planner's stopping ramp, CC.enabled rising with longActive or LEADING it by k = 5 / 10 / 12 frames
+  (the D8a tail), both send phases, echoes 1 / 2 / 3 frames late, and the heartbeat at every distinct point from 0 to
+  250 ms after the CC.enabled edge (a frame leaves 3.7 + 10 j ms after it, so one lag per 10 ms band is every outcome;
+  plus 90.2 ms, the corpus max). Floor ON vs KILLED, each with its own panda and echo queue. The review's bar: no
+  refusal wall the floor adds, at any heartbeat; no refused floor frame at <= 90.2 ms. Measured here, stronger: no
+  refused floor frame at any heartbeat, and with 1-2 frame echoes (99.9986 % of the car's) the accepted 30 within the
+  re-registered 0.30 s whenever the heartbeat is <= 90.2 ms."""
+
+  LAGS = [0.0] + [5.0 + 10.0 * j for j in range(25)] + [90.2, 250.0]
+
+  @staticmethod
+  def _script(k, phase):
+    def script(d):
+      d.run(E + phase - k, 0.0, 0.0, standstill=True, long_active=False, enabled=False)
+      d.run(k, 0.0, 0.0, standstill=True, long_active=False, enabled=True)
+      for j in range(110):
+        d.step(_ramp(j), 0.0, standstill=True)
+    return script
+
+  def test_sweep(self):
+    runs = measured = 0
+    for k in (0, 5, 10, 12):
+      for phase in (0, 1):
+        for lat in (1, 2, 3):
+          for hb in self.LAGS:
+            key = (k, phase, lat, hb)
+            off, on = _pair(self._script(k, phase), hb_ms=hb, lat=lat)
+            self.assertEqual(on.floor_refused, [], key)
+            self.assertTrue(bool(off.unavailable) or not on.unavailable, key)       # no wall OFF does not have
+            self.assertTrue(set(on.unavailable) <= set(off.unavailable), key)
+            if hb <= 90.2:
+              self.assertEqual(on.refused, off.refused, key)
+              self.assertEqual(on.b.eh_engagements, 1, key)                         # ... and it served every one
+              t_la = E + phase
+              acc30 = min((f for f, lv in on.accepted.items() if lv >= HOLD and f >= t_la), default=None)
+              self.assertIsNotNone(acc30, key)
+              if lat <= 2:
+                self.assertLessEqual(acc30 - t_la, BAR, key)
+              measured += 1
+            runs += 1
+    self.assertEqual((runs, measured), (4 * 2 * 3 * len(self.LAGS), 4 * 2 * 3 * 11))
+
+  def test_positive_control_the_round_two_step_is_refused(self):
+    # this suite can see D8 (b): with the round-2 step rule (+4 over the car layer's belief of the wire, no proven
+    # reference) the prob@20 case with 3-frame echoes steps over its own refused frame and the rate gate refuses that
+    Round2 = _broken("_eh_step_checked", "top = self._eh_ref(frame) + int(FCA11_EH_STEP_LSB)", "top = 99")
+    refuse = {E + 20 + 4 * j + o for j in range(5) for o in (0, 1)}
+    off, on = _Drive(eh=False, lat=3, refuse=refuse), _Drive(cls=Round2, lat=3, refuse=refuse)
+    for d in (off, on):
+      self._script(0, 0)(d)
+    self.assertNotEqual([x for x in on.floor_refused if x[0] not in refuse], [])
+
+  def test_every_echo_three_frames_late_holds_a_slot_per_step(self):
+    # with a 3-frame echo the verdict on the last step is still out at the next send slot: the floor re-sends that level
+    # and steps on the slot after (+4 over the level then confirmed). 1 and 2 frames (99.9986 % of the car's echoes):
+    # the plain climb
+    for lat, want in ((1, RISE), (2, RISE), (3, [0, 0, 0, 0, 1, 1, 5, 5, 9, 9, 13, 13, 17, 17, 21, 21, 25, 25, 29, 29, 30])):
+      off, on = _pair(self._script(0, 0), lat=lat)
+      self.assertEqual(on.seq(E)[:len(want)], want, lat)
+      self.assertEqual((on.refused, off.refused), ([], []), lat)
+
+  def test_the_proven_reference_ages_out_with_the_pandas_stale_rule(self):
+    # _eh_ref: the newest ACCEPTED level is the reference while it is younger than FCA11_EH_ACK_MAX_AGE frames (the
+    # panda drops its own to 0 once our stream is 100 ms stale), lowered to any frame whose verdict is still out
+    b = _brake()
+    b._eh_ack, b._eh_tx = (100, 20), []
+    self.assertEqual([b._eh_ref(f) for f in (100, 106, 107, 108, 120)], [20, 20, 20, 0, 0])
+    b._eh_tx = [(102, b"x" * 8, 24), (104, b"y" * 8, 12)]
+    self.assertEqual(b._eh_ref(105), 12)
+    b._eh_ack = None
+    self.assertEqual(b._eh_ref(105), 0)
+
+  def test_d8a_a_leading_enable_and_a_late_heartbeat(self):
+    # the review's D8a case: CC.enabled 5 frames ahead of longActive, the heartbeat 160 ms late, echoes 2 frames late:
+    # round 2 put its first frame on +6 - the first of three refusals, the wall OFF never reaches. Now: OFF's refusals,
+    # no wall
+    off, on = _pair(self._script(5, 0), hb_ms=160.0, lat=2)
+    self.assertEqual(off.refused, [(E + 8, 1), (E + 10, 1)])
+    self.assertEqual(on.refused, off.refused)
+    self.assertEqual((off.unavailable, on.unavailable), ([], []))
+
+  def test_d8b_a_late_echo_never_carries_a_step(self):
+    # the review's D8b case: echoes 3 frames late with the heartbeat refusing the law's +8 frame (89-110 ms): round 2
+    # stepped +4 over that refused frame before its echo came back and was refused too. Now nothing of the floor's is
+    # ever refused, and it still serves
+    for hb in (89.0, 95.0, 100.0, 105.0, 110.0):
+      for phase in (0, 1):
+        off, on = _pair(self._script(0, phase), hb_ms=hb, lat=3)
+        self.assertEqual((on.floor_refused, on.refused), ([], off.refused), (hb, phase))
+        self.assertEqual(max(on.seq(E + phase)), HOLD, (hb, phase))
+
+  def test_a_refused_floor_frame_is_never_stepped_over(self):
+    # the review's prob@20 (echo 3 frames late): the panda refuses the frames of every 4th send slot from E + 20. Round 2
+    # sent +4 over its own refused frame before that refusal came back (and the rate gate refused that too): every
+    # floor frame refused now is one of the injected ones
+    refuse = {E + 20 + 4 * j + o for j in range(5) for o in (0, 1)}
+    for lat in (1, 2, 3):
+      off, on = _pair(self._script(0, 0), lat=lat, refuse=refuse)
+      self.assertEqual([x for x in on.floor_refused if x[0] not in refuse], [], lat)
+      self.assertLessEqual(len(on.floor_refused), 1, lat)            # ... and only the first: the back-off ends it
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1281,6 +1564,58 @@ class TestLog(unittest.TestCase):
     self.assertEqual(d.b.eh_engagements, 4)
     self.assertEqual(len(lines), 3)
     self.assertIn("suppressed", lines[2])
+
+  @staticmethod
+  def _red_light(d, frames, seed=7):
+    """the delta review's probe_log.py: an engage, then `frames` at the red light with the standstill flag flickering
+    at random (v 0 .. 0.08 m/s while it is down), the planner's mild stop ask throughout, then the stop ends"""
+    rng = random.Random(seed)
+    d.engage(40)
+    f = 0
+    while f < frames:
+      n = rng.randint(1, 200)
+      flag = rng.random() < 0.7
+      d.run(n, -0.5, 0.0 if flag else rng.uniform(0.0, 0.08), standstill=flag)
+      f += n
+    d.run(3, 0.0, 0.0, standstill=True, long_active=False)
+
+  @staticmethod
+  def _folded(lines):
+    return sum(int(m.group(1)) for m in (re.search(r"; (\d+) earlier engagements folded in", x) for x in lines) if m)
+
+  def test_one_flickering_stop_cannot_spend_the_budget(self):
+    # delta D11: 10 minutes at a red light after one engage, the flag flickering (the review measured 108 engagements
+    # and the whole 60-line budget): the stop's first line at once, then at most one a minute; every engagement is in a
+    # line or folded into one (or still pending at the end)
+    d = _Drive()
+    stamps = []
+    with unittest.mock.patch.object(fl.carlog, "info", side_effect=lambda m, *a, **k: stamps.append((d.f, m))) as info:
+      self._red_light(d, 60000)
+    lines = [m for _f, m in stamps if "0070 engage-hold floor engagement:" in m]
+    at = [f for f, m in stamps if "0070 engage-hold floor engagement:" in m]
+    self.assertGreater(d.b.eh_engagements, 50)
+    self.assertLessEqual(len(lines), 1 + 600 // 60)
+    self.assertGreaterEqual(len(lines), 5)
+    self.assertTrue(all(b - a >= 6000 for a, b in zip(at, at[1:], strict=False)), at)   # at most one a minute
+    self.assertFalse(any("suppressed" in c.args[0] for c in info.call_args_list))
+    self.assertIn("first frame 120 ms and 30 260 ms after the engage", lines[0])   # the engage's own numbers, at once
+    self.assertEqual(len(lines) + self._folded(lines) + d.b._eh_log_fold["n"], d.b.eh_engagements)
+    self.assertLess(d.b._eh_log_n, fl.FCA11_EH_LOG_MAX)
+
+  def test_at_most_ten_lines_per_stop_and_the_next_stop_is_logged_again(self):
+    # the per-stop cap (a 1-minute gap squeezed to 1 s here, so one simulated stop spans dozens of gaps), and the next
+    # engage's first line is written at once again
+    with unittest.mock.patch.object(fl.carlog, "info") as info, \
+         unittest.mock.patch.object(fl, "FCA11_EH_LOG_GAP_FRAMES", 100):
+      d = _Drive()
+      self._red_light(d, 30000)
+      n_first = len([c for c in info.call_args_list if "engagement:" in c.args[0]])
+      d.engage(60)
+      d.run(3, 0.0, 0.0, standstill=True, long_active=False)
+    lines = [c.args[0] for c in info.call_args_list if "engagement:" in c.args[0]]
+    self.assertEqual(n_first, fl.FCA11_EH_LOG_STOP_MAX)
+    self.assertEqual(len(lines), fl.FCA11_EH_LOG_STOP_MAX + 1)
+    self.assertIn("first frame 120 ms and 30 260 ms after the engage, ended: reset; ", lines[-1])   # + the fold
 
   def test_a_failing_log_never_changes_a_frame(self):
     def script(d):
@@ -1405,7 +1740,7 @@ def _gen_inputs(rng, n=6000):
   return seq[:n]
 
 
-def _check(seq, cls=fl.Fca11LongBrake, hb_ms=None, **cp):
+def _check(seq, cls=fl.Fca11LongBrake, hb_ms=None, lat=1, **cp):
   """Run seq through OFF (killed) and ON (cls) in lockstep; return (violations, engagements). Per 50 Hz send slot (0 =
   nothing of ours sent), in INPUT terms:
     I1 ON >= OFF, except the one slot that carries the passive close frame (0) of an episode the floor had open when a
@@ -1422,9 +1757,10 @@ def _check(seq, cls=fl.Fca11LongBrake, hb_ms=None, **cp):
        positive ask, a pedal, >= 0.5 m/s, longActive off, gear, a camera dropout): a flag flicker, a creep or a 1-4 frame
        gap in the stop demand never lowers it
     I9 (D1) ON never above OFF in the first 11 frames after longActive (= CC.enabled here) rose
-    R  (with hb_ms, a late heartbeat at every engage) the panda refuses exactly OFF's frames, and the refusal wall
+    R  (the panda in the loop, `_Panda`: a heartbeat hb_ms late at every engage, echoes lat frames late, its +4 rate
+       gate) the panda refuses exactly OFF's frames - never one of the floor's - and the refusal wall
        (fca11_unavailable) sets on no frame OFF's does not"""
-  off, on = _Drive(eh=False, hb_ms=hb_ms, **cp), _Drive(cls=cls, hb_ms=hb_ms, **cp)
+  off, on = _Drive(eh=False, hb_ms=hb_ms, lat=lat, **cp), _Drive(cls=cls, hb_ms=hb_ms, lat=lat, **cp)
   bad = []
   prev_on = 0
   stopped_by = None        # since longActive was last off: "go" (a positive ask / a pedal) or "motion" (>= 0.5 m/s)
@@ -1484,12 +1820,22 @@ def _check(seq, cls=fl.Fca11LongBrake, hb_ms=None, **cp):
       held30 = True
     prev_on = b
     prev_diff = b != a
-  if hb_ms is not None:
-    if on.refused != off.refused:
-      bad.append((None, "R the floor changed the refused frames", off.refused[:5], on.refused[:5]))
-    if not set(on.unavailable) <= set(off.unavailable):
-      bad.append((None, "R the refusal wall set where OFF's did not", off.unavailable[:5], on.unavailable[:5]))
+  if on.refused != off.refused:
+    bad.append((None, "R the floor changed the refused frames", off.refused[:5], on.refused[:5]))
+  if on.floor_refused:
+    bad.append((None, "R a floor frame was refused", on.floor_refused[:5]))
+  if not set(on.unavailable) <= set(off.unavailable):
+    bad.append((None, "R the refusal wall set where OFF's did not", off.unavailable[:5], on.unavailable[:5]))
   return bad, on.b.eh_engagements
+
+
+def _round1():
+  """the round-1 floor (positive control): no heartbeat wait, no proof of an accepted frame, no refusal back-off, every
+  step +4 over the car layer's belief of the wire"""
+  return _broken("_eh_step_checked", "if self._refused_streak or self._refused_cut:", "if False:",
+                 more=(("if since is None or (frame - since) < FCA11_EH_HB_WAIT_FRAMES:", "if since is None:"),
+                       ("if proof is None or proof < since:", "if False:"),
+                       ("top = self._eh_ref(frame) + int(FCA11_EH_STEP_LSB)", "top = 99")))
 
 
 def _broken(method, old, new, more=()):
@@ -1532,9 +1878,9 @@ class TestPropertyTwoMode(unittest.TestCase):
       total += n
     self.assertGreater(total, 5)
 
-  def _hits(self, Broken, tag, seeds=20, hb_ms=None):
+  def _hits(self, Broken, tag, seeds=20, hb_ms=None, lat=1):
     hits = [b for s in range(seeds)
-            for b in _check(_gen_inputs(random.Random(s)), cls=Broken, hb_ms=hb_ms, **CONFIGS[s % 2])[0]]
+            for b in _check(_gen_inputs(random.Random(s)), cls=Broken, hb_ms=hb_ms, lat=lat, **CONFIGS[s % 2])[0]]
     self.assertTrue(any(tag in b[1] for b in hits), hits[:5])
 
   def test_positive_control_acts_after_a_normal_approach(self):
@@ -1566,7 +1912,8 @@ class TestPropertyTwoMode(unittest.TestCase):
 
   def test_positive_control_floor_frames_while_refused(self):
     self._hits(_broken("_eh_step_checked", "if since is None or (frame - since) < FCA11_EH_HB_WAIT_FRAMES:",
-                       "if False:"), "R the floor changed the refused frames", seeds=6, hb_ms=89.0)
+                       "if since is None:", more=(("if proof is None or proof < since:", "if False:"),)),
+               "R a floor frame was refused", seeds=6, hb_ms=89.0)
 
 
 if __name__ == "__main__":
