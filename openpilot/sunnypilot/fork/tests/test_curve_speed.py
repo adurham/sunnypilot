@@ -440,6 +440,87 @@ def test_apply_adds_the_event_only_while_alerting():
   assert not c.failed
 
 
+def test_alert_timing_written_out():
+  """the alert's on/off timing in frames of the 20 Hz planner, as literals (review mutant R13 changed the constant the
+  hysteresis test reads): on at the 5th frame (0.25 s) of a projected peak > 2.8, off at the 10th frame (0.5 s) below
+  2.6, held in between."""
+  c = armed()
+  drive(c, 4, 27.0, a_pred=5.0, a_req=1.5, peak=3.0)
+  assert not c.alert
+  drive(c, 1, 27.0, a_pred=5.0, a_req=1.5, peak=3.0)
+  assert c.alert
+  drive(c, 9, 27.0, a_pred=5.0, a_req=1.5, peak=2.5)
+  assert c.alert
+  drive(c, 1, 27.0, a_pred=5.0, a_req=1.5, peak=2.5)
+  assert not c.alert
+
+
+def _curve_alert():
+  from openpilot.cereal import custom
+  from openpilot.sunnypilot.selfdrive.selfdrived import events as evsp
+  return evsp, evsp.EVENTS_SP[custom.OnroadEventSP.EventName.curveSpeedTooFast]
+
+
+def test_alert_contract_priority_text_and_sound():
+  """the user-facing contract (review D1 / D10; mutants R04 priority, R05 silent and textless): LOWEST priority, the
+  texts, one prompt chime, a mid userPrompt banner, no HUD icon, raised as a WARNING (engaged) only."""
+  from openpilot.sunnypilot.selfdrive.selfdrived.events_base import ET, Priority
+  evsp, ev = _curve_alert()
+  assert set(ev) == {ET.WARNING}
+  a = ev[ET.WARNING]
+  assert a.priority == Priority.LOWEST
+  assert a.alert_text_1 == "Too Fast for the Curve Ahead"
+  assert a.alert_text_2 == "Slow down if needed"
+  assert a.audible_alert == evsp.AudibleAlert.prompt
+  assert a.alert_status == evsp.AlertStatus.userPrompt
+  assert a.alert_size == evsp.AlertSize.mid
+  assert a.visual_alert == evsp.VisualAlert.none
+
+
+def _shown(other, other_is_sp, curve_first):
+  """the REAL selfdrived alert path (Events / EventsSP.create_alerts -> AlertManager.add_many / process_alerts, as
+  selfdrived.update_alerts): the alert the driver sees 1 s after the second of the two alerts started."""
+  from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+  from openpilot.selfdrive.selfdrived.events import Events, ET
+  from openpilot.cereal import custom
+  evsp, _ = _curve_alert()
+  types = [ET.PERMANENT, ET.WARNING]
+  am = AlertManager()
+  for frame in range(1, 160):
+    ev, evs = Events(), evsp.EventsSP()
+    if frame >= (1 if curve_first else 40):
+      evs.add(custom.OnroadEventSP.EventName.curveSpeedTooFast)
+    if other is not None and frame >= (40 if curve_first else 1):
+      (evs if other_is_sp else ev).add(other)
+    am.add_many(frame, ev.create_alerts(types, [None] * 6) + evs.create_alerts(types, [None] * 6))
+    am.process_alerts(frame, set())
+  return am.current_alert
+
+
+def test_curve_alert_alone_is_shown_with_its_chime():
+  a = _shown(None, False, True)
+  evsp, _ = _curve_alert()
+  assert a.alert_text_1 == "Too Fast for the Curve Ahead" and a.audible_alert == evsp.AudibleAlert.prompt
+
+
+SAFETY_ALERTS = [("steerSaturated", False), ("fca11CameraBraking", True), ("fca11Unavailable", True),
+                 ("fca11Divergence", True), ("driverDistracted1", False), ("driverUnresponsive1", False),
+                 ("driverDistracted2", False), ("fcw", False)]
+
+
+@pytest.mark.parametrize("curve_first", [True, False])
+@pytest.mark.parametrize("name,is_sp", SAFETY_ALERTS)
+def test_safety_alerts_win_over_the_curve_alert(name, is_sp, curve_first):
+  """Take Control, camera braking, FCA11 Braking Unavailable / Safety Mismatch, DM levels 1-2 and FCW are shown, not
+  the curve alert, whichever started first (a priority tie goes to the newer alert: the curve alert must be strictly
+  lower than all of them)."""
+  from openpilot.cereal import log, custom
+  enum = custom.OnroadEventSP.EventName if is_sp else log.OnroadEvent.EventName
+  a = _shown(getattr(enum, name), is_sp, curve_first)
+  assert a.alert_text_1 != "Too Fast for the Curve Ahead"
+  assert a.alert_text_1 or a.alert_text_2
+
+
 # --- properties ------------------------------------------------------------------------------------------------------
 def test_property_never_in_the_gap_and_jerk_bounded():
   rng = random.Random(12)

@@ -512,10 +512,14 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
 
   # fork (lane L1, 2026-12-12): CurveSpeedPreview (fork/curve_speed.py, file switch /data/curve_speed_preview). Raised by
   # the planner while, even braking at the stage's decel cap from now on, the model's curve ahead projects a lateral
-  # accel above 2.8 m/s^2 -- a curve seen too late. openpilot keeps braking at the cap; the driver hears it BEFORE the
-  # curve, not in it. Engaged-only (WARNING), one chime, never a disengage.
+  # accel above 2.8 m/s^2 -- a curve seen too late; the driver hears it BEFORE the curve, not in it. Engaged-only
+  # (WARNING), one prompt chime, never a disengage. Priority.LOWEST (review D1): it must never hide a safety alert
+  # (Take Control / steerSaturated, camera braking, FCA11 Braking Unavailable / Safety Mismatch, DM level 1).
+  # AlertManager breaks a priority tie by the NEWER start, so LOWER would still hide the two LOWER FCA11 permanent
+  # alerts whenever they were raised first; LOWEST loses to every alert in either order. The subtitle does not claim
+  # braking (review D10: FCA11 braking may be unavailable or paused).
   EventNameSP.curveSpeedTooFast: {
-    ET.WARNING: Alert("Too Fast for the Curve Ahead", "openpilot is braking - slow down if needed",
-                      AlertStatus.userPrompt, AlertSize.mid, Priority.MID, VisualAlert.none, AudibleAlert.prompt, 1.),
+    ET.WARNING: Alert("Too Fast for the Curve Ahead", "Slow down if needed",
+                      AlertStatus.userPrompt, AlertSize.mid, Priority.LOWEST, VisualAlert.none, AudibleAlert.prompt, 1.),
   },
 }
