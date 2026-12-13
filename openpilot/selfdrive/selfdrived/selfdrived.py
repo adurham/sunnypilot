@@ -304,7 +304,11 @@ class SelfdriveD:
       car_events = self.car_events.update(CS, self.CS_prev, self.sm['carControl']).to_msg()
       self.events.add_from_msg(car_events)
 
-      car_events_sp = self.car_events_sp.update(CS, self.sm['carStateSP'], self.events, self.sm['carControl'].longActive).to_msg()
+      # fork (L5, 2026-12-12): the car layer's "long engaged" is OUR main machine's previous-frame state (self.enabled:
+      # preEnabled / enabled / softDisabling / overriding - state_machine.update runs below, so this is the PRE-drop
+      # state), not carControl.longActive: that is False during a gas override, and MADS strips pcmDisable's chime, so
+      # a latch rising under the driver's foot dropped long in silence. It feeds only the fca11LongDropped takeover.
+      car_events_sp = self.car_events_sp.update(CS, self.sm['carStateSP'], self.events, self.enabled).to_msg()
       self.events_sp.add_from_msg(car_events_sp)
 
       # fork (adurham): drive-mode-follows-personality. Param OFF -> inert. ON:

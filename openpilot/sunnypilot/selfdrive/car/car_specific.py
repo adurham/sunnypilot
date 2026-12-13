@@ -133,8 +133,8 @@ class CarSpecificEventsSP:
         # buttonEnable / pcmEnable are removed so a new engage cannot happen; MADS strips pcmDisable (mads.py
         # update_events), so lateral stays engaged, and the LKAS button still engages lateral. It follows the car
         # layer's flag frame for frame: that flag only clears on proof the panda is taking our brake frames again (an
-        # accepted actuating echo - which cannot happen while long is held off - or the L5 re-arm ACK), and a card
-        # restarted inside the session gets it back from fork/fca11_latch_hook.py.
+        # accepted echo of OUR OWN actuating frame - which cannot happen while long is held off), and a card restarted
+        # inside the session gets it back from fork/fca11_latch_hook.py.
         # L5 transitions: leaving Park is tracked on every frame (latched or not), so the edge is a real P -> other edge
         in_park = getattr(CS, "gearShifter", None) == GearShifter.park
         left_park = self.fca11_prev_park and not in_park and getattr(CS, "gearShifter", None) is not None
@@ -143,8 +143,10 @@ class CarSpecificEventsSP:
           events_sp.add(EventNameSP.fca11Unavailable)
           # L5 transitions (never silent at an edge; all three are PERMANENT-type alerts, which neither state machine
           # acts on - MADS reads events_sp - so lateral is untouched):
-          #   * an ENGAGED longitudinal is being dropped this frame (carControl.longActive of the previous frame):
-          #     the loud long-only takeover (pcmDisable's own disengage alert is stripped by MADS with lateral on);
+          #   * an ENGAGED longitudinal is being dropped this frame (`long_active` = selfdrived's own self.enabled of
+          #     the previous frame, overriding included - NOT carControl.longActive, which is False under the gas):
+          #     the loud long-only takeover (pcmDisable's own disengage alert is stripped by MADS with lateral on).
+          #     `long_active` feeds ONLY this alert: the drop and the engage strip below do not read it;
           #   * an engage request this frame (RES = buttonEnable on this car): the reason and the remedy, not a
           #     swallowed press;
           #   * the car just left Park: the banner is re-announced with a chime.
