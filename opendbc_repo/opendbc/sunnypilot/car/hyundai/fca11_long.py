@@ -1432,6 +1432,11 @@ assert FCA11_SH_PROBE_SETTLE_SENT + len(FCA11_SH_PROBE_STEPS) * FCA11_SH_PROBE_D
 #     of our frames it accepted (0 once that is old enough for its 100 ms stale rule), lowered to every frame sent since
 #     whose verdict is still out - never +4 over a frame it may have refused. On the measured path this costs nothing:
 #     the law's own first frame (+8) is accepted and echoed before the floor's first send slot (+12).
+#     Delta-2 review (REVIEW-engage-hold-delta2.md): D12 the reference ages in the card's REAL time (CS.fca11_now_nanos),
+#     as the panda's 100 ms stale rule does - a card stall advances the frame counter by one - and after a gap of more
+#     than FCA11_EH_ACK_MAX_AGE_NS in our own stream nothing above +4 goes out (the panda may have reset its reference
+#     to 0). D13 otherwise `top` caps a RISE only: missing echoes (lost, late) hold the level, they never release it.
+#     D15 an engagement that ends with the floor waiting for a proof and no echo of ours ever seen logs one line.
 #   * DEBOUNCED STOP DEMAND (review D2): a stop demand missing for < FCA11_EH_GAP_FRAMES frames with the raw ask <= 0 does not
 #     unlatch it (one dropout mid-creep used to drop 30 -> 3 for the rest of the creep). A go, a pedal, motion, a NaN speed
 #     and every veto stay immediate.
@@ -1486,11 +1491,12 @@ FCA11_EH_LOG_MAX = 60          # D6: the most per-engagement log lines one contr
 FCA11_EH_LOG_GAP_FRAMES = 6000  # D11: after a stop's first line, at most one line a minute for that stop (the rest folded)
 FCA11_EH_LOG_STOP_MAX = 10      # D11: and at most this many lines per stop: one stop can never spend the whole budget
 FCA11_EH_TX_MAX = 8             # D8: our own 0x38D frames remembered until pandad echoes the panda's verdict (8 send slots)
-FCA11_EH_ACK_MAX_AGE = 8        # D8: frames: an accepted level this old or older may have gone stale at the panda
+FCA11_EH_ACK_MAX_AGE_NS = 80_000_000   # D12: card time: an accepted level (or a gap in our stream) this old may be stale
 assert FCA11_EH_HB_WAIT_FRAMES > 10 and FCA11_EH_GAP_FRAMES >= 2
-# D8: the panda drops its rate reference to 0 once our stream is stale > 100 ms (hyundai.h HYUNDAI_FCA11_LONG_TX_STALE_US):
-# an accepted level counts as the reference only while it is younger than that, one send slot (2 frames) of margin included
-assert (FCA11_EH_ACK_MAX_AGE + 2) * 10 <= 100 and FCA11_EH_TX_MAX * 2 > FCA11_EH_ACK_MAX_AGE
+# D8 / D12: the panda drops its rate reference to 0 once our stream is stale > 100 ms of ITS time (hyundai.h
+# HYUNDAI_FCA11_LONG_TX_STALE_US): an accepted level counts only while it is younger than that in the card's real time, one
+# send slot (20 ms) of margin included
+assert FCA11_EH_ACK_MAX_AGE_NS + 20_000_000 <= 100_000_000 and FCA11_EH_TX_MAX * 20_000_000 > FCA11_EH_ACK_MAX_AGE_NS
 assert 0 < FCA11_EH_LOG_STOP_MAX < FCA11_EH_LOG_MAX
 # the two arming rules are complements only while they share this one speed
 assert FCA11_EH_REARM_V_MPS == FCA11_SS_CLAMP_REARM_V_MPS == FCA11_SH_REARM_V_MPS
@@ -2348,9 +2354,13 @@ class Fca11LongBrake:
     self._eh_log_stop_n = 0            # D11: lines written for the current stop (the arming period)
     self._eh_log_last: int | None = None   # D11: the frame of the last line written
     self._eh_log_fold = dict(n=0, frames=0, max=0)   # D11: engagements folded into the next line by the rate limit
-    self._eh_tx: list = []             # D8: (frame, payload, level) of our own 0x38D frames whose echo is still out
-    self._eh_ack: tuple | None = None  # D8: (frame, level) of the newest of them the panda ACCEPTED (None: none / refused)
+    self._eh_tx: list = []             # D8: (frame, payload, level, ns) of our own 0x38D frames whose echo is still out
+    self._eh_ack: tuple | None = None  # D8: (frame, level, ns) of the newest of them the panda ACCEPTED (None: none / refused)
     self._eh_proof_at: int | None = None   # D8: the frame of the newest ACCEPTED actuating frame of ours (the heartbeat)
+    self._eh_last_tx: int | None = None    # D12: the card time (ns) of our last 0x38D frame
+    self._eh_echo_seen = False         # D15: an echo of one of our frames has been observed (this controller)
+    self._eh_starved = False           # D15: this engagement, the floor waited at the proof gate with no echo ever seen
+    self._eh_noecho_logged = False     # D15: its line is written once per controller
     if self.cont_law and not self._core:
       try:
         mode = "ON" if self.eh_on else "OFF"
@@ -3304,6 +3314,9 @@ class Fca11LongBrake:
       self._eh_latched = False
       self._eh_gap = 0
       self._eh_log_stop_n = 0          # D11: a new stop: its first engagement line is always written
+      if self._eh_starved:             # D15: the engagement ended with the floor waiting for an echo that never came
+        self._eh_starved = False
+        self._eh_log_noecho()
 
   def _track_reset(self) -> None:
     """0035: a fresh tracking episode - no trim, no need history, no latched ceiling.
@@ -4037,15 +4050,37 @@ class Fca11LongBrake:
     except Exception:  # a log line can never affect the brake
       pass
 
-  def _eh_sent(self, sends, frame: int) -> None:
+  def _eh_log_noecho(self) -> None:
+    """0070 D15: an engagement ended with the floor waiting at its proof gate and NO echo of our 0x38D ever observed by
+    this controller (a pandad that does not echo them: the floor never acts, today's law). One line per controller."""
+    if self._eh_echo_seen or self._eh_noecho_logged:
+      return
+    self._eh_noecho_logged = True
+    try:
+      msg = "fca11 0070 engage-hold floor: no echo of our 0x38D frames ever observed"
+      carlog.warning(f"{msg} - the floor waits for one and never acts (today's law)")
+    except Exception:  # a log line can never affect the brake
+      pass
+
+  @staticmethod
+  def _eh_now(CS, frame: int) -> int:
+    """0070 D12: the card's monotonic time of this frame (ns): CS.fca11_now_nanos, the clock the camera's freshness gate
+    reads; 10 ms per frame where a harness gives none."""
+    t = getattr(CS, "fca11_now_nanos", None)
+    return int(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else int(frame) * 10_000_000
+
+  def _eh_sent(self, sends, frame: int, CS) -> None:
     """0070 D8: remember our own 0x38D frames of this controller frame (any shape) until pandad echoes the panda's verdict
-    on them (`_eh_echo`); the oldest beyond FCA11_EH_TX_MAX never get one (and `_eh_ref` no longer trusts what is older)."""
+    on them (`_eh_echo`); the oldest beyond FCA11_EH_TX_MAX never get one (and `_eh_ref` no longer trusts what is older).
+    D12: with the card time they were sent at."""
     if self._eh_fault:
       return
     try:
+      now = self._eh_now(CS, frame)
       for s in sends:
         if int(s.address) == FCA11_ADDR and len(s.dat) == 8:
-          self._eh_tx.append((int(frame), bytes(s.dat), int(s.dat[1])))
+          self._eh_tx.append((int(frame), bytes(s.dat), int(s.dat[1]), now))
+          self._eh_last_tx = now
       del self._eh_tx[:-FCA11_EH_TX_MAX]
     except Exception as e:  # the floor may only ever fall back to today's law
       self._eh_on_fault(e)
@@ -4066,10 +4101,11 @@ class Fca11LongBrake:
         k = next((i for i, t in enumerate(self._eh_tx) if t[1] == d), None)
         if k is None:
           continue
-        f, _d, lvl = self._eh_tx[k]
+        f, _d, lvl, t = self._eh_tx[k]
         del self._eh_tx[:k + 1]
+        self._eh_echo_seen = True
         if int(src) == 128:
-          self._eh_ack = (f, lvl)
+          self._eh_ack = (f, lvl, t)
           if fca11_eh_actuating(d):
             self._eh_proof_at = f
         else:
@@ -4077,15 +4113,15 @@ class Fca11LongBrake:
     except Exception as e:  # the floor may only ever fall back to today's law
       self._eh_on_fault(e)
 
-  def _eh_ref(self, frame: int) -> int:
+  def _eh_ref(self, now: int) -> int:
     """0070 D8: a level the panda's rate reference is PROVEN to be at or above. The panda steps from the last frame of ours
     it ACCEPTED (0 once that is > 100 ms old): the newest of our frames whose echo came back accepted - counted as 0 when
-    there is none, the last verdict was a refusal, or it is FCA11_EH_ACK_MAX_AGE frames old - lowered to every frame sent
-    since whose verdict is still out (any of them may be the one it holds)."""
+    there is none, the last verdict was a refusal, or (D12) it was sent FCA11_EH_ACK_MAX_AGE_NS of card time before `now` -
+    lowered to every frame sent since whose verdict is still out (any of them may be the one it holds)."""
     ack = self._eh_ack
-    ref = int(ack[1]) if ack is not None and int(frame) - int(ack[0]) < FCA11_EH_ACK_MAX_AGE else 0
-    for _f, _d, lvl in self._eh_tx:
-      ref = min(ref, int(lvl))
+    ref = int(ack[1]) if ack is not None and int(now) - int(ack[2]) < FCA11_EH_ACK_MAX_AGE_NS else 0
+    for tx in self._eh_tx:
+      ref = min(ref, int(tx[2]))
     return max(0, ref)
 
   def _eh_on_fault(self, err) -> None:
@@ -4212,6 +4248,7 @@ class Fca11LongBrake:
       # D8: and not before the panda has ACCEPTED one of our own actuating frames sent since the CC.enabled edge (the
       # heartbeat proven by its echo, not timed): a CC.enabled edge leading longActive, or a heartbeat later than the wait,
       # can then never make a floor frame the first refusal of a wall
+      self._eh_starved = self._eh_starved or not self._eh_echo_seen   # D15
       self._eh_retire()
       return dec_in
     hold = min(int(FCA11_CONT_CEIL_LSB), int(fca11_standstill_hold_lsb()))
@@ -4221,7 +4258,12 @@ class Fca11LongBrake:
     wire = int(self._dec_last_sent)
     # D8: and never more than +4 over a level the panda is PROVEN to hold (an accepted echo, lowered to every frame whose
     # verdict is still out): no step over a frame it may have refused (a 3-frame echo holds the level one slot instead)
-    top = self._eh_ref(frame) + int(FCA11_EH_STEP_LSB)
+    now = self._eh_now(CS, frame)
+    top = self._eh_ref(now) + int(FCA11_EH_STEP_LSB)
+    if self._eh_last_tx is not None and now - self._eh_last_tx <= FCA11_EH_ACK_MAX_AGE_NS:
+      # D13: `top` caps a RISE only - missing echoes (lost, late) hold the level, never release it. D12: unless our own
+      # stream has a gap the panda may have timed out (its reference is then 0: nothing above +4 goes out)
+      top = max(top, wire)
     if float(CS.out.vEgo) <= FCA11_EH_V_MPS:
       lvl = min(hold, wire + int(FCA11_EH_STEP_LSB), top)   # up at the panda's own +4 onset gate, to the hold (flag or not)
     else:
@@ -4798,7 +4840,7 @@ class Fca11LongBrake:
     if self.shadow:   # 0045 SEAM: capture the V3 inputs only; V3 runs in v3_post_send() AFTER the send, never on the wire
       self._v3_pending = (float(CC.actuators.accel), bool(CC.enabled), bool(CC.longActive), CS, int(frame), personality, tuple(sends))
     if self.eh_on:
-      self._eh_sent(sends, frame)        # 0070 D8: our own 0x38D frames, until pandad echoes the panda's verdict on them
+      self._eh_sent(sends, frame, CS)    # 0070 D8: our own 0x38D frames, until pandad echoes the panda's verdict on them
     return sends
 
   def v3_post_send(self) -> None:
