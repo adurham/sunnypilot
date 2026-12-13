@@ -98,6 +98,16 @@ def test_the_confirm_rechecks_motion(rig):
   ui.sm['carState'].vEgo = 5.0                  # the car started moving while the dialog was up
   cb(DialogResult.CONFIRM)
   assert ui.params.get_bool("OffroadMode") is False
+  assert pushed[-1] == ("alert", "Stop the car to enter Always Offroad mode"), "L5 Y3: the refusal is shown, not silent"
+
+
+def test_a_confirm_at_a_standstill_or_a_cancel_shows_no_refusal(rig):
+  for result, mode in ((DialogResult.CONFIRM, True), (DialogResult.CANCEL, False)):
+    ui, pushed = rig(v_ego=0.0)
+    dev.DeviceLayoutSP._handle_always_offroad()
+    n = len(pushed)
+    pushed[-1][2](result)
+    assert ui.params.get_bool("OffroadMode") is mode and len(pushed) == n, (result, pushed)
 
 
 @pytest.mark.parametrize("v_ego", [0.0, 21.4])

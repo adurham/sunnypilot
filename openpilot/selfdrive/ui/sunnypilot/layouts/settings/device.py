@@ -191,8 +191,12 @@ class DeviceLayoutSP(DeviceLayout):
       return
 
     def perform_reboot(result: DialogResult):
-      if not ui_state.engaged and result == DialogResult.CONFIRM and not always_offroad_refused_moving(entering=True):
-        self._params.put_bool("DoReboot", True)
+      if result != DialogResult.CONFIRM or ui_state.engaged:
+        return
+      if always_offroad_refused_moving(entering=True):   # L5 Y3: moving by the confirm - refused, and SAID, not silent
+        gui_app.push_widget(alert_dialog(tr("Stop the car to reboot")))
+        return
+      self._params.put_bool("DoReboot", True)
 
     gui_app.push_widget(ConfirmDialog(tr("Are you sure you want to reboot?"), tr("Reboot"), callback=perform_reboot))
 
@@ -211,10 +215,13 @@ class DeviceLayoutSP(DeviceLayout):
                         tr("Are you sure you want to enter Always Offroad mode?")
 
     def _set_always_offroad(result: int):
-      # L5 D: re-checked at the confirm - the car may have started moving while the dialog was up
-      if result == DialogResult.CONFIRM and not ui_state.engaged and \
-          not always_offroad_refused_moving(entering=not _offroad_mode_state):
-        ui_state.params.put_bool("OffroadMode", not _offroad_mode_state)
+      if result != DialogResult.CONFIRM or ui_state.engaged:
+        return
+      # L5 D: re-checked at the confirm - the car may have started moving while the dialog was up; L5 Y3: and said
+      if always_offroad_refused_moving(entering=not _offroad_mode_state):
+        gui_app.push_widget(alert_dialog(tr("Stop the car to enter Always Offroad mode")))
+        return
+      ui_state.params.put_bool("OffroadMode", not _offroad_mode_state)
 
     gui_app.push_widget(ConfirmDialog(_offroad_mode_str, tr("Confirm"), callback=lambda result: _set_always_offroad(result)))
 

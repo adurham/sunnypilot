@@ -75,13 +75,24 @@ def test_the_confirm_rechecks_motion(rig):
   ui.sm['carState'].vEgo = 5.0                          # the car started moving while the dialog was up
   cb(DialogResult.CONFIRM)
   assert ui.params.get_bool("DoReboot") is False
+  assert pushed[-1] == ("alert", "Stop the car to reboot"), "L5 Y3: the refusal is shown, not silent"
 
 
 def test_cancel_never_reboots(rig):
   ui, pushed, layout = rig(v_ego=0.0)
   _prompt(layout)
+  n = len(pushed)
   pushed[-1][2](DialogResult.CANCEL)
   assert ui.params.get_bool("DoReboot") is False
+  assert len(pushed) == n, "a cancel shows nothing"
+
+
+def test_a_confirm_at_a_standstill_shows_no_refusal(rig):
+  ui, pushed, layout = rig(v_ego=0.3)
+  _prompt(layout)
+  n = len(pushed)
+  pushed[-1][2](DialogResult.CONFIRM)
+  assert ui.params.get_bool("DoReboot") is True and len(pushed) == n
 
 
 @pytest.mark.parametrize("v_ego", [0.0, 21.4])
