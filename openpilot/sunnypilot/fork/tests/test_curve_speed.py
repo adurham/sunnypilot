@@ -583,27 +583,202 @@ def test_lateral_lag_at_the_binding_point_is_not_a_phantom():
   assert c.stopping == "" and c.state == cs.BRAKING
 
 
+def test_a_phantom_verdict_keeps_a_running_alert_while_the_car_turns():
+  """review D-A: the warning is never dropped while the car is visibly turning -- a verdict releases the brake, but a
+  running alert stays until the projection drops below 2.6 (its own hysteresis); a gas press still ends it at once."""
+  for gas_after in (False, True):
+    c = armed(stage=1)
+    kw = {"a_pred": 4.0, "a_req": 1.0, "k_bind": 0.01, "s_bind": 100.0, "peak": 3.0}
+    drive(c, 90, 27.0, cur_lat=1.6, **kw)                 # alert on; 1.6 < 35 % of 27^2 * 0.01 near the point
+    assert c.alert
+    drive(c, 30, 27.0, cur_lat=1.6, **kw)                 # past arrival: the phantom verdict, the release, inhibited
+    assert c.stopping == "phantom" and c.inhibit
+    assert c.alert                                        # still turning (1.6 >= 1.5): the warning stays
+    if gas_after:
+      drive(c, 1, 27.0, cur_lat=1.6, gas=True, **kw)
+      assert not c.alert
+    else:
+      drive(c, 5, 27.0, cur_lat=1.0, **kw)                # the car stops turning: the warning ends
+      assert not c.alert
+
+
+def to_phantom_verdict(c, cur_lat, **kw):
+  for _ in range(60):
+    if c.stopping:
+      break
+    drive(c, 1, 27.0, cur_lat=cur_lat, **kw)
+  assert c.stopping == "phantom"
+
+
+@pytest.mark.parametrize("how", ["stops_turning_in_the_ramp", "inactive", "below_v_off"])
+def test_a_kept_warning_ends_once_the_car_stops_turning_or_the_stage_is_off(how):
+  """the warning kept after a verdict (review D-A) ends at once -- still inside the release ramp -- when the car stops
+  turning (< 1.5 m/s^2), when longitudinal control is off, or below V_OFF (8 m/s)."""
+  c = armed(stage=1)
+  kw = {"a_pred": 4.0, "a_req": 1.0, "k_bind": 0.01, "s_bind": 100.0, "peak": 3.0}
+  drive(c, 90, 27.0, cur_lat=1.6, **kw)
+  assert c.alert
+  to_phantom_verdict(c, 1.6, **kw)
+  assert c.state == cs.RELEASING and c.alert
+  if how == "stops_turning_in_the_ramp":
+    drive(c, 1, 27.0, cur_lat=1.0, **kw)
+    assert c.state == cs.RELEASING
+  elif how == "inactive":
+    drive(c, 1, 27.0, cur_lat=1.6, active=False, **kw)
+  else:
+    drive(c, 1, 7.5, cur_lat=1.6, **kw)
+  assert not c.alert
+
+
+def test_after_a_verdict_no_new_warning_and_the_next_curve_keeps_its_own():
+  """after a phantom verdict no NEW warning is raised for that curve, even when the projection climbs to 3.0 while the
+  car turns (only a running one is kept); a gas press in that curve does not take the kept warning from the next one."""
+  c = armed(stage=1)
+  kw = {"a_pred": 4.0, "a_req": 1.0, "k_bind": 0.01, "s_bind": 100.0}
+  drive(c, 90, 27.0, cur_lat=1.6, peak=2.0, **kw)         # no warning: the projection 2.0 < 2.8
+  to_phantom_verdict(c, 1.6, peak=2.0, **kw)
+  alerts = []
+  for _ in range(60):
+    drive(c, 1, 27.0, cur_lat=1.6, peak=3.0, **kw)
+    alerts.append(c.alert)
+  assert c.inhibit and not any(alerts)
+  drive(c, 1, 27.0, cur_lat=1.6, peak=3.0, gas=True, **kw)
+  drive(c, 60, 27.0)                                      # the curve is passed
+  assert c.state in (cs.IDLE, cs.RISE)
+  drive(c, 10, 27.0, a_pred=3.0, a_req=0.1)               # the next curve
+  assert c.state == cs.ARMED
+  drive(c, 90, 27.0, cur_lat=1.6, peak=3.0, **kw)
+  assert c.alert
+  to_phantom_verdict(c, 1.6, peak=3.0, **kw)
+  drive(c, 30, 27.0, cur_lat=1.6, peak=3.0, **kw)
+  assert c.inhibit and c.alert                            # kept while turning: the last curve's gas press is gone
+
+
+def test_without_a_binding_curvature_there_is_no_lateral_evidence():
+  """a brake whose binding point has no curvature and no position (k = 0: nothing to compare the realised lateral
+  with) is never 'confirmed' (0 >= 0.35 * v^2 * 0 must not count): after 2.0 m/s^2 and then 1.0 the 12 s cap releases it."""
+  c = armed()
+  kw = {"a_pred": 4.0, "a_req": 1.0, "k_bind": 0.0}
+  drive(c, 20, 27.0, cur_lat=2.0, **kw)
+  drive(c, 280, 27.0, cur_lat=1.0, **kw)
+  assert c.stopping == "time_cap"
+
+
 def test_a_stopped_application_does_not_rebrake_after_a_planner_reset():
   """after the time cap (or the phantom rule) has stopped an application, a planner reset on the way out (active False,
   which ends a brake without the release ramp) must not clear that verdict: the same curve's demand, however large,
   never brakes again."""
   c = armed()
-  drive(c, int(cs.BRAKE_MAX_S / DT) + 2, 27.0, a_pred=4.0, a_req=1.6, cur_lat=3.0)
+  drive(c, int(cs.BRAKE_MAX_S / DT) + 2, 27.0, a_pred=4.0, a_req=1.6)    # no lateral evidence: the cap fires
   assert c.stopping == "time_cap" and c.state == cs.RELEASING
-  drive(c, 1, 27.0, a_pred=4.0, a_req=1.6, cur_lat=3.0, active=False)
+  drive(c, 1, 27.0, a_pred=4.0, a_req=1.6, active=False)
   assert c.state == cs.ARMED
-  outs = drive(c, 40, 27.0, a_pred=4.0, a_req=1.6, cur_lat=3.0)
+  outs = drive(c, 40, 27.0, a_pred=4.0, a_req=1.6)
   assert all(o == math.inf for o in outs) and c.inhibit
 
 
-def test_one_application_is_capped_in_time():
-  """backstop: an application never brakes longer than BRAKE_MAX_S (12 s; the corpus' longest true one brakes 8.8 s),
-  so it never sheds more than cap * 12 s; then no effect until that curve is passed."""
+def braking_states_until(c, n, v, stop_on="time_cap", **kw):
+  """drive frame by frame; returns (BRAKING-state frames before the verdict, total frames until it) -- or (frames, None)
+  when no verdict came within n frames."""
+  k_brake = 0
+  for i in range(n):
+    drive(c, 1, v, **kw)
+    if c.stopping == stop_on:
+      return k_brake, i + 1
+    if c.state == cs.BRAKING:
+      k_brake += 1
+  return k_brake, None
+
+
+def test_one_application_without_lateral_evidence_is_capped_at_12_s():
+  """backstop (review D-A): an application with NO lateral evidence -- the car not turning (< 1.5 m/s^2) and nothing
+  realised near the binding point -- brakes at most 12.0 s (240 frames, a literal: the cap is the constant under test),
+  so it never sheds more than cap * 12 s; then no effect and no alert until that curve is passed."""
   c = armed()
-  outs = drive(c, 300, 27.0, a_pred=4.0, a_req=1.0, cur_lat=3.0)
-  assert c.stopping == "time_cap" and c.inhibit
-  assert 11.9 <= braking_frames(outs) * DT <= 12.0 + 0.8   # 12 s, then the release ramp
-  assert all(o == math.inf for o in outs[-20:])
+  k_brake, at = braking_states_until(c, 300, 27.0, a_pred=4.0, a_req=1.0, peak=3.0)
+  assert at is not None and k_brake == 240                # 240 frames in BRAKING, then the verdict
+  outs = drive(c, 40, 27.0, a_pred=4.0, a_req=1.0, peak=3.0)
+  assert c.inhibit and not c.alert and all(o == math.inf for o in outs[-20:])
+
+
+def test_the_time_cap_never_releases_a_turning_car():
+  """review D-A: 20 s of braking in a curve the car is visibly turning through (3.0 m/s^2): never capped, still braking,
+  and the alert (projection 3.0 > 2.8) stays on throughout -- the curve-end / release logic governs, not a clock."""
+  c = armed()
+  alerts = []
+  for _ in range(400):
+    drive(c, 1, 27.0, a_pred=4.0, a_req=1.0, peak=3.0, cur_lat=3.0)
+    alerts.append(c.alert)
+  assert c.stopping == "" and c.state == cs.BRAKING and not c.inhibit
+  assert all(alerts[cs.ALERT_ON_FRAMES:])
+
+
+def test_the_time_cap_respects_lateral_realised_near_the_binding_point():
+  """lateral evidence is also what the car realised near the binding point (>= 35 % of the predicted v^2*k): a car that
+  turned 2.0 m/s^2 there (0.35 * 27^2 * 0.005 = 1.28) and turns only 1.0 now is in a confirmed curve -- 15 s of braking,
+  no cap, no phantom. Without that evidence the same application is released (here by the phantom rule first: the
+  point stayed imminent 2 s after the car reached it); with no binding point at all, by the cap at 12 s."""
+  kw = {"a_pred": 4.0, "a_req": 1.0, "k_bind": 0.005, "s_bind": 20.0}
+  for lat_near, verdict in ((2.0, ""), (1.0, "phantom")):
+    c = armed()
+    drive(c, 20, 27.0, cur_lat=lat_near, **kw)            # passing the binding point
+    drive(c, 280, 27.0, cur_lat=1.0, **kw)
+    assert c.stopping == verdict, lat_near
+  c = armed()
+  drive(c, 20, 27.0, a_pred=4.0, a_req=1.0, k_bind=0.005, cur_lat=2.0)   # turning, but no binding point to confirm
+  drive(c, 280, 27.0, a_pred=4.0, a_req=1.0, k_bind=0.005, cur_lat=1.0)
+  assert c.stopping == "time_cap"
+
+
+def ramp_run(stage, v0, R, x_curve, length, secs=60.0):
+  """the review's long-ramp probe as a test (review-delta-scripts/probe_timecap.py): closed loop on speed with the
+  measured actuator lag (0.33 s dead time, then a 0.09 s first-order lag), a straight approach at v0, then a constant
+  radius R from x_curve for `length` metres; the model plan shows it exactly; in the curve the car turns at v^2/R.
+  Returns per-frame (v, in_curve, state, stopping, alert, peak_proj, brake_t)."""
+  c = core(stage)
+  buf = [0.0] * int(round(0.33 / DT))
+  alpha = 1.0 - math.exp(-DT / 0.09)
+  y, v, s = 0.0, v0, 0.0
+  rows = []
+  for _ in range(int(secs / DT)):
+    px = v * T
+    wz = np.where((px >= x_curve - s) & (px <= x_curve + length - s), v / R, 0.0)
+    in_curve = x_curve <= s <= x_curve + length
+    c.evaluate(v, px, wz, np.full(len(T), v), False)
+    out = c.step(v, True, False, False, False, v * v / R if in_curve else 0.0)
+    buf.append(min(0.0, out) if math.isfinite(out) else 0.0)
+    y += alpha * (buf.pop(0) - y)
+    rows.append((v, in_curve, c.state, c.stopping, c.alert, c.peak_proj, c.brake_t))
+    v = max(v + y * DT, 0.0)
+    s += v * DT
+    if s > x_curve + length + 50.0:
+      break
+  return rows
+
+
+# the review's four long ramps (probe_timecap.txt: the old cap fired IN all four at stage 1, at 2.6-5.1 m/s^2), and the
+# d9 geometry (000001d9 20:08-20:18: braking from 30 m/s for a right-hander of R 124 m seen 5.8 s ahead; closed loop
+# that application braked 10.30 s at stage 1 -- here a 400 m curve makes it brake past 12 s)
+RAMPS = [(33.0, 120.0, 300.0, 700.0), (33.0, 90.0, 300.0, 500.0), (30.0, 130.0, 250.0, 600.0), (36.0, 150.0, 330.0, 800.0),
+         (30.0, 124.0, 174.0, 400.0)]
+
+
+@pytest.mark.parametrize("stage", [1, 2])
+@pytest.mark.parametrize("v0,R,x_curve,length", RAMPS)
+def test_a_long_real_ramp_is_braked_through_without_a_verdict(stage, v0, R, x_curve, length):
+  """review D-A: in a real curve the car turns through, no time cap and no phantom verdict ever fires; the stage keeps
+  braking until the car is at the curve's target speed (sqrt(2.5 R)); once on, the alert is never dropped while the
+  projection stays >= 2.6 (it ends only through its own off-hysteresis)."""
+  rows = ramp_run(stage, v0, R, x_curve, length)
+  assert not any(r[3] for r in rows)                        # no verdict, ever
+  v_t = math.sqrt(2.5 * R)
+  assert min(r[0] for r in rows if r[1]) <= v_t + 0.5        # braked down to the curve's target speed, in the curve
+  for prev, cur in zip(rows, rows[1:], strict=False):
+    if prev[4] and not cur[4]:
+      assert prev[5] < cs.A_ALERT_OFF                        # an alert_off only after the projection dropped
+  if stage == 1:
+    assert max(r[6] for r in rows) > 12.0                    # these ramps brake past the old 12 s cap at stage 1
+    assert any(r[4] for r in rows if r[1])                   # ... and warn in the curve (too fast even at the cap)
 
 
 def test_brake_release_rate_bounded_even_with_a_fast_a_req_filter(monkeypatch):

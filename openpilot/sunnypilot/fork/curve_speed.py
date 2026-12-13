@@ -193,7 +193,8 @@ class CurveSpeedPreview:
     self.off_cnt = 0
     self.brake_t = 0.0
     self.applied = False          # one brake application per curve
-    self.inhibit = False          # a gas press: no effect until this curve is passed
+    self.inhibit = False          # a gas press or a phantom / time-cap verdict: no effect until this curve is passed
+    self.gas_off = False          # ... set only by the gas press (it also ends the alert; a verdict keeps it while turning)
     self.j_onset = J_ONSET
     self.a_req_f = 0.0            # the brake target's a_req: fast up, slow down (TAU_REQ_DOWN)
     self.alert = False
@@ -312,12 +313,14 @@ class CurveSpeedPreview:
     self.app_d += v_ego * self.dt
     if self.app_d >= self.app_s0 - v * 0.5:
       self.app_lat = max(self.app_lat, self.cur_lat)
-    if self.brake_t >= BRAKE_MAX_S - EPS:
-      return "time_cap"
+    # lateral evidence: the car turned like the predicted curve near the binding point
+    confirmed = self.app_k0 > 0.0 and self.app_lat >= LAT_REAL_FRAC * v * v * self.app_k0
+    if self.brake_t >= BRAKE_MAX_S - EPS and self.cur_lat < A_HOLD_LAT and not confirmed:
+      return "time_cap"                   # 12 s of braking and NO lateral evidence (review D-A: never in a real curve)
     if self.app_d < self.app_s0 + v * T_ARRIVE:
       return ""
     self.app_arrive_t = 0.0 if self.app_arrive_t < 0.0 else self.app_arrive_t + self.dt
-    if self.app_lat >= LAT_REAL_FRAC * v * v * self.app_k0:
+    if confirmed:
       return ""                           # the car is turning like the predicted curve: it is real
     ahead = self.s_bind / v if math.isfinite(self.s_bind) else math.inf
     if ahead >= T_IMMINENT or self.app_arrive_t >= T_GRACE - EPS:
@@ -329,9 +332,11 @@ class CurveSpeedPreview:
     in_curve = self.a_pred >= A_HOLD_LAT or cur_lat >= A_HOLD_LAT or self.a_req > A_REQ_EPS
 
     # 1. a gas press during an episode: the driver's call, for the rest of this curve; a rising cap just ends
-    if gas and self.state in EPISODE and not self.inhibit:
-      self.inhibit = True
-      self._log("gas_inhibit", v_ego)
+    if gas and self.state in EPISODE:
+      if not self.inhibit:
+        self.inhibit = True
+        self._log("gas_inhibit", v_ego)
+      self.gas_off = True                 # also after a verdict: the driver's press ends the warning too
     elif gas and self.state == RISE:
       self.output = math.inf
       self._to(IDLE, v_ego)
@@ -351,8 +356,11 @@ class CurveSpeedPreview:
       elif self.state == RISE:
         self._to(IDLE, v_ego)
       self.output = math.inf
-      self.alert = False
-      self.alert_cnt = 0
+      if active and not self.slow and not self.gas_off and cur_lat >= A_HOLD_LAT:
+        self._update_alert(v_ego, False, True)   # a verdict released the brake while the car turns: a running alert stays
+      else:
+        self.alert = False
+        self.alert_cnt = 0
       self.arm_cnt = 0
       self._episode_end(in_curve, v_ego)
       return self.output
@@ -435,29 +443,36 @@ class CurveSpeedPreview:
       else:
         self._release_step(v_ego)
 
-    # 5. the predictive alert: even braking at the cap, the curve ahead is too fast (never for a curve judged not there)
-    live = self.state in EPISODE and not self.stopping
-    if self.alert:
-      if live and self.peak_proj >= A_ALERT_OFF:
-        self.alert_cnt = 0
-      else:
-        self.alert_cnt += 1
-        if self.alert_cnt >= ALERT_OFF_FRAMES or not live:
-          self.alert, self.alert_cnt = False, 0
-          self._log("alert_off", v_ego)
-    elif live and self.peak_proj > A_ALERT:
-      self.alert_cnt += 1
-      if self.alert_cnt >= ALERT_ON_FRAMES:
-        self.alert, self.alert_cnt = True, 0
-        self._log("alert_on", v_ego)
-    else:
-      self.alert_cnt = 0
+    # 5. the predictive alert: even braking at the cap, the curve ahead is too fast. A phantom verdict ends it -- but
+    #    never while the car is visibly turning (review D-A): then a running alert is kept until the projection drops
+    live = self.state in EPISODE
+    turning = self.cur_lat >= A_HOLD_LAT
+    self._update_alert(v_ego, live and not self.stopping, live and (not self.stopping or turning))
 
     self._episode_end(in_curve, v_ego)
     # never published inside the gap (by construction it cannot be; this is the backstop)
     if GAP_LO < self.output < GAP_HI:
       self.output = A_BRAKE_MIN if self.state in (BRAKING, RELEASING) else A_COAST
     return self.output
+
+  def _update_alert(self, v_ego: float, may_raise: bool, may_keep: bool) -> None:
+    """On after ALERT_ON_FRAMES of a projected peak > A_ALERT (only when may_raise); kept while may_keep and the
+    projection stays >= A_ALERT_OFF; off after ALERT_OFF_FRAMES below it, or at once when it may not be kept."""
+    if self.alert:
+      if may_keep and self.peak_proj >= A_ALERT_OFF:
+        self.alert_cnt = 0
+      else:
+        self.alert_cnt += 1
+        if self.alert_cnt >= ALERT_OFF_FRAMES or not may_keep:
+          self.alert, self.alert_cnt = False, 0
+          self._log("alert_off", v_ego)
+    elif may_raise and self.peak_proj > A_ALERT:
+      self.alert_cnt += 1
+      if self.alert_cnt >= ALERT_ON_FRAMES:
+        self.alert, self.alert_cnt = True, 0
+        self._log("alert_on", v_ego)
+    else:
+      self.alert_cnt = 0
 
   def _release_step(self, v_ego: float) -> None:
     nxt = self.output + J_RELEASE * self.dt
@@ -479,6 +494,7 @@ class CurveSpeedPreview:
       self.end_cnt = 0
       self.applied = False
       self.inhibit = False
+      self.gas_off = False
       self.stopping = ""
       self.alert = False
       if math.isfinite(self.output) and self.output < RISE_END:
