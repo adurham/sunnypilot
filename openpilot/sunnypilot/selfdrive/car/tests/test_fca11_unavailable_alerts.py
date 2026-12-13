@@ -7,7 +7,7 @@ L5 transitions (2026-12-12): "FCA11 Braking Unavailable" is never silent at an e
     that openpilot is off);
   * a refused engage (RES while latched) gets fca11EngageRefused: the reason and the remedy, with the refuse sound;
   * leaving Park re-announces the banner with a chime (fca11UnavailableReminder);
-  * every text names the remedy: stop, shift to P, then Settings > Device > Reboot.
+  * every text names the remedy: stop in P, turn the car off and on (L5 X6: an ignition cycle is enough).
 
 All three are PERMANENT-type alerts, so neither state machine acts on them (MADS reads events_sp): lateral is untouched.
 Driven through the hold-countdown rig (the REAL CarSpecificEventsSP, StateMachine and mads.update) and the REAL
@@ -177,16 +177,17 @@ def test_leaving_park_unlatched_says_nothing(rig):
   assert not r.events_sp.has(EventNameSP.fca11UnavailableReminder)
 
 
-def test_the_banner_and_the_refusal_name_the_remedy():
-  for e in (EventNameSP.fca11Unavailable, EventNameSP.fca11EngageRefused):
+def test_the_banner_the_refusal_and_the_reminder_name_the_remedy():
+  """L5 X6: the remedy is the ignition cycle the logs prove is enough (grace/REPORT.md section d), not the Settings
+  Reboot, which answers "Disengage to Reboot" while MADS is paused in Park; the P -> D reminder carries it too."""
+  for e in (EventNameSP.fca11Unavailable, EventNameSP.fca11EngageRefused, EventNameSP.fca11UnavailableReminder):
     a = EVENTS_SP[e][ET.PERMANENT]
     assert isinstance(a, Alert), e
     assert a.alert_text_2 == FCA11_REMEDY_TEXT, e
-  for word in ("park", "settings > device > reboot"):
-    assert word in FCA11_REMEDY_TEXT.lower(), word
+  assert FCA11_REMEDY_TEXT == "To restore: stop in P, turn the car off and on"
+  assert "reboot" not in FCA11_REMEDY_TEXT.lower()
   reminder = EVENTS_SP[EventNameSP.fca11UnavailableReminder][ET.PERMANENT]
-  assert isinstance(reminder, Alert)
-  assert "cannot brake" in reminder.alert_text_2.lower(), "the reminder says what is missing on the road"
+  assert "unavailable" in reminder.alert_text_1.lower(), "the reminder still says what is missing on the road"
 
 
 # alert_renderer.py: mid alerts draw text1 Inter-Bold 88 and text2 Inter-Regular 66 with _draw_centered, which does NOT

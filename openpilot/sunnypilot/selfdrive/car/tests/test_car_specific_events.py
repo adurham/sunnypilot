@@ -126,11 +126,12 @@ class TestFca11CameraHandbackEvents:
     # drive 16a (2026-10-25): the condition cleared itself 170.5 s later on the SAME ignition, so the old second line
     # ("off until restart") over-claimed and became "openpilot braking is off while this shows". L5 (2026-12-12): the
     # latch now lasts the whole onroad session (an engagement interlock that cannot self-heal), so the second line names
-    # the only remedy, the existing Settings action.
+    # the only remedy. L5 X6: the ignition cycle (proven enough in the logs; the Settings Reboot is refused while MADS
+    # is paused in Park).
     unavailable = EVENTS_SP[EventNameSP.fca11Unavailable][ET.PERMANENT]
     assert isinstance(unavailable, Alert)  # a plain alert, not a callback: the text is fixed at import
     t2 = unavailable.alert_text_2.lower()
-    for word in ("park", "settings > device > reboot"):
+    for word in ("stop in p", "turn the car off and on"):
       assert word in t2, (word, t2)
 
 

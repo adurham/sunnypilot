@@ -178,6 +178,24 @@ class DeviceLayoutSP(DeviceLayout):
       confirm_text=tr("Reset"), callback=_second_confirm
     ))
 
+  def _reboot_prompt(self):
+    """fork (L5 X6, 2026-12-12): the Settings Reboot gets the Always Offroad lock (REVIEW defect 7): a reboot at speed is
+    the same all-controls-off relay transition, and it is refused while the car moves (onroad, vEgo >
+    ALWAYS_OFFROAD_MAX_V_MS) - at the tap AND at the confirm that writes DoReboot (the car may start moving while the
+    dialog is up); never at a standstill, never offroad. The engaged check keeps its place and its message."""
+    if ui_state.engaged:
+      gui_app.push_widget(alert_dialog(tr("Disengage to Reboot")))
+      return
+    if always_offroad_refused_moving(entering=True):
+      gui_app.push_widget(alert_dialog(tr("Stop the car to reboot")))
+      return
+
+    def perform_reboot(result: DialogResult):
+      if not ui_state.engaged and result == DialogResult.CONFIRM and not always_offroad_refused_moving(entering=True):
+        self._params.put_bool("DoReboot", True)
+
+    gui_app.push_widget(ConfirmDialog(tr("Are you sure you want to reboot?"), tr("Reboot"), callback=perform_reboot))
+
   @staticmethod
   def _handle_always_offroad():
     if ui_state.engaged:

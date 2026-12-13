@@ -61,11 +61,14 @@ def fca11_stop_complete_alert(CP: car.CarParams, CS: car.CarState, sm: messaging
 
 
 # L5 (2026-12-12): with longitudinal held off nothing can prove the panda clear again before the next onroad session, so
-# every alert about the FCA11 braking-unavailable latch names the remedy: an offroad -> onroad cycle, here the existing
-# Settings action (Device > Reboot).
+# every alert about the FCA11 braking-unavailable latch names the remedy: an offroad -> onroad cycle. L5 X6: worded as
+# the ignition cycle, which the logs prove is enough - no reboot (49/49 next routes started unlatched, 33 on the same
+# boot; the comma goes offroad <= 0.13 s after key-off; the shortest proven off->on cycles were 3.6-3.9 s:
+# l5-latch/grace/REPORT.md section d) - because Settings > Device > Reboot answers "Disengage to Reboot" while MADS is
+# paused in Park, the common case.
 # Widths (Inter, alert_renderer.py sizes; scripts/alert_text_width.py): every mid-size line fits 1660 px, i.e. even with
-# a 300 px sidebar showing, because _draw_centered does not wrap.
-FCA11_REMEDY_TEXT = "To restore: park, then Settings > Device > Reboot"
+# a 300 px sidebar showing, because _draw_centered does not wrap (this one: 1359.5 px).
+FCA11_REMEDY_TEXT = "To restore: stop in P, turn the car off and on"
 FCA11_LONG_DROPPED_LATERAL_ALERT = Alert("TAKE CONTROL OF SPEED", "FCA11 braking failed, steering stays on",
                                          AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
                                          AudibleAlert.warningImmediate, 4.)
@@ -446,8 +449,8 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # (car_specific.py, the hold-expiry idiom; lateral/MADS is untouched) and the pedal command is held at 0
   # (gas_interceptor.py). The self-heal is unchanged but can no longer fire in practice: it needs an accepted ACTUATING
   # frame, and with long held off none is sent. So, like the panda's own cut that only hyundai_init clears, it lasts
-  # until the next offroad -> onroad cycle, and the second line names that remedy: the existing Settings action
-  # (Device > Reboot; an Always Offroad on/off cycle does the same). A card restarted inside the session gets the latch
+  # until the next offroad -> onroad cycle, and the second line names that remedy: stop in P and turn the car off and on
+  # (L5 X6: an ignition cycle is enough; a reboot or an Always Offroad cycle does the same). A card restarted inside the session gets the latch
   # back (fork/fca11_latch_hook.py). The engaged -> dropped edge, a refused engage and leaving Park get their own
   # alerts below.
   EventNameSP.fca11Unavailable: {
@@ -467,9 +470,10 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   # L5: the banner re-announced (with a chime) when the car leaves Park - a latch set while parked must not be news to a
-  # driver who is about to drive off expecting openpilot to brake.
+  # driver who is about to drive off expecting openpilot to brake. L5 X6: it carries the remedy, because leaving Park is
+  # the one moment the driver can still act on it at no cost.
   EventNameSP.fca11UnavailableReminder: {
-    ET.PERMANENT: Alert("FCA11 Braking Still Unavailable", "Speed control is off: openpilot cannot brake",
+    ET.PERMANENT: Alert("FCA11 Braking Still Unavailable", FCA11_REMEDY_TEXT,
                         AlertStatus.userPrompt, AlertSize.mid, Priority.MID, VisualAlert.none, AudibleAlert.prompt, 4.),
   },
 
