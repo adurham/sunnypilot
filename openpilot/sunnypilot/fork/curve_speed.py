@@ -36,8 +36,10 @@ States (one episode per curve):
              PHANTOM RELEASE (review D4): once the car has driven past where the binding point was when braking began
              (+ T_ARRIVE of travel), the binding point is still >= T_IMMINENT ahead and the lateral the car realised
              since then stayed below LAT_REAL_FRAC of the predicted v^2*kappa (or the point stayed imminent for T_GRACE
-             without any): the curve is not there. Backstop: one application never brakes longer than BRAKE_MAX_S.
-             Either -> release ramp, then no effect and no alert until that curve is passed (like a gas press).
+             without any): the curve is not there. Backstop: an application WITHOUT lateral evidence (the car turning
+             < A_HOLD_LAT and nothing realised near the binding point) never brakes longer than BRAKE_MAX_S; a curve
+             the car is turning through is never cut by this clock (review D-A). Either -> release ramp, then no effect
+             until that curve is passed (like a gas press) and no new alert; a running one stays while the car turns.
     RISE     after the curve (a_pred and the current lateral < 1.5, nothing to shed, for 1 s) the accel cap rises at
              0.5 m/s^3 from where it was until it no longer binds -> IDLE
 A lane change ignores the first 3 s of the plan; a gas press ends the episode's effect until that curve is passed.
@@ -119,7 +121,7 @@ T_ARRIVE = 1.0         # s of travel past the binding point seen at the brake st
 T_IMMINENT = 1.5       # s: a binding point at least this far ahead after T_ARRIVE = the curve keeps receding
 T_GRACE = 2.0          # s after T_ARRIVE: a binding point that stays imminent but never brings any lateral = no curve
 LAT_REAL_FRAC = 0.35   # realised lateral below this share of the predicted v^2*kappa since the arrival window = no curve
-BRAKE_MAX_S = 12.0     # s: backstop, one application's braking time, so its shed is <= cap * 12 s (12 / 18 m/s). Corpus:
+BRAKE_MAX_S = 12.0     # s: backstop, one application's braking time WITHOUT lateral evidence (shed <= cap * 12 s). Corpus:
                        # the longest true application brakes 8.8 s (open loop, 35 true of 37); a real highway-to-loop
                        # ramp shed (~18 m/s at stage 2, 0000018f 4:23) rules out a lower shed cap
 TAU_REQ_DOWN = 2.5     # s: the brake target follows a rising a_req at once and a falling one with this time constant

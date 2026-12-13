@@ -178,7 +178,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # fork (lane C, route 194 #8): a held standstill releases only on a sustained go (fork/standstill_launch.py)
     self.standstill_launch = StandstillBlinkerHold()  # fork (lane G1): + the blinker hold (output filter, see the file)
     # fork (lane L1, 2026-12-12): slow down before a curve the model can see (fork/curve_speed.py; file switch
-    # /data/curve_speed_preview = 1|2, read once here, default OFF). While on it forces SCC-V off on this planner.
+    # /data/curve_speed_preview = 1|2, read once here, default OFF). SCC-V yields only while the stage holds a curve.
     self.curve_speed = CurveSpeedPreview(scc_vision=self.scc.vision)
     # fork (2026-11-19): LOG-ONLY planner telemetry, published on longitudinalPlanSP.noClose (custom.capnp) every frame.
     # Written in update() and read only by publish_fork_plan_log(); no control path reads them, so they cannot change
