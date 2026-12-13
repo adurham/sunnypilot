@@ -189,18 +189,43 @@ SHADOW_SETTLING_FRAMES = SETTLING_FRAMES
 # (residence ~18 ms p50, wire ~2), and a reply not in by then is a held frame,
 # not the small model's frame waiting
 SHADOW_IO_WAIT = 0.005
-# let-gos of the shadow in one modeld run, whatever the reason (lost, not
-# finite, behind, costly), before it is off until modeld restarts. Each
-# let-go is followed by a swap back in after the backoff, and each swap and
-# let-go restarts modeld's dropped-frame filter (handovers): a shadow that
-# kept going would hide lag from selfdrived for as long as it flapped
+# let-gos of the shadow in one streak, whatever the reason (lost, not
+# finite, behind, costly), before it rests. Each let-go is followed by a swap
+# back in after the backoff, and each swap and let-go restarts modeld's
+# dropped-frame filter (handovers): a shadow that kept going would hide lag
+# from selfdrived for as long as it flapped. But a let-go is not a verdict on
+# the drive: the shadow's cost is a budget it can miss once (a warp, a
+# scheduling blip) and meet on the next frame, so a streak is not the run
 SHADOW_LET_GO_MAX = 3
+# a shadow that has run this long without a let-go starts a new streak, said
+# once: 600 frames, and long enough for a fast frame once to be forgotten
+SHADOW_CLEAN_SECONDS = 30.0
+# after a streak of SHADOW_LET_GO_MAX let-gos the shadow RESTS this long, then
+# is tried again on the same link: a phone that was merely having a bad
+# half-minute is not off for the drive. Long enough that a flapping shadow
+# costs a handful of handovers a drive, never a let-go every few seconds
+SHADOW_REST_QUIET = 120.0
+# and at most this many rests in one modeld run: after them the shadow is off
+# until modeld restarts (SHADOW_OFF), so a link that cannot carry it at all
+# does not keep restarting modeld's dropped-frame filter
+SHADOW_RESTS_MAX = 2
+# and a run-wide budget of let-gos that neither a rest nor a clean stretch
+# gives back. A phone that runs a clean SHADOW_CLEAN_SECONDS and then stumbles
+# reaches neither the rest nor the cap above, and _shadow_back_off's
+# STABLE_SECONDS reset hands it the quick retry every time: without this it
+# would buy a handover every minute or two for the whole drive.
+# SHADOW_RESTS_MAX streaks of SHADOW_LET_GO_MAX reach 9, so 12 never truncates
+# the retry path the rests are for, and a phone that holds its frames never
+# comes near it.
+SHADOW_LET_GO_BUDGET = 12
 # and no shadow is swapped in again while modeld still drops camera frames
 # past half its lag limit
 SHADOW_SWAP_DROP_RATIO = DROP_LIMIT / 2
 # the panel's line for a link the large model may not drive over once the
-# shadow is off for the run
+# shadow is off for the run (SHADOW_RESTS_MAX rests spent)
 SHADOW_OFF = 'not running in shadow again until modeld restarts'
+# and while it rests between streaks (SHADOW_REST_QUIET), which comes back
+SHADOW_REST = 'the large model in shadow is resting; it tries again shortly'
 # The warm hand-back (JoiningModelState(warm_handback=True); off by default,
 # and off is main's frame path call for call). A hand-back resets the small
 # model, and its first frames from the reset plan whatever their empty history
@@ -498,15 +523,24 @@ class JoiningModelState:
     # work; SHADOW_STEP_BUDGET: the whole frame), made afresh at each swap
     self._shadow_cost = ShadowBudget(SHADOW_COST_BUDGET)
     self._shadow_step = ShadowBudget(SHADOW_STEP_BUDGET)
-    # The shadow's own counts, apart from the drive's: its let-gos this run,
-    # the lost links and the rest among them, its backoff streak, and why it
-    # is off until modeld restarts (SHADOW_LET_GO_MAX), or None. _failures,
-    # _drops and _lags are the drive's: state()'s 'retrying', the panel's
-    # blame on the cable and a driving model's backoff, which a shadow, never
-    # in control, moves none of. All the frame thread's; the record writer
-    # and the join thread read them
+    # The shadow's own counts, apart from the drive's: its let-gos this
+    # streak, its let-gos this modeld run (which no rest and no clean stretch
+    # gives back: SHADOW_LET_GO_BUDGET), the lost links and the rest among
+    # them, its backoff streak, when the shadow in _big was swapped in (a
+    # clean stretch resets the streak), how many rests it has taken (0 ..
+    # SHADOW_RESTS_MAX, the same number the panel and the record show), when
+    # the current rest ends (monotonic, 0 for none), and why it is off --
+    # resting, or off for the run -- or None. _failures, _drops and _lags are
+    # the drive's: state()'s 'retrying', the panel's blame on the cable and a
+    # driving model's backoff, which a shadow, never in control, moves none
+    # of. All the frame thread's; the record writer and the join thread read
+    # them
     self._shadow_let_gos = self._shadow_drops = self._shadow_lags = self._shadow_failures = 0
+    self._shadow_let_gos_run = 0
     self._shadow_off: str | None = None
+    self._shadow_since = 0.0
+    self._shadow_rests = 0
+    self._shadow_rest_until = 0.0
     # whether a ready shadow held back from its swap (SHADOW_SWAP_DROP_RATIO)
     # has been said, once a wait
     self._shadow_wait_said = False
@@ -984,8 +1018,19 @@ class JoiningModelState:
       self._let_go(BEHIND)
       return result
     if self._shadow_frames > SHADOW_SETTLING_FRAMES:
-      # both counted every frame, so their windows are the same frames
-      cost = self._shadow_cost.add((sent - started) + (done - ran))
+      # Both counted every frame, so their windows are the same frames. What
+      # it costs is the work it cannot avoid (the warp and the sendmsg before
+      # the small model's run) plus whatever its end() waited PAST the hold it
+      # is allowed (SHADOW_IO_WAIT). A reply that simply had not landed when
+      # the small model finished is a held frame -- the shadow's normal case,
+      # counted by the model's own hold rules -- and charging its whole wait
+      # here made the budget one no healthy phone can meet: on the 2026-12-13
+      # drive warp+send was 5.4 ms and the hold 5.0 ms, so every held frame
+      # read 10.4-12.3 ms against the 10 ms budget and the shadow was let go
+      # three times in 2.5 minutes.
+      allowed = getattr(big, 'io_wait', None) or 0.0
+      work = (sent - started) + max(0.0, (done - ran) - allowed) if split else done - started
+      cost = self._shadow_cost.add(work)
       step = self._shadow_step.add(done - started)
       if cost is not None or step is not None:
         self._log.warning("jetlink: large model in shadow (%s) costs the small model's frame too much: %s; letting "
@@ -993,6 +1038,14 @@ class JoiningModelState:
         self._let_go(COSTLY)
         return result
     now = time.monotonic()
+    if self._shadow_let_gos and now - self._shadow_since >= SHADOW_CLEAN_SECONDS:
+      # It has held a clean stretch: the next let-go starts a new streak, not
+      # the third of one. A fast frame once (a warp, a scheduling blip, a hot
+      # phone for a moment) must not decide the rest of the drive.
+      self._shadow_let_gos = 0
+      self._shadow_since = now
+      self._log.warning("jetlink: the large model has run in shadow %.0f s without a let-go; its streak starts over",
+                        SHADOW_CLEAN_SECONDS)
     if first or now - self._shadow_said >= SHADOW_LOG_PERIOD:
       self._shadow_said = now
       self._log.warning("jetlink: large model in shadow, not driving (%s): %d frames, %d answered, %d held; its link "
@@ -1021,12 +1074,16 @@ class JoiningModelState:
     driving model off; _loading, which only a driving model's first answer
     clears, is True throughout a shadow and left so. The frame's stall is
     forgiven as at the shadow's swap (handovers: modeld restarts its
-    dropped-frame filter), and SHADOW_LET_GO_MAX of them in one run turn the
-    shadow off until modeld restarts, since each forgiveness would hide lag
-    from selfdrived."""
+    dropped-frame filter), and SHADOW_LET_GO_MAX of them in a streak put it on
+    a SHADOW_REST_QUIET rest, after which it is tried again on the same link;
+    when its SHADOW_RESTS_MAX rests are spent, or its SHADOW_LET_GO_BUDGET
+    let-gos for the run are (which a rest or a clean stretch does not give
+    back), it is off until modeld restarts, since each forgiveness would hide
+    lag from selfdrived."""
     big, self._big = self._big, None
     self._shadowing = None
     self._shadow_let_gos += 1
+    self._shadow_let_gos_run += 1
     if why == LOST:
       self._shadow_drops += 1
     else:
@@ -1035,10 +1092,50 @@ class JoiningModelState:
       self._retired = (big, why)
     self._shadow_back_off()
     self._handed_over()
-    if self._shadow_off is None and self._shadow_let_gos >= SHADOW_LET_GO_MAX:
-      self._shadow_off = f"let go {self._shadow_let_gos} times this run, the last: {why}"
-      self._log.warning("jetlink: the large model was let go in shadow %d times this run (the last: %s); it does not "
-                        "run in shadow again until modeld restarts", self._shadow_let_gos, why)
+    if self._shadow_off is not None:
+      return
+    if self._shadow_let_gos_run >= SHADOW_LET_GO_BUDGET:
+      # the run's own budget: the rests and the clean stretches cannot give it
+      # back, or a phone that holds a minute and stumbles would buy a handover
+      # every minute for the whole drive
+      self._shadow_off = (f'let go {self._shadow_let_gos_run} times this run, its {SHADOW_LET_GO_BUDGET} let-gos '
+                          f'are spent (the last: {why})')
+      self._log.warning("jetlink: the large model was let go in shadow %d times this run and its budget of %d is "
+                        "spent (the last: %s); it does not run in shadow again until modeld restarts",
+                        self._shadow_let_gos_run, SHADOW_LET_GO_BUDGET, why)
+      return
+    if self._shadow_let_gos < SHADOW_LET_GO_MAX:
+      return
+    now = time.monotonic()
+    if self._shadow_rests >= SHADOW_RESTS_MAX:
+      self._shadow_off = (f'let go {self._shadow_let_gos} times in its last streak ({self._shadow_let_gos_run} this '
+                          f'run), the last: {why}; {self._shadow_rests} rests spent')
+      self._log.warning("jetlink: the large model was let go in shadow %d times in its last streak (%d this run, the "
+                        "last: %s) and its %d rests are spent; it does not run in shadow again until modeld restarts",
+                        self._shadow_let_gos, self._shadow_let_gos_run, why, SHADOW_RESTS_MAX)
+    else:
+      self._shadow_rests += 1
+      self._shadow_rest_until = now + SHADOW_REST_QUIET
+      self._shadow_off = (f'let go {self._shadow_let_gos} times in its last streak ({self._shadow_let_gos_run} this '
+                          f'run), the last: {why}; resting {SHADOW_REST_QUIET:.0f} s, rest {self._shadow_rests} of '
+                          f'{SHADOW_RESTS_MAX}')
+      self._log.warning("jetlink: the large model was let go in shadow %d times in its last streak (%d this run, the "
+                        "last: %s); it rests %.0f s and then tries again (rest %d of %d)",
+                        self._shadow_let_gos, self._shadow_let_gos_run, why, SHADOW_REST_QUIET, self._shadow_rests,
+                        SHADOW_RESTS_MAX)
+
+  def _shadow_rest_over(self, now: float) -> None:
+    """A rest that has run its course: the shadow may be swapped in again, on
+    a fresh streak. Called on the frame thread before a swap is considered, so
+    the clear and the line that says it are outside the lock the swap reads
+    _shadow_off under."""
+    if self._shadow_off is None or not self._shadow_rest_until or now < self._shadow_rest_until:
+      return
+    self._shadow_off = None
+    self._shadow_rest_until = 0.0
+    self._shadow_let_gos = 0
+    self._log.warning("jetlink: the shadow's rest is over (%d of %d rests spent this run); it runs in shadow again "
+                      "once a frame has nothing in control", self._shadow_rests, SHADOW_RESTS_MAX)
 
   def _shadow_back_off(self) -> None:
     """_back_off's schedule for a shadow let go or not built, over the
@@ -1054,15 +1151,16 @@ class JoiningModelState:
     self._rejoin_at = time.monotonic() + delay
     self._rejoin.set()
     self._log.warning("jetlink: next attempt in %.0f s (shadow failure %d, held %.0f s; let go %d times this run)",
-                      delay, n, held, self._shadow_let_gos)
+                      delay, n, held, self._shadow_let_gos_run)
 
   def _shadow_wait(self) -> str | None:
     """Why a ready link's large model, one that may not drive, is not swapped
-    in as a shadow on this frame, or None: the shadow is off until modeld
-    restarts (SHADOW_LET_GO_MAX), or modeld still drops camera frames past
-    SHADOW_SWAP_DROP_RATIO. The link waits, pinged, as any ready link does."""
+    in as a shadow on this frame, or None: the shadow is resting between
+    streaks (SHADOW_REST_QUIET) or off for the run (SHADOW_RESTS_MAX), or
+    modeld still drops camera frames past SHADOW_SWAP_DROP_RATIO. The link
+    waits, pinged, as any ready link does."""
     if self._shadow_off is not None:
-      return f'the shadow is off until modeld restarts ({self._shadow_off})'
+      return f'the shadow is off ({self._shadow_off})'
     if self._frame_drop_ratio > SHADOW_SWAP_DROP_RATIO:
       return (f'modeld drops {self._frame_drop_ratio * 100:.2f} % of camera frames, over '
               f'{SHADOW_SWAP_DROP_RATIO * 100:.2f} %')
@@ -1090,6 +1188,8 @@ class JoiningModelState:
     driving model is only ever a new link's, built afresh."""
     if self._joined is None or self._in_control or self._small_frames < SMALL_WARMUP_FRAMES:
       return
+    # a rest that has run its course frees the shadow again, on a fresh streak
+    self._shadow_rest_over(time.monotonic())
     with self._lock:
       # the gate's answer for this link, set with it under the lock
       shadow = self._shadow_why
@@ -1140,6 +1240,9 @@ class JoiningModelState:
       self._shadowing = shadow
       self._shadow_frames = self._shadow_answers = self._shadow_held = 0
       self._shadow_said = 0.0
+      # a clean stretch is measured from here: SHADOW_CLEAN_SECONDS without a
+      # let-go starts the streak over
+      self._shadow_since = time.monotonic()
       self._shadow_cost = ShadowBudget(SHADOW_COST_BUDGET)
       self._shadow_step = ShadowBudget(SHADOW_STEP_BUDGET)
       self._shadow_wait_said = False
@@ -1458,11 +1561,12 @@ class JoiningModelState:
         self._shadow_why = shadow
         self._joined = (client, spec)
       if shadow is not None and self._shadow_off is not None:
-        # nothing is offered and nothing swaps it in (_shadow_wait): pinged,
-        # it stays until it ends or modeld does
-        self._log.warning("jetlink: link ready; the large model may not drive over it (%s), and the shadow is off "
-                          "for this run (%s)", shadow, self._shadow_off)
-        self._report('connect', SHADOW_OFF, 'shadow')
+        # nothing is offered and nothing swaps it in yet (_shadow_wait):
+        # pinged, it stays until a rest ends or modeld does
+        resting = bool(self._shadow_rest_until)
+        self._log.warning("jetlink: link ready; the large model may not drive over it (%s), and the shadow is %s "
+                          "(%s)", shadow, 'resting' if resting else 'off for this run', self._shadow_off)
+        self._report('connect', SHADOW_REST if resting else SHADOW_OFF, 'shadow')
       elif shadow is not None:
         # nothing is offered: the first frame with nothing in control takes
         # it up in shadow (_maybe_swap), and it is pinged until then
@@ -1690,10 +1794,16 @@ class JoiningModelState:
             'shadow_held': self._shadow_held if shadowing else 0,
             'shadow_cost_p95_ms': self._shadow_cost.p95_ms() if shadowing else None,
             'shadow_step_p95_ms': self._shadow_step.p95_ms() if shadowing else None,
-            # the shadow's own counts this run, apart from the drive's, and
-            # why it is off until modeld restarts (SHADOW_LET_GO_MAX), or None
+            # the shadow's own counts this run, apart from the drive's, when
+            # its last streak of let-gos began (a clean stretch resets the
+            # count), its let-gos this run (SHADOW_LET_GO_BUDGET, which no
+            # rest or clean stretch gives back), how many rests it has taken
+            # (0..SHADOW_RESTS_MAX, the number the panel shows), and why it is
+            # off -- resting or off for the run -- or None
             'shadow_let_gos': self._shadow_let_gos, 'shadow_drops': self._shadow_drops,
-            'shadow_lags': self._shadow_lags, 'shadow_off': self._shadow_off}
+            'shadow_lags': self._shadow_lags, 'shadow_rests': self._shadow_rests,
+            'shadow_let_gos_run': self._shadow_let_gos_run,
+            'shadow_off': self._shadow_off}
 
   def _log_link(self) -> None:
     """The owner's link counters for a phone's cable on a USB Ethernet
@@ -1715,9 +1825,11 @@ class JoiningModelState:
       return
     self._link_logged_at = now
     # the line's own names (and cloudlog.event's) are never taken from the record
-    own = ('shadow', 'shadow_off', 'shadow_let_gos', 'event', 'args', 'self')
+    own = ('shadow', 'shadow_off', 'shadow_let_gos', 'shadow_rests', 'shadow_let_gos_run', 'event', 'args', 'self')
     self._link_event('jetlinkLink', shadow=self._shadowing, shadow_off=self._shadow_off,
-                     shadow_let_gos=self._shadow_let_gos, **{k: v for k, v in eth.items() if k not in own})
+                     shadow_let_gos=self._shadow_let_gos, shadow_rests=self._shadow_rests,
+                     shadow_let_gos_run=self._shadow_let_gos_run,
+                     **{k: v for k, v in eth.items() if k not in own})
 
   def _name_of(self, sha: str, names: dict) -> str:
     """The index's name, kept once it is one. The sha's stand-in (a model the

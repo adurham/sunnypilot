@@ -271,6 +271,12 @@ def _what_was_lent(reply: dict) -> str:
 # jetlink-root.sh net has run, and a bind that keeps failing is not worth a log
 # line twice a second
 CABLE_BIND_BACKOFF = 5.0
+# What a provisioning run exits with when there was no host to provision over
+# (a phone's cable with no phone dialed in): not work left undone, a host that
+# is not there yet. The owner does not start another run on its backoff for it
+# -- the phone's dial is what starts the next one -- where any other non-zero
+# status is tried again (provision.main).
+NO_HOST = 2
 
 
 def _listen() -> socket.socket:
@@ -318,6 +324,9 @@ class CableListener:
     self.peer: str | None = None
     self.bound: tuple | None = None
     self.next_open = 0.0
+    # a borrower holds the phone's port (vacate .. loan_ended): nothing of the
+    # owner's binds it meanwhile
+    self._lent = False
     # we hung up on the phone because its borrower finished, so its next dial
     # is the same phone coming back, not news; `news` says which the last
     # accepted dial was
@@ -331,30 +340,44 @@ class CableListener:
     return self._srv is not None
 
   @property
+  def lent(self) -> bool:
+    """Is the phone's port a borrower's? Then `open` says no until it is back."""
+    return self._lent
+
+  @property
   def held(self) -> bool:
     """Is a phone's dial in hand?"""
     return self._sock is not None
 
   def open(self) -> bool:
     """Bind, or say why not. Never raises: the address is usb0's, which may
-    not exist yet, and the owner's loop must carry on without it."""
-    if self._srv is not None:
-      return True
-    now = time.monotonic()
-    if now < self.next_open:
-      return False
-    self.next_open = now + CABLE_BIND_BACKOFF
-    try:
-      srv = _listen()
-    except OSError as e:
-      why = ('usb0 has no address yet' if e.errno == errno.EADDRNOTAVAIL else str(e))
-      if why != self._last_error:
-        self._last_error = why
-        gadget.log.warning("jetlink: cannot listen for a phone on %s:%d (%s)", *gadget.CABLE_ADDR, why)
-      return False
-    self._srv = srv
-    self.bound = srv.getsockname()
-    self._last_error = ''
+    not exist yet, and the owner's loop must carry on without it.
+
+    While the cable is lent a borrower is listening for the phone on this same
+    address, and this says no without touching it: an owner that bound it back
+    would either fail with EADDRINUSE (the line every handoff logged) or, when
+    it won the race, take the phone's dial from the borrower it had just lent
+    the port to, and the run would find no phone where one was dialing."""
+    with self._lock:
+      if self._srv is not None:
+        return True
+      if self._lent:
+        return False
+      now = time.monotonic()
+      if now < self.next_open:
+        return False
+      self.next_open = now + CABLE_BIND_BACKOFF
+      try:
+        srv = _listen()
+      except OSError as e:
+        why = ('usb0 has no address yet' if e.errno == errno.EADDRNOTAVAIL else str(e))
+        if why != self._last_error:
+          self._last_error = why
+          gadget.log.warning("jetlink: cannot listen for a phone on %s:%d (%s)", *gadget.CABLE_ADDR, why)
+        return False
+      self._srv = srv
+      self.bound = srv.getsockname()
+      self._last_error = ''
     gadget.log.warning("jetlink: listening for a phone on %s:%d", *self.bound[:2])
     return True
 
@@ -393,10 +416,29 @@ class CableListener:
     """Stop listening and let the held dial go, for a borrower that listens
     itself: the port is free when the owner's yes lands, and the phone dials
     again in a moment, to the borrower. Its dial after the loan is the same
-    phone coming back, not news. From the lender's thread."""
-    self.release(expect_redial=True)
-    self._stop_listening()
+    phone coming back, not news. From the lender's thread.
+
+    The port stays the borrower's until loan_ended: open() says no meanwhile,
+    so the owner's own step cannot bind it back -- that is the EADDRINUSE
+    every handoff logged, and, when the owner won the race, the phone dialing
+    the owner while the run that was lent the port waited for it."""
+    with self._lock:
+      self._lent = True
+      sock, self._sock = self._sock, None
+      self.peer = None
+      self.redial_expected = sock is not None
+      srv, self._srv = self._srv, None
+      self.bound = None
+    _close(sock)
+    _close(srv)
     self.next_open = 0.0   # listen again on the first step after the loan ends
+
+  def loan_ended(self) -> None:
+    """The borrower gave the port back: the owner may listen for the phone
+    again, on its next step, with no bind backoff from the loan."""
+    with self._lock:
+      self._lent = False
+    self.next_open = 0.0
 
   def release(self, expect_redial: bool = False) -> None:
     """Close the held dial. The phone dials again and the next accept
@@ -466,11 +508,13 @@ class Lender:
 
   def __init__(self, lendable: Callable[[], bool], bounce: Callable[[], bool],
                path: Path | None = None, cable: Callable[[], bool] | None = None,
-               vacate: Callable[[], None] | None = None, server: Callable[[str, dict], None] | None = None):
+               vacate: Callable[[], None] | None = None, server: Callable[[str, dict], None] | None = None,
+               returned: Callable[[], None] | None = None):
     self._lendable = lendable
     self._bounce = bounce
     self._cable = cable or (lambda: False)
     self._vacate = vacate or (lambda: None)
+    self._returned = returned or (lambda: None)
     self._server = server
     # what this borrower was last told it has, so each change is logged once
     self._told = ''
@@ -560,13 +604,25 @@ class Lender:
         gadget.log.exception("jetlink: the borrower's connection failed")
       finally:
         conn.close()
-        if self._lent.is_set():
+        was_lent = self._lent.is_set()
+        cable = self._told == 'cable'
+        if was_lent:
           gadget.log.warning("jetlink: %s handed the %s back", self.borrower or 'the borrower',
-                             'cable link' if self._told == 'cable' else 'gadget')
+                             'cable link' if cable else 'gadget')
         # the owner's step listens for the phone again, now that the port is free
         self._told = ''
         self._lent.clear()
         self.borrower = ''
+        if was_lent:
+          # Whatever this lease was called by the time it ended, its first ask
+          # vacated the phone's port (a cable loan does, and cannot raise
+          # between the vacate and the answer). So the port goes back with the
+          # lease: keying this on `cable` left it vacated with no listener for
+          # good if the name ever differed at the end (a mode flip mid-loan).
+          try:
+            self._returned()
+          except Exception:
+            gadget.log.exception("jetlink: could not take the phone's port back after the loan")
 
   def _tell(self, what: str, *msg) -> None:
     """Log a lend when it is not what this borrower already had: a renewal

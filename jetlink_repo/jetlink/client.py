@@ -67,6 +67,14 @@ NO_STAMPS_ENV = 'JETLINK_NO_STAMPS'
 # cost: a 40 KB tail of nested `[` is under this cap and makes json.loads raise
 # RecursionError on Python 3.12, which is not a ValueError and used to escape.
 MAX_TELEMETRY_BYTES = 64 * 1024
+# Frames sent and not yet answered before a caller that can do without one
+# (skip_if_busy: a held frame publishes the one before it) stops sending. A
+# host at 20 Hz answers inside one or two frame periods, so four is a stall
+# already; past it the frames queue behind the host and the oldest one's age
+# is what eventually fails the link (FRAME_TIMEOUT), a whole drive's worth of
+# shadow lost to one hiccup. Bounded here, the age a stall can show is four
+# frames, and the frame after it is the newest plan, not a second-old one.
+MAX_IN_FLIGHT = 4
 
 
 class Sent(NamedTuple):
@@ -122,8 +130,12 @@ class JetlinkClient:
     # seqs sent with no reply wanted (leave): an ERROR to one is not this link's
     self._no_reply_wanted: set[int] = set()
     # frames the server never answered this session, for the log: a lost
-    # datagram is one, and to the caller a held frame like any late reply
+    # datagram is one, and to a caller a held frame like any late reply
     self.frames_lost = 0
+    # frames this end did not put on the link because the host was behind
+    # (MAX_IN_FLIGHT) or the transport had no room (Transport.try_send): the
+    # drive log's stall line reports them, and they are not lost frames
+    self.skipped_frames = 0
     # ask each frame for the server's own stamps (FRAME_STAMPS): what only the
     # far end can measure of a frame, joined to this end's timing by frame id
     self.want_stamps = not os.environ.get(NO_STAMPS_ENV)
@@ -464,7 +476,10 @@ class JetlinkClient:
     not sent, and None comes back: the link is as good as it was
     (Transport.try_send). Over a phone's cable it goes as datagrams instead,
     where a lost one is a frame the server never answers, and the next reply
-    takes it out of flight (_take_reply).
+    takes it out of flight (_take_reply). And with MAX_IN_FLIGHT frames
+    already unanswered the host is behind by more than a frame period on any
+    transport: nothing goes out, so the queue cannot grow into the deadline
+    that fails the link.
     """
     if self.spec is None:
       raise LinkError("ensure_engine() first")
@@ -473,6 +488,12 @@ class JetlinkClient:
     if self.waiting_for() > self.deadline:
       self.dead = True
       raise LinkError(f"no answer to {len(self._in_flight)} frames in {self.deadline:.1f}s; link abandoned")
+    if skip_if_busy and len(self._in_flight) >= MAX_IN_FLIGHT:
+      # the host has more frames than it can be reading: this one would be a
+      # plan from a second ago at best. Not sent, not lost -- the next reply
+      # takes the queue down (a held frame publishes the one before it)
+      self.skipped_frames += 1
+      return None
     warped = _as_bytes(warped, self.spec.warped_nbytes, 'warped')
     packed = _as_bytes(packed, self.spec.packed_nbytes, 'packed')
     seq = self._next_seq()
@@ -487,6 +508,7 @@ class JetlinkClient:
         self.t.send_datagrams(P.Msg.INFER_REQ, seq, parts)
       elif skip_if_busy:
         if not self.t.try_send(P.Msg.INFER_REQ, seq, parts, timeout=timeout):
+          self.skipped_frames += 1
           return None   # the seq is skipped; replies are matched by seq, not counted
       else:
         self.t.send(P.Msg.INFER_REQ, seq, parts, timeout=timeout)

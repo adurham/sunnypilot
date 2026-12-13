@@ -30,6 +30,22 @@ DEFAULT_PORT = 5599
 # The comma's end of the USB network link a phone dials (jetlink-root.sh gadget --ios).
 # A connection whose local address is this one is a cable, not a LAN.
 CABLE_ADDRESS = '192.168.60.1'
+# What the socket is asked to hold for the peer: 1 MB REQUESTED, which Linux
+# reads back doubled (2,097,152 bytes, measured) -- about five big-model
+# frames of 393 KB. The send path's business (Transport.try_send) is to know
+# whether another frame would have to WAIT for the peer to acknowledge what is
+# already there; a healthy link always has room, and a peer that has stopped
+# reading fills the buffer and then gets "no" instead of blocking the frame
+# thread. The kernel's default (and autotuning) can be 4 MB, which hides ten
+# frames -- half a second -- of a stalled peer inside the socket, where the
+# caller cannot drop them.
+SEND_BUFFER = 1 << 20
+# Linux TIOCOUTQ (== SIOCOUTQ): the bytes in this socket's send queue the peer
+# has not ACKNOWLEDGED yet -- not "bytes not yet written to the wire"; what
+# the NIC or the wire still holds is gone from it. With SO_SNDBUF it is what
+# send() can still take without waiting, which is the quantity try_send wants.
+# An ioctl, not a getsockopt; Python has no name for it.
+TIOCOUTQ = 0x5411
 
 
 class TcpTransport(StreamTransport):
@@ -79,6 +95,55 @@ class TcpTransport(StreamTransport):
     before anywhere else. -1 where it cannot be read."""
     now = softnet_dropped()
     return -1 if now < 0 or self._drops_at < 0 else now - self._drops_at
+
+  def queued(self) -> int | None:
+    """Bytes in this socket's send queue the peer has not acknowledged
+    (TIOCOUTQ), or None where that cannot be read: a platform without the
+    ioctl, or a closed socket."""
+    import fcntl
+    try:
+      return int.from_bytes(fcntl.ioctl(self.sock.fileno(), TIOCOUTQ, b'\0\0\0\0'), 'little', signed=True)
+    except (OSError, ImportError):
+      return None
+
+  def send_room(self) -> int | None:
+    """How many bytes this socket would take now without the caller waiting
+    for the peer to acknowledge what is already queued: its send buffer
+    (SO_SNDBUF, which reads back double what was asked for) less the
+    unacknowledged bytes in it, or None where that cannot be read. A send of
+    no more than this is copied into the buffer and returns, whatever the
+    peer's app is doing."""
+    queued = self.queued()
+    if queued is None:
+      return None
+    try:
+      return max(0, self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) - queued)
+    except OSError:
+      return None
+
+  def try_send(self, msg_type: int, seq: int, parts=(), timeout: float | None = None) -> bool:
+    """send(), unless this message would first wait for the peer to
+    acknowledge what is already queued: then nothing is written and False
+    comes back.
+
+    A phone that has stopped reading (its app is scheduling, its engine is
+    busy) stops acknowledging, the send queue grows to SO_SNDBUF, and pushing
+    another frame blocks the caller for as long as the peer takes, or fails
+    the send's deadline -- on the frame thread that is modeld's camera frame,
+    and in shadow it was a let-go. The room is read from the socket itself
+    (send_room), so a link whose queue is draining always sends, and nothing
+    is ever half-written. Where the room cannot be read this is send(), as
+    before."""
+    need = P.HEADER_SIZE + sum(memoryview(p).nbytes for p in parts)
+    if self.tx_align:
+      need += -need % self.tx_align
+    elif need % P.PACKET_MULTIPLE == 0:
+      need += 1
+    room = self.send_room()
+    if room is not None and need > room:
+      return False   # the caller counts it (JetlinkClient.skipped_frames)
+    self.send(msg_type, seq, parts, timeout=timeout)
+    return True
 
   # -- frames as datagrams ---------------------------------------------------
 
@@ -217,7 +282,7 @@ def _tune(sock: socket.socket) -> None:
   # NODELAY is the one that matters: without it the header and the body can be
   # split across an RTT. Guarded anyway; a transport must not die in setsockopt.
   for level, opt, value in ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
-                            (socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20),
+                            (socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER),
                             (socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20),
                             (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)):
     try:

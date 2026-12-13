@@ -82,6 +82,14 @@ TELEMETRY_EVERY = 2
 TELEMETRY_PERIOD = 1.0
 # frames Trips keeps the timings of: a minute at 20 Hz
 TRIPS_KEPT = 1200
+# A stretch of frames the link could not carry: what it cost the drive, and
+# whose it was. A frame this end did not put on the link, or one whose oldest
+# unanswered frame is older than STALL_MIN (three camera periods), opens an
+# episode; the first frame answered in time closes it. The drive's log has a
+# line a second as it is, so an episode is said at most once per
+# STALL_LOG_PERIOD and once more when it ends: one line per stall.
+STALL_MIN = 0.15
+STALL_LOG_PERIOD = 5.0
 # Keys the telemetry line owns. A phone key with one of these names is a second
 # value for a keyword argument at the 1 Hz emit -- `dead` is passed by this
 # file, `mode` is set below, and `event`/`args`/`self` are cloudlog's own
@@ -147,6 +155,80 @@ class Frame:
   seq: int | None = None
   sent: float = 0.0
   telemetry: bool = False
+
+
+class Stalls:
+  """A stretch of the link that could not carry frames, as this end saw it:
+  how long, how many frames it could not put on the link, how many it held,
+  and the numbers that say whose the stall was.
+
+  The comma's own send is its warp and sendmsg for the frames it did send
+  (frame.sent - frame.t2) and its silence for the ones it could not; the
+  phone's own answer is the reply's server total, the last one read. A phone
+  that has stopped reading answers nothing, so its number is the last good
+  one and the frames this end could not send are the evidence instead. When
+  neither end's own work explains the wait, the cable is what is left."""
+
+  def __init__(self):
+    self.since: float | None = None   # monotonic; None while no episode is open
+    self.last = 0.0
+    self.said = 0.0
+    self.reset()
+
+  def reset(self) -> None:
+    """Nothing of the last episode survives into this one: its frames, its
+    skips, its side's worst numbers. Closing an episode used to leave them
+    set, so a drive's second stall printed the first one's totals -- and its
+    side, since a stale phone_s outvoted the new episode's comma_s."""
+    self.frames = self.skipped = self.held = 0
+    self.worst_wait = self.comma_s = self.phone_s = 0.0
+
+  @property
+  def stalled(self) -> bool:
+    return self.since is not None
+
+  def why(self) -> str:
+    """Whose the stall was, from the two ends' own numbers."""
+    if self.comma_s and self.comma_s >= max(2 * self.phone_s, 0.5 * self.worst_wait):
+      return "comma's send"
+    if self.phone_s and self.phone_s >= 0.5 * self.worst_wait:
+      return 'phone'
+    if self.skipped:
+      return "phone's reader"
+    return 'cable'
+
+  def line(self) -> str:
+    span = max(self.worst_wait, self.last - (self.since if self.since is not None else self.last))
+    return (f"the {self.why()} stalled {span:.2f} s: {self.skipped} frames not sent, {self.held} held, the oldest "
+            f"waited {self.worst_wait * 1e3:.0f} ms; the comma's own send {self.comma_s * 1e3:.1f} ms, the phone's "
+            f"own answer {self.phone_s * 1e3:.1f} ms")
+
+  def note(self, now: float, *, skipped: bool = False, held: bool = False, wait: float = 0.0,
+           comma_s: float = 0.0, phone_s: float = 0.0) -> str | None:
+    """Fold one frame in, and hand back the line to log: the one that ends an
+    episode, and while one lasts no more often than STALL_LOG_PERIOD."""
+    if not (skipped or held and wait >= STALL_MIN):
+      if not self.stalled:
+        return None
+      self.last = now
+      line = self.line()
+      self.since = None
+      self.reset()
+      return line
+    if not self.stalled:
+      self.since = self.said = now
+      self.reset()      # an episode counts its own frames, never the last one's
+    self.last = now
+    self.frames += 1
+    self.skipped += int(skipped)
+    self.held += int(held)
+    self.worst_wait = max(self.worst_wait, wait)
+    self.comma_s = max(self.comma_s, comma_s)
+    self.phone_s = max(self.phone_s, phone_s)
+    if now - self.said >= STALL_LOG_PERIOD:
+      self.said = now
+      return self.line()
+    return None
 
 
 class JetlinkModelState:
@@ -232,6 +314,8 @@ class JetlinkModelState:
     self._last_logged = 0.0
     self._last_hold_logged = 0.0
     self.trips = Trips()
+    # what the link's stalls cost the drive and whose they were (STALL_MIN)
+    self.stalls = Stalls()
     # what each frame cost, stage by stage, joined with the server's own stamps
     # by frame id: the numbers the slow-frame lines only carry for the frames
     # that already missed (latency, JetlinkModelState.log_telemetry)
@@ -417,6 +501,14 @@ class JetlinkModelState:
       self.latency.held(self._frame_id, frame.t0 + HOLD_FRAME)
     elif frame.seq is not None:
       self.latency.replied(self._frame_id, t4, waited_from=waiting_from)
+    # whose a stall was, and how long: one line an episode (Stalls), with the
+    # phone's own answer time off the reply that was just read
+    line = self.stalls.note(time.monotonic(), skipped=frame.seq is None, held=held,
+                            wait=self.client.waiting_for(),
+                            comma_s=(frame.sent - frame.t2) if frame.seq is not None else 0.0,
+                            phone_s=self.client.last_timings[2] / 1e6)
+    if line is not None:
+      self._log.warning("jetlink: %s", line)
     self.behind = self._note_hold(held)
     self.trips.record(t4 - frame.t0, self.client.last_timings[2])
     if held and self.client.last_output is None and self.io_wait is not None:

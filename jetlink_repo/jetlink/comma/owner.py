@@ -254,7 +254,7 @@ class Owner:
     self.port = port.Port(chestnut_ids)
     self.cable = lending.CableListener()
     self.lender = lending.Lender(self.lendable, self.bounce_gadget, cable=self.cable_mode, vacate=self.cable.vacate,
-                                 server=self.note_server)
+                                 server=self.note_server, returned=self.cable.loan_ended)
 
   # -- the gadget -----------------------------------------------------------
 
@@ -497,9 +497,11 @@ class Owner:
     if self.worker.poll() is None:
       return True
     gadget.log.warning("jetlink: the provisioning run finished (%s)", self.worker.returncode)
-    # 0 is a run with nothing left to do; anything else, a crash included, is
-    # tried again once WORKER_BACKOFF has passed
-    self.unfinished = self.worker.returncode != 0
+    # 0 is a run with nothing left to do; NO_HOST one that found no phone on
+    # the cable, which is not work left undone -- the phone's next dial starts
+    # the next run (wanted). Anything else, a crash included, is tried again
+    # once WORKER_BACKOFF has passed
+    self.unfinished = self.worker.returncode not in (0, lending.NO_HOST)
     self.worker = None
     self.shutting_down = False
     # the far end may still be waking; give it the hold before letting go
@@ -550,8 +552,10 @@ class Owner:
     deadline = time.monotonic() + WORKER_GRACE
     while True:
       try:
-        # a run that finished its round on the way out says so like any other
-        self.unfinished = self.worker.wait(POLL) != 0
+        # a run that finished its round on the way out says so like any other:
+        # 0 is nothing left to do, NO_HOST no phone on the cable (the next dial
+        # starts the next run), anything else work to try again
+        self.unfinished = self.worker.wait(POLL) not in (0, lending.NO_HOST)
         break
       except subprocess.TimeoutExpired:
         if time.monotonic() >= deadline:
@@ -969,7 +973,10 @@ class Owner:
     # nothing enumerates on the port, so "a host turned up" is not a reason for
     # a run: the phone's dial is (self.dialed, set by watch_the_cable)
     self.attached = False
-    self.watch_the_cable()
+    if not self.lender.lent:
+      # a borrower listens for the phone itself while it holds the port; the
+      # owner binds it again only once the loan is back
+      self.watch_the_cable()
     self.ensure_steered(offroad, dev)
 
     # A power-off request is hardwared asking the Jetson to go down; there is

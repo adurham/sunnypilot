@@ -48,6 +48,9 @@ class ProvisioningRun:
     self.loan = None
     self.stop = False
     self.fetch_failed = False
+    # the loan had no phone on the cable to provision over (lending.NO_HOST:
+    # not work left undone, a host that is not there yet)
+    self.no_host = False
 
   # -- lifecycle ------------------------------------------------------------
 
@@ -77,6 +80,17 @@ class ProvisioningRun:
         return False
       self.client = link.connect(self.log, self.loan, deadline=5.0, name='provision')
       return True
+    except TimeoutError:
+      if self.loan is not None and getattr(self.loan, 'cable', False):
+        # No phone dialed in for the whole loan. That is the cable's normal
+        # state when nobody is in the car: nothing to provision over until the
+        # phone dials, and its dial is what starts the next run (the owner
+        # sees it in the port it holds). Not a failure to retry on a timer.
+        self.no_host = True
+        self.log.warning("jetlink: no phone on the cable, leaving it for the next dial")
+        return False
+      self.log.exception("jetlink: could not open the link")
+      return False
     except Exception:
       self.log.exception("jetlink: could not open the link")
       return False
@@ -312,7 +326,9 @@ def server_fetches() -> bool:
 
 def main(argv: list[str] | None = None) -> None:
   """One provisioning round over the fork's adapter, as the owner starts it.
-  Exits 0 when nothing is left to do, and 1 when the owner should try again."""
+  Exits 0 when nothing is left to do, lending.NO_HOST when no phone was on the
+  cable (nothing to do until one dials), and 1 when the owner should try
+  again."""
   from jetlink.openpilot.interface import load_adapter
   from jetlink.openpilot.parts import for_this_process
   p = argparse.ArgumentParser(prog='python -m jetlink.openpilot.provision', description=main.__doc__)
@@ -323,7 +339,8 @@ def main(argv: list[str] | None = None) -> None:
   # what keeps the driver healthy for modeld
   signal.signal(signal.SIGTERM, d.request_stop)
   signal.signal(signal.SIGINT, d.request_stop)
-  raise SystemExit(0 if d.run() else 1)
+  finished = d.run()
+  raise SystemExit(0 if finished else (lending.NO_HOST if d.no_host else 1))
 
 
 if __name__ == "__main__":
