@@ -32,11 +32,12 @@ def core(stage=2):
 
 
 def drive(c, n, v, a_pred=0.0, a_req=0.0, v_target=math.inf, k_bind=0.01, peak=0.0, active=True, gas=False,
-          left=False, right=False, cur_lat=0.0):
-  """step the state machine n frames on FIXED evaluate() outputs (white-box)."""
+          left=False, right=False, cur_lat=0.0, s_bind=math.nan):
+  """step the state machine n frames on FIXED evaluate() outputs (white-box). s_bind NaN (the default) = no binding
+  point: the phantom rule's arrival check never starts."""
   outs = []
   for _ in range(n):
-    c.a_pred, c.a_req, c.v_target, c.k_bind, c.peak_proj = a_pred, a_req, v_target, k_bind, peak
+    c.a_pred, c.a_req, c.v_target, c.k_bind, c.peak_proj, c.s_bind = a_pred, a_req, v_target, k_bind, peak, s_bind
     outs.append(c.step(v, active, gas, left, right, cur_lat))
   return outs
 
@@ -86,23 +87,108 @@ def test_exception_passes_through_and_latches_off():
   assert c.apply(Exploding(), a, 25.0, True) is a      # latched: nothing read any more
 
 
-def test_scc_vision_forced_off_only_when_on():
-  class Vision:
-    def __init__(self):
-      self.enabled = True
-      self.reads = 0
+class FakeVision:
+  """upstream SmartCruiseControlVision's contract: update() calls _update_params() every frame, which re-reads the
+  enable param every `period` frames (PARAMS_UPDATE_PERIOD)."""
+  def __init__(self, param=True, period=50):
+    self.param, self.period, self.frame, self.reads = param, period, 0, 0
+    self.enabled = param
 
-    def _update_params(self):
+  def _update_params(self):
+    if self.frame % self.period == 0:
+      self.enabled = self.param
       self.reads += 1
-      self.enabled = True              # the param says ON
+    self.frame += 1
 
-  v_off, v_on = Vision(), Vision()
+
+def run_with_vision(c, v, n, speed, **kw):
+  """n planner frames: the stage steps, then (next frame) SCC-V's update reads its enable through the gate."""
+  seen = []
+  for _ in range(n):
+    drive(c, 1, speed, **kw)
+    v._update_params()
+    seen.append((c.state, v.enabled))
+  return seen
+
+
+def test_scc_vision_untouched_when_off_and_below_the_entry_floor():
+  """review D3: the switch no longer turns SCC-V off at every speed: OFF never wraps it; ON leaves it as the param says
+  while the stage holds no curve, e.g. a town curve below the 15 m/s entry floor that SCC-V (>= 9 m/s) handles."""
+  v_off, v_on = FakeVision(), FakeVision()
   CurveSpeedPreview(stage=0, scc_vision=v_off)
-  CurveSpeedPreview(stage=1, scc_vision=v_on)
-  v_off._update_params()
-  v_on._update_params()
-  assert v_off.enabled is True
-  assert v_on.enabled is False and v_on.reads == 1     # the param is still read, then overridden
+  c = CurveSpeedPreview(stage=1, scc_vision=v_on)
+  seen = run_with_vision(c, v_on, 100, 12.0, a_pred=4.0, a_req=1.0)
+  for _ in range(100):
+    v_off._update_params()
+  assert all(en is True for _, en in seen) and c.state == cs.IDLE
+  assert v_off.enabled is True and getattr(v_off._update_params, '__func__', None) is FakeVision._update_params
+  assert v_on.reads == 2                                   # the param is still read on its own period
+
+
+def test_scc_vision_suppressed_only_while_the_stage_holds_the_curve():
+  v = FakeVision()
+  c = CurveSpeedPreview(stage=1, scc_vision=v)
+  seen = run_with_vision(c, v, 8, 27.0, a_pred=4.0, a_req=1.0)          # not armed yet (0.5 s debounce)
+  assert all(en for _, en in seen) and c.state == cs.IDLE
+  seen = run_with_vision(c, v, 60, 27.0, a_pred=4.0, a_req=1.0)         # armed at 0.5 s, then braking
+  assert c.state == cs.BRAKING
+  assert all(not en for st, en in seen if st in (cs.ARMED, cs.BRAKING, cs.RELEASING, cs.RISE))
+  seen = run_with_vision(c, v, 300, 27.0, a_pred=0.0, a_req=0.0)        # the curve is passed: release, rise, idle
+  assert c.state == cs.IDLE
+  assert all(not en for st, en in seen if st in (cs.ARMED, cs.BRAKING, cs.RELEASING, cs.RISE))
+  first_idle = next(i for i, (st, _) in enumerate(seen) if st == cs.IDLE)
+  back = next(i for i, (_, en) in enumerate(seen) if en)
+  assert back == first_idle                                # back on the frame the episode ends: never neither
+  assert all(en for _, en in seen[back:])                  # and stays (no chatter)
+
+
+def test_scc_vision_follows_its_param_while_and_after_suppression():
+  v = FakeVision(param=True, period=10)
+  c = CurveSpeedPreview(stage=1, scc_vision=v)
+  run_with_vision(c, v, 30, 27.0, a_pred=4.0, a_req=1.0)
+  v.param = False                                          # the owner switches SCC-V off mid-episode
+  run_with_vision(c, v, 300, 27.0, a_pred=0.0, a_req=0.0)
+  assert c.state == cs.IDLE and v.enabled is False          # after the episode: the param's value, not a forced True
+  v.param = True
+  run_with_vision(c, v, 20, 27.0)
+  assert v.enabled is True
+
+
+def test_scc_vision_back_on_gas_below_v_off_reset_and_on_failure():
+  for how in ("gas", "slow", "reset", "failed"):
+    v = FakeVision()
+    c = CurveSpeedPreview(stage=1, scc_vision=v)
+    run_with_vision(c, v, 20, 27.0, a_pred=4.0, a_req=1.0)
+    assert v.enabled is False and c.state in cs.EPISODE
+    if how == "gas":
+      seen = run_with_vision(c, v, 25, 27.0, a_pred=4.0, a_req=1.0, gas=True)
+    elif how == "slow":
+      seen = run_with_vision(c, v, 25, cs.V_OFF - 0.5, a_pred=4.0, a_req=1.0)
+    elif how == "reset":                                    # the planner reset (long not active): no effect, SCC-V back
+      seen = run_with_vision(c, v, 25, 27.0, a_pred=4.0, a_req=1.0, active=False)
+    else:
+      c.failed = True
+      seen = run_with_vision(c, v, 1, 27.0, a_pred=4.0, a_req=1.0)
+    assert seen[0][1] is True and seen[-1][1] is True, how  # back at once and for good: never neither, no chatter
+    if how != "failed":
+      assert c.state in cs.EPISODE and all(en for _, en in seen)
+
+
+def test_an_exception_while_suppressing_hands_the_curve_back_to_scc_vision():
+  """an exception inside apply() latches the stage off (the ask passes through) AND gives SCC-V back on the very next
+  frame: a failed stage never leaves a curve with neither controller."""
+  v = FakeVision()
+  c = CurveSpeedPreview(stage=1, scc_vision=v)
+  run_with_vision(c, v, 20, 27.0, a_pred=4.0, a_req=1.0)
+  assert v.enabled is False and c.sccv_suppress
+
+  class Bad:
+    def __getitem__(self, k):
+      raise KeyError(k)
+  a = np.float64(0.2)
+  assert c.apply(Bad(), a, 27.0, True) is a and c.failed
+  v._update_params()
+  assert v.enabled is True
 
 
 # --- geometry ---------------------------------------------------------------------------------------------------------
@@ -282,9 +368,9 @@ def test_never_deeper_than_the_stage_cap(stage, cap):
 
 def test_brake_dwell_and_release_hysteresis():
   c = armed()
-  drive(c, 4, 27.0, a_pred=4.0, a_req=1.0)
+  drive(c, 8, 27.0, a_pred=4.0, a_req=1.0)               # 0.35 s: past the confirm-or-abort window
   assert c.state == cs.BRAKING
-  drive(c, 14, 27.0, a_pred=2.0, a_req=0.0)              # a_req gone, but < 1.0 s of brake: still braking
+  drive(c, 12, 27.0, a_pred=2.0, a_req=0.0)              # a_req gone, but < 1.0 s of brake: still braking
   assert c.state == cs.BRAKING
   c = armed()
   drive(c, 30, 27.0, a_pred=4.0, a_req=1.0)              # 1.5 s of brake
@@ -323,6 +409,201 @@ def test_falling_a_req_is_followed_slowly():
   drive(c, 30, 27.0, a_pred=5.0, a_req=1.4)              # at -1.4
   outs = drive(c, 20, 27.0, a_pred=4.0, a_req=0.9)       # the model's demand dips for 1 s
   assert outs[-1] < -1.2                                  # the brake target decays with TAU_REQ_DOWN, not at once
+
+
+def braking_frames(outs):
+  return sum(1 for o in outs if o <= cs.A_BRAKE_MIN + 1e-9)
+
+
+def test_confirm_or_abort_a_spike_that_is_gone_again():
+  """review D2: a one-frame demand that starts a brake and is gone again inside 0.3 s (a_req < 0.3 on 2 frames) is
+  aborted through the release ramp -- no 1.0 s dwell -- and does not count as the curve's one application."""
+  c = armed()
+  outs = drive(c, 1, 27.0, a_pred=4.0, a_req=1.6)
+  assert c.state == cs.BRAKING
+  outs += drive(c, 2, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.state in (cs.RELEASING, cs.ARMED) and not c.applied
+  outs += drive(c, 20, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.state == cs.ARMED and outs[-1] == cs.A_COAST
+  assert braking_frames(outs) * DT <= 0.25                # 0.2 s, deepest -0.55 (the old rule: >= 1.0 s)
+  assert min(outs) > -0.6
+  drive(c, 1, 27.0, a_pred=4.0, a_req=0.9)                # a real demand later may still brake (< A_REBRAKE)
+  assert c.state == cs.BRAKING
+
+
+def test_confirm_or_abort_keeps_a_demand_that_stays():
+  """a demand that falls to 0.3-0.8 (the coast band) inside the window is not 'gone': the application holds (hysteresis
+  0.8 on / 0.3 off), as does one that is gone only after the window."""
+  c = armed()
+  drive(c, 1, 27.0, a_pred=4.0, a_req=1.6)
+  outs = drive(c, 30, 27.0, a_pred=3.0, a_req=0.5)
+  assert c.state == cs.BRAKING and c.applied and braking_frames(outs) == 30
+  c = armed()
+  drive(c, 7, 27.0, a_pred=4.0, a_req=1.6)                 # 0.35 s of demand: past the confirm window
+  drive(c, 4, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.state == cs.BRAKING and c.applied               # the 1.0 s dwell rules again
+
+
+def test_confirm_or_abort_on_a_re_entry():
+  """RELEASING -> BRAKING on a one-frame return of the demand is confirmed the same way (review D2, :311-315); the
+  application stays the curve's one."""
+  c = armed()
+  drive(c, 40, 27.0, a_pred=4.0, a_req=1.0)
+  drive(c, 11, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.state == cs.RELEASING
+  drive(c, 1, 27.0, a_pred=4.0, a_req=1.0)
+  assert c.state == cs.BRAKING
+  drive(c, 2, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.state in (cs.RELEASING, cs.ARMED) and c.applied
+
+
+def test_a_re_entry_after_an_abort_counts_as_the_curves_application():
+  """an aborted spike un-counts its application; if the demand comes back while that release is still ramping, the
+  re-entry IS the curve's one application: once it has been released, the same curve's 1.0 demand only coasts."""
+  c = armed()
+  drive(c, 1, 27.0, a_pred=4.0, a_req=1.6)
+  drive(c, 2, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.state == cs.RELEASING and not c.applied
+  drive(c, 40, 27.0, a_pred=4.0, a_req=1.0)
+  assert c.state == cs.BRAKING and c.applied
+  drive(c, 60, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.state == cs.ARMED and c.applied
+  drive(c, 20, 27.0, a_pred=3.5, a_req=1.0)
+  assert c.state == cs.ARMED and c.output == cs.A_COAST
+
+
+def test_confirm_or_abort_ignores_a_one_frame_dip():
+  """the abort needs the demand gone on 2 consecutive frames: one frame of a_req < 0.3 inside the window (a model
+  flicker on a real curve) neither releases nor coasts."""
+  c = armed()
+  outs = drive(c, 1, 27.0, a_pred=4.0, a_req=1.6)
+  outs += drive(c, 1, 27.0, a_pred=4.0, a_req=0.1)
+  outs += drive(c, 10, 27.0, a_pred=4.0, a_req=1.6)
+  assert c.state == cs.BRAKING and c.applied
+  assert all(o <= cs.A_BRAKE_MIN + 1e-9 for o in outs)
+
+
+def phantom_run(stage, receding=True, lateral=False, v0=30.0, R=150.0, x0=120.0, secs=20.0, pre_lat_s=0.0):
+  """closed loop on speed (no actuator lag) on a model plan with a curve x0 ahead: receding = it stays x0 ahead (the
+  review's D4 phantom), else it comes closer like a real one; lateral = the car turns once it reaches it; pre_lat_s =
+  the car is still turning (3.0 m/s^2, a previous curve) for that long at the start. Returns the stage, the speed shed,
+  the outputs and a per-frame trace of (stopping, alert)."""
+  c = core(stage)
+  v, s = v0, 0.0
+  start = s + x0
+  outs, trace = [], []
+  for i in range(int(secs / DT)):
+    d = x0 if receding else start - s
+    px = v * T
+    kap = np.where((px >= d) & (px <= d + 200.0), 1.0 / R, 0.0)
+    c.evaluate(v, px, kap * v, np.full(len(T), v), False)
+    in_curve = (not receding) and 0.0 <= s - start <= 200.0
+    lat = v * v / R if (lateral and in_curve) else 0.0
+    if i * DT < pre_lat_s:
+      lat = 3.0
+    out = c.step(v, True, False, False, False, lat)
+    outs.append(out)
+    trace.append((c.stopping, c.alert))
+    v = max(v + min(0.0, out) * DT, 0.0)
+    s += v * DT
+  return c, v0 - v, outs, trace
+
+
+@pytest.mark.parametrize("stage", [1, 2])
+def test_receding_phantom_is_released_and_bounded(stage):
+  """review D4: a false curve that stays 120 m ahead used to brake until the driver intervened (~10 m/s in 10 s at
+  stage 1). Now, once the car has driven past where it was (+1 s) with no lateral, the application is released, the
+  episode gets no further effect and no alert (none from the verdict on, also during the release ramp)."""
+  c, shed, outs, trace = phantom_run(stage)
+  assert c.stopping == "phantom" and c.inhibit and not c.alert
+  assert shed < (6.5 if stage == 1 else 10.0)              # 6.0 / 9.6 m/s (no lag) to drive 145 m, then nothing more
+  assert all(o == math.inf for o in outs[-100:])           # the last 5 s: no effect at all
+  first = next(i for i, (st, _) in enumerate(trace) if st == "phantom")
+  assert any(al for _, al in trace[:first])                # it had alerted before (a too-fast curve ahead) ...
+  assert not any(al for _, al in trace[first:])            # ... and never once the curve is judged not there
+
+
+def test_lateral_from_a_previous_curve_does_not_confirm_a_phantom():
+  """only lateral realised near the binding point counts: still turning out of a previous curve when the brake starts
+  (an S-bend's first half) is no evidence that the curve ahead is there."""
+  c, _, _, _ = phantom_run(1, pre_lat_s=2.0)
+  assert c.stopping == "phantom"
+
+
+def test_real_curve_with_lateral_is_not_a_phantom():
+  c, shed, _, _ = phantom_run(1, receding=False, lateral=True, v0=27.0, R=128.0, x0=180.0, secs=14.0)
+  assert c.stopping == "" and shed > 3.0
+
+
+def test_imminent_phantom_released_after_the_grace():
+  """a curve that stays just ahead (< 1.5 s) without the car ever turning: released T_GRACE after arrival; its alert
+  (still projecting > 2.8 at the verdict) goes off on the verdict frame, not after the release ramp."""
+  c, shed, _, trace = phantom_run(1, receding=True, x0=25.0, R=120.0, secs=12.0)
+  assert c.stopping == "phantom" and shed < 6.0
+  first = next(i for i, (st, _) in enumerate(trace) if st == "phantom")
+  assert trace[first - 1][1]                               # alerting up to the verdict ...
+  assert not any(al for _, al in trace[first:])            # ... and not from it on
+
+
+def test_a_turning_car_confirms_a_curve_that_stays_ahead():
+  """a long loop ramp: the plan keeps showing the curve ahead (the phantom's receding signature) but the car IS turning
+  like it (realised lateral >= LAT_REAL_FRAC of the prediction): that is a real curve, never released as a phantom."""
+  c = armed(stage=1)
+  R, v, k = 150.0, 27.0, 1.0 / 150.0
+  drive(c, 200, v, a_pred=v * v * k, a_req=1.0, k_bind=k, s_bind=100.0, cur_lat=v * v / R)
+  assert c.stopping == "" and c.state == cs.BRAKING
+
+
+def test_a_re_entry_keeps_the_phantom_clock():
+  """the demand dips (released) and comes back before the brake is off: the re-entry is the SAME application, so the
+  phantom rule keeps counting from where braking began -- a flickering phantom cannot restart its own clock."""
+  c = armed(stage=1)
+  kw = {"a_pred": 4.0, "k_bind": 0.01, "s_bind": 100.0}
+  drive(c, 24, 27.0, a_req=1.0, **kw)                      # 1.2 s of brake (past the dwell)
+  drive(c, 10, 27.0, a_req=0.1, **kw)                      # 0.5 s below 0.3: released
+  assert c.state == cs.RELEASING
+  drive(c, 2, 27.0, a_req=0.1, **kw)
+  drive(c, 1, 27.0, a_req=1.0, **kw)                       # back during the release ramp: a re-entry
+  assert c.state == cs.BRAKING
+  drive(c, 63, 27.0, a_req=1.0, **kw)                      # 5.0 s after braking began: arrival was at 4.7 s
+  assert c.stopping == "phantom"
+
+
+def test_lateral_lag_at_the_binding_point_is_not_a_phantom():
+  """the arrival margin T_ARRIVE: the car reaches the point it braked for, the model now reads the curve's tight part
+  further ahead (>= 1.5 s), and the car's lateral builds up 0.6 s after the point (vehicle response). Judging at the
+  point itself would release a real, tightening curve; one second of travel later the lateral is there."""
+  c = armed(stage=1)
+  v, k = 27.0, 1.0 / 150.0
+  kw = {"a_pred": v * v * k, "a_req": 1.2, "k_bind": k, "s_bind": 60.0}
+  n_at_point = int(60.0 / (v * DT)) + 1                    # the car reaches s0 = 60 m
+  drive(c, n_at_point + int(0.6 / DT), v, **kw)
+  assert c.stopping == ""
+  drive(c, 40, v, cur_lat=2.5, **kw)                       # turning now: 2.5 >= 0.35 * v^2 * k = 1.70
+  assert c.stopping == "" and c.state == cs.BRAKING
+
+
+def test_a_stopped_application_does_not_rebrake_after_a_planner_reset():
+  """after the time cap (or the phantom rule) has stopped an application, a planner reset on the way out (active False,
+  which ends a brake without the release ramp) must not clear that verdict: the same curve's demand, however large,
+  never brakes again."""
+  c = armed()
+  drive(c, int(cs.BRAKE_MAX_S / DT) + 2, 27.0, a_pred=4.0, a_req=1.6, cur_lat=3.0)
+  assert c.stopping == "time_cap" and c.state == cs.RELEASING
+  drive(c, 1, 27.0, a_pred=4.0, a_req=1.6, cur_lat=3.0, active=False)
+  assert c.state == cs.ARMED
+  outs = drive(c, 40, 27.0, a_pred=4.0, a_req=1.6, cur_lat=3.0)
+  assert all(o == math.inf for o in outs) and c.inhibit
+
+
+def test_one_application_is_capped_in_time():
+  """backstop: an application never brakes longer than BRAKE_MAX_S (12 s; the corpus' longest true one brakes 8.8 s),
+  so it never sheds more than cap * 12 s; then no effect until that curve is passed."""
+  c = armed()
+  outs = drive(c, 300, 27.0, a_pred=4.0, a_req=1.0, cur_lat=3.0)
+  assert c.stopping == "time_cap" and c.inhibit
+  assert 11.9 <= braking_frames(outs) * DT <= 12.0 + 0.8   # 12 s, then the release ramp
+  assert all(o == math.inf for o in outs[-20:])
 
 
 def test_brake_release_rate_bounded_even_with_a_fast_a_req_filter(monkeypatch):
@@ -389,6 +670,25 @@ def test_below_v_off_no_effect():
   c = armed(v=27.0)
   outs = drive(c, 5, cs.V_OFF - 0.1, a_pred=4.0, a_req=1.0)
   assert all(o == math.inf for o in outs)
+
+
+def test_v_off_band_no_toggling():
+  """below V_OFF the stage lets go of the curve and takes it back only at >= V_OFF + V_OFF_BAND: a speed hovering
+  around 8 m/s in a tight curve does not switch the stage (nor SCC-V) on and off every frame."""
+  v = FakeVision()
+  c = CurveSpeedPreview(stage=1, scc_vision=v)
+  run_with_vision(c, v, 20, 27.0, a_pred=4.0, a_req=1.0)
+  assert c.state == cs.BRAKING and not v.enabled
+  outs, seen = [], []
+  for i in range(40):
+    sp = cs.V_OFF - 0.1 if i % 2 == 0 else cs.V_OFF + 0.9 * cs.V_OFF_BAND
+    outs += drive(c, 1, sp, a_pred=4.0, a_req=1.0)
+    v._update_params()
+    seen.append(v.enabled)
+  assert all(o == math.inf for o in outs) and all(seen)     # let go once, no toggling inside the band
+  outs = drive(c, 1, cs.V_OFF + cs.V_OFF_BAND, a_pred=4.0, a_req=1.0)
+  v._update_params()
+  assert outs[-1] < math.inf and not v.enabled              # back at the top of the band: the stage has the curve
 
 
 # --- the alert ------------------------------------------------------------------------------------------------------

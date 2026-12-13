@@ -167,14 +167,47 @@ class TestCurveSpeedThroughPlanner(OpenpilotTestCase):
     _, _, ev, _, _ = lockstep(frames, None, 1)
     self.assertFalse(any(EventNameSP.curveSpeedTooFast in e for e in ev))
 
-  def test_scc_vision_forced_off_only_when_on(self):
+  def test_scc_vision_runs_below_the_entry_floor_and_yields_only_to_an_episode(self):
+    """review D3, the real planner and the real SCC-V (its param forced on): at 12 m/s, below the stage's 15 m/s entry
+    floor, SCC-V runs exactly as without the stage (same states incl. ENTERING, bit-identical ask); at 25 m/s it is
+    disabled while the stage holds the curve and enabled again after the episode (never both, never neither)."""
+    class ParamsOn:
+      def get_bool(self, key):
+        return True
+
     off, on = make_planner(0), make_planner(1)
-    sm = planner_sm(25., 200., 1. / 150.)
-    for _ in range(3):
+    for p in (off, on):
+      p.scc.vision.params = ParamsOn()
+    states_off, states_on = [], []
+    for kw in approach(12., 120., 1. / 40., 60):
+      sm = planner_sm(**kw)
       off.update(sm)
       on.update(sm)
-    self.assertFalse(on.scc.vision.enabled)
-    self.assertEqual(off.scc.vision.enabled, off.scc.vision.params.get_bool("SmartCruiseControlVision"))
+      states_off.append(int(off.scc.vision.state))
+      states_on.append(int(on.scc.vision.state))
+      self.assertEqual(float(off.output_a_target), float(on.output_a_target))
+    self.assertEqual(states_off, states_on)
+    VS = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
+    self.assertIn(int(VS.entering), states_on)
+    self.assertEqual(on.curve_speed.state, cs.IDLE)
+
+    p = make_planner(1)
+    p.scc.vision.params = ParamsOn()
+    seen = []
+    for kw in approach(25., 230., 1. / 128., 80) + approach(25., 400., 0., 260):
+      p.update(planner_sm(**kw))
+      seen.append((p.curve_speed.state, bool(p.scc.vision.enabled), p.curve_speed.sccv_suppress))
+    held = [i for i, (st, _, _) in enumerate(seen) if st in (cs.ARMED, cs.BRAKING, cs.RELEASING, cs.RISE)]
+    self.assertTrue(held)
+    self.assertTrue(all(not seen[i][1] for i in held if i > held[0]))   # disabled from the frame after the arming
+    self.assertEqual(p.curve_speed.state, cs.IDLE)
+    self.assertTrue(seen[-1][1] and not seen[-1][2])                     # back after the episode
+    # SCC-V is disabled only by the gate (its read lags the stage's decision by one frame) -- after its first param read
+    self.assertTrue(all(en or sup or seen[i - 1][2] for i, (_, en, sup) in enumerate(seen) if i >= 2))
+    # and the gate suppresses only while the stage holds the curve (never neither)
+    for st, _, sup in seen:
+      if sup:
+        self.assertIn(st, (cs.ARMED, cs.BRAKING, cs.RELEASING, cs.RISE))
 
   def test_reset_planner_passes_through(self):
     frames = approach(27., 230., 1. / 128., 40)

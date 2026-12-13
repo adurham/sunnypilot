@@ -29,14 +29,30 @@ States (one episode per curve):
              -1.5 m/s^3 (-2.0 when a_req at the brake start >= 1.2), release +0.8 m/s^3; the 0.30-0.40 gap is STEPPED
              across (-0.30 <-> -0.45), never ramped through; >= 1.0 s dwell; brake -> coast only after a_req < 0.3 for
              0.5 s; one brake application per curve (a second only for a new demand >= 1.2)
+             CONFIRM-OR-ABORT (review D2): if the demand is gone (a_req < 0.3 on 2 frames) within the first 0.3 s of an
+             application or of a re-entry -- before the brake bites through the actuator dead time -- it is aborted
+             through the release ramp, no dwell; an aborted FIRST application does not count as the curve's one.
+             PHANTOM RELEASE (review D4): once the car has driven past where the binding point was when braking began
+             (+ T_ARRIVE of travel), the binding point is still >= T_IMMINENT ahead and the lateral the car realised
+             since then stayed below LAT_REAL_FRAC of the predicted v^2*kappa (or the point stayed imminent for T_GRACE
+             without any): the curve is not there. Backstop: one application never brakes longer than BRAKE_MAX_S.
+             Either -> release ramp, then no effect and no alert until that curve is passed (like a gas press).
     RISE     after the curve (a_pred and the current lateral < 1.5, nothing to shed, for 1 s) the accel cap rises at
              0.5 m/s^3 from where it was until it no longer binds -> IDLE
 A lane change ignores the first 3 s of the plan; a gas press ends the episode's effect until that curve is passed.
-PREDICTIVE ALERT "Too fast for the curve ahead": the projected peak lateral, braking at the cap after T_ACT, > 2.8.
+PREDICTIVE ALERT "Too Fast for the Curve Ahead": the projected peak lateral, braking at the cap after T_ACT, > 2.8.
+Priority.LOWEST (events.py): every other alert wins over it in either order (AlertManager breaks a priority tie by the
+newer start, so LOWER would still hide an FCA11 permanent alert raised before it).
 
 Switch (no Params key, no libparams rebuild): the file SWITCH_FILE holds "1" (stage 1: cap 1.0 + alert) or "2" (stage 2:
-cap 1.5 + alert); absent, unreadable or anything else = OFF. Read ONCE when the planner starts. While this feature is on,
-SCC-V is forced off (two curve controllers fight): its param read is replaced by a constant False on that one instance.
+cap 1.5 + alert); absent, unreadable or anything else = OFF. Read ONCE when the planner starts.
+SCC-V (review D3): it stays as the owner set it EXCEPT while this stage holds a curve episode with an effect (armed,
+braking, releasing or rising, the planner active, not inhibited, not below the V_OFF band; the stage only ARMS at >= 15
+m/s): two curve controllers must not fight over one curve, and no curve is left with neither -- SCC-V comes back on the
+frame the stage lets go (the episode ends, a gas press, a phantom / time-cap release, the planner resets, below V_OFF, or
+this stage fails). No chatter: the episode's edges are debounced (arm >= 0.25-1.0 s, end after 1.0 s), the gas /
+phantom / failure releases latch for the curve, and the V_OFF edge has a band: below V_OFF the stage lets go, and takes
+the curve back only at >= V_OFF + V_OFF_BAND (the stage's own effect follows the same band).
 
 Containment: OFF reads no message field and returns the ask object itself (the planner is bit-identical). ON: any
 exception passes the ask through unmodified and latches the feature off for the drive (one log line). Telemetry is
@@ -74,6 +90,7 @@ V_SLOW = 20.0
 BLINKER_ARM_FACTOR = 0.5
 V_ENTER = 15.0         # m/s: arm only at or above
 V_OFF = 8.0            # m/s: below, the candidate has no effect (e2e and the MPC own low speed)
+V_OFF_BAND = 1.0       # m/s: ... and it takes effect again only at >= V_OFF + this (no toggling at V_OFF)
 LC_IGNORE_T = 3.0      # s of plan ignored while a lane change is in progress
 LC_STATES = (2, 3)     # LaneChangeState laneChangeStarting / laneChangeFinishing
 V_PLAN_MIN = 5.0       # m/s: plan points the model itself plans below this are a stop/turn the e2e owns
@@ -95,6 +112,15 @@ A_BRAKE_OFF = 0.3
 BRAKE_OFF_S = 0.5
 BRAKE_DWELL_S = 1.0
 A_REBRAKE = 1.2        # a second application inside one curve needs a new demand this large
+CONFIRM_S = 0.3        # s: confirm-or-abort window of an application / re-entry (< the 0.33 s measured dead time)
+CONFIRM_OFF_FRAMES = 2 # consecutive frames of a_req < A_BRAKE_OFF inside the window that abort it
+T_ARRIVE = 1.0         # s of travel past the binding point seen at the brake start: the car is in the curve by then
+T_IMMINENT = 1.5       # s: a binding point at least this far ahead after T_ARRIVE = the curve keeps receding
+T_GRACE = 2.0          # s after T_ARRIVE: a binding point that stays imminent but never brings any lateral = no curve
+LAT_REAL_FRAC = 0.35   # realised lateral below this share of the predicted v^2*kappa since the arrival window = no curve
+BRAKE_MAX_S = 12.0     # s: backstop, one application's braking time, so its shed is <= cap * 12 s (12 / 18 m/s). Corpus:
+                       # the longest true application brakes 8.8 s (open loop, 35 true of 37); a real highway-to-loop
+                       # ramp shed (~18 m/s at stage 2, 0000018f 4:23) rules out a lower shed cap
 TAU_REQ_DOWN = 2.5     # s: the brake target follows a rising a_req at once and a falling one with this time constant
                        # (the model under-reads the far curve and tightens it as it gets closer: d9 20:10-20:11 a_req fell
                        # 1.36 -> 0.72 and came back at 1.7-2.4; following it down cost the ramp ~1.5 m/s at the onset)
@@ -122,18 +148,24 @@ def read_stage(path: str = SWITCH_FILE) -> int:
   return int(txt) if txt in ("1", "2") else 0
 
 
-def disable_scc_vision(vision) -> None:
-  """SCC-V off on THIS instance while CurveSpeedPreview runs: upstream SmartCruiseControlVision re-reads its enable param
-  in _update_params() every few seconds; the instance's method is wrapped so the read still happens and is then
-  overridden by False (its state machine goes `disabled` and its v_target is V_CRUISE_UNSET)."""
+def gate_scc_vision(vision, owner) -> None:
+  """SCC-V stays as the owner set it, except while `owner.sccv_suppress` (this stage holds a curve episode) and unless
+  `owner.failed`. Upstream SmartCruiseControlVision calls _update_params() every frame and
+  re-reads its enable param every PARAMS_UPDATE_PERIOD; the instance's method is wrapped: the param's last value is
+  restored, the real read runs (and may refresh it), the value is remembered, and only then a suppression applies
+  (`enabled` False -> its state machine goes `disabled` on that same frame, its v_target is V_CRUISE_UNSET; back to the
+  param's value -> `enabled` again on the next frame, then its own entering/turning logic)."""
   orig = vision._update_params
+  owner._sccv_param = bool(vision.enabled)
 
-  def _forced_off():
+  def _gated():
+    vision.enabled = owner._sccv_param
     orig()
-    vision.enabled = False
+    owner._sccv_param = bool(vision.enabled)
+    if owner.sccv_suppress and not owner.failed:
+      vision.enabled = False
 
-  vision._update_params = _forced_off
-  vision.enabled = False
+  vision._update_params = _gated
 
 
 class CurveSpeedPreview:
@@ -146,11 +178,12 @@ class CurveSpeedPreview:
     self.enabled = self.stage in STAGE_CAP
     self.cap = STAGE_CAP.get(self.stage, 0.0)
     self.failed = False
+    self._sccv_param = False
     self.reset()
     if self.enabled and scc_vision is not None:
-      disable_scc_vision(scc_vision)
+      gate_scc_vision(scc_vision, self)
     if self.enabled:
-      cloudlog.event("curve_speed", ev="start", stage=self.stage, cap=self.cap, scc_vision_forced_off=scc_vision is not None)
+      cloudlog.event("curve_speed", ev="start", stage=self.stage, cap=self.cap, scc_vision_gated=scc_vision is not None)
 
   def reset(self) -> None:
     self.state = IDLE
@@ -172,6 +205,18 @@ class CurveSpeedPreview:
     self.k_bind = 0.0
     self.peak_proj = 0.0
     self.cur_lat = 0.0
+    # one brake application (review D2 / D4): confirm window, where it started, how far the car has driven since, the
+    # lateral the car realised near the binding point, and why it is being stopped early (if it is)
+    self.ca_t = 0.0
+    self.fresh = False            # the application in progress is the curve's first (an abort un-counts it)
+    self.app_s0 = math.nan
+    self.app_k0 = 0.0
+    self.app_d = 0.0
+    self.app_lat = 0.0
+    self.app_arrive_t = -1.0      # s since the car passed s0 + v*T_ARRIVE (-1: not yet)
+    self.stopping = ""            # "" or why the application is released early: "phantom" / "time_cap"
+    self.sccv_suppress = False    # read by gate_scc_vision's wrapper (one frame later)
+    self.slow = False             # below V_OFF, until back at >= V_OFF + V_OFF_BAND
 
   def _log(self, ev: str, v_ego: float) -> None:
     try:
@@ -232,6 +277,54 @@ class CurveSpeedPreview:
 
   def step(self, v_ego: float, active: bool, gas: bool, left_blinker: bool, right_blinker: bool, cur_lat: float) -> float:
     """Advance one planner frame on the values evaluate() left. Returns the accel cap (+inf = no effect)."""
+    out = self._step(v_ego, active, gas, left_blinker, right_blinker, cur_lat)
+    self._update_sccv_gate(v_ego, active)
+    return out
+
+  def _update_sccv_gate(self, v_ego: float, active: bool) -> None:
+    """SCC-V is suppressed exactly while this stage holds a curve episode with an effect (it only arms at >= V_ENTER):
+    never two curve controllers on one curve, never none (review D3). Debounced by the episode itself, the latches and
+    the V_OFF band (see the module docstring)."""
+    holds = (self.state in (ARMED, BRAKING, RELEASING, RISE) and active and not self.slow and not self.inhibit
+             and not self.failed)
+    if holds != self.sccv_suppress:
+      self.sccv_suppress = holds
+      self._log("sccv_off" if holds else "sccv_back", v_ego)
+
+  def _start_application(self, first: bool, new: bool) -> None:
+    """first: the curve's first application (an abort un-counts it); new: a new application (from ARMED) starts its own
+    phantom tracking, a re-entry from RELEASING (new False) is the same application and only restarts the confirm
+    window."""
+    self.ca_t = 0.0
+    self.fresh = first
+    if new:
+      # no binding point (impossible with a_req >= A_BRAKE_ON from evaluate()): no arrival check, the time cap stays
+      self.app_s0 = float(self.s_bind) if math.isfinite(self.s_bind) else math.inf
+      self.app_k0 = abs(float(self.k_bind))
+      self.app_d = 0.0
+      self.app_lat = 0.0
+      self.app_arrive_t = -1.0
+      self.stopping = ""
+
+  def _track_application(self, v_ego: float) -> str:
+    """Distance driven and lateral realised since the application started; returns why it must stop early, or ""."""
+    v = max(v_ego, 1.0)
+    self.app_d += v_ego * self.dt
+    if self.app_d >= self.app_s0 - v * 0.5:
+      self.app_lat = max(self.app_lat, self.cur_lat)
+    if self.brake_t >= BRAKE_MAX_S - EPS:
+      return "time_cap"
+    if self.app_d < self.app_s0 + v * T_ARRIVE:
+      return ""
+    self.app_arrive_t = 0.0 if self.app_arrive_t < 0.0 else self.app_arrive_t + self.dt
+    if self.app_lat >= LAT_REAL_FRAC * v * v * self.app_k0:
+      return ""                           # the car is turning like the predicted curve: it is real
+    ahead = self.s_bind / v if math.isfinite(self.s_bind) else math.inf
+    if ahead >= T_IMMINENT or self.app_arrive_t >= T_GRACE - EPS:
+      return "phantom"                    # driven past it, no lateral, and it keeps receding (or never came)
+    return ""
+
+  def _step(self, v_ego: float, active: bool, gas: bool, left_blinker: bool, right_blinker: bool, cur_lat: float) -> float:
     self.cur_lat = cur_lat
     in_curve = self.a_pred >= A_HOLD_LAT or cur_lat >= A_HOLD_LAT or self.a_req > A_REQ_EPS
 
@@ -243,9 +336,16 @@ class CurveSpeedPreview:
       self.output = math.inf
       self._to(IDLE, v_ego)
 
-    # 2. no effect while the planner is reset, below V_OFF, or inhibited: a running brake application ends (no ramp: a
-    #    reset planner re-seeds its own ask), the episode itself keeps being tracked so its end test still works
-    if not active or v_ego < V_OFF or self.inhibit:
+    # 2. no effect while the planner is reset, below V_OFF (until back at V_OFF + V_OFF_BAND), or inhibited: a running
+    #    brake application ends (no ramp: a reset planner re-seeds its own ask), the episode itself keeps being tracked
+    #    so its end test still works
+    if v_ego < V_OFF:
+      self.slow = True
+    elif v_ego >= V_OFF + V_OFF_BAND:
+      self.slow = False
+    if self.stopping and self.state == ARMED:
+      self.inhibit = True                 # a phantom / capped episode never brakes again (also after a planner reset)
+    if not active or self.slow or self.inhibit:
       if self.state in (BRAKING, RELEASING):
         self._to(ARMED, v_ego)
       elif self.state == RISE:
@@ -288,6 +388,7 @@ class CurveSpeedPreview:
         self.j_onset = J_ONSET_HARD if self.a_req >= A_HARD else J_ONSET
         self.brake_t = 0.0
         self.off_cnt = 0
+        self._start_application(first=not self.applied, new=True)
         self.applied = True
         self._to(BRAKING, v_ego)
         # step ACROSS the gap to the shallowest brake ask; the ramp toward the target starts on the next frame
@@ -300,8 +401,19 @@ class CurveSpeedPreview:
         self.output = HOLD_CAP_MAX
     elif self.state == BRAKING:
       self.brake_t += self.dt
+      self.ca_t += self.dt
       self.off_cnt = self.off_cnt + 1 if self.a_req < A_BRAKE_OFF else 0
-      if self.brake_t >= BRAKE_DWELL_S - EPS and self.off_cnt * self.dt >= BRAKE_OFF_S - EPS:
+      why = self._track_application(v_ego)
+      # confirm-or-abort: the demand that started it is gone again before the brake can have bitten
+      abort = self.ca_t < CONFIRM_S - EPS and self.off_cnt >= CONFIRM_OFF_FRAMES
+      if why and not self.stopping:
+        self.stopping = why
+        self._log(why, v_ego)
+      if abort or self.stopping or (self.brake_t >= BRAKE_DWELL_S - EPS and self.off_cnt * self.dt >= BRAKE_OFF_S - EPS):
+        if abort:
+          if self.fresh:
+            self.applied = False          # not the curve's one application: a real demand may still brake
+          self._log("abort", v_ego)
         self._to(RELEASING, v_ego)
         self._release_step(v_ego)
       else:
@@ -309,23 +421,31 @@ class CurveSpeedPreview:
         hi = self.output + J_RELEASE * self.dt
         self.output = float(min(max(self._brake_target(), lo), hi, A_BRAKE_MIN))
     elif self.state == RELEASING:
-      if self.a_req >= A_BRAKE_ON:
+      why = self._track_application(v_ego)
+      if why and not self.stopping:
+        self.stopping = why
+        self._log(why, v_ego)
+      if self.a_req >= A_BRAKE_ON and not self.stopping:
         self._to(BRAKING, v_ego)          # the same application: the demand came back before the brake was off
         self.off_cnt = 0
+        # after an abort (applied False) this re-entry becomes the curve's one application
+        self._start_application(first=not self.applied, new=False)
+        self.applied = True
         self.output = float(min(max(self._brake_target(), self.output - self.j_onset * self.dt), A_BRAKE_MIN))
       else:
         self._release_step(v_ego)
 
-    # 5. the predictive alert: even braking at the cap, the curve ahead is too fast
+    # 5. the predictive alert: even braking at the cap, the curve ahead is too fast (never for a curve judged not there)
+    live = self.state in EPISODE and not self.stopping
     if self.alert:
-      if self.state in EPISODE and self.peak_proj >= A_ALERT_OFF:
+      if live and self.peak_proj >= A_ALERT_OFF:
         self.alert_cnt = 0
       else:
         self.alert_cnt += 1
-        if self.alert_cnt >= ALERT_OFF_FRAMES or self.state not in EPISODE:
+        if self.alert_cnt >= ALERT_OFF_FRAMES or not live:
           self.alert, self.alert_cnt = False, 0
           self._log("alert_off", v_ego)
-    elif self.state in EPISODE and self.peak_proj > A_ALERT:
+    elif live and self.peak_proj > A_ALERT:
       self.alert_cnt += 1
       if self.alert_cnt >= ALERT_ON_FRAMES:
         self.alert, self.alert_cnt = True, 0
@@ -344,6 +464,8 @@ class CurveSpeedPreview:
     if nxt >= A_BRAKE_MIN - EPS:
       self.output = A_COAST               # step ACROSS the gap, never ramp through it
       self._to(ARMED, v_ego)
+      if self.stopping:                   # a phantom / capped application: no effect until this curve is passed
+        self.inhibit = True
     else:
       self.output = nxt
 
@@ -357,6 +479,7 @@ class CurveSpeedPreview:
       self.end_cnt = 0
       self.applied = False
       self.inhibit = False
+      self.stopping = ""
       self.alert = False
       if math.isfinite(self.output) and self.output < RISE_END:
         self._to(RISE, v_ego)
@@ -385,6 +508,7 @@ class CurveSpeedPreview:
       return a_target
     except Exception as e:
       self.failed = True
+      self.sccv_suppress = False          # SCC-V back at once (gate_scc_vision also checks `failed`)
       try:
         cloudlog.error("fork: curve_speed failed (%s); latched OFF for this drive, the ask passes through", type(e).__name__,
                        exc_info=e)
