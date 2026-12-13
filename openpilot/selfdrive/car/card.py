@@ -212,8 +212,9 @@ class Car:
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
     CS_SP = convert_to_capnp(CS_SP)
-    # L5 A: record the FCA11 braking-unavailable latch for this onroad session on its edges (never raises)
-    self.fca11_latch_hook.step(CS_SP)
+    # L5 A: record the FCA11 braking-unavailable latch for this onroad session on its edges (never raises); L5 X5: and
+    # log each finished refusal-wall burst with the panda's own state (the previous loop's pandaStates, log-only)
+    self.fca11_latch_hook.step(CS_SP, self.sm['pandaStates'])
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)

@@ -205,6 +205,19 @@ FCA11_LATCH_REASON_REQUALIFIED = 0x80  # OR-ed in on the clear: the L5 panda re-
 # cut would hand pedal long back with no brakes (the 1a0 shape). It can only make the heal stricter. (The L5 B panda
 # re-arm is SHELVED: pandad's sources are dev's again, matching the prebuilt binary the car runs.)
 FCA11_ECHO_MATCH_FRAMES = 10           # E: an accepted echo must match one of our actuating frames of the last 100 ms
+# L5 X5 (post-review item 4, 2026-12-12): NO GRACE for the refusal-wall class, and the wall is STICKY. The ruled grace
+# was 2 x the longest self-healed burst on routes 167 + 1c5, ceiling 0.5 s: 167 @607.5 healed 0.90-1.00 s after its
+# first refused frame (onroadEventsSP shows the latch up without a break; the panda refused only ~60 ms, the rest was the
+# driver's gas hold-off + the onset debounce, which no grace can skip), so the formula asks 1.8-2.0 s > 0.5 s and the
+# class gets none (l5-latch/grace/REPORT.md). A wall therefore drops long at once (L5 A), and once it has surfaced (the
+# takeover has fired) no HEAL clears it in this card instance - not an accepted echo of our own frame, not a probation
+# window closing: the next onroad session does (stop in P, car off and on). The one exception is the 0053 divergence
+# attribution, which says the refusals were never a wall but the camera's hand-back (FORK rows 82/89: a camera hand-back
+# never latches until the next ignition). The pedal-fault source keeps its E-proof heal. Every wall burst is logged once.
+FCA11_WALL_BURST_LOG_MAX = 8           # finished wall-burst records kept for the superproject logger (pop_wall_bursts)
+FCA11_WALL_BURST_BYTES_MAX = 6         # refused frames recorded per burst
+FCA11_WALL_BURST_QUIET_FRAMES = 50     # a burst with no refused frame for 0.5 s is over
+FCA11_WALL_ENGAGE_EDGE_FRAMES = 20     # first refusal within 0.2 s of longActive rising: the engage-edge race class
 
 # *** 0045 (PROPOSAL, OWNER DECISION): the car-layer half of the pedal-fault guards ***
 # Mirrors safety/modes/hyundai.h exactly (the 0042 design rule: the two layers must not drift). Off unless the owner sets
@@ -2065,6 +2078,12 @@ class Fca11LongBrake:
     # actuating echo resets the streak and self-heals the flag (the wall is gone). No send gating rides on this.
     self._refused_streak = 0
     self._refused_cut = False
+    # L5 X5: a surfaced wall holds until the next card instance; the refusal run in progress and the finished records
+    self._wall_sticky = False
+    self._burst = None
+    self.wall_bursts = deque(maxlen=FCA11_WALL_BURST_LOG_MAX)
+    self._burst_ctx = {}               # the last update()'s context a new burst is stamped with
+    self._long_on_frame = None         # the frame longActive last rose
     # 0053: the NON-LATCHING camera hand-back (see the FCA11_CAM_* block). `cam_brake` = the camera is braking (a
     # braking-class bus-2 0x38D within the last FCA11_CAM_RESUME_FRAMES camera frames): no 0x38D of ours goes out at
     # all and the pedal command is forced to 0. `_cam_quiet` = non-braking camera frames since the last braking one
@@ -2640,6 +2659,12 @@ class Fca11LongBrake:
       refused = 0
       if self._actuating:
         self._refused_streak = 0
+    # L5 X5 (log-only): a refused actuating frame the camera does not own opens / extends the wall-burst record; an
+    # accepted echo of OUR frame ends a run that never surfaced (a 1-2 frame blip, not a wall: nothing is logged).
+    if refused and self._actuating:
+      self._burst_refused([bytes(dat) for src, dat in echoes if int(src) == 192 and len(dat) == 8 and dat[1] != 0])
+    elif accepted and self._burst is not None and not self._burst["latched"]:
+      self._burst = None
     # 0053 divergence guard: an ACCEPTED 0x38D of any shape arms it (the panda is in FCA11-long and taking frames) and
     # breaks a refused-passive streak; a REFUSED PASSIVE echo while we believe the camera is NOT braking extends it.
     if any(int(src) == 128 and len(dat) == 8 for src, dat in echoes):
@@ -2741,6 +2766,65 @@ class Fca11LongBrake:
     self._probation_refused = 0
     self._probation_cut = False
 
+  # ---- L5 X5: the sticky wall's burst record (log-only: nothing below gates a send or the pedal) ----
+
+  def _burst_refused(self, frames) -> None:
+    f = self._frame_last
+    if self._burst is None:
+      self._burst = {"first_frame": f, "last_frame": f, "n_refused": 0, "refused": [], "latched": False,
+                     "latch_frame": None, "source": None, **self._burst_ctx}
+    b = self._burst
+    b["last_frame"] = f
+    b["n_refused"] += len(frames)
+    for d in frames:
+      if len(b["refused"]) < FCA11_WALL_BURST_BYTES_MAX:
+        b["refused"].append(d.hex())
+
+  def _burst_surfaced(self, frame: int) -> None:
+    """The wall has just surfaced (fca11_unavailable with the refused source): the takeover fires on this frame."""
+    if self._burst is None:   # a probation trip across runs, or a restored latch: stamp what this frame knows
+      self._burst = {"first_frame": frame, "last_frame": frame, "n_refused": 0, "refused": [], **self._burst_ctx}
+    self._burst.update(latched=True, latch_frame=frame, source="probation" if self._probation_cut else "streak")
+
+  @staticmethod
+  def _burst_class(b) -> str:
+    """The car layer's view of why the panda refused (the panda's own state is added by the superproject logger)."""
+    if b.get("cam_brake") or b.get("cam_tail"):
+      return "camera"
+    if b.get("gas") or b.get("gas_holdoff") or b.get("gas_seen"):
+      return "gas"
+    s = b.get("since_long_on")
+    if s is not None and s <= FCA11_WALL_ENGAGE_EDGE_FRAMES:
+      return "engage_edge"
+    return "unexplained"
+
+  def _burst_step(self, long_active: bool, frame: int, gas: bool = False) -> None:
+    b = self._burst
+    if b is None:
+      return
+    # the panda sees a driver's gas edge before openpilot does (route 167 @607.5): a press at any point of the burst
+    b["gas_seen"] = bool(b.get("gas_seen")) or bool(gas)
+    quiet = frame - b["last_frame"] > FCA11_WALL_BURST_QUIET_FRAMES
+    if not b["latched"]:
+      if quiet:
+        self._burst = None              # refusals stopped below the wall threshold: not a wall
+      return
+    if long_active and not quiet:
+      return
+    rec = {k: v for k, v in b.items() if k != "latched"}
+    rec.update(end_frame=frame, dur_s=round((b["last_frame"] - b["first_frame"]) * 0.01 + 0.02, 3),
+               cls=self._burst_class(b), sticky=True)
+    self.wall_bursts.append(rec)
+    self._burst = None
+    carlog.warning("fca11 WALL burst " + " ".join(f"{k}={rec[k]}" for k in sorted(rec)))
+
+  def pop_wall_bursts(self) -> list:
+    """L5 X5: the finished wall-burst records since the last call (for the superproject logger, which adds the panda's
+    own state). Bounded: at most FCA11_WALL_BURST_LOG_MAX are kept if nobody pops them."""
+    out = list(self.wall_bursts)
+    self.wall_bursts.clear()
+    return out
+
   def restore_session_latch(self, cut_source: int = FCA11_CUT_SOURCE_PEDAL) -> bool:
     """L5 A (2026-12-12): re-raise the latch in a NEW controller instance of the SAME onroad session - card restarted
     while the panda's hyundai_fca11_long_cut (cleared only by hyundai_init, i.e. the next onroad session) may still be
@@ -2754,6 +2838,7 @@ class Fca11LongBrake:
     src = int(cut_source) & (FCA11_CUT_SOURCE_PEDAL | FCA11_CUT_SOURCE_REFUSED)
     if src & FCA11_CUT_SOURCE_REFUSED:
       self._refused_cut = True
+      self._wall_sticky = True           # L5 X5: it had surfaced in the earlier card: sticky here too
     if src & FCA11_CUT_SOURCE_PEDAL or not src:
       self._pedal_cut = True
     self.fca11_unavailable = True
@@ -2808,6 +2893,9 @@ class Fca11LongBrake:
     self._attrib_hold = 0
     self._refused_streak = 0             # the refusals were the panda's hand-back, not a wall
     self._refused_cut = False
+    # L5 X5: the one clear a STICKY wall still takes - it was never a wall but the camera's hand-back, and a camera
+    # hand-back must never latch until the next ignition (FORK rows 82/89, owner)
+    self._wall_sticky = False
     self._latch_clear_why = FCA11_LATCH_REASON_CAMERA   # L5 C: log-only
     self.cam_brake = True
     self._cam_quiet = 0
@@ -4683,6 +4771,8 @@ class Fca11LongBrake:
     # 0042: surface the fail-closed loss. _pedal_cut (pedal fault) is the hyundai_fca11_long_cut latch source and
     # _refused_cut (B) is the echo-confirmed refusal wall. 0053: these two - and ONLY these two - own the PERMANENT
     # "unavailable until restart" alert; the camera owns the transient camera_braking_alert instead.
+    if self._wall_sticky:
+      self._refused_cut = True   # L5 X5: no heal path (echo, divergence, probation close) clears a wall that has surfaced
     self.fca11_unavailable = bool(self.enabled and (self._pedal_cut or self._refused_cut))
     # 0044: the SOURCE bitfield, at the same write site so the two can never disagree. 1 = pedal-fault latch,
     # 2 = echo-confirmed refusal wall, 3 = both (0 = not unavailable). Published as CarStateSP.fca11CutSource so the
@@ -4693,6 +4783,21 @@ class Fca11LongBrake:
       self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
                                (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
     self._latch_edges(CC, CS, frame)   # L5 C: the latch reason (log-only)
+    # L5 X5: a wall that surfaces is sticky from this frame (the takeover fires on it); its burst is logged once
+    if self.fca11_unavailable and self._refused_cut and not self._wall_sticky:
+      self._wall_sticky = True
+      self._burst_surfaced(frame)
+    long_now = bool(CC.longActive)
+    if long_now and self._long_on_frame is None:
+      self._long_on_frame = frame
+    elif not long_now:
+      self._long_on_frame = None
+    self._burst_step(long_now, frame, bool(CS.out.gasPressed))
+    self._burst_ctx = {"v_ego": round(float(CS.out.vEgo), 2), "planner_accel": round(float(CC.actuators.accel), 3),
+                       "gas": bool(CS.out.gasPressed), "cam_brake": bool(self.cam_brake), "cam_tail": self._cam_tail > 0,
+                       "gas_holdoff": self._gas_release_frame is not None and frame - self._gas_release_frame < GAS_HOLDOFF_FRAMES,
+                       "level": int(self._dec_last_sent), "why": str(self._last_why),
+                       "since_long_on": None if self._long_on_frame is None else frame - self._long_on_frame}
 
     # 0040: this frame's speed (km/h); the alert state machine + logger both read it.
     v_kph_now = float(CS.out.vEgo) * 3.6

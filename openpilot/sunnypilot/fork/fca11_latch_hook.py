@@ -15,11 +15,18 @@ follows the car layer's flag) would let long engage into a panda that refuses ev
     again in the new instance (Fca11LongBrake.restore_session_latch: the same SOURCES, so it clears exactly like the
     original) and on the CarState it publishes from, so the first CarStateSP already carries it.
 
+  * L5 X5: every finished refusal-WALL burst the car layer recorded (Fca11LongBrake.pop_wall_bursts: duration, refused
+    frame bytes, speed, requested accel, the car layer's own class) is logged once as cloudlog event
+    "fca11_wall_burst", with the panda's own view at that moment (pandaStates: controlsAllowed, heartbeatLost,
+    safetyTxBlocked) - the panda refusal reason as far as the host can see it. Log-only.
+
 restore() can only ever ADD a latch: a missing / unreadable / foreign record restores nothing. Every path is wrapped: a
 broken hook can never take card's loop down. Off under process replay (REPLAY), where route names repeat across runs.
 """
 import json
 import os
+
+from openpilot.common.swaglog import cloudlog
 
 SESSION_FILE = "/dev/shm/fca11_session_latch.json"
 BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
@@ -41,6 +48,8 @@ class Fca11LatchHook:
     self.enabled = bool(enabled)
     self.restored = False
     self._prev = False
+    self._brake = None                 # L5 X5: the car layer's Fca11LongBrake (set by restore) - the burst source
+    self.log_fn = cloudlog.event
 
   def session_key(self) -> tuple[str, str]:
     route = ""
@@ -57,6 +66,7 @@ class Fca11LatchHook:
       return False
     try:
       brake = getattr(getattr(CI, "CC", None), "fca11_brake", None)
+      self._brake = brake
       if brake is None or not hasattr(brake, "restore_session_latch"):
         return False
       with open(self.path) as fh:
@@ -76,10 +86,10 @@ class Fca11LatchHook:
     except Exception:  # no record (the normal case) or a broken one: restore nothing
       return False
 
-  def step(self, CS_SP) -> None:
+  def step(self, CS_SP, panda_states=None) -> None:
     """Every card frame: persist the latch on the rising edge of CarStateSP.fca11Unavailable, and drop the record on
-    the falling edge (the car layer cleared it on proof: an accepted actuating echo, or the L5 re-arm ACK), so a card
-    restarted after a clear does not bring a cleared latch back."""
+    the falling edge (the car layer cleared it on proof: an accepted echo of our own actuating frame), so a card
+    restarted after a clear does not bring a cleared latch back. L5 X5: then log any finished wall burst."""
     try:
       now = bool(getattr(CS_SP, "fca11Unavailable", False))
       if self.enabled and now and not self._prev:
@@ -88,6 +98,22 @@ class Fca11LatchHook:
         self._remove()
       self._prev = now
     except Exception:
+      pass
+    if self.enabled:
+      self._log_bursts(panda_states)
+
+  def _log_bursts(self, panda_states) -> None:
+    try:
+      pop = getattr(self._brake, "pop_wall_bursts", None)
+      recs = pop() if pop is not None else []
+      if not recs:
+        return
+      ps = panda_states[0] if panda_states else None   # card's SubMaster: the internal panda first
+      panda = {} if ps is None else {"controlsAllowed": bool(ps.controlsAllowed), "heartbeatLost": bool(ps.heartbeatLost),
+                                     "safetyTxBlocked": int(ps.safetyTxBlocked), "ignitionLine": bool(ps.ignitionLine)}
+      for rec in recs:
+        self.log_fn("fca11_wall_burst", panda=panda, **rec)
+    except Exception:  # log-only: never take card's loop down
       pass
 
   def _remove(self) -> None:

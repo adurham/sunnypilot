@@ -139,4 +139,57 @@ def test_card_wires_the_hook():
   src = open(os.path.join(os.path.dirname(__file__), "..", "..", "..", "selfdrive", "car", "card.py")).read()
   assert "self.fca11_latch_hook = Fca11LatchHook(self.params, enabled=not REPLAY)" in src
   assert src.index("self.fca11_latch_hook.restore(self.CI)") < src.index("def state_update")
-  assert "self.fca11_latch_hook.step(CS_SP)" in src
+  assert "self.fca11_latch_hook.step(CS_SP, self.sm['pandaStates'])" in src
+
+
+def _panda(allowed=False, hb_lost=False, tx_blocked=7):
+  return SimpleNamespace(controlsAllowed=allowed, heartbeatLost=hb_lost, safetyTxBlocked=tx_blocked, ignitionLine=True)
+
+
+def _wall_and_drop(brake):
+  """A real wall on the real Fca11LongBrake (braking, 3 refused echoes), then selfdrived drops long: one finished record."""
+  cp = structs.CarControl()
+  cp.enabled = cp.latActive = cp.longActive = True
+  cp.actuators.accel = -2.0
+  from opendbc.sunnypilot.car.hyundai.tests.test_fca11_long import _CS, _cam
+  for f in range(60):
+    brake.update(cp, _CS(cam=_cam()), f)
+  for f in range(60, 60 + fl.FCA11_REFUSED_STREAK_CUT):
+    brake.observe_echo([(192, brake._sent_act[-1][1])])
+    brake.update(cp, _CS(cam=_cam()), f)
+  assert brake.fca11_unavailable
+  cp.longActive = False
+  brake.update(cp, _CS(cam=_cam()), 70)
+
+
+def test_a_wall_burst_is_logged_once_with_the_panda_state(tmp_path):
+  """L5 X5: card's hook logs each finished wall burst once, as event fca11_wall_burst, with the panda's own state."""
+  h = _hook(tmp_path)
+  ci = _ci()
+  h.restore(ci)                                  # no session record: restores nothing, keeps the brake for the logger
+  calls = []
+  h.log_fn = lambda event, **kw: calls.append((event, kw))
+  _wall_and_drop(ci.CC.fca11_brake)
+  h.step(_cs_sp(True, 2), [_panda(allowed=False, tx_blocked=9)])
+  h.step(_cs_sp(True, 2), [_panda()])
+  assert len(calls) == 1, calls
+  event, kw = calls[0]
+  assert event == "fca11_wall_burst"
+  assert kw["panda"] == {"controlsAllowed": False, "heartbeatLost": False, "safetyTxBlocked": 9, "ignitionLine": True}
+  assert kw["n_refused"] == fl.FCA11_REFUSED_STREAK_CUT and len(kw["refused"]) == fl.FCA11_REFUSED_STREAK_CUT
+  for k in ("dur_s", "v_ego", "planner_accel", "cls", "first_frame", "latch_frame", "sticky"):
+    assert k in kw, k
+
+
+def test_the_burst_logger_is_off_with_the_hook_and_never_raises(tmp_path):
+  ci = _ci()
+  off = _hook(tmp_path, enabled=False)
+  off.restore(ci)
+  calls = []
+  off.log_fn = lambda event, **kw: calls.append(event)
+  _wall_and_drop(ci.CC.fca11_brake)
+  off.step(_cs_sp(True, 2), [_panda()])
+  assert calls == []
+  h = _hook(tmp_path)
+  h._brake = SimpleNamespace(pop_wall_bursts=lambda: 1 / 0)
+  h.step(_cs_sp(True, 2), None)                  # a broken source: nothing raised into card's loop

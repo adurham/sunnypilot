@@ -89,14 +89,23 @@ class TestRestore(unittest.TestCase):
     self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL, b.fca11_cut_source)
 
   def test_a_restored_latch_clears_like_the_original(self):
+    """The pedal source clears on the proof exactly like the original; a restored WALL is sticky like the original
+    (L5 X5: a surfaced wall takes no heal in-session)."""
+    b = _brake()
+    b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL)
+    sent = []
+    _upd(b, _cc(), _CS(cam=_cam()), 0, sent)
+    self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL, b.fca11_cut_source)
+    b.observe_echo([(128, sent[-1])])          # proof the panda takes OUR actuating frames
+    b.update(_cc(), _CS(cam=_cam()), 1)
+    self.assertFalse(b.fca11_unavailable)
     b = _brake()
     b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL | fl.FCA11_CUT_SOURCE_REFUSED)
     sent = []
     _upd(b, _cc(), _CS(cam=_cam()), 0, sent)
-    self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL | fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
-    b.observe_echo([(128, sent[-1])])          # proof the panda takes OUR actuating frames: both sources clear
+    b.observe_echo([(128, sent[-1])])
     b.update(_cc(), _CS(cam=_cam()), 1)
-    self.assertFalse(b.fca11_unavailable)
+    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source, "the pedal part healed, the wall holds")
 
   def test_restore_keeps_the_stored_source_and_defaults_to_pedal(self):
     b = _brake()
@@ -340,6 +349,27 @@ class TestActuatorGate(unittest.TestCase):
       self.assertEqual(0., ci.CC.gas, f"frame {g}: no throttle on a refusal-wall latch")
     self.assertTrue(cs.fca11_unavailable)
 
+  def test_the_pedal_is_zero_from_the_first_refused_frame(self):
+    """L5 X5: from the FIRST refused FCA11 frame of a wall, through its surfacing, the pedal command is 0 - and it stays
+    0 when the planner then asks for throttle (with no grace for the class, the wall drops long and is sticky)."""
+    ci = _get_ci_fca11()
+    cs = _GasCS()
+    for f in range(0, 60, 2):
+      ci.CC.create_gas_command(_gcc(-2.0), cs, f, 0)
+    f, gas = 60, []
+    for _ in range(fl.FCA11_REFUSED_STREAK_CUT):
+      cs.fca11_echoes = [(192, _act())]
+      ci.CC.create_gas_command(_gcc(-2.0), cs, f, 0)
+      gas.append(ci.CC.gas)
+      f += 2
+    cs.fca11_echoes = None
+    self.assertTrue(cs.fca11_unavailable, "control: the wall surfaced")
+    for g in range(f, f + 300, 2):
+      ci.CC.create_gas_command(_gcc(1.5), cs, g, 0)
+      gas.append(ci.CC.gas)
+    self.assertEqual([0.0] * len(gas), gas)
+    self.assertTrue(cs.fca11_unavailable, "sticky")
+
   def test_a_restored_wall_latch_gates_from_the_first_frame(self):
     ci = _get_ci_fca11()
     self.assertTrue(ci.CC.fca11_brake.restore_session_latch(fl.FCA11_CUT_SOURCE_REFUSED))
@@ -524,6 +554,136 @@ class TestHealByteMatch(unittest.TestCase):
       self.assertFalse(hasattr(b, name), name)
     self.assertFalse(any(n.startswith("FCA11_REARM_") for n in dir(fl)))
     self.assertNotIn("fca11RearmRequest", structs.CarStateSP.__dataclass_fields__)
+
+
+def _recent_ours(b):
+  """The newest actuating payload of OURS still inside the E match window (an echo of it passes E), or None."""
+  live = [d for fr, d in b._sent_act if b._frame_last - fr <= fl.FCA11_ECHO_MATCH_FRAMES]
+  return live[-1] if live else None
+
+
+class TestStickyWall(unittest.TestCase):
+  """L5 X5 (post-review item 4): NO grace for the refusal-wall class - the ruled grace, 2 x the longest self-healed burst
+  on 167 + 1c5, is 1.8-2.0 s > the 0.5 s ceiling - so a wall drops long at once (L5 A) and is STICKY: once it has
+  surfaced, nothing in this card instance clears it. A 1-2 frame refusal blip is not a wall. Every wall burst is recorded
+  once for the logger (log-only)."""
+
+  def _braking(self, b, n=60, cs=None):
+    for f in range(n):
+      b.update(_cc(), cs or _CS(cam=_cam()), f)
+    self.assertTrue(b._actuating and _recent_ours(b), "control: braking, our frames on the wire")
+    return n
+
+  def _refuse(self, b, f, n, cs=None):
+    refused = []
+    for _ in range(n):
+      d = _recent_ours(b) or _act()
+      refused.append(d)
+      b.observe_echo([(192, d)])
+      b.update(_cc(), cs or _CS(cam=_cam()), f)
+      f += 1
+    return f, refused
+
+  def _echo_ours(self, b, f, n, cc=None):
+    healed_any = False
+    for _ in range(n):
+      d = _recent_ours(b)
+      if d is not None:
+        b.observe_echo([(128, d)])
+        healed_any = True
+      b.update(cc or _cc(), _CS(cam=_cam()), f)
+      f += 1
+    self.assertTrue(healed_any, "control: E-passing echoes of our own frames were delivered")
+    return f
+
+  def test_a_surfaced_wall_holds_against_echoes_of_our_own_frames(self):
+    b = _brake()
+    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT)
+    self.assertTrue(b.fca11_unavailable)
+    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
+    for _ in range(4):
+      f = self._echo_ours(b, f, 10)
+      self.assertTrue(b.fca11_unavailable, "a surfaced wall is sticky: an accepted echo of our frame does not clear it")
+      self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
+
+  def test_the_same_echo_still_heals_the_pedal_source(self):
+    """Control that the echoes ARE the proof: with both sources latched, they clear the pedal part (3 -> 2); the wall holds."""
+    b = _brake()
+    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT)
+    b.update(_cc(), _CS(state=3, cam=_cam()), f)
+    self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL | fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
+    self._echo_ours(b, f + 1, 20)
+    self.assertFalse(b._pedal_cut, "the E-proof heal of the pedal source is unchanged")
+    self.assertTrue(b.fca11_unavailable)
+    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
+
+  def test_a_sub_threshold_blip_heals_and_is_neither_a_wall_nor_logged(self):
+    b = _brake()
+    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT - 1)
+    f = self._echo_ours(b, f, 3)
+    self.assertFalse(b.fca11_unavailable)
+    self.assertFalse(b._wall_sticky)
+    self._echo_ours(b, f, 60, cc=_cc(long_active=False))
+    self.assertEqual([], b.pop_wall_bursts())
+
+  def test_the_camera_attribution_still_clears_a_surfaced_wall(self):
+    """The one exception: the 0053 divergence attribution says the refusals were the camera's hand-back, never a wall,
+    and a camera hand-back must never latch until the next ignition (FORK rows 82/89, owner)."""
+    b = _brake()
+    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT)
+    self.assertTrue(b.fca11_unavailable and b._wall_sticky)
+    b._divergence_event()
+    b.update(_cc(), _CS(cam=_cam()), f)
+    self.assertFalse(b.fca11_unavailable)
+    self.assertFalse(b._wall_sticky)
+
+  def test_a_restored_wall_is_sticky_too(self):
+    """...and it is not a new burst: the earlier card logged it (no record from the restore itself)."""
+    b = _brake()
+    self.assertTrue(b.restore_session_latch(fl.FCA11_CUT_SOURCE_REFUSED))
+    f = self._braking(b, n=30)
+    f = self._echo_ours(b, f, 30)
+    self.assertTrue(b.fca11_unavailable)
+    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
+    b.update(_cc(long_active=False), _CS(cam=_cam()), f)
+    self.assertEqual([], b.pop_wall_bursts())
+
+  def test_one_record_per_wall_burst_when_long_drops(self):
+    b = _brake()
+    f0 = self._braking(b)
+    f, refused = self._refuse(b, f0, fl.FCA11_REFUSED_STREAK_CUT)
+    latch = f - 1
+    self.assertEqual([], b.pop_wall_bursts(), "nothing until the burst is over")
+    b.update(_cc(long_active=False), _CS(cam=_cam()), f)        # selfdrived dropped long (L5 A)
+    recs = b.pop_wall_bursts()
+    self.assertEqual(1, len(recs))
+    r = recs[0]
+    self.assertEqual(fl.FCA11_REFUSED_STREAK_CUT, r["n_refused"])
+    self.assertEqual([d.hex() for d in refused], r["refused"], "the refused frames' bytes")
+    # the echoes are observed before the frame's update: the first one lands on the last braking frame (f0 - 1)
+    self.assertEqual((f0 - 1, f - 2, latch, f, "streak", True),
+                     (r["first_frame"], r["last_frame"], r["latch_frame"], r["end_frame"], r["source"], r["sticky"]))
+    self.assertAlmostEqual(r["dur_s"], (f - 2 - (f0 - 1)) * 0.01 + 0.02)
+    self.assertEqual((20.0, -2.0, False, "unexplained"), (r["v_ego"], r["planner_accel"], r["gas"], r["cls"]))
+    b.update(_cc(long_active=False), _CS(cam=_cam()), f + 1)
+    self.assertEqual([], b.pop_wall_bursts(), "once")
+
+  def test_a_burst_with_long_still_active_ends_after_the_quiet_window(self):
+    b = _brake()
+    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT)
+    for g in range(f, f + fl.FCA11_WALL_BURST_QUIET_FRAMES + 2):
+      b.update(_cc(), _CS(cam=_cam()), g)
+    self.assertEqual(1, len(b.pop_wall_bursts()))
+
+  def test_the_car_layer_class(self):
+    """The driver's gas edge reaches the panda before openpilot (route 167 @607.5): a press seen at ANY point of the burst
+    classes it "gas"; a first refusal within 0.2 s of longActive rising is the engage-edge race (167 @232.8)."""
+    for name, n_brake, gas_at_drop, want in (("gas", 60, True, "gas"), ("engage edge", 8, False, "engage_edge"),
+                                             ("neither", 60, False, "unexplained")):
+      b = _brake()
+      f, _ = self._refuse(b, self._braking(b, n=n_brake), fl.FCA11_REFUSED_STREAK_CUT)
+      b.update(_cc(long_active=False), _CS(cam=_cam(), gas=gas_at_drop), f)
+      self.assertEqual(want, b.pop_wall_bursts()[0]["cls"], name)
 
 
 if __name__ == "__main__":
