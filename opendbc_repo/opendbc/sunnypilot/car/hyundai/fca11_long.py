@@ -68,7 +68,7 @@ from opendbc.sunnypilot.car.hyundai.values import (HYUNDAI_FCA11_LONG_MAX_DEC, H
                                                    HYUNDAI_FCA11_CAM_WARN_MASK, HYUNDAI_FCA11_CAM_QUIET_FRAMES,
                                                    HYUNDAI_FCA11_PEDAL_FAULT_GRACE_US, HYUNDAI_FCA11_PEDAL_FAULT_FRAMES,
                                                    HYUNDAI_FCA11_PEDAL_GUARD_GRACE, HYUNDAI_FCA11_PEDAL_GUARD_FRAMES,
-                                                   HYUNDAI_FCA11_PEDAL_GUARD_REARM, HYUNDAI_FCA11_PEDAL_GUARD_MASK)
+                                                   HYUNDAI_FCA11_PEDAL_GUARD_MASK)
 from opendbc.sunnypilot.car.hyundai import fca11_log
 
 FCA11_ADDR = 0x38D
@@ -199,11 +199,11 @@ FCA11_LATCH_REASON_REQUALIFIED = 0x80  # OR-ed in on the clear: the L5 panda re-
 # *** L5 E (2026-12-12): the proof-heal BYTE-MATCHES our own frame ***
 # The proof-heal (observe_echo) counts an accepted src-128 actuating 0x38D as proof the panda takes our frames again. A
 # src-128 0x38D can also be the panda FORWARDING a camera frame (route d7: one every 20 ms while openpilot sent none),
-# which proves nothing about our stream; so with E on only an accepted echo that BYTE-MATCHES one of OUR OWN actuating
-# frames of the last FCA11_ECHO_MATCH_FRAMES counts (the alive counter + checksum make ours unique). Here E still rides
-# HyundaiFca11PedalGuard bit 2 (HYUNDAI_FCA11_PEDAL_GUARD_REARM = 4, default OFF; no panda mirror bit). The L5 B panda
-# re-arm that shared that bit is SHELVED (reverted: pandad's sources are back to base, so they match the prebuilt
-# binary the car runs, and the re-arm request/ACK fields are gone from the schema).
+# which proves nothing about our stream; so only an accepted echo that BYTE-MATCHES one of OUR OWN actuating frames of the
+# last FCA11_ECHO_MATCH_FRAMES counts (the alive counter + checksum make ours unique). UNCONDITIONAL (no flag): with the
+# L5 interlock a heal re-enables longitudinal, so a forwarded camera frame healing the car layer while the panda is still
+# cut would hand pedal long back with no brakes (the 1a0 shape). It can only make the heal stricter. (The L5 B panda
+# re-arm is SHELVED: pandad's sources are dev's again, matching the prebuilt binary the car runs.)
 FCA11_ECHO_MATCH_FRAMES = 10           # E: an accepted echo must match one of our actuating frames of the last 100 ms
 
 # *** 0045 (PROPOSAL, OWNER DECISION): the car-layer half of the pedal-fault guards ***
@@ -1980,9 +1980,7 @@ class Fca11LongBrake:
     # ONCE here. Masked, so an unknown bit / a hand-built CP_SP / a test double is the deployed rule (0). Mirrors the
     # panda's safetyParam bits PEDAL_FAULT_GRACE / PEDAL_FAULT_FRAMES - the two layers must not drift.
     self.pedal_guard = int(getattr(CP_SP, "fca11PedalGuard", 0) or 0) & HYUNDAI_FCA11_PEDAL_GUARD_MASK
-    # L5 E (default OFF here: HyundaiFca11PedalGuard bit 2): the byte-matched proof-heal (see FCA11_ECHO_MATCH_FRAMES).
-    self.heal_byte_match = bool(int(getattr(CP_SP, "fca11PedalGuard", 0) or 0) & HYUNDAI_FCA11_PEDAL_GUARD_REARM)
-    self._sent_act: deque = deque(maxlen=16)   # E: (frame, payload) of our own recent ACTUATING 0x38D frames
+    self._sent_act: deque = deque(maxlen=16)   # L5 E: (frame, payload) of our own recent ACTUATING 0x38D frames
     # The grace anchor: the first frame this ENABLED instance processed (the ignition's arm on the real path).
     self._pedal_arm_frame: int | None = None
     # 0041: the params-gated AFFINE command law (HyundaiFca11AffineGain, DEFAULT OFF). Read ONCE here, never per
@@ -2626,14 +2624,11 @@ class Fca11LongBrake:
     # rides on this: refused frames never reach the car, so keeping our sends live keeps the ground truth flowing with
     # zero deadlock. (A refused PASSIVE close frame is the separate re-owe path below, not counted here.)
     refused = sum(1 for src, dat in echoes if int(src) == 192 and len(dat) == 8 and dat[1] != 0)
-    if self.heal_byte_match:
-      # L5 E (flag): only an accepted echo that BYTE-MATCHES one of OUR OWN actuating frames of the last
-      # FCA11_ECHO_MATCH_FRAMES counts (alive counter + checksum make ours unique); a src-128 0x38D can also be the panda
-      # FORWARDING a camera frame, which proves nothing about our stream (route d7: one every 20 ms, none of ours).
-      ours = {d for f, d in self._sent_act if self._frame_last - f <= FCA11_ECHO_MATCH_FRAMES}
-      accepted = sum(1 for src, dat in echoes if int(src) == 128 and len(dat) == 8 and dat[1] != 0 and bytes(dat) in ours)
-    else:
-      accepted = sum(1 for src, dat in echoes if int(src) == 128 and len(dat) == 8 and dat[1] != 0)
+    # L5 E (unconditional): only an accepted echo that BYTE-MATCHES one of OUR OWN actuating frames of the last
+    # FCA11_ECHO_MATCH_FRAMES counts (alive counter + checksum make ours unique); a src-128 0x38D can also be the panda
+    # FORWARDING a camera frame, which proves nothing about our stream (route d7: one every 20 ms, none of ours).
+    ours = {d for f, d in self._sent_act if self._frame_last - f <= FCA11_ECHO_MATCH_FRAMES}
+    accepted = sum(1 for src, dat in echoes if int(src) == 128 and len(dat) == 8 and dat[1] != 0 and bytes(dat) in ours)
     # 0053: refusals that land while the camera hand-back is active are the hand-back doing its job, not a wall - see
     # _camera_owns_refusal. They are EXPECTED and say nothing about a wall or a divergence, so they feed neither the
     # refusal streak, the probation, nor the guard. (`_refused_streak` is zeroed too: a wall cannot be "in progress"
@@ -4276,10 +4271,9 @@ class Fca11LongBrake:
     self._ask_last = float(min(float(CC.actuators.accel), FCA11_A_MAX_MSS2))
     self._personality_last = int(personality)
     sends = self._update_law(CC, CS, frame, personality)
-    if self.heal_byte_match:   # L5 E (flag): remember our own ACTUATING 0x38D payloads for the byte-matched proof-heal
-      for s in sends:
-        if s.address == FCA11_ADDR and len(s.dat) == 8 and s.dat[1] != 0:
-          self._sent_act.append((int(frame), bytes(s.dat)))
+    for s in sends:   # L5 E: remember our own ACTUATING 0x38D payloads for the byte-matched proof-heal
+      if s.address == FCA11_ADDR and len(s.dat) == 8 and s.dat[1] != 0:
+        self._sent_act.append((int(frame), bytes(s.dat)))
     if self.shadow:   # 0045 SEAM: capture the V3 inputs only; V3 runs in v3_post_send() AFTER the send, never on the wire
       self._v3_pending = (float(CC.actuators.accel), bool(CC.enabled), bool(CC.longActive), CS, int(frame), personality, tuple(sends))
     return sends

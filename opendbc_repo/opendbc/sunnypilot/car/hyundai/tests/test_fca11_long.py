@@ -3075,14 +3075,19 @@ class TestFca11PedalCutLatch(_RefusalBrakeMixin, unittest.TestCase):
   def test_accepted_actuating_echo_heals_the_pedal_latch(self):
     """0042 v2 PROOF-BASED self-heal: an accepted ACTUATING echo (src 128, len 8, dat[1]!=0) proves the panda is
     NOT latched (it accepted a frame that only goes out while armed AND cut-clear) -> it clears _pedal_cut (and
-    _refused_cut / the streak). A new fault frame then RE-LATCHES normally (the heal is not a permanent re-arm)."""
+    _refused_cut / the streak). A new fault frame then RE-LATCHES normally (the heal is not a permanent re-arm).
+    L5 E: the echo must be one of OUR OWN actuating frames (a forwarded camera frame is not the proof)."""
     b = self._brake()
     b.update(self._cc(-2.0), _CS(state=1, cam=_cam()), 0)      # one fault frame latches the mirror
     self.assertTrue(b._pedal_cut)
-    b.update(self._cc(-2.0), _CS(state=0, cam=_cam()), 2)
+    sends = b.update(self._cc(-2.0), _CS(state=0, cam=_cam()), 2)
+    ours = [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] != 0]
+    self.assertTrue(ours, "control: the mirror keeps sending actuating frames while latched")
     self.assertTrue(b.fca11_unavailable)
     self.assertFalse(b._refused_cut)
-    b.observe_echo([(128, self._act())])                       # accepted ACTUATING frame: proof the panda is clear
+    b.observe_echo([(128, self._act())])                       # an actuating payload we never sent: no proof
+    self.assertTrue(b._pedal_cut, "L5 E: only OUR frame proves the panda clear")
+    b.observe_echo([(128, ours[-1])])                          # OUR accepted ACTUATING frame: proof the panda is clear
     self.assertFalse(b._pedal_cut, "an accepted actuating echo must heal the pedal latch")
     self.assertEqual(0, b._refused_streak)
     self.assertFalse(b._refused_cut)
@@ -3178,11 +3183,13 @@ class TestFca11RefusedCutSurfacing(_RefusalBrakeMixin, unittest.TestCase):
 
   def test_accepted_echo_resets_and_self_heals(self):
     b = self._brake()
-    b.update(self._cc(-2.0), _CS(cam=_cam()), 0)
+    sends = b.update(self._cc(-2.0), _CS(cam=_cam()), 0)
+    ours = [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] != 0]
+    self.assertTrue(ours, "control: an actuating frame of ours is on the wire")
     for _ in range(3):
       b.observe_echo([(192, self._act())])
     self.assertTrue(b._refused_cut)
-    b.observe_echo([(128, self._act())])                  # the panda accepts our actuating frame again
+    b.observe_echo([(128, ours[-1])])                     # the panda accepts OUR actuating frame again (L5 E)
     self.assertFalse(b._refused_cut)
     self.assertEqual(0, b._refused_streak)
     b.update(self._cc(-2.0), _CS(cam=_cam()), 2)

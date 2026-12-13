@@ -47,16 +47,32 @@ def _act(dec=9):
   return bytes([0x00, dec] + [0] * 6)
 
 
-class TestDeployedSurfacingKept(unittest.TestCase):
-  """Flag-off is today's car layer: the latch is the OR of the two sources and the proof-heal clears it."""
+def _upd(b, cc, cs, f, sent):
+  """One controller frame; OUR actuating 0x38D payloads (what the panda echoes as src 128 when it accepts them) are
+  appended to `sent` - the only echoes the L5 E proof-heal counts."""
+  sends = b.update(cc, cs, f)
+  sent += [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and len(s.dat) == 8 and s.dat[1] != 0]
+  return sends
 
-  def test_pedal_latch_heals_on_an_accepted_actuating_echo(self):
+
+class TestDeployedSurfacingKept(unittest.TestCase):
+  """The latch is the OR of the two sources and the proof-heal clears it - on an accepted echo of OUR OWN actuating
+  frame (L5 E; a synthetic payload the law never sent proves nothing)."""
+
+  def test_pedal_latch_heals_on_an_accepted_echo_of_our_frame(self):
     b = _brake()
-    b.update(_cc(), _CS(state=3, cam=_cam()), 0)
+    sent = []
+    for f in range(10):                         # braking: our actuating frames go out (a fault frame itself vetoes its own)
+      _upd(b, _cc(), _CS(cam=_cam()), f, sent)
+    _upd(b, _cc(), _CS(state=3, cam=_cam()), 10, sent)
     self.assertTrue(b.fca11_unavailable)
     self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL, b.fca11_cut_source)
-    b.observe_echo([(128, _act())])
-    b.update(_cc(), _CS(state=0, cam=_cam()), 1)
+    self.assertTrue(sent, "control: the law put an actuating frame on the wire")
+    b.observe_echo([(128, _act())])            # an actuating payload that is not ours: no heal
+    _upd(b, _cc(), _CS(state=0, cam=_cam()), 11, sent)
+    self.assertTrue(b.fca11_unavailable)
+    b.observe_echo([(128, sent[-1])])
+    b.update(_cc(), _CS(state=0, cam=_cam()), 12)
     self.assertFalse(b.fca11_unavailable)
     self.assertEqual(fl.FCA11_CUT_SOURCE_NONE, b.fca11_cut_source)
 
@@ -75,9 +91,10 @@ class TestRestore(unittest.TestCase):
   def test_a_restored_latch_clears_like_the_original(self):
     b = _brake()
     b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL | fl.FCA11_CUT_SOURCE_REFUSED)
-    b.update(_cc(), _CS(cam=_cam()), 0)
+    sent = []
+    _upd(b, _cc(), _CS(cam=_cam()), 0, sent)
     self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL | fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
-    b.observe_echo([(128, _act())])            # proof the panda takes our actuating frames: both sources clear
+    b.observe_echo([(128, sent[-1])])          # proof the panda takes OUR actuating frames: both sources clear
     b.update(_cc(), _CS(cam=_cam()), 1)
     self.assertFalse(b.fca11_unavailable)
 
@@ -149,11 +166,12 @@ class TestReasonCode(unittest.TestCase):
 
   def test_the_heal_marks_the_clear_and_keeps_the_raise(self):
     b = _brake()
-    b.update(_cc(), _CS(state=3, cam=_cam()), 0)
+    sent = []
+    _upd(b, _cc(), _CS(state=3, cam=_cam()), 0, sent)
     for f in range(1, 4):
-      b.update(_cc(), _CS(cam=_cam()), f)
+      _upd(b, _cc(), _CS(cam=_cam()), f, sent)
       self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL, b.fca11_latch_reason, "kept between the edges")
-    b.observe_echo([(128, _act())])
+    b.observe_echo([(128, sent[-1])])
     b.update(_cc(), _CS(cam=_cam()), 5)
     self.assertFalse(b.fca11_unavailable)
     self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL | fl.FCA11_LATCH_REASON_HEALED, b.fca11_latch_reason)
@@ -169,10 +187,14 @@ class TestReasonCode(unittest.TestCase):
 
   def test_a_new_latch_after_a_clear_overwrites_it(self):
     b = _brake()
-    b.update(_cc(), _CS(state=3, cam=_cam()), 0)
-    b.observe_echo([(128, _act())])
-    b.update(_cc(), _CS(cam=_cam()), 1)
-    b.update(_cc(), _CS(state=1, cam=_cam()), 2)
+    sent = []
+    for f in range(10):
+      _upd(b, _cc(), _CS(cam=_cam()), f, sent)
+    _upd(b, _cc(), _CS(state=3, cam=_cam()), 10, sent)
+    b.observe_echo([(128, sent[-1])])
+    b.update(_cc(), _CS(cam=_cam()), 11)
+    self.assertFalse(b.fca11_unavailable, "control: the heal happened")
+    b.update(_cc(), _CS(state=1, cam=_cam()), 12)
     self.assertEqual((fl.FCA11_LATCH_REASON_PEDAL, (1 << 8) | 1), (b.fca11_latch_reason, b.fca11_latch_detail))
 
   def test_restore_says_restored_and_raises_no_second_edge(self):
@@ -193,15 +215,17 @@ class TestReasonCode(unittest.TestCase):
       b = _brake()
       if stub:
         b._latch_edges = lambda *a: None
-      seq = []
+      seq, sent = [], []
       for f in range(60):
         state = 3 if f in (5, 40) else 0
-        b.update(_cc(), _CS(state=state, cam=_cam()), f)
+        _upd(b, _cc(), _CS(state=state, cam=_cam()), f, sent)
         if f == 20:
-          b.observe_echo([(128, _act())])
+          b.observe_echo([(128, sent[-1])])
         seq.append((b.fca11_unavailable, b.fca11_cut_source))
       return seq
-    self.assertEqual(run(False), run(True))
+    seq = run(False)
+    self.assertIn((False, fl.FCA11_CUT_SOURCE_NONE), seq[21:40], "control: the heal at frame 20 cleared it")
+    self.assertEqual(seq, run(True))
 
 
 def _get_ci_fca11(fca11="1", guard=None):
@@ -361,19 +385,27 @@ FOREIGN_CAM_BRAKING = bytes([0x19, 0x04, 0x18, 0x00, 0xe0, 0x7f, 0xfe, 0x61])   
 
 
 class TestHealByteMatch(unittest.TestCase):
-  """L5 E: the proof-heal counts only an accepted echo of OUR OWN actuating frame (here still behind
-  HyundaiFca11PedalGuard bit 2; the B re-arm that shared the bit is shelved)."""
+  """L5 E, UNCONDITIONAL: the proof-heal counts only an accepted echo of OUR OWN actuating frame of the last
+  FCA11_ECHO_MATCH_FRAMES - with every HyundaiFca11PedalGuard value (bit 2 / value 4 is retired; the B re-arm that
+  shared it is shelved). A panda-forwarded camera frame can never heal the latch and so lift the L5 interlock while the
+  panda's cut still holds."""
 
-  def test_e_foreign_src128_frame_never_heals_with_the_flag(self):
-    for flag, healed in ((False, True), (True, False)):
-      b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM if flag else 0)
-      b.update(_cc(), _CS(state=3, cam=_cam()), 0)
-      b.observe_echo([(128, FOREIGN_CAM_BRAKING)])
-      b.update(_cc(), _CS(cam=_cam()), 1)
-      self.assertEqual(not healed, b.fca11_unavailable, f"flag={flag}: deployed heals on any src-128 actuating frame")
+  def test_e_foreign_src128_frame_never_heals_with_any_guard_value(self):
+    for guard in (0, 1, 2, 3, 4, 5):
+      b = _brake_guard(guard)
+      start = fl.FCA11_PEDAL_GUARD_GRACE_FRAMES + 10   # past the 0045 grace, so every guard value latches
+      for f in range(start):
+        b.update(_cc(), _CS(cam=_cam()), f)
+      b.update(_cc(), _CS(state=3, cam=_cam(), fault_seen=True, fault_run=3), start)
+      self.assertTrue(b.fca11_unavailable, f"guard={guard}: control, it latched")
+      for f in range(start + 1, start + 40):   # one forwarded camera braking frame every 20 ms, as on route d7
+        if f % 2 == 0:
+          b.observe_echo([(128, FOREIGN_CAM_BRAKING)])
+        b.update(_cc(), _CS(cam=_cam()), f)
+        self.assertTrue(b.fca11_unavailable, f"guard={guard} frame {f}: a forwarded camera frame is not the proof")
 
   def test_e_our_own_echo_still_heals_with_the_flag(self):
-    b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM)
+    b = _brake_guard(0)
     sent = []
     for f in range(40):
       sends = b.update(_cc(), _CS(state=3 if f == 30 else 0, cam=_cam()), f)
@@ -389,7 +421,7 @@ class TestHealByteMatch(unittest.TestCase):
     self.assertFalse(b.fca11_unavailable, "our own accepted actuating frame is still the proof")
 
   def test_e_matches_only_our_recent_frames(self):
-    b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM)
+    b = _brake_guard(0)
     sent = []
     for f in range(40):                        # the camera's alive counter advances, so our mirrored frames differ
       cs = _CS(state=3 if f == 30 else 0, cam=(0, _real_camera_frame(alive=(f // 2) & 0xF)))
@@ -406,17 +438,47 @@ class TestHealByteMatch(unittest.TestCase):
     b.update(_cc(), _CS(cam=(0, _real_camera_frame(alive=5))), 41)
     self.assertFalse(b.fca11_unavailable, "any of our frames of the last 100 ms is the proof")
 
-  def test_interfaces_carry_bit2_with_no_panda_bit(self):
-    on = _get_ci_fca11(guard="5")
-    off = _get_ci_fca11(guard="1")
-    self.assertTrue(on.CC.fca11_brake.heal_byte_match)
-    self.assertFalse(off.CC.fca11_brake.heal_byte_match)
-    self.assertEqual(off.CP_SP.safetyParam, on.CP_SP.safetyParam, "the panda's safety param is identical")
-    self.assertEqual(off.CC.fca11_brake.pedal_guard, on.CC.fca11_brake.pedal_guard, "the guards are unchanged")
+  def _sent_at(self, b, frames, fault_at):
+    """Brake over `frames` with the camera's alive counter advancing (so every frame of ours differs) and one pedal fault
+    frame at `fault_at`; return {frame: payload} of our actuating frames."""
+    out = {}
+    for f in frames:
+      cs = _CS(state=3 if f == fault_at else 0, cam=(0, _real_camera_frame(alive=(f // 2) & 0xF)))
+      for s in b.update(_cc(), cs, f):
+        if s.address == fl.FCA11_ADDR and s.dat[1] != 0:
+          out[f] = bytes(s.dat)
+    return out
+
+  def test_the_match_window_is_inclusive_at_exactly_echo_match_frames(self):
+    """An echo of our frame sent exactly FCA11_ECHO_MATCH_FRAMES before the last update still counts; one frame older
+    does not (the window is `<=`, pinned at both edges)."""
+    n = fl.FCA11_ECHO_MATCH_FRAMES
+    for age, heals in ((n, True), (n + 1, False)):
+      b = _brake_guard(0)
+      sent = self._sent_at(b, range(30), fault_at=29)
+      f0 = 18
+      self.assertIn(f0, sent, "control: an actuating frame of ours at f0")
+      self.assertEqual(1, list(sent.values()).count(sent[f0]), "control: that payload is unique")
+      b.update(_cc(), _CS(cam=(0, _real_camera_frame(alive=0))), f0 + age)   # the last update: age frames after f0
+      self.assertTrue(b.fca11_unavailable, "control: latched by the frame-29 fault")
+      b.observe_echo([(128, sent[f0])])
+      b.update(_cc(), _CS(cam=(0, _real_camera_frame(alive=1))), f0 + age + 1)
+      self.assertEqual(not heals, b.fca11_unavailable, f"age {age}: heals={heals}")
+
+  def test_value_4_is_retired(self):
+    """HyundaiFca11PedalGuard bit 2 (value 4) switched E (and the shelved B); with E unconditional nothing reads it:
+    5 is exactly 1, on the car layer and on the panda's safety param."""
+    five, one = _get_ci_fca11(guard="5"), _get_ci_fca11(guard="1")
+    self.assertEqual(one.CP_SP.fca11PedalGuard, five.CP_SP.fca11PedalGuard)
+    self.assertEqual(one.CP_SP.safetyParam, five.CP_SP.safetyParam, "the panda's safety param is identical")
+    self.assertEqual(one.CC.fca11_brake.pedal_guard, five.CC.fca11_brake.pedal_guard, "the guards are unchanged")
+    self.assertFalse(hasattr(five.CC.fca11_brake, "heal_byte_match"))
+    from opendbc.sunnypilot.car.hyundai import values as hv
+    self.assertFalse(hasattr(hv, "HYUNDAI_FCA11_PEDAL_GUARD_REARM"))
 
   def test_the_b_re_arm_is_gone(self):
     """B shelved: no re-arm request/ACK anywhere in the car layer, so nothing can wait on the panda re-arm."""
-    b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM)
+    b = _brake_guard(5)
     for name in ("rearm_request", "observe_rearm_ack", "_rearm_step"):
       self.assertFalse(hasattr(b, name), name)
     self.assertFalse(any(n.startswith("FCA11_REARM_") for n in dir(fl)))
