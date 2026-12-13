@@ -107,7 +107,8 @@ class CarParamsSP:
   # only ever ADDS braking at a standstill. OFF = byte-for-byte today's law. Coupled with custom.capnp
   # CarParamsSP.fca11StrongHold @16 (UInt8).
   fca11StrongHold: int = auto_field()
-  # 0063: CRUISE DELIVERY MAP (param CruiseDeliveryMap, default OFF). Written ONLY by setup_interfaces from that param;
+  # 0063: CRUISE DELIVERY MAP (switch file /data/cruise_delivery_map, default OFF). Written ONLY by setup_interfaces
+  # from that file (read once at CarParams build); it also records in the logged CarParamsSP whether the lane was active;
   # read ONCE by the car layer (getattr, so every un-wired CP_SP - old builds, test doubles - is OFF) and by the planner
   # (GasTrim forced off + the map's 0.35-cap accel ceiling). ON = the positive-ask pedal law above 8 m/s is the refitted
   # 2-D (speed x ask) map with its gear term, NORMAL drive mode only. OFF = byte-for-byte today's law. Coupled with

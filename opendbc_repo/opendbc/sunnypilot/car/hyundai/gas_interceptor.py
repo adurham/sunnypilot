@@ -447,7 +447,7 @@ def get_pedal_map_command(accel: float, v_ego: float, personality=PERSONALITY_ST
 
 def get_cruise_delivery_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: bool = False,
                                 engine_rpm=None) -> float:
-  """0063 (param CruiseDeliveryMap, default OFF): the refitted 2-D positive-ask map with its gear term (cruise_delivery.py),
+  """0063 (switch /data/cruise_delivery_map, default OFF): the refitted 2-D positive-ask map with its gear term (cruise_delivery.py),
   anchored on this evaluation's own hold at ask 0, clipped to the personality ceiling (0.35 cap included) and blended to
   the deployed law over CRUISE_MAP_BLEND_LO_V..HI_V: EXACTLY the deployed law at/below 8 m/s, so every launch is
   untouched. The ask is personality-scaled like 0060's (standard = 1.0); the hold is not (physics)."""
@@ -865,7 +865,7 @@ def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: flo
     pedal_target = get_hold_command(v_ego, hold_fit=hold_fit) * max(0., 1. - (-accel) / coast) if coast > 1e-3 else 0.
     return rate_limit_pedal_command(pedal_target, gas_last, v_ego, small_falls=small_falls)
   if cruise_map and accel >= 0.:
-    # 0063 (CruiseDeliveryMap): the refitted 2-D map + gear term for a positive ask; anchored on THIS evaluation's hold
+    # 0063 (cruise delivery lane): the refitted 2-D map + gear term for a positive ask; anchored on THIS evaluation's hold
     # at ask 0, so it meets the unchanged negative branches below exactly there; the deployed law below 8 m/s
     pedal_target = get_cruise_delivery_command(accel, v_ego, personality, hold_fit, engine_rpm)
   elif map_on and accel >= 0.:
@@ -999,8 +999,9 @@ class GasInterceptorCarController:
     self.fca11_brake = Fca11LongBrake(CP, CP_SP, dbc_names)
     # 0060 runtime enable (see PedalMapRuntimeEnable): one read at build, then re-read every 2 s from the frame counter.
     self.pedal_map_enable = PedalMapRuntimeEnable()
-    # 0063 (CruiseDeliveryMap, default OFF): the refitted 2-D positive-ask map + gear term. Read once at build time like
-    # the sibling flags (a toggle takes effect at the NEXT ignition); OFF = not one frame of the path below changes.
+    # 0063 (switch /data/cruise_delivery_map, default OFF): the refitted 2-D positive-ask map + gear term. The flag is
+    # read once at build time (CP_SP, set from the file at CarParams build: a change takes effect at the NEXT card start);
+    # OFF = not one frame of the path below changes.
     self.cruise_map = bool(getattr(CP_SP, 'cruiseDeliveryMap', False))
 
   def _coast_zero(self, accel: float, v_ego: float) -> bool:

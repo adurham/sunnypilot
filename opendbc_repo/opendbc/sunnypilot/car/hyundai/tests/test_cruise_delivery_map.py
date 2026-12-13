@@ -1,11 +1,16 @@
-"""0063 cruise delivery map (param CruiseDeliveryMap, default OFF): tables, the law, the wiring and the invariants.
+"""0063 cruise delivery map (switch file /data/cruise_delivery_map, default OFF): tables, the law, the wiring and the
+invariants.
 
 Pure-function tests on cruise_delivery.py and gas_interceptor.get_cruise_delivery_command, then the REAL controller
-(CarInterface built through opendbc setup_interfaces with the car's as-found pedal keys) stepped frame by frame:
-OFF is the deployed controller bit for bit, launches (< 8 m/s) are untouched, a negative ask is untouched, brake and
-throttle never overlap and the pedal is exactly 0 at a standstill, with the param ON as well as OFF.
+(CarInterface built through opendbc setup_interfaces with the car's as-found pedal keys, the lane's switch file in a
+private temp dir) stepped frame by frame: OFF is the deployed controller bit for bit, launches (< 8 m/s) are untouched,
+a negative ask is untouched, brake and throttle never overlap and the pedal is exactly 0 at a standstill, with the lane
+ON as well as OFF.
 """
 import collections
+import os
+import shutil
+import tempfile
 
 import numpy as np
 import pytest
@@ -172,7 +177,40 @@ class TestBlendedCommand:
 
 # ---------------------------------------------------------------- the real controller
 
-def _get_ci(cruise, overrides=None):
+def _switch_bytes(switch):
+  """the switch file's bytes for a test shorthand: True = "1\\n", False = "0\\n", None = no file, str/bytes verbatim."""
+  if switch is None:
+    return None
+  if isinstance(switch, bool):
+    return b"1\n" if switch else b"0\n"
+  return switch if isinstance(switch, bytes) else str(switch).encode()
+
+
+def with_switch(switch, fn):
+  """fn() with the lane's switch file (cruise_delivery.CRUISE_DELIVERY_FILE) pointed at a private temp file holding
+  `switch` (see _switch_bytes; a callable prepares the path itself), restored afterwards. The file is read ONCE, inside
+  fn, by setup_interfaces."""
+  d = tempfile.mkdtemp(prefix="l3cd-switch-")
+  path = os.path.join(d, "cruise_delivery_map")
+  if callable(switch):
+    switch(path)
+  else:
+    data = _switch_bytes(switch)
+    if data is not None:
+      with open(path, "wb") as fh:
+        fh.write(data)
+  saved = cd.CRUISE_DELIVERY_FILE
+  cd.CRUISE_DELIVERY_FILE = path
+  try:
+    return fn()
+  finally:
+    cd.CRUISE_DELIVERY_FILE = saved
+    if os.path.exists(path) and not os.path.isdir(path):
+      os.chmod(path, 0o600)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _get_ci(switch, overrides=None):
   fingerprint = {i: {} for i in range(8)}
   fingerprint[0] = {**BASE_FINGERPRINT, **REM}
   CarInterface = interfaces[CAR_UNDER_TEST]
@@ -180,10 +218,11 @@ def _get_ci(cruise, overrides=None):
   CP_SP = CarInterface.get_params_sp(CP, CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release_sp=False, docs=False)
   keys = {**DEPLOYED, **(overrides or {})}
   plist = [{k: v} for k, v in keys.items()]
-  if cruise is not None:
-    plist.append({"CruiseDeliveryMap": cruise})
-  setup_interfaces(CarInterface, CP, CP_SP, plist)
-  return CarInterface(CP, CP_SP)
+
+  def build():
+    setup_interfaces(CarInterface, CP, CP_SP, plist)
+    return CarInterface(CP, CP_SP)
+  return with_switch(switch, build)
 
 
 def _cam_frame(alive=5):
@@ -299,7 +338,7 @@ def _random_sequence(rng, n):
 
 
 class TestController:
-  def test_param_wiring(self):
+  def test_switch_wiring(self):
     assert _get_ci(True).CC.cruise_map is True
     assert _get_ci(True).CP_SP.cruiseDeliveryMap is True
     for off in (None, False, "0", 0, "junk", b"0"):
@@ -308,7 +347,7 @@ class TestController:
     assert _get_ci("1").CC.cruise_map is True and _get_ci(b"1").CC.cruise_map is True
 
   def test_off_is_the_deployed_controller_bit_for_bit(self):
-    # the param absent (a libparams without the key) and the param False build the same controller, frame for frame
+    # no switch file (the default) and a file holding "0" build the same controller, frame for frame
     rng = np.random.RandomState(7)
     seq = _random_sequence(rng, 4000)
     a, b = _Arm(None), _Arm(False)
@@ -366,7 +405,7 @@ class TestController:
       assert off.step(ask, v, rpm=rpm, drive_mode=mode)["sends"] == on.step(ask, v, rpm=rpm, drive_mode=mode)["sends"]
 
   def test_on_changes_the_cruise_pedal(self):
-    # the param must actually do something: at 25 m/s an ask of 0.5 commands less pedal than the deployed law
+    # the lane must actually do something: at 25 m/s an ask of 0.5 commands less pedal than the deployed law
     off, on = _Arm(False), _Arm(True)
     for _ in range(300):
       ro, rn = off.step(0.5, 25., rpm=56. * 25.), on.step(0.5, 25., rpm=56. * 25.)
@@ -447,9 +486,9 @@ class TestCarStateRpm:
     assert CarStateExt(structs.CarParams(), structs.CarParamsSP()).engine_rpm is None
 
   @pytest.mark.parametrize("flag", [False, True])
-  def test_update_reads_rpm_only_with_the_param(self, flag):
-    # through CarStateExt.update itself (the per-frame entry): a valid TCU_DCT13 rpm on the bus is read with the param
-    # ON and never with it OFF (the OFF car layer must not even parse the gear term's input)
+  def test_update_reads_rpm_only_with_the_lane_on(self, flag):
+    # through CarStateExt.update itself (the per-frame entry): a valid TCU_DCT13 rpm on the bus is read with the lane's
+    # flag ON and never with it OFF (the OFF car layer must not even parse the gear term's input)
     cp_sp = structs.CarParamsSP()
     cp_sp.enableGasInterceptor = True
     cp_sp.cruiseDeliveryMap = flag

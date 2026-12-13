@@ -67,9 +67,10 @@ class CarStateExt:
     # 18x (b): the driveline's creep torque (TCU_DCT13 0x162 Clutch_Driving_Tq, Nm). None = no frame this tick (or no
     # such message on this platform). Read by the level trace (fca11_long._log_dyn_send) and never by the law itself.
     self.fca11_clutch_tq_nm: float | None = None
-    # 0063 (CruiseDeliveryMap ON only): the engine speed for the cruise map's gear term, TCU_DCT13 0x162 Cluster_Engine_RPM
-    # (already subscribed at a NaN rate, so it can never time a parser out). The newest frame of the tick; a tick without
-    # one keeps the last value for ENGINE_RPM_HOLD_TICKS, then None (= no gear term). Never read with the param OFF.
+    # 0063 (cruise delivery lane ON only): the engine speed for the cruise map's gear term, TCU_DCT13 0x162
+    # Cluster_Engine_RPM (already subscribed at a NaN rate, so it can never time a parser out). The newest frame of the
+    # tick; a tick without one keeps the last value for ENGINE_RPM_HOLD_TICKS, then None (= no gear term). Never read
+    # with the lane OFF.
     self.engine_rpm: float | None = None
     self._engine_rpm_age = 0
     # 0029 CAL command mode: the lead's distance (the cal sequencer skips a rep when a lead is within

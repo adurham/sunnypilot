@@ -222,11 +222,5 @@ def initialize_params(params) -> list[dict[str, Any]]:
     params_list.append({"HyundaiPedalHoldFit": params.get("HyundaiPedalHoldFit", return_default=True)})
   except UnknownKeyName:
     cloudlog.warning("HyundaiPedalHoldFit param unknown to libparams (not rebuilt?); the deployed hold table stays active")
-  # fork (0063 cruise delivery): the refitted cruise pedal map + GasTrim forced off + the planner's 0.35-cap ceiling. Same
-  # stale-libparams guard: a missing key leaves the lane OFF (today's law and trim). Takes effect at the next ignition.
-  try:
-    params_list.append({"CruiseDeliveryMap": params.get("CruiseDeliveryMap", return_default=True)})
-  except UnknownKeyName:
-    cloudlog.warning("CruiseDeliveryMap param unknown to libparams (not rebuilt?); the deployed pedal law and GasTrim stay active")
 
   return params_list

@@ -1,7 +1,7 @@
 """
-Fork (0063, param CruiseDeliveryMap, default OFF): the planner half of the cruise delivery lane.
+Fork (0063, switch file /data/cruise_delivery_map, default OFF): the planner half of the cruise delivery lane.
 
-With the param ON (read once, from CarParamsSP.cruiseDeliveryMap - the same flag the car layer reads) the planner builds
+With the lane ON (read once, from CarParamsSP.cruiseDeliveryMap - the flag the car layer set from the file) the planner builds
 GasTrim forced off and caps a positive ask at what the refitted pedal map delivers at the 0.35 pedal cap
 (cruise_delivery_ceiling, NORMAL drive mode only). Exercised through the REAL LongitudinalPlanner.update path (MPC,
 cruise, e2e gate, turn limit, AccelBoost, min(), no_close, the trim) in lock-step OFF vs ON on identical inputs.

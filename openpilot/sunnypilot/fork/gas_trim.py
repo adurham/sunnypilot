@@ -80,9 +80,9 @@ class GasTrim:
     self._default_on = default_on
     self._default_ab = default_ab
     self._kill_file = kill_file
-    # 0063 (CruiseDeliveryMap, default OFF): the refitted pedal map replaces the trim, so the planner builds the trim with
-    # forced_off=True while that param is ON - the same path as the kill file (enabled=False, reset() every frame). The
-    # param is read once at startup (CarParamsSP.cruiseDeliveryMap), so the trim cannot flip mid-drive. False = as before.
+    # 0063 (switch /data/cruise_delivery_map, default OFF): the refitted pedal map replaces the trim, so the planner builds
+    # the trim with forced_off=True while that lane is ON - the same path as the kill file (enabled=False, reset() every
+    # frame). The flag is read once at startup (CarParamsSP.cruiseDeliveryMap), so the trim cannot flip mid-drive.
     self._forced_off = bool(forced_off)
     self.enabled = False
     self.ab_enabled = False

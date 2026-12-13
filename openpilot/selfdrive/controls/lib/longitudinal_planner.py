@@ -184,7 +184,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._log_fill_failed = False   # the publish guard already logged its one error (see publish_fork_plan_log)
     # fork (lane-zeroask 2026-11-27): gas-side integral trim for the steady-state accel error left by kiV=0/kf=0 on
     # this car (fork/gas_trim.py, param GasTrim, default OFF)
-    # fork (0063, param CruiseDeliveryMap, default OFF; read once, from CarParamsSP, the same flag the car layer reads):
+    # fork (0063, switch /data/cruise_delivery_map, default OFF; read once, from CarParamsSP, the flag the car layer set):
     # the refitted pedal map replaces the trim (forced off) and the positive ask gets the map's 0.35-cap ceiling below.
     self.cruise_delivery = bool(getattr(CP_SP, 'cruiseDeliveryMap', False))
     self.gas_trim = GasTrim(forced_off=self.cruise_delivery)
@@ -412,7 +412,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                                                                              sm['carState'].standstill, not reset_state,
                                                                              finite_or_none(v_ego),
                                                                              model_plan_travel(sm['modelV2'].position.x))
-    # fork (0063, CruiseDeliveryMap ON, NORMAL drive mode only): a positive ask never exceeds what the pedal map can
+    # fork (0063, cruise delivery lane ON, NORMAL drive mode only): a positive ask never exceeds what the pedal map can
     # deliver at the 0.35 pedal cap (cruise_delivery_ceiling: no bound up to 19 m/s, then the map's cap row minus a
     # margin). min() with a positive ceiling only ever LOWERS a positive ask, so a brake / coast frame, the no_close
     # factor (decided upstream from the lead alone) and every launch (< 19 m/s) are untouched. OFF: not evaluated.
