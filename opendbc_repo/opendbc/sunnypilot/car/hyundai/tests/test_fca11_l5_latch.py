@@ -131,6 +131,20 @@ def _brake_guard(guard):
   return fl.Fca11LongBrake(structs.CarParams(), cp_sp)
 
 
+# the car's own logged CarParamsSP (route 000001d9, build 015fdab0c3, window header): the law path the car runs
+CAR_1D9_CP_SP = {"fca11Brake": True, "enableGasInterceptor": True, "fca11AffineGain": True, "fca11DynamicBrakes": True,
+                 "fca11StandstillClamp": True, "fca11StrongHold": 1, "fca11PedalGuard": 1, "fca11Shadow": False,
+                 "gasRiseLag": True, "pedalDeliveryLaw": True, "pedalHoldFit": True}
+
+
+def _brake_car():
+  cp_sp = structs.CarParamsSP()
+  for k, v in CAR_1D9_CP_SP.items():
+    assert hasattr(cp_sp, k), k
+    setattr(cp_sp, k, v)
+  return fl.Fca11LongBrake(structs.CarParams(), cp_sp)
+
+
 def _wall(b, start=0):
   """Brake until the law is actuating, then FCA11_REFUSED_STREAK_CUT refused actuating echoes, then one update."""
   f = start
@@ -555,6 +569,72 @@ class TestHealByteMatch(unittest.TestCase):
     self.assertFalse(any(n.startswith("FCA11_REARM_") for n in dir(fl)))
     self.assertNotIn("fca11RearmRequest", structs.CarStateSP.__dataclass_fields__)
 
+  def test_an_accepted_echo_of_our_own_passive_frame_never_heals(self):
+    """Delta review defect 1 / mutant N1 (route 156: the panda accepts PASSIVE frames with its cut latched - 150,709 of
+    them): an accepted echo of our OWN passive close frame is not proof the panda is clear and must never heal the
+    pedal latch. Since L5 E this rests on the two `dat[1] != 0` filters (what _sent_act records, what `accepted`
+    counts); each alone is masked by the other (an equivalent pair), both removed is N1. The review's probe, real class."""
+    b = _brake()
+    for f in range(40):                                        # braking: our actuating frames go out
+      b.update(_cc(), _CS(cam=_cam()), f)
+    sends = b.update(_cc(), _CS(state=3, cam=_cam()), 40)     # one pedal fault frame: the pedal source latches and
+    passive = [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] == 0]   # the episode closes
+    self.assertEqual(["00004800a07ffe43"], [d.hex() for d in passive], "control: our passive close frame went out")
+    self.assertTrue(fl.fca11_passive(passive[0]))
+    self.assertEqual((True, True, 1), (b.fca11_unavailable, b._pedal_cut, b.fca11_cut_source))   # 1 = the pedal source
+    b.observe_echo([(128, passive[0])])                        # the panda ACCEPTED it (it does, with its cut latched)
+    b.update(_cc(0.5), _CS(cam=_cam()), 41)
+    self.assertEqual((True, True, 1), (b.fca11_unavailable, b._pedal_cut, b.fca11_cut_source), "a passive echo is no proof")
+    ours = _recent_ours(b)                                     # control: the same path heals on OUR actuating frame
+    self.assertIsNotNone(ours)
+    self.assertNotEqual(0, ours[1])
+    b.observe_echo([(128, ours)])
+    b.update(_cc(0.5), _CS(cam=_cam()), 42)
+    self.assertEqual((False, False, 0), (b.fca11_unavailable, b._pedal_cut, b.fca11_cut_source))
+
+  def test_only_our_own_echoes_advance_the_probation_window(self):
+    """Delta review N2 (X2's 'or advances the 0053 probation count'): forwarded camera frames (src 128, not ours) must
+    not use up the probation window. Counted, 50 of them would close it, and the 5 scattered refusals that follow would
+    no longer trip the cumulative wall check (each is reset by an accepted echo of ours, so the streak rule never fires)."""
+    b = _brake()
+    f = 0
+    for f in range(20):                                        # the engage edge opens the window; braking
+      b.update(_cc(), _CS(cam=_cam()), f)
+    f = 20
+    for _ in range(fl.FCA11_PROBATION_ECHOES):                 # a forwarded camera braking frame every frame
+      b.observe_echo([(128, FOREIGN_CAM_BRAKING)])
+      b.update(_cc(), _CS(cam=_cam()), f)
+      f += 1
+    self.assertFalse(b.fca11_unavailable)
+    for _ in range(fl.FCA11_PROBATION_REFUSED_CUT):            # 5 scattered refusals of our frames
+      b.observe_echo([(192, _recent_ours(b))])
+      b.update(_cc(), _CS(cam=_cam()), f)
+      f += 1
+      b.observe_echo([(128, _recent_ours(b))])                 # each followed by an accepted echo of ours
+      b.update(_cc(), _CS(cam=_cam()), f)
+      f += 1
+    self.assertEqual((True, 2, 4), (b.fca11_unavailable, b.fca11_cut_source, b.fca11_latch_reason & 0x1F),
+                     "the probation tripped: wall (cut source 2), reason 4 = probation")
+
+  def test_our_1_to_3_lsb_frames_are_proof_too_with_the_cars_own_config(self):
+    """Delta review N3: with the car's own logged CarParamsSP (route 1d9: affine gain, dynamic brakes, standstill clamp,
+    strong hold 1, PedalGuard 1) an episode opens at 1 LSB, 8 frames after the ask; an accepted echo of such a sub-bite
+    frame of OURS is proof like any other - E must remember every actuating frame we send, not only >= 4 LSB ones."""
+    b = _brake_car()
+    n = fl.FCA11_PEDAL_GUARD_GRACE_FRAMES + 10
+    for f in range(n):                                         # engaged and cruising (no brake ask), past the grace
+      b.update(_cc(0.0), _CS(cam=_cam()), f)
+    b.update(_cc(0.0), _CS(state=3, cam=_cam(), fault_seen=True, fault_run=1), n)
+    self.assertEqual((True, 1, 2), (b.fca11_unavailable, b.fca11_cut_source, b.fca11_latch_reason))   # 2 = guarded
+    sent, f = [], n + 1
+    while not sent and f < n + 30:                             # the brake ask: the first frame of the episode
+      _upd(b, _cc(-1.5), _CS(cam=_cam()), f, sent)
+      f += 1
+    self.assertEqual([1], [d[1] for d in sent], "control: the episode opens at 1 LSB (CR_VSM_DecCmd, byte 1)")
+    b.observe_echo([(128, sent[0])])
+    b.update(_cc(-1.5), _CS(cam=_cam()), f)
+    self.assertEqual((False, 0), (b.fca11_unavailable, b.fca11_cut_source), "healed by our own 1 LSB frame")
+
 
 def _recent_ours(b):
   """The newest actuating payload of OURS still inside the E match window (an echo of it passes E), or None."""
@@ -674,6 +754,39 @@ class TestStickyWall(unittest.TestCase):
     for g in range(f, f + fl.FCA11_WALL_BURST_QUIET_FRAMES + 2):
       b.update(_cc(), _CS(cam=_cam()), g)
     self.assertEqual(1, len(b.pop_wall_bursts()))
+
+  def test_a_wall_at_the_end_of_the_camera_tail_is_classed_camera(self):
+    """Delta review N6 (log-only): a wall whose first refusal lands right after the camera hand-back's release tail
+    stopped owning refusals (the panda's own hand-back can outlast ours: route 16a, FORK row 89) is classed "camera"."""
+    from opendbc.sunnypilot.car.hyundai.tests import fca11_cam_vectors as cv
+    idle, brk = cv.frame(), cv.frame(CR_VSM_DecCmd=15, FCA_CmdAct=1)
+    b = _brake()
+    clock = [0]
+
+    def step(dat, echoes=(), cc=None):
+      f = clock[0]
+      cs = _CS(cam=(f * 10_000_000, dat), now=f * 10_000_000)
+      cs.fca11_cam_frames = [(f * 10_000_000, dat)] if f % 2 == 0 else []   # one camera frame per 20 ms
+      b.ingest_camera(cs, f)
+      b.observe_echo(list(echoes))
+      b.update(cc or _cc(), cs, f)
+      clock[0] += 1
+
+    for _ in range(20):                                        # braking on an idle camera
+      step(idle)
+    for _ in range(10):                                        # the camera brakes for 100 ms: the hand-back
+      step(brk)
+    self.assertTrue(b.cam_brake)
+    while b.cam_brake:                                         # quiet until our release
+      step(idle)
+    while b._cam_tail > 1:                                     # the release tail runs down to its last frame
+      step(idle)
+    self.assertIsNotNone(_recent_ours(b), "control: braking again")
+    for _ in range(fl.FCA11_REFUSED_STREAK_CUT):               # refused from the first frame the tail no longer owns
+      step(idle, [(192, _recent_ours(b))])
+    self.assertEqual((True, 2), (b.fca11_unavailable, b.fca11_cut_source))
+    step(idle, cc=_cc(long_active=False))                      # selfdrived drops long: the burst is over
+    self.assertEqual(["camera"], [r["cls"] for r in b.pop_wall_bursts()])
 
   def test_the_car_layer_class(self):
     """The driver's gas edge reaches the panda before openpilot (route 167 @607.5): a press seen at ANY point of the burst
