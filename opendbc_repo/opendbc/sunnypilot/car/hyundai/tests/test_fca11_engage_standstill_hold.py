@@ -448,6 +448,25 @@ class TestNever(unittest.TestCase):
   def test_camera_dropout(self):
     self._case(self._engage_with(accel=-1.0, cam_ok=False))
 
+  def test_a_veto_mid_hold_hands_back_and_the_floor_resumes_after_it(self):
+    # review M5: a veto that rewrites the wire mid-hold (a camera dropout: our passive close goes out) is not the end of
+    # the stop - nothing of the floor's while it lasts, and when the camera is back the floor resumes from the level on
+    # the wire at the panda's +4 (the law re-opens at its own slew), not disarmed for the rest of the engagement
+    def script(d):
+      d.engage(40)
+      for k in range(40, 50):
+        d.step(_ramp(k), 0.0, standstill=True, cam_ok=False)
+      for k in range(50, 160):
+        d.step(_ramp(k), 0.0, standstill=True)
+    off, on = _pair(script)
+    self.assertEqual(on.seq(E + 36, E + 40), [HOLD, HOLD])
+    self.assertEqual(on.seq(E + 40, E + 52), off.seq(E + 40, E + 52))      # the veto: the law's own (closed) wire
+    self.assertEqual(set(on.seq(E + 40, E + 52)), {0})
+    self.assertEqual(on.seq(E + 52, E + 66), [4, 8, 12, 16, 20, 24, 28])   # resumed at +4 from the passive close
+    self.assertEqual(set(on.seq(E + 66, E + 160)), {HOLD})
+    self.assertLess(off.seq(E + 66)[0], HOLD)                              # the law alone is still far below
+    self.assertTrue(on.b._eh_armed and on.b._eh_latched)
+
   def test_a_brake_press_under_longactive_is_the_drivers_until_the_resume(self):
     # the driver's brake under longActive latches the driver cut (fca11_long `_driver_cut`, the mirror of the panda's
     # hyundai_fca11_long_driver_cut): no FCA11 level of ours until the resume edge, floor or not. The floor's own disarm on
