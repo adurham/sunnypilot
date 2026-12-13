@@ -652,6 +652,38 @@ class TestGateOnTheLaw(unittest.TestCase):
     self.assertEqual(1, broken.b.ss_clamp_engagements, "the unwired variant: the clamp comes back after the hold-off")
     self.assertNotEqual(light.wire(140), broken.wire(140), "and the hold layers put the brake back under the foot")
 
+  def test_our_pedal_never_ends_a_driver_episode(self):
+    """the stacked replay's 1ba 19:36.84 case: the driver's light foot at a held stop, then OUR launch (our pedal ENABLE,
+    the flag now ours). The episode the driver started must not run out under our throttle - the hold-off runs from our
+    pedal's 0.2 s off - so no brake frame is offered under our own throttle (the panda would refuse it) or the foot"""
+    d = _Drive("1").run(150, -2.0, 0.0, standstill=True)
+    self.assertGreaterEqual(max(d.wire()), 30, "activity: the stop is held")
+    d.run(30, -0.5, 0.0, standstill=True, acl=True)                  # the driver's light foot: released
+    start = d.f
+    d.run(120, 0.6, 0.5, standstill=False, acl=True, pedal=0.05)       # our launch: our pedal on, the flag (ours) on
+    self.assertEqual({"driver_light_gas_holdoff"}, {d.why[f] for f in range(start + 1, d.f)}, "held off under our pedal")
+    last_on = d.b.dt._pedal_on_frame                                   # our last ENABLE frame
+    off = d.f
+    d.run(120, -0.5, 1.0, standstill=False)                            # our pedal off, the flag gone, a soft stop ask
+    end = last_on + PEDAL_OFF - 1 + HOLDOFF                            # frozen through our 0.2 s off, then the 0.5 s
+    held = [f for f in range(off, d.f) if d.why[f] == "driver_light_gas_holdoff"]
+    self.assertEqual(list(range(off, end)), held, "0.5 s from our pedal's 0.2 s off, not before, not after")
+    self.assertEqual([], d.actuating(start, end), "no brake frame under our throttle or its tail")
+    self.assertTrue(d.actuating(end), "activity: the soft stop brakes after it")
+
+  def test_a_later_launch_is_not_vetoed(self):
+    """an episode that has run out is over: a later launch of ours (our pedal on, the flag ours) is today's law"""
+    d = _Drive("1").run(150, -2.0, 0.0, standstill=True)
+    d.run(30, -0.5, 0.0, standstill=True, acl=True)                    # an episode...
+    d.run(200, -2.0, 0.0, standstill=True)                             # ...that runs out; the stop is held again
+    self.assertTrue(d.actuating(300, 380), "activity: held again")
+    later = d.f
+    d.run(4, 0.6, 0.5, standstill=False, pedal=0.05)                   # our launch: our pedal frame first...
+    d.run(56, 0.6, 0.5, standstill=False, acl=True, pedal=0.05)        # ...then the ECU's flag follows it (ours)
+    d.run(150, -0.5, 1.0, standstill=False)                            # a soft stop after it
+    self.assertTrue(d.actuating(later + 60 + PEDAL_OFF + 10), "activity: the soft stop brakes")
+    self.assertFalse(any(d.why[f].startswith("driver_light_gas") for f in range(later, d.f)), "nothing of the gate's")
+
   def test_the_reason_order(self):
     """the driver's inputs are judged before the car's own vetoes (a stale camera here), like gasPressed: the episode's
     end reason names the driver"""
@@ -958,12 +990,15 @@ class _Model:
     return bool(lead is not None and lead[1] < -0.05 and lead[0] / -lead[1] <= HARD_TTC)
 
   def frame(self, f, v, ask, acl, lead):
-    light = self.mode != "0" and acl and self.wired and (self.on_frame is None or f - self.on_frame >= PEDAL_OFF)
+    pedal_off = self.wired and (self.on_frame is None or f - self.on_frame >= PEDAL_OFF)
+    light = self.mode != "0" and acl and pedal_off
     hard = self.hard(v, ask, lead)
     in_range = self.mode == "1" or v < NARROW_V
     acting = self.mode != "0" and in_range and not hard
     if self.light_prev and not light and self.acting_prev:
       self.release = f
+    if self.release is not None and f - self.release < HOLDOFF and not pedal_off:
+      self.release = f                       # our own throttle never ends a running hold-off
     if hard:
       self.release = None
     self.light_prev, self.acting_prev = light, acting

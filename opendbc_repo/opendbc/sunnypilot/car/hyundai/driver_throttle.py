@@ -189,8 +189,9 @@ class DriverThrottleGate:
 
   The hold-off is armed only when the light throttle clears while the gate was ACTING on it (it was holding the brake
   off), and any hard request cancels it: the brake a hard request puts on is not a brake/gas fight to debounce, so a
-  hard -> soft ask change never drops it. OFF (mode FCA11_DT_OFF) answers '' on every frame and never changes a decision,
-  so the law is today's byte for byte.
+  hard -> soft ask change never drops it. A running hold-off does not run out while OUR pedal is throttling (it runs
+  from our pedal's 0.2 s off): our throttle can never end an episode the driver started. OFF (mode FCA11_DT_OFF)
+  answers '' on every frame and never changes a decision, so the law is today's byte for byte.
 
   `pressed` is THE predicate (set by step, every frame): the gate acts on the driver's light throttle this frame - the
   trusted flag with our pedal off, the mode's range, not a hard request. fca11_ok refuses on exactly these frames
@@ -240,6 +241,13 @@ class DriverThrottleGate:
     except Exception:  # cannot judge: no light throttle, a hard request (today's law)
       light, hard, acting = False, True, False
     if self._light_prev and not light and self._acting_prev:
+      self._release_frame = int(frame)
+    if (self._release_frame is not None and (frame - self._release_frame) < FCA11_DT_HOLDOFF_FRAMES and
+        not self.pedal_off(frame)):
+      # our own pedal is throttling inside a running hold-off (a launch the driver's light foot was part of): the
+      # episode the DRIVER started cannot be ended by our throttle - its 0.5 s run from our pedal's 0.2 s off, so no
+      # brake frame is offered under our own throttle (the panda's 100 ms exclusion would refuse it) or under the foot.
+      # Our pedal still never STARTS an episode (light needs it off).
       self._release_frame = int(frame)
     if hard:
       self._release_frame = None
