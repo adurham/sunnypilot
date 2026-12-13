@@ -253,6 +253,10 @@ class CarStateSP:
   # 0053: the panda refused passive FCA11 frames while the car layer believed the camera was not braking (a Python <->
   # panda disagreement). Coupled with custom.capnp CarStateSP.
   fca11Divergence: bool = auto_field()
+  # 0074 v2 (D5): TRANSIENT - the driver's light throttle withheld openpilot braking within the last 0.5 s (only with
+  # /data/fca11_driver_throttle set; default OFF never sets it). Raises the existing fca11CameraBraking event with its
+  # own text. Coupled with custom.capnp CarStateSP.fca11DriverThrottle (@25).
+  fca11DriverThrottle: bool = auto_field()
   # 0040: the three owner-approved FCA11 braking alerts. Set by GasInterceptorCarController.create_gas_command (the
   # same 1-frame pattern as fca11_unavailable) and read by the superproject (car_specific.py -> events.py). Coupled
   # with custom.capnp CarStateSP.

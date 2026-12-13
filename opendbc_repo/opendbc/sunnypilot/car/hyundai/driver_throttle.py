@@ -92,6 +92,7 @@ FCA11_DT_STOP_DECEL = 0.5        # m/s^2: a stopped/slower lead needing this to 
 # frame - never a brake frame after our throttle (review D3)
 FCA11_DT_EXCL_FRAMES = 10
 FCA11_DT_LOG_MAX = 30            # carlog lines per controller (the build line is extra)
+FCA11_DT_CUE_FRAMES = 50         # v2 (D5): the driver cue stays up 0.5 s after the last withheld frame
 
 # ---- EMS16 (hyundai_kia_generic BO_ 608, Intel): the production decode, re-checked the panda's way ----
 EMS16_MSG = "EMS16"
@@ -246,7 +247,9 @@ class DriverThrottleGate:
   needed or latched, no episode open, grace left. fca11_ok refuses on exactly these frames ("driver_light_gas"), and
   every hold layer that disarms on gasPressed disarms on it too, through Fca11LongBrake._driver_gas (0056, 0057, and the
   0070 floor where that lane is present). v2: those layers act at a standstill, where `pressed` is never True.
-  `withheld` (set by veto): this frame refused a frame with a brake demand - the driver cue.
+  `withheld` (set by veto): this frame refused a frame with a brake demand. `cue_at(frame)` (v2, D5): a withheld frame
+  within the last FCA11_DT_CUE_FRAMES - the controller publishes it as CarStateSP.fca11DriverThrottle, which raises the
+  existing fca11CameraBraking event with its own text ("foot on throttle" / "openpilot braking paused"). OFF: never.
   """
 
   def __init__(self, mode: int):
@@ -269,6 +272,7 @@ class DriverThrottleGate:
     self.light = False                        # this frame: the driver's light throttle, trusted, our pedal off
     self.pressed = False                      # this frame: the gate ACTS on it - THE predicate
     self.withheld = False                     # this frame: a frame with a brake demand was refused (the driver cue)
+    self._cue_until: int | None = None        # v2 (D5): the cue is up before this frame (last withheld + CUE)
     self.vetoes = 0                           # frames refused (diagnostic)
     self.episodes = 0                         # refusals that started on a light-throttle frame (diagnostic, logged)
     self.spent = 0                            # presses whose grace ran out with the foot still there (diagnostic)
@@ -468,6 +472,7 @@ class DriverThrottleGate:
       if self._demand:
         self._grace_used += 1
         self.withheld = True
+        self._cue_until = int(frame) + FCA11_DT_CUE_FRAMES
         if self._grace_used >= FCA11_DT_GRACE_FRAMES and not self._spent_logged:
           self._spent_logged = True
           self.spent += 1
@@ -477,6 +482,15 @@ class DriverThrottleGate:
         self._log(CS, frame, ask, "brake withheld (driver throttle, ECU AclAct)")
     self._veto_prev = bool(why)
     return why
+
+  def cue_at(self, frame: int) -> bool:
+    """v2 (D5): the driver cue - braking was withheld (a refused frame with a brake demand) within the last
+    FCA11_DT_CUE_FRAMES frames. Read-only; a frame number that cannot be judged answers False."""
+    try:
+      return bool(self.mode != FCA11_DT_OFF and self._cue_until is not None and
+                  0 < self._cue_until - int(frame) <= FCA11_DT_CUE_FRAMES)
+    except Exception:  # no cue rather than a raise in the publisher
+      return False
 
   def _log(self, CS, frame: int, ask: float, what: str) -> None:
     """At most FCA11_DT_LOG_MAX carlog lines per controller: one per refusal that starts on a light-throttle frame, and

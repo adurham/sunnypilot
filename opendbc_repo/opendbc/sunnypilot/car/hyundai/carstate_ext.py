@@ -86,6 +86,7 @@ class CarStateExt:
     # (same pattern as fca11_cal_active) and mirrored onto CarStateSP.fca11Unavailable for the superproject alert.
     self.fca11_unavailable = False
     self.fca11_camera_braking = False   # 0053: transient camera hand-back (written by the controller each frame)
+    self.fca11_driver_throttle = False  # 0074 v2 (D5): braking withheld under a light foot (written by the controller)
     self.fca11_divergence = False       # 0053: Python <-> panda disagreement on the camera hand-back
     # 17c FEEDBACK: the transient driver-mark confirmation (0 none / 1 "marked GOOD" / 2 "marked BAD"), written by the
     # controller each frame from Fca11LongBrake.mark_alert_code and mirrored onto CarStateSP.driverMark for the alert.
@@ -360,6 +361,7 @@ class CarStateExt:
     ret_sp.fca11LatchDetail = int(getattr(self, "fca11_latch_detail", 0)) if bool(self.CP_SP.fca11Brake) else 0
     # 0053: the transient camera hand-back and the Python <-> panda divergence fault (same 1-frame pattern).
     ret_sp.fca11CameraBraking = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_camera_braking", False))
+    ret_sp.fca11DriverThrottle = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_driver_throttle", False))
     ret_sp.fca11Divergence = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_divergence", False))
     # 0040: the three FCA11 braking alerts (see structs.py CarStateSP). Only when the feature is armed, so the fields
     # are exactly "this alert is up right now".

@@ -619,6 +619,10 @@ struct CarStateSP @0xb86e6369214c01c8 {
   fca11LatchDetail @24 :UInt16;  # fork (L5 C): the frame data behind it: pedal = STATE nibble << 8 | fault frames (or
                                  # the trailing run with a guard); refusal wall / probation = refused echoes; restored
                                  # = the stored cut source. Observability only.
+  fca11DriverThrottle @25 :Bool; # fork (0074 v2, D5): TRANSIENT - the driver's light throttle withheld openpilot
+                                 # braking within the last 0.5 s (driver_throttle.py; only with the
+                                 # /data/fca11_driver_throttle switch on, default OFF). car_specific.py raises the
+                                 # existing fca11CameraBraking event for it with its own text (no new event ordinal).
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

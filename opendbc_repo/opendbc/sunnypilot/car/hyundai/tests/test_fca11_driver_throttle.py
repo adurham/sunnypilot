@@ -68,6 +68,7 @@ ADC_LIGHT = 405.0     # a light foot (the ECU flag is set from ~400; gasPressed 
 GRACE = 30            # v2 (D1): brake-demand frames one foot press may withhold (0.3 s, the hold-off included)
 STOP_GAP = 4.0        # v2 (B2): m - the gap a stop defends (fca11_long.FCA11_AEB_GAP_M)
 STOP_DECEL = 0.5      # v2 (B2): m/s^2 - a closing lead needing this to stop STOP_GAP short of it is a needed stop
+CUE = 50              # v2 (D5): frames the driver cue stays up after the last withheld frame (0.5 s)
 COUNTS = PERSIST - 1  # the frame (from the foot's first) on which the foot counts
 CRAWL = dict(v=0.66, accel=-0.30, lead=(6.7, -0.56))   # route 1dc 4:59.55
 
@@ -1137,6 +1138,36 @@ class TestRealGasPathAndPanda(unittest.TestCase):
         self.assertEqual(withheld, act[0] >= COUNTS + GRACE, f"first brake frame {act[0]}")
         self.assertEqual([], g.refused(), "the panda refused a frame")
         self.assertFalse(any(r["enable"] for r in g.rows if r["gas"] is not None), "openpilot throttled")
+
+  def test_the_driver_cue_through_the_real_controller(self):
+    """review D5: the controller publishes CS.fca11_driver_throttle (-> CarStateSP.fca11DriverThrottle -> the existing
+    fca11CameraBraking event, worded for the foot) from the first withheld frame to CUE frames after the last; OFF
+    never; nothing before the foot withholds anything"""
+    for mode in ("0", "1", "2"):
+      with self.subTest(mode=mode):
+        g = _GasPath(mode)
+        cue, held = [], []
+        for _ in range(150):
+          g.step(-0.3, v=0.66, acl=True, lead=(6.7, -0.56))
+          cue.append(bool(g.cs.fca11_driver_throttle))
+          held.append(bool(g.ci.CC.fca11_brake.dt.withheld))
+        w = [f for f, h in enumerate(held) if h]
+        if mode == "0":
+          self.assertEqual(([], []), (w, [f for f, c in enumerate(cue) if c]), "OFF: nothing withheld, no cue")
+          continue
+        self.assertEqual(GRACE, len(w), "activity: the grace was withheld, then braking resumed")
+        self.assertEqual(list(range(w[0], min(150, w[-1] + CUE))), [f for f, c in enumerate(cue) if c])
+
+  def test_the_cue_window(self):
+    g = dt.DriverThrottleGate(dt.FCA11_DT_BROAD)
+    self.assertFalse(g.cue_at(0), "no withheld frame yet")
+    g._cue_until = 100 + CUE
+    self.assertEqual([False, True, True, False], [g.cue_at(f) for f in (99, 100, 100 + CUE - 1, 100 + CUE)])
+    self.assertFalse(g.cue_at("x"), "a frame that cannot be judged: no cue, no raise")
+    self.assertEqual(CUE, dt.FCA11_DT_CUE_FRAMES)
+    off = dt.DriverThrottleGate(dt.FCA11_DT_OFF)
+    off._cue_until = 100 + CUE
+    self.assertFalse(off.cue_at(100), "OFF never cues")
 
   def _mixed(self, g):
     rng = random.Random(11)
