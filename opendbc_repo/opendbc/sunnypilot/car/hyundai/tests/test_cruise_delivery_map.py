@@ -498,6 +498,100 @@ class TestCarStateRpm:
     assert ext.engine_rpm == (2000. if flag else None)
 
 
+# ---------------------------------------------------------------- the switch file (/data/cruise_delivery_map)
+
+SWITCH_ON = (b"1", b"1\n", b" 1 \n", b"\t1\r\n", b"1" + b" " * 63)            # the last one: exactly 64 characters
+SWITCH_OFF = (b"", b"\n", b"0", b"0\n", b"2", b"11", b"1 1", b"01", b"1.0", b"true", b"on", b"yes", b"garbage\n",
+              b"\x001", b"1\x00", b"\xff1", b"1\xa0\n", b"1" + b" " * 64, b"\n" * 70 + b"1")
+
+
+def _unreadable(path):
+  with open(path, "w") as fh:
+    fh.write("1\n")
+  os.chmod(path, 0)
+
+
+def _directory(path):
+  os.makedirs(path)
+
+
+def _dangling(path):
+  os.symlink(path + ".missing", path)
+
+
+ROOT = hasattr(os, "geteuid") and os.geteuid() == 0   # root reads a chmod-000 file: that case is skipped there
+
+
+class TestSwitchFile:
+  def test_the_switch_is_the_data_file(self):
+    assert cd.CRUISE_DELIVERY_FILE == "/data/cruise_delivery_map"
+    assert cd.CRUISE_DELIVERY_FILE_MAX == 64
+
+  @pytest.mark.parametrize("data", SWITCH_ON)
+  def test_on_contents(self, tmp_path, data):
+    p = tmp_path / "cruise_delivery_map"
+    p.write_bytes(data)
+    assert cd.cruise_delivery_switch(str(p)) is True
+
+  @pytest.mark.parametrize("data", SWITCH_OFF)
+  def test_malformed_contents_are_off(self, tmp_path, data):
+    p = tmp_path / "cruise_delivery_map"
+    p.write_bytes(data)
+    assert cd.cruise_delivery_switch(str(p)) is False
+
+  @pytest.mark.parametrize("prep", [None, _directory, _dangling] + ([] if ROOT else [_unreadable]))
+  def test_absent_or_unreadable_is_off_and_never_raises(self, tmp_path, prep):
+    p = str(tmp_path / "cruise_delivery_map")
+    if prep is not None:
+      prep(p)
+    assert cd.cruise_delivery_switch(p) is False
+    assert cd.cruise_delivery_switch(str(tmp_path / "no_such_dir" / "cruise_delivery_map")) is False
+
+  def test_default_path_is_looked_up_at_call_time(self, tmp_path, monkeypatch):
+    p = tmp_path / "cruise_delivery_map"
+    p.write_text("1\n")
+    monkeypatch.setattr(cd, "CRUISE_DELIVERY_FILE", str(p))
+    assert cd.cruise_delivery_switch() is True
+    p.write_text("0\n")
+    assert cd.cruise_delivery_switch() is False
+
+  @pytest.mark.parametrize("switch", [None, False, "garbage\n", b"\xff1", b"1" + b" " * 64, _directory, _dangling] +
+                           ([] if ROOT else [_unreadable]))
+  def test_every_off_state_builds_the_off_controller(self, switch):
+    ci = _get_ci(switch)
+    assert ci.CP_SP.cruiseDeliveryMap is False and ci.CC.cruise_map is False
+
+  @pytest.mark.parametrize("switch", ["0\n", "garbage\n", b"1\xa0\n"] + ([] if ROOT else [_unreadable]))
+  def test_off_states_are_today_frame_for_frame(self, switch):
+    # every OFF file state sends exactly what NO file sends (= the deployed controller), every frame
+    rng = np.random.RandomState(11)
+    seq = _random_sequence(rng, 1500)
+    ref, arm = _Arm(None), _Arm(switch)
+    for ask, v, rpm in seq:
+      r0, r1 = ref.step(ask, v, rpm=rpm), arm.step(ask, v, rpm=rpm)
+      assert r0["sends"] == r1["sends"] and r0["gas"] == r1["gas"]
+
+  def test_the_switch_is_read_once_per_build(self, monkeypatch):
+    # setup_interfaces reads the file exactly once; with_switch removes the file right after the build, so a controller
+    # that re-read it at run time would fall back to OFF - the built controller must keep the lane ON
+    import opendbc.sunnypilot.car.interfaces as odbc_interfaces
+    calls = []
+    real = odbc_interfaces.cruise_delivery_switch
+
+    def counting(*a, **k):
+      calls.append(a)
+      return real(*a, **k)
+    monkeypatch.setattr(odbc_interfaces, "cruise_delivery_switch", counting)
+    on = _Arm(True)
+    assert len(calls) == 1
+    off = _Arm(None)
+    assert len(calls) == 2
+    for _ in range(300):
+      ro, rn = off.step(0.5, 25., rpm=56. * 25.), on.step(0.5, 25., rpm=56. * 25.)
+    assert rn["gas"] < ro["gas"] - 0.01, (ro["gas"], rn["gas"])
+    assert len(calls) == 2
+
+
 class _AnyParser:
   """Every signal reads 0 / no frames, except the all-frames values given (enough for CarStateExt.update's reads)."""
   def __init__(self, vl_all):
