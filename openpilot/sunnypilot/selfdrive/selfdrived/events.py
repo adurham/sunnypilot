@@ -509,4 +509,13 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventNameSP.driverMarkBad: {
     ET.PERMANENT: NormalPermanentAlert("Marked BAD", duration=2.0),
   },
+
+  # fork (lane L1, 2026-12-12): CurveSpeedPreview (fork/curve_speed.py, file switch /data/curve_speed_preview). Raised by
+  # the planner while, even braking at the stage's decel cap from now on, the model's curve ahead projects a lateral
+  # accel above 2.8 m/s^2 -- a curve seen too late. openpilot keeps braking at the cap; the driver hears it BEFORE the
+  # curve, not in it. Engaged-only (WARNING), one chime, never a disengage.
+  EventNameSP.curveSpeedTooFast: {
+    ET.WARNING: Alert("Too Fast for the Curve Ahead", "openpilot is braking - slow down if needed",
+                      AlertStatus.userPrompt, AlertSize.mid, Priority.MID, VisualAlert.none, AudibleAlert.prompt, 1.),
+  },
 }

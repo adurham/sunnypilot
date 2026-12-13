@@ -26,6 +26,7 @@ from openpilot.sunnypilot.fork.min_gap_floor import MinGapFloor
 from openpilot.sunnypilot.fork.gas_trim import GasTrim
 from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold, finite_or_none
 from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_DRIVE_MODES, cruise_delivery_ceiling
+from openpilot.sunnypilot.fork.curve_speed import CurveSpeedPreview
 
 DRIVER_GO_BUTTONS = ('resumeCruise', 'accelCruise')  # fork (lane G1): RES / SET+ = "go" (selfdrive/car/cruise.py:220)
 # fork (0063, review D2): LOG-ONLY telemetry of the cruise-delivery ceiling binding (cloudlog, no message field). An
@@ -176,6 +177,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.min_gap_floor = MinGapFloor(cp_sp=CP_SP)
     # fork (lane C, route 194 #8): a held standstill releases only on a sustained go (fork/standstill_launch.py)
     self.standstill_launch = StandstillBlinkerHold()  # fork (lane G1): + the blinker hold (output filter, see the file)
+    # fork (lane L1, 2026-12-12): slow down before a curve the model can see (fork/curve_speed.py; file switch
+    # /data/curve_speed_preview = 1|2, read once here, default OFF). While on it forces SCC-V off on this planner.
+    self.curve_speed = CurveSpeedPreview(scc_vision=self.scc.vision)
     # fork (2026-11-19): LOG-ONLY planner telemetry, published on longitudinalPlanSP.noClose (custom.capnp) every frame.
     # Written in update() and read only by publish_fork_plan_log(); no control path reads them, so they cannot change
     # the ask. The offline reviews had to rebuild these from longitudinalPlan.speeds/accels + modelV2.
@@ -396,6 +400,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # (any optional post-cap stage, the standstill-launch hold, the ACCEL_MIN/MAX clip), so it is NOT
     # longitudinalPlan.aTarget on a frame where one of those changes the ask
     self._log_post_cap = float(output_a_target)
+    # fork (lane L1): the curve-speed candidate joins by min() AFTER the no_close cap (a min() only lowers the ask, so the
+    # cap's input and frame set are untouched). OFF: returns the ask object itself and reads no message field.
+    output_a_target = self.curve_speed.apply(sm, output_a_target, v_ego, not reset_state, self.events_sp)
     # fork: low-speed minimum-gap brake floor (fork/min_gap_floor.py, param MinGapBrakeFloor, default OFF). The last
     # resort for when every lead-SPEED rule is blinded (2026-11-19: vision read a trailer as pulling away while the gap
     # shrank): keys on the 0.5 s median GAP alone and only ever deepens the ask. CONTAINED: with the param OFF it reads

@@ -449,6 +449,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     fca11LongDropped @42;  # fork (L5): the FCA11 braking-unavailable latch dropped an ENGAGED longitudinal - long-only takeover
     fca11EngageRefused @43;  # fork (L5): an engage request refused while FCA11 braking is unavailable (the reason + what to do)
     fca11UnavailableReminder @44;  # fork (L5): the braking-unavailable banner re-announced when the car leaves Park
+    curveSpeedTooFast @45;  # fork (lane L1): CurveSpeedPreview - even braking at its cap the curve ahead projects > 2.8 m/s^2
   }
 }
 
