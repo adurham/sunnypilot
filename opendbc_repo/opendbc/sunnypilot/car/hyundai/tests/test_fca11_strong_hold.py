@@ -583,9 +583,12 @@ class TestRealGasPath(unittest.TestCase):
     self.assertEqual(out[0][0], out[1][0])                    # every pedal frame byte-identical
     self.assertNotEqual(out[0][1], out[1][1])                 # while the brake stream did change (it ran)
     self.assertEqual(max(v for _, v in out[1][1]), fl.FCA11_SH_CEIL_LSB)
-    held = [d for f, d in out[1][0] if 500 <= f < 800]
+    # the held standstill is frames 320-619 (the planner asks to move at 620): the window used to run to 800, through the
+    # launch, where the pedal's throttle is legitimate - invisible while _gas_word read every real gas value as 0
+    held = [d for f, d in out[1][0] if 500 <= f < 620]
     self.assertTrue(held)
     self.assertEqual({_gas_word(d) for d in held}, {0})
+    self.assertGreater(max(_gas_word(d) for f, d in out[1][0] if f >= 620), 0)   # the decoder does read the launch
 
 
 class TestLog(unittest.TestCase):

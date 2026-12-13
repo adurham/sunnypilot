@@ -70,8 +70,10 @@ def _enable_bit(dat: bytes) -> int:
 
 
 def _gas_word(dat: bytes) -> int:
-  sig = _gas_signals()["GAS_COMMAND"]
-  return (dat[sig.start_bit // 8] >> (sig.start_bit % 8)) & ((1 << sig.size) - 1)
+  """GAS_COMMAND straight off the wire bytes, decoded by opendbc's own Signal.get_raw_value (the parser's decode: a
+  big-endian 16-bit field, bytes 0-1). The old one-byte shift read only bit 7 of byte 0, so it returned 0 for every real
+  gas value (01eb... = 491 read as 0) and every `== 0` assertion on it could not fail (review D5)."""
+  return _gas_signals()["GAS_COMMAND"].get_raw_value(dat)
 
 
 def _elantra_ci():

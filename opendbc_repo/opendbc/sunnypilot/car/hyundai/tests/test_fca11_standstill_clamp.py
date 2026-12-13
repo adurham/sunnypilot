@@ -360,10 +360,13 @@ class TestRealGasPath(unittest.TestCase):
       out[clamp] = (pedal, lv)
     self.assertEqual(out[False][0], out[True][0])         # every pedal frame byte-identical
     self.assertNotEqual(out[False][1], out[True][1])      # while the brake stream did change (the clamp ran)
-    held = [d for f, d in out[True][0] if 500 <= f < 800]
+    # the held standstill is frames 320-619 (the planner asks to move at 620): the window used to run to 800, through the
+    # launch, where the pedal's throttle is legitimate - invisible while _gas_word read every real gas value as 0
+    held = [d for f, d in out[True][0] if 500 <= f < 620]
     self.assertTrue(held)
     from opendbc.sunnypilot.car.hyundai.tests.test_fca11_continuous import _gas_word
     self.assertEqual({_gas_word(d) for d in held}, {0})
+    self.assertGreater(max(_gas_word(d) for f, d in out[True][0] if f >= 620), 0)   # the decoder does read the launch
 
 
 # ---------------------------------------------------------------------------------------------------------------------
