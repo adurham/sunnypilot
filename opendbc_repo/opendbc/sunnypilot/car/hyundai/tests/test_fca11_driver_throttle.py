@@ -480,6 +480,28 @@ class TestGateOnTheLaw(unittest.TestCase):
     self.assertGreaterEqual(_first(d, start), start + COUNTS + GRACE)
     self.assertEqual(2, d.b.dt.spent, "two presses ran out of grace")
 
+  def test_a_flickering_foot_is_one_press(self):
+    """the reviewer's F_FLICK pattern (0.3 s on, 0.3 s off): a foot that counts again within 0.5 s of last counting is
+    the SAME press - its grace is never renewed by touching the pedal again, so a flicker withholds at most the one
+    0.3 s (a 2-frame-off flicker and the exact 0.5 s boundary included); off longer and the next press has a new grace
+    (closed loop main_c11 before this rule: F_FLICK BROAD idx 150 / 159, 5 / 4 graces, first sustained brake 1.04 /
+    1.62 s late)"""
+    for on, off in ((30, 30), (30, 2), (10, HOLDOFF - COUNTS - 1)):   # the last: exactly HOLDOFF frames between counts
+      with self.subTest(on=on, off=off):
+        d = _Drive("1")
+        for _ in range(8):
+          d.run(on, **CRAWL, acl=True).run(off, **CRAWL)
+        self.assertEqual(GRACE, d.b.dt._grace_used, "one grace for the whole flicker")
+        self.assertLessEqual(sum(1 for w in d.why.values() if w.startswith("driver_light_gas")), GRACE,
+                             "at most the one grace of brake-demand frames refused")
+    for off, renewed in ((HOLDOFF - COUNTS - 1, False), (HOLDOFF - COUNTS, True)):
+      with self.subTest(off=off):
+        d = _Drive("1").run(COUNTS + GRACE + 10, **CRAWL, acl=True).run(off, 0.5, 0.66)
+        start = d.f
+        d.run(COUNTS + 10, 0.5, 0.66, acl=True)          # the foot back, no demand yet: nothing to refuse or spend
+        self.assertEqual(0 if renewed else GRACE, d.b.dt._grace_used, "a new grace only after > 0.5 s off")
+        self.assertTrue(d.b.dt.light, f"activity: the foot counts again (frame {start})")
+
   def test_a_hard_ask_while_moving_is_never_touched(self):
     for v in (MOVING_V, 3.0, 15.0):
       for ask in (HARD_ASK, -1.5, -2.5):
@@ -1399,7 +1421,7 @@ class _Model:
     self.wired = False
     self.run = 0                 # v2 (D4): consecutive frames of (flag AND driver ADC >= ADC_MIN)
     self.latched, self.idle = False, 0
-    self.press, self.used = False, 0
+    self.press, self.used, self.gone = False, 0, None
     self.gas_prev, self.gas_release = False, None
 
   @staticmethod
@@ -1438,8 +1460,12 @@ class _Model:
     pedal_off = self.wired and (self.on_frame is None or f - self.on_frame >= PEDAL_OFF)
     self.run = self.run + 1 if (acl is True and adc is not None and adc >= ADC_MIN) else 0
     light = self.mode != "0" and self.run >= PERSIST and pedal_off
-    if light and not self.press:              # a new press gets its full grace from its first frame
-      self.press, self.used = True, 0
+    if light and not self.press:              # a new press: a new grace only after the foot was off > 0.5 s
+      if self.gone is None or f - self.gone > HOLDOFF:
+        self.used = 0
+      self.press = True
+    if light:
+      self.gone = f                           # the last frame the foot counted
     accel = self.law_accel(ask, lead)
     needed = self.needed(v, ask, lead)
     if needed:

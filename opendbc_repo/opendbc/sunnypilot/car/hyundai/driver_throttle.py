@@ -265,6 +265,7 @@ class DriverThrottleGate:
     self._latched = False                     # v2 (D2): a stop was needed - out of the way until the episode is over
     self._latch_idle = 0                      # v2: frames the law has been idle with nothing needed, while latched
     self._press = False                       # v2: a foot press is in progress (the foot, or its hold-off running)
+    self._last_light: int | None = None       # v2: the last frame the foot counted (a new grace needs > 0.5 s since)
     self._grace_used = 0                      # v2: brake-demand frames refused in this press
     self._spent_logged = False
     self._veto_prev = False
@@ -302,7 +303,13 @@ class DriverThrottleGate:
       self._run = self._run + 1 if self._foot_plausible(CS) else 0
       light = bool(self.mode != FCA11_DT_OFF and self._run >= FCA11_DT_PERSIST_FRAMES and self.pedal_off(frame))
       if light and not self._press:
-        self._press, self._grace_used, self._spent_logged = True, 0, False   # a new press: a new grace, from now
+        # a new press. Its grace is new only if the foot has been off for more than FCA11_DT_HOLDOFF_FRAMES: a foot
+        # that flickers back sooner is the SAME press, so touching the pedal again never renews the 0.3 s
+        if self._last_light is None or (frame - self._last_light) > FCA11_DT_HOLDOFF_FRAMES:
+          self._grace_used, self._spent_logged = 0, False
+        self._press = True
+      if light:
+        self._last_light = int(frame)
       accel = self._law_accel(CS, ask, brake)
       needed = self._needed_safe(CS, ask)
       open_ep = bool(brake is not None and getattr(brake, "_actuating", False))
