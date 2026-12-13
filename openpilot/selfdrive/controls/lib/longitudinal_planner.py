@@ -28,6 +28,11 @@ from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold, f
 from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_DRIVE_MODES, cruise_delivery_ceiling
 
 DRIVER_GO_BUTTONS = ('resumeCruise', 'accelCruise')  # fork (lane G1): RES / SET+ = "go" (selfdrive/car/cruise.py:220)
+# fork (0063, review D2): LOG-ONLY telemetry of the cruise-delivery ceiling binding (cloudlog, no message field). An
+# episode ends after CEIL_EPISODE_END unbound planner ticks in a row (1 s at 20 Hz) and is logged once when it ends, at
+# most one event per CEIL_LOG_MIN_GAP ticks (10 s); suppressed episodes are counted into the next event.
+CEIL_EPISODE_END = 20
+CEIL_LOG_MIN_GAP = 200
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -188,6 +193,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # the refitted pedal map replaces the trim (forced off) and the positive ask gets the map's 0.35-cap ceiling below.
     self.cruise_delivery = bool(getattr(CP_SP, 'cruiseDeliveryMap', False))
     self.gas_trim = GasTrim(forced_off=self.cruise_delivery)
+    # fork (0063, review D2): LOG-ONLY ceiling-bind counters (see _note_cruise_ceiling); never read by the ask
+    self.cruise_ceiling_bound_ticks = 0    # planner ticks on which the ceiling lowered the ask (lane ON, NORMAL)
+    self.cruise_ceiling_episodes = 0       # bind episodes that ended
+    self._ceil_ep = None                   # the open episode: [first tick, bound ticks, unbound run, v at start, max cut]
+    self._ceil_tick = 0
+    self._ceil_last_log = -CEIL_LOG_MIN_GAP
+    self._ceil_suppressed = 0
     # fork (lane-zeroask): log-only, filled in update() and read by publish_fork_plan_log()
     self._log_ask_pre_trim = 0.
     self._log_ask_post_trim = 0.
@@ -417,7 +429,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # margin). min() with a positive ceiling only ever LOWERS a positive ask, so a brake / coast frame, the no_close
     # factor (decided upstream from the lead alone) and every launch (< 19 m/s) are untouched. OFF: not evaluated.
     if self.cruise_delivery and int(getattr(sm['carStateSP'], 'driveMode', 0)) in CRUISE_MAP_DRIVE_MODES:
-      output_a_target = min(output_a_target, cruise_delivery_ceiling(v_ego))
+      ceiling = cruise_delivery_ceiling(v_ego)
+      self._note_cruise_ceiling(output_a_target, ceiling, v_ego)   # log-only (review D2): counts / logs a bind
+      output_a_target = min(output_a_target, ceiling)
     # fork (lane-zeroask 2026-11-27): gas-side integral trim, param-gated (GasTrim, default OFF). Last stage, so no
     # candidate can raise it back; it only ever touches a POSITIVE ask and never runs below V_MIN, so a brake frame is
     # byte-identical to stock. Inert unless the param is set.
@@ -457,6 +471,39 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     pm.send('longitudinalPlan', plan_send)
 
     self.publish_longitudinal_plan_sp(sm, pm)
+
+  def _note_cruise_ceiling(self, ask: float, ceiling: float, v_ego: float) -> None:
+    """fork (0063, review D2): LOG-ONLY telemetry of the cruise-delivery ceiling (lane ON, NORMAL). Counts the planner
+    ticks on which the ceiling lowers the ask; a bind EPISODE runs from the first bound tick until CEIL_EPISODE_END
+    unbound ticks in a row and is logged once when it ends (cloudlog event 'cruise_delivery_ceiling': bound and span
+    seconds, speed at its start, the largest cut, running totals), at most one event per CEIL_LOG_MIN_GAP ticks. Reads
+    nothing but its arguments, writes nothing the ask uses, and never raises."""
+    try:
+      self._ceil_tick += 1
+      ep = self._ceil_ep
+      if ask > ceiling:
+        self.cruise_ceiling_bound_ticks += 1
+        if ep is None:
+          ep = self._ceil_ep = [self._ceil_tick, 0, 0, float(v_ego), 0.]
+        ep[1] += 1
+        ep[2] = 0
+        ep[4] = max(ep[4], float(ask - ceiling))
+      elif ep is not None:
+        ep[2] += 1
+        if ep[2] >= CEIL_EPISODE_END:
+          self._ceil_ep = None
+          self.cruise_ceiling_episodes += 1
+          if self._ceil_tick - self._ceil_last_log >= CEIL_LOG_MIN_GAP:
+            self._ceil_last_log = self._ceil_tick
+            cloudlog.event('cruise_delivery_ceiling', bound_s=round(ep[1] * self.dt, 2),
+                           span_s=round((self._ceil_tick - ep[2] - ep[0] + 1) * self.dt, 2), v0=round(ep[3], 2),
+                           cut_max=round(ep[4], 3), total_bound_s=round(self.cruise_ceiling_bound_ticks * self.dt, 2),
+                           episodes=self.cruise_ceiling_episodes, suppressed=self._ceil_suppressed)
+            self._ceil_suppressed = 0
+          else:
+            self._ceil_suppressed += 1
+    except Exception:
+      pass   # telemetry only: nothing in here may touch the plan
 
   def publish_fork_plan_log(self, plan_sp) -> None:
     """fork (2026-11-19): LOG-ONLY planner telemetry on longitudinalPlanSP.noClose (custom.capnp). Pure writes from

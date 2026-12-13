@@ -6,6 +6,8 @@ GasTrim forced off and caps a positive ask at what the refitted pedal map delive
 (cruise_delivery_ceiling, NORMAL drive mode only). Exercised through the REAL LongitudinalPlanner.update path (MPC,
 cruise, e2e gate, turn limit, AccelBoost, min(), no_close, the trim) in lock-step OFF vs ON on identical inputs.
 """
+from unittest import mock
+
 import numpy as np
 
 from openpilot.cereal import custom, log
@@ -239,3 +241,67 @@ class TestPlannerCeiling(_RngNeutral):
     self.assertEqual(r["nc_on"], r["nc_off"])
     self.assertTrue(any(f < 1. for f, _, _ in r["nc_on"]) and any(f == 1. for f, _, _ in r["nc_on"]))
     self.assertTrue(any(a for _, a, _ in r["nc_on"]))
+
+
+def bind_frames(n_bound, n_free, v=29.):
+  """n_bound ticks the cruise candidate asks far above the ceiling (set speed 200 km/h, the model wants 1.5), then n_free
+  ticks at the set speed with the model asking nothing."""
+  return [(v, 1.5, 200.)] * n_bound + [(v, 0.0, v * 3.6)] * n_free
+
+
+class TestCeilingBindLog(_RngNeutral):
+  """review D2: the ceiling's binding is counted and logged (cloudlog 'cruise_delivery_ceiling', one event per ended
+  episode, rate-limited), and the logging never changes the ask - with the lane OFF it is not even evaluated."""
+
+  def _drive(self, frames, logger_raises=False):
+    events = []
+
+    def event(name, **kw):
+      if logger_raises:
+        raise RuntimeError("logger down")
+      events.append((name, kw))
+    on, off = make_planner(True), make_planner(False)
+    off.gas_trim = gt.GasTrim(forced_off=True)
+    out_on = []
+    with mock.patch.object(lp, "cloudlog") as cl:
+      cl.event.side_effect = event
+      for v, a, vc in frames:
+        sm = planner_sm(v, a, v_cruise_kph=vc)
+        on.update(sm)
+        off.update(sm)
+        out_on.append(float(on.output_a_target))
+    return on, off, events, np.array(out_on)
+
+  def test_one_episode_is_counted_and_logged_once(self):
+    on, off, events, _ = self._drive(bind_frames(100, 40))
+    self.assertGreater(on.cruise_ceiling_bound_ticks, 50)
+    self.assertEqual(on.cruise_ceiling_episodes, 1)
+    self.assertEqual(len(events), 1)
+    name, kw = events[0]
+    self.assertEqual(name, "cruise_delivery_ceiling")
+    self.assertAlmostEqual(kw["bound_s"], on.cruise_ceiling_bound_ticks * 0.05, places=6)
+    self.assertGreaterEqual(kw["span_s"], kw["bound_s"])
+    self.assertAlmostEqual(kw["v0"], 29., places=2)
+    self.assertGreater(kw["cut_max"], 0.)
+    self.assertEqual((kw["episodes"], kw["suppressed"]), (1, 0))
+    self.assertEqual((off.cruise_ceiling_bound_ticks, off.cruise_ceiling_episodes), (0, 0))   # OFF: never evaluated
+
+  def test_episode_stays_open_until_a_second_unbound(self):
+    on, _, events, _ = self._drive(bind_frames(100, 19))
+    self.assertEqual((on.cruise_ceiling_episodes, len(events)), (0, 0))
+
+  def test_rate_limited(self):
+    # ~100 s of 1.5 s binds 1.25 s apart: every episode is counted, at most one event per 10 s is written, and the
+    # suppressed ones are carried into the next event
+    on, _, events, _ = self._drive(bind_frames(30, 25) * 36)
+    self.assertGreaterEqual(on.cruise_ceiling_episodes, 30)
+    self.assertLessEqual(len(events), 11)
+    self.assertGreaterEqual(len(events), 5)
+    self.assertEqual(len(events) + sum(kw["suppressed"] for _, kw in events) + on._ceil_suppressed,
+                     on.cruise_ceiling_episodes)
+
+  def test_logging_never_changes_the_ask(self):
+    frames = bind_frames(60, 30) * 3
+    _, _, _, ok = self._drive(frames)
+    _, _, _, broken = self._drive(frames, logger_raises=True)
+    np.testing.assert_array_equal(ok, broken)
