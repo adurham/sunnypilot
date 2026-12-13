@@ -417,18 +417,69 @@ def braking_frames(outs):
 
 def test_confirm_or_abort_a_spike_that_is_gone_again():
   """review D2: a one-frame demand that starts a brake and is gone again inside 0.3 s (a_req < 0.3 on 2 frames) is
-  aborted through the release ramp -- no 1.0 s dwell -- and does not count as the curve's one application."""
+  aborted through the release ramp -- no 1.0 s dwell. It still counts as the curve's one application (review D-C):
+  a later 0.9 demand in the same curve only coasts; a new one >= 1.2 (A_REBRAKE) brakes."""
   c = armed()
   outs = drive(c, 1, 27.0, a_pred=4.0, a_req=1.6)
   assert c.state == cs.BRAKING
   outs += drive(c, 2, 27.0, a_pred=3.0, a_req=0.1)
-  assert c.state in (cs.RELEASING, cs.ARMED) and not c.applied
+  assert c.state in (cs.RELEASING, cs.ARMED) and c.applied and c.aborted
   outs += drive(c, 20, 27.0, a_pred=3.0, a_req=0.1)
   assert c.state == cs.ARMED and outs[-1] == cs.A_COAST
   assert braking_frames(outs) * DT <= 0.25                # 0.2 s, deepest -0.55 (the old rule: >= 1.0 s)
   assert min(outs) > -0.6
-  drive(c, 1, 27.0, a_pred=4.0, a_req=0.9)                # a real demand later may still brake (< A_REBRAKE)
+  outs = drive(c, 10, 27.0, a_pred=4.0, a_req=0.9)        # the same curve, a demand below A_REBRAKE: coast only
+  assert c.state == cs.ARMED and all(o == cs.A_COAST for o in outs)
+  drive(c, 1, 27.0, a_pred=4.0, a_req=1.3)                # a new demand >= 1.2 brakes
   assert c.state == cs.BRAKING
+
+
+@pytest.mark.parametrize("reentry", [True, False])
+def test_a_curve_gets_one_abort_and_its_next_brake_dwells(reentry):
+  """review D-C: after its one abort, a curve's next brake -- a re-entry while the abort's release still ramps, or a
+  new demand >= 1.2 after it -- cannot abort again: it brakes through the dwell (>= 0.9 s: a re-entry continues the
+  aborted application's 0.1 s; a new application dwells 1.0 s). Short pulses never repeat inside one curve."""
+  c = armed()
+  drive(c, 1, 27.0, a_pred=4.0, a_req=1.6)
+  drive(c, 2, 27.0, a_pred=3.0, a_req=0.1)                # the abort
+  assert c.state == cs.RELEASING and c.aborted
+  if not reentry:
+    drive(c, 20, 27.0, a_pred=3.0, a_req=0.1)
+    assert c.state == cs.ARMED
+  states = []
+  for n in range(31):                                     # back (a re-entry) / a new demand >= 1.2, then gone again
+    drive(c, 1, 27.0, a_pred=4.0 if n == 0 else 3.0, a_req=1.6 if n == 0 else 0.1)
+    states.append(c.state)
+  assert states[0] == cs.BRAKING
+  assert states.count(cs.BRAKING) == (18 if reentry else 20)   # gone inside 0.3 s, yet no second abort: the dwell
+  assert states[-1] in (cs.RELEASING, cs.ARMED)
+
+
+def brake_starts(outs):
+  """outputs stepping to a brake value (<= -0.45) from a non-brake one."""
+  return sum(1 for p, o in zip([math.inf] + outs, outs, strict=False)
+             if o <= cs.A_BRAKE_MIN + 1e-9 and not p <= cs.A_BRAKE_MIN + 1e-9)
+
+
+@pytest.mark.parametrize("off_frames", [2, 16])
+def test_a_flickering_demand_starts_at_most_two_brakes_in_a_curve(off_frames):
+  """review D-C (000001ac 67:14.96: one application became two aborted pulses 0.85 s apart, then a re-brake): a 1.0
+  demand (< A_REBRAKE) on for 1 frame and off for 2 (re-entries inside the confirm window) or for 16 (each pulse
+  aborted and released, as at 000001ac), for 7-8 s in one curve, starts at most 2 brakes (the C5 rule, an abort
+  un-counting the application: one start per pulse, 8 with 16 off frames); the next curve gets its own abort."""
+  c = armed()
+  outs = []
+  for _ in range(8 if off_frames == 16 else 50):
+    outs += drive(c, 1, 27.0, a_pred=4.0, a_req=1.0)
+    outs += drive(c, off_frames, 27.0, a_pred=3.0, a_req=0.1)
+  assert brake_starts(outs) <= 2
+  drive(c, 60, 27.0)                                      # the curve is passed: the episode ends
+  assert c.state in (cs.IDLE, cs.RISE) and not c.aborted and not c.applied
+  drive(c, 10, 27.0, a_pred=3.0, a_req=0.1)               # the next curve
+  assert c.state == cs.ARMED
+  drive(c, 1, 27.0, a_pred=4.0, a_req=1.6)
+  drive(c, 2, 27.0, a_pred=3.0, a_req=0.1)
+  assert c.aborted and c.state == cs.RELEASING
 
 
 def test_confirm_or_abort_keeps_a_demand_that_stays():
@@ -458,12 +509,12 @@ def test_confirm_or_abort_on_a_re_entry():
 
 
 def test_a_re_entry_after_an_abort_counts_as_the_curves_application():
-  """an aborted spike un-counts its application; if the demand comes back while that release is still ramping, the
-  re-entry IS the curve's one application: once it has been released, the same curve's 1.0 demand only coasts."""
+  """an aborted spike counts as the curve's application (review D-C); if the demand comes back while that release is
+  still ramping, the re-entry continues it: once it has been released, the same curve's 1.0 demand only coasts."""
   c = armed()
   drive(c, 1, 27.0, a_pred=4.0, a_req=1.6)
   drive(c, 2, 27.0, a_pred=3.0, a_req=0.1)
-  assert c.state == cs.RELEASING and not c.applied
+  assert c.state == cs.RELEASING and c.applied
   drive(c, 40, 27.0, a_pred=4.0, a_req=1.0)
   assert c.state == cs.BRAKING and c.applied
   drive(c, 60, 27.0, a_pred=3.0, a_req=0.1)

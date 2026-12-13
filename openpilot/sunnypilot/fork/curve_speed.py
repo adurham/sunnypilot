@@ -31,7 +31,8 @@ States (one episode per curve):
              0.5 s; one brake application per curve (a second only for a new demand >= 1.2)
              CONFIRM-OR-ABORT (review D2): if the demand is gone (a_req < 0.3 on 2 frames) within the first 0.3 s of an
              application or of a re-entry -- before the brake bites through the actuator dead time -- it is aborted
-             through the release ramp, no dwell; an aborted FIRST application does not count as the curve's one.
+             through the release ramp, no dwell. An aborted application still counts as the curve's one, and a curve
+             gets at most one abort (review D-C): what follows in that curve brakes with the normal dwell.
              PHANTOM RELEASE (review D4): once the car has driven past where the binding point was when braking began
              (+ T_ARRIVE of travel), the binding point is still >= T_IMMINENT ahead and the lateral the car realised
              since then stayed below LAT_REAL_FRAC of the predicted v^2*kappa (or the point stayed imminent for T_GRACE
@@ -209,7 +210,7 @@ class CurveSpeedPreview:
     # one brake application (review D2 / D4): confirm window, where it started, how far the car has driven since, the
     # lateral the car realised near the binding point, and why it is being stopped early (if it is)
     self.ca_t = 0.0
-    self.fresh = False            # the application in progress is the curve's first (an abort un-counts it)
+    self.aborted = False          # this curve has had its one abort (review D-C)
     self.app_s0 = math.nan
     self.app_k0 = 0.0
     self.app_d = 0.0
@@ -292,12 +293,10 @@ class CurveSpeedPreview:
       self.sccv_suppress = holds
       self._log("sccv_off" if holds else "sccv_back", v_ego)
 
-  def _start_application(self, first: bool, new: bool) -> None:
-    """first: the curve's first application (an abort un-counts it); new: a new application (from ARMED) starts its own
-    phantom tracking, a re-entry from RELEASING (new False) is the same application and only restarts the confirm
-    window."""
+  def _start_application(self, new: bool) -> None:
+    """new: a new application (from ARMED) starts its own phantom tracking; a re-entry from RELEASING (new False) is
+    the same application and only restarts the confirm window."""
     self.ca_t = 0.0
-    self.fresh = first
     if new:
       # no binding point (impossible with a_req >= A_BRAKE_ON from evaluate()): no arrival check, the time cap stays
       self.app_s0 = float(self.s_bind) if math.isfinite(self.s_bind) else math.inf
@@ -396,7 +395,7 @@ class CurveSpeedPreview:
         self.j_onset = J_ONSET_HARD if self.a_req >= A_HARD else J_ONSET
         self.brake_t = 0.0
         self.off_cnt = 0
-        self._start_application(first=not self.applied, new=True)
+        self._start_application(new=True)
         self.applied = True
         self._to(BRAKING, v_ego)
         # step ACROSS the gap to the shallowest brake ask; the ramp toward the target starts on the next frame
@@ -412,15 +411,15 @@ class CurveSpeedPreview:
       self.ca_t += self.dt
       self.off_cnt = self.off_cnt + 1 if self.a_req < A_BRAKE_OFF else 0
       why = self._track_application(v_ego)
-      # confirm-or-abort: the demand that started it is gone again before the brake can have bitten
-      abort = self.ca_t < CONFIRM_S - EPS and self.off_cnt >= CONFIRM_OFF_FRAMES
+      # confirm-or-abort: the demand that started it is gone again before the brake can have bitten. Once per curve,
+      # and the aborted application still counts (review D-C: no train of short pulses inside one curve)
+      abort = not self.aborted and self.ca_t < CONFIRM_S - EPS and self.off_cnt >= CONFIRM_OFF_FRAMES
       if why and not self.stopping:
         self.stopping = why
         self._log(why, v_ego)
       if abort or self.stopping or (self.brake_t >= BRAKE_DWELL_S - EPS and self.off_cnt * self.dt >= BRAKE_OFF_S - EPS):
         if abort:
-          if self.fresh:
-            self.applied = False          # not the curve's one application: a real demand may still brake
+          self.aborted = True
           self._log("abort", v_ego)
         self._to(RELEASING, v_ego)
         self._release_step(v_ego)
@@ -436,9 +435,7 @@ class CurveSpeedPreview:
       if self.a_req >= A_BRAKE_ON and not self.stopping:
         self._to(BRAKING, v_ego)          # the same application: the demand came back before the brake was off
         self.off_cnt = 0
-        # after an abort (applied False) this re-entry becomes the curve's one application
-        self._start_application(first=not self.applied, new=False)
-        self.applied = True
+        self._start_application(new=False)
         self.output = float(min(max(self._brake_target(), self.output - self.j_onset * self.dt), A_BRAKE_MIN))
       else:
         self._release_step(v_ego)
@@ -493,6 +490,7 @@ class CurveSpeedPreview:
     if self.end_cnt * self.dt >= DISARM_S - EPS:
       self.end_cnt = 0
       self.applied = False
+      self.aborted = False
       self.inhibit = False
       self.gas_off = False
       self.stopping = ""
