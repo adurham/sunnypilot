@@ -56,6 +56,38 @@ def rig(monkeypatch):
   return make
 
 
+@pytest.mark.parametrize("mads,text1", [(True, "TAKE CONTROL OF SPEED"), (False, "TAKE CONTROL IMMEDIATELY")])
+def test_the_takeover_is_audible_and_held_4s_after_a_one_frame_raise(mads, text1):
+  """fca11LongDropped is raised on the ONE drop frame. The REAL AlertManager (the one selfdrived.update_alerts feeds)
+  must keep the takeover on top, with warningImmediate, for its full 4 s while the banner (lower priority) is raised on
+  every frame underneath, then hand the screen back to the banner. The independent review's mutants R4 (the no-MADS
+  takeover made silent) and R6 (the takeover lasting 0.1 s) survived: nothing pinned the sound or the duration."""
+  from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+  from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+  CP = SimpleNamespace(alternativeExperience=ALTERNATIVE_EXPERIENCE.ENABLE_MADS if mads else 0)
+
+  def raised(*names):
+    ev = EventsSP()
+    for n in names:
+      ev.add(n)
+    return ev.create_alerts([ET.PERMANENT], [CP, None, {}, False, 0, None])
+
+  am = AlertManager()
+  am.add_many(0, raised(EventNameSP.fca11Unavailable, EventNameSP.fca11LongDropped))
+  am.process_alerts(0, set())
+  assert am.current_alert.alert_text_1 == text1, "the drop frame shows the takeover"
+  shown = []
+  for f in range(1, 460):
+    am.add_many(f, raised(EventNameSP.fca11Unavailable))   # the banner only: the drop edge has passed
+    am.process_alerts(f, set())
+    shown.append((f, am.current_alert.alert_text_1, am.current_alert.audible_alert))
+  take = [f for f, t, _ in shown if t == text1]
+  assert take[0] == 1 and take[-1] >= 399 and take == list(range(1, take[-1] + 1)), \
+    f"the takeover must stay up without a gap for 4 s: frames {take[:3]}..{take[-3:]}"
+  assert {s for f, t, s in shown if t == text1} == {AudibleAlert.warningImmediate}, "and sound warningImmediate"
+  assert shown[-1][1] == "FCA11 Braking Unavailable", "then the banner owns the screen again"
+
+
 def _texts(alerts):
   return [(a.alert_text_1, a.alert_text_2) for a in alerts]
 

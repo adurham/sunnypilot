@@ -309,6 +309,47 @@ class TestActuatorGate(unittest.TestCase):
     self.assertGreater(self._engaged_throttle(ci, cs), 0.)
     self.assertFalse(ci.CC.fca11_brake.fca11_unavailable)
 
+  def _wall_via_carstate(self, ci, cs):
+    """Brake through the REAL create_gas_command, then FCA11_REFUSED_STREAK_CUT refused actuating echoes on the real path
+    (CS.fca11_echoes -> observe_echo), as the panda's TX hook returns them. Returns the next frame."""
+    for f in range(0, 60, 2):
+      ci.CC.create_gas_command(_gcc(-2.0), cs, f, 0)
+    self.assertTrue(ci.CC.fca11_brake._actuating, "control: braking")
+    f = 60
+    for _ in range(fl.FCA11_REFUSED_STREAK_CUT):
+      cs.fca11_echoes = [(192, _act())]
+      ci.CC.create_gas_command(_gcc(-2.0), cs, f, 0)
+      f += 2
+    cs.fca11_echoes = None
+    return f
+
+  def test_a_live_refusal_wall_gates_the_pedal_and_surfaces_on_carstate(self):
+    """A WALL latch (not the pedal source) must zero the pedal and reach CarState: the independent review's mutants R3
+    (the gate keyed on the pedal source only; probe: 0.35 pedal vs 0.0) and R7 (CarState carrying the pedal cut only)
+    survived. The planner keeps asking for throttle past the 100 ms brake/throttle window (gas_hold), as it would for
+    the 1-2 frames before selfdrived drops long - or for as long as selfdrived is lagging (route 1c5: 348 ms)."""
+    ci = _get_ci_fca11()
+    cs = _GasCS()
+    f = self._wall_via_carstate(ci, cs)
+    b = ci.CC.fca11_brake
+    self.assertTrue(b._refused_cut and not b._pedal_cut, "control: a refusal wall, not the pedal source")
+    self.assertTrue(cs.fca11_unavailable, "the wall reaches CarState (-> CarStateSP.fca11Unavailable)")
+    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, cs.fca11_cut_source)
+    for g in range(f, f + 120, 2):
+      ci.CC.create_gas_command(_gcc(1.5), cs, g, 0)
+      self.assertEqual(0., ci.CC.gas, f"frame {g}: no throttle on a refusal-wall latch")
+    self.assertTrue(cs.fca11_unavailable)
+
+  def test_a_restored_wall_latch_gates_from_the_first_frame(self):
+    ci = _get_ci_fca11()
+    self.assertTrue(ci.CC.fca11_brake.restore_session_latch(fl.FCA11_CUT_SOURCE_REFUSED))
+    cs = _GasCS()
+    for f in range(0, 200, 2):
+      ci.CC.create_gas_command(_gcc(1.5), cs, f, 0)
+      self.assertEqual(0., ci.CC.gas, f"frame {f}: a restored wall latch carries no throttle")
+    self.assertTrue(cs.fca11_unavailable)
+    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, cs.fca11_cut_source)
+
 
 def _ci_remapped(fca11="1", extra=None):
   """The car's own pedal dialect (GAS_SENSOR_R 0x701) through the REAL CarInterface.update -> CarState -> CarStateExt."""

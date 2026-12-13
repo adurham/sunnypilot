@@ -133,6 +133,45 @@ def test_not_armed_is_inert(rig):
   assert not r.events_sp.has(EventNameSP.fca11Unavailable)
 
 
+class MovingL5Rig(L5Rig):
+  """The car at speed: 20 m/s and NOT at a standstill (every other rig CarState is a parked one)."""
+
+  def _cs(self, *, engage=False, brake=False, lkas=False, gas=False, standstill=False):
+    c = Rig._cs(engage=engage, brake=brake, lkas=lkas, gas=gas, standstill=False)
+    c.vEgo = 20.0
+    return c
+
+
+@pytest.fixture
+def moving_rig(monkeypatch):
+  def make(overrides=None):
+    p = FakeParams(overrides)
+    monkeypatch.setattr(mads_module, "Params", lambda: p)
+    return MovingL5Rig(overrides)
+  return make
+
+
+@pytest.mark.parametrize("name,overrides,uem", CONFIGS, ids=[c[0] for c in CONFIGS])
+def test_a_latch_while_moving_drops_long_keeps_lateral_and_refuses_res(moving_rig, name, overrides, uem):
+  """A latch at 20 m/s: the drop and the engage refusal must not depend on the car being stopped (the independent
+  review's mutants R2 / R2b / R2c - the interlock only at a standstill - survived because every rig CarState was parked)."""
+  r = moving_rig(overrides)
+  _engage_both(r)
+  assert r._cs_prev.vEgo == 20.0 and not r._cs_prev.standstill, "control: the car is moving"
+  out = r.step_u(True)
+  assert out["main"] == 'disabled', f"[{name}] longitudinal must drop on the latch frame at speed: {out}"
+  assert out["pcm_disable"], "the interlock writes pcmDisable at speed too"
+  want_mads = 'enabled' if r.params.get_bool("Mads") else 'disabled'
+  assert out["mads"] == want_mads, f"[{name}] lateral must survive the interlock at speed: {out}"
+  assert r.events_sp.has(EventNameSP.fca11Unavailable)
+  for _ in range(3):
+    out = _step_carrier(r, True, EventName.buttonEnable)
+    assert out["main"] == 'disabled', f"[{name}] RES must not re-engage long at speed while latched: {out}"
+    assert r.events_sp.has(EventNameSP.fca11EngageRefused)
+  out = moving_rig(overrides).step_u(False, engage=True)
+  assert out["main"] == 'enabled', f"[{name}] control: unlatched, the same press engages at speed: {out}"
+
+
 def test_the_sp_event_carries_no_state_machine_type():
   """MADS reads events_sp for NO_ENTRY / USER_DISABLE / IMMEDIATE_DISABLE: the banner event must carry none of them, or
   lateral would be blocked too. The interlock acts only through the STANDARD events MADS strips."""
