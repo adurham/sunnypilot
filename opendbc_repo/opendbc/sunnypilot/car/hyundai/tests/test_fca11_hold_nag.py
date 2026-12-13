@@ -32,6 +32,7 @@ what it sends.
 """
 import hashlib
 import unittest
+import unittest.mock
 from types import SimpleNamespace
 
 from opendbc.car import structs
@@ -591,7 +592,18 @@ class TestDeployedConfig(unittest.TestCase):
   (the continuous brake law, fca11_long.py `self.cont_law = FCA11_CONT_ENABLED and self.shape_track`). Every test here
   asserts the RESOLVED law attributes first, so a mis-built config fails loudly instead of silently measuring the wrong
   law.
+
+  0070: the pins below were taken on the law WITHOUT the engage-at-standstill hold floor, and these streams re-engage at
+  a standstill (GOLDEN_SCRIPT's re-engages, `_disengage_stream` from frame 0), where the floor changes the wire by
+  design. Per the RE-PIN RULE they are NOT re-pinned from this tree: the floor is killed here, so each stream must still
+  be the base tree's byte for byte (which also proves the floor's OFF path). The countdown tiers WITH the floor are
+  proved in test_fca11_engage_standstill_hold.TestCountdownUnderTheFloor.
   """
+
+  def setUp(self):
+    p = unittest.mock.patch.object(fl, "FCA11_EH_ENABLED", False)
+    p.start()
+    self.addCleanup(p.stop)
 
   def test_config_resolves_the_continuous_law_and_not_the_brake_only_arm(self):
     dep = fl.Fca11LongBrake(structs.CarParams(), _cp_sp_deployed())

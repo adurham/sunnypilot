@@ -1390,6 +1390,74 @@ assert 0 < FCA11_SH_STEP_LSB and 2 * FCA11_SH_STEP_LSB <= HYUNDAI_FCA11_LONG_RAT
 # the whole staircase (settle + 5 dwells = 42 s) ends before the hold countdown's first banner (60 s)
 assert FCA11_SH_PROBE_SETTLE_SENT + len(FCA11_SH_PROBE_STEPS) * FCA11_SH_PROBE_DWELL_SENT < FCA11_HOLD_NAG_SOFT_FRAMES
 
+# *** 0070: THE ENGAGE-AT-STANDSTILL HOLD FLOOR (default ON; kill file FCA11_EH_KILL_FILE; FCA11_EH_* block) ***
+# THE PROBLEM (wsSTOP/drive-2026-12-11/review/plan/L4-stops/FINDINGS.md section 1, route 1d9 21:21.14): openpilot
+# longitudinal engaged at a standstill, second in a red-light queue 3.75 m behind a stopped SUV. The continuous law opened at
+# level 0 and climbed at its 2 m/s^3 comfort slew (4 LSB at +0.32 s, 19 at +0.62 s); the DCT creep lifted vEgo over the
+# 0.104 m/s standstill edge, the hold target - keyed on the PER-FRAME CarState.standstill - fell from 30 to the 7-step creep
+# floor, and the car rolled ~0.4 m at up to 0.41 m/s (gap 3.75 -> 2.98 m). Level 30 came 2.48 s after the engage. The 0056
+# clamp and the 0057 strong hold never ran: both arm only after >= 0.5 m/s of motion under openpilot, and _shape_reset()
+# disarms them whenever longActive is off. Corpus: 6 engages at a standstill where the planner meant to stay stopped; none
+# reached 30 within 0.2 s, 5 rolled 0.30-0.43 m toward a lead 3.75-7.2 m ahead.
+# THE CHANGE: a LATCHED floor on the WIRE level - the 0056 mechanism for the stops 0056 cannot see, the ones openpilot did not
+# drive into:
+#   * ARMED by every _shape_reset() (longActive off, a disable, a cal edge) and DISARMED by the first frame the car moves at
+#     >= FCA11_EH_REARM_V_MPS under openpilot - exactly the frame 0056/0057 arm on. From there the stop is an ordinary
+#     approach that the clamp and the strong hold own, so every such stop (Firm Hold included) is today's, byte for byte.
+#     A positive planner ask or a pedal also disarms it until the next reset (once per engagement: no re-latch chatter).
+#   * LATCHED on any longActive frame of an armed stop at CarState.standstill with a stop demand (the law's own bn > 0), a raw
+#     planner ask <= 0 and no pedal - the engage frame included. The latch survives the standstill flag dropping (a creep, a
+#     flag flicker) below FCA11_EH_REARM_V_MPS, so a creep can never walk the hold down to the 7-step floor.
+#   * RISES at the panda's own onset gate, +FCA11_EH_STEP_LSB over the last SENT level, from whatever is on the wire (0 at an
+#     engage): 4 8 12 16 20 24 28 30, i.e. 30 at +0.14 s - and only while vEgo <= FCA11_EH_V_MPS (FINDINGS 1.4 item 3:
+#     nothing is felt at a crawl; no brake rise on a car that is really creeping). The standstill FLAG is not needed for
+#     the rise (only for the latch): a flag flicker at a crawl must not stall it. Above FCA11_EH_V_MPS it KEEPS the wire
+#     level: no rise, never lowered.
+#   * CEILING: the law's own standstill hold, min(FCA11_CONT_CEIL_LSB, fca11_standstill_hold_lsb()) = 30. Never above it,
+#     never above +4 over the last sent frame, never below the law + clamp + strong hold under it (it is the OUTERMOST floor).
+#   * STEPS ASIDE on the SAME sent frame - the wire is then the law's own level, computed exactly as without the floor - on a
+#     move ask (bn <= 0 or a raw planner ask > 0), the driver's gas or brake, vEgo >= FCA11_EH_REARM_V_MPS, or any veto
+#     (`ok`: the floor lives inside _cont_level, which only runs when ok - gear D, no pedal, the gas hold-off, no camera
+#     braking, a fresh camera frame...). So a launch is today's from its first positive-ask frame on, and the fast launch
+#     release runs untouched. Every step is taken from the level actually on the wire (`_dec_last_sent`), so after
+#     anything rewrote it (an owed or a veto's passive close, a refused echo's re-ramp) it restarts from there at +4.
+#   * OUT OF REACH (of any host-side floor): an engage inside the 0.5 s gas hold-off (0038 GAS_HOLDOFF_FRAMES, the mirror of
+#     the panda's own HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US) - the panda drops every brake frame until it ends. The floor latches
+#     meanwhile and rises from the first allowed frame only if the car is still at a crawl (route 1bb 13:34.74, an engage
+#     0.02 s after a gas release, creeping by the time the hold-off ended: today's law, unchanged).
+#   * RETIRES (no step) the moment the law's own level reaches it. It never writes the law's, the clamp's or the strong hold's
+#     state: while its level is on the wire they are computed against the level THEY put out last sent frame (_eh_off_sent)
+#     as their `_dec_last_sent` (the 0056 _ss_off_sent rule, one layer further out).
+#   * any exception latches it off for the ignition (today's law).
+# NOT TOUCHED: the brake map (FCA11_CONT_PLANT_*), the law's slew / ceiling / down-steps, the 0056 and 0057 rules, the gas
+# side, no_close, the panda (its +4 onset gate and 46 cap are what the floor obeys). Pedal: gas_hold is armed by every sent
+# frame >= 4 LSB, so the pedal is exactly 0 on every floor frame. Known, intended side effect (as 0056): the 2:00 hold
+# countdown counts sent frames >= 20 at a standstill, which an engage now reaches ~1 s earlier (the same 120 s of hold).
+# SWITCH: default ON. `touch /data/fca11_engage_hold_off` turns it OFF from the next card start (read ONCE, when the
+# controller is built - never per frame); OFF is byte-for-byte today's law. A file, not a Params key: a new key needs
+# libparams_c.so rebuilt on the device, and this change ships with the car's binaries unchanged (the 0060a pattern,
+# /data/pedal_map_on, and the planner's /data/rollin_hold_off and /data/blinker_hold_off kill files).
+FCA11_EH_ENABLED = True
+FCA11_EH_KILL_FILE = "/data/fca11_engage_hold_off"
+FCA11_EH_V_MPS = FCA11_SS_CLAMP_V_MPS               # 0.08 m/s: it only ever RISES at/below this (latched: flag or not)
+FCA11_EH_REARM_V_MPS = FCA11_SS_CLAMP_REARM_V_MPS   # 0.5 m/s: really moving -> hand back and disarm (0056/0057 arm here)
+FCA11_EH_STEP_LSB = HYUNDAI_FCA11_LONG_RATE_STEP    # +4 per SENT frame: the panda's own onset gate, never more
+assert 0 < FCA11_EH_STEP_LSB <= HYUNDAI_FCA11_LONG_RATE_STEP
+# the two arming rules are complements only while they share this one speed
+assert FCA11_EH_REARM_V_MPS == FCA11_SS_CLAMP_REARM_V_MPS == FCA11_SH_REARM_V_MPS
+
+
+def fca11_engage_hold_killed(path: str | None) -> bool:
+  """0070: True only when the kill file positively exists. Missing / unreadable / any stat error -> False: the floor keeps its
+  shipped default (ON) - the planner's blinker_hold_killed rule."""
+  if not path:
+    return False
+  try:
+    os.stat(path)
+  except Exception:
+    return False
+  return True
+
 
 def fca11_strong_hold_mode(raw) -> int:
   """0057: the car layer's reading of CP_SP.fca11StrongHold - 1 or 2, anything else (None, junk, a bool False, an old
@@ -2200,6 +2268,19 @@ class Fca11LongBrake:
     self.sh_frames = 0
     self.sh_max_lvl = 0
     self.sh_faults = 0
+    # 0070: the ENGAGE-AT-STANDSTILL HOLD FLOOR (FCA11_EH_* block). Default ON, read ONCE here (the kill file is stat'ed once
+    # per controller, i.e. once per card start), and only ever on the continuous-law instance (never the feel/old law, never
+    # the Shadow V3 core: shape_track already excludes it). OFF / killed: none of the state below is ever touched.
+    self.eh_on = bool(self.cont_law) and bool(FCA11_EH_ENABLED) and not fca11_engage_hold_killed(FCA11_EH_KILL_FILE)
+    self._eh_armed = self.eh_on        # a stop may latch: no motion >= FCA11_EH_REARM_V_MPS since the last reset (or build)
+    self._eh_latched = False           # an armed stop the planner wants held: set at a standstill, kept through a creep
+    self._eh_engaged = False           # the floor is above the law + clamp + strong hold on the wire right now
+    self._eh_wire = 0                  # the integer level the floor put on the wire last sent frame (while engaged)
+    self._eh_off_sent = 0              # what the law + clamp + strong hold put on the wire last sent frame (their reference)
+    self._eh_fault = False             # an exception latched the floor off for this ignition
+    self.eh_engagements = 0            # diagnostics only: floors engaged / sent frames raised / exceptions
+    self.eh_frames = 0
+    self.eh_faults = 0
     self._track_trim = 0.0               # 0035: integral trim (LSB), episode-local
     self._track_hist = deque(maxlen=FCA11_TRACK_LAG_SENT + 1)   # 0035: need per sent frame (the 0.3 s lag line)
     self._track_ceil_hi = False          # 0035 F2: latched raised (30 LSB) ceiling - hysteresis, never re-cut per frame
@@ -3135,6 +3216,13 @@ class Fca11LongBrake:
         self._sh_probe_state = "done"      # a staircase interrupted mid-way is over for this ignition
       elif self._sh_probe_state == "settling":
         self._sh_probe_state = "idle"      # not started yet: the owner may simply try again
+    if getattr(self, "eh_on", False):
+      # 0070: the same three events end the engage-at-standstill floor and ARM it (the complement of the two rules above):
+      # the next stop it may serve is one openpilot engages on, or stays engaged into, before the car moves at
+      # >= FCA11_EH_REARM_V_MPS. Floor state only - nothing the law reads.
+      self._eh_retire()
+      self._eh_armed = True
+      self._eh_latched = False
 
   def _track_reset(self) -> None:
     """0035: a fresh tracking episode - no trim, no need history, no latched ceiling.
@@ -3220,6 +3308,28 @@ class Fca11LongBrake:
     return min(int(round(new_acc)), self._dec_last_sent + HYUNDAI_FCA11_LONG_RATE_STEP)
 
   def _cont_level(self, accel_ask: float, v_kph: float, CS, frame: int, personality) -> int:
+    """0070: the continuous law (`_cont_level_law`: the law + the 0056 clamp + the 0057 strong hold) with the
+    engage-at-standstill hold floor as the OUTERMOST wire floor (the FCA11_EH_* block). Floor OFF: exactly
+    `_cont_level_law`. While the floor's level is on the wire, the inner layers are computed with the level THEY put out last
+    sent frame (`_eh_off_sent`) as their `_dec_last_sent` - restored before this returns - so none of them ever sees it."""
+    if not self.eh_on:
+      return self._cont_level_law(accel_ask, v_kph, CS, frame, personality)
+    on_wire = bool(self._eh_engaged and int(self._dec_last_sent) == int(self._eh_wire))
+    wire = self._dec_last_sent
+    if on_wire:
+      self._dec_last_sent = int(self._eh_off_sent)
+    try:
+      dec = int(self._cont_level_law(accel_ask, v_kph, CS, frame, personality))
+    finally:
+      if on_wire:
+        self._dec_last_sent = wire
+    if frame % FCA11_SEND_EVERY != 0:
+      # a NON-send frame re-offers the level last SENT: the floor's while it is engaged AND still on the wire (the 0056 /
+      # 0057 rule), so `want_brake` holds the episode on the frame between two sent ones
+      return max(dec, int(self._eh_wire)) if on_wire else dec
+    return self._eh_step(dec, CS)
+
+  def _cont_level_law(self, accel_ask: float, v_kph: float, CS, frame: int, personality) -> int:
     """0037: the ONE continuous brake level for one frame (DESIGN.md lane-E §4). Returns the raw CR_VSM_DecCmd.
 
     need -> brake_need (§3: demand above the measured coast) -> personality GAIN -> the brake's own plant inverse ->
@@ -3798,6 +3908,81 @@ class Fca11LongBrake:
     except Exception:  # noqa: BLE001 - a log field can never affect the brake
       return
     self._sh_log(rec)
+
+  # ---- 0070: the engage-at-standstill hold floor (FCA11_EH_* block) ----
+
+  def _eh_retire(self) -> None:
+    """0070: end an engaged floor; the wire is the law + clamp + strong hold's own level from this frame on (nothing of
+    theirs is touched)."""
+    self._eh_engaged = False
+    self._eh_wire = 0
+
+  def _eh_watch(self, CS, accel: float) -> None:
+    """0070: run on EVERY longActive controller frame, before any veto or send-slot gate (the 0056/0057 watchers' twin), so
+    no frame of a launch request, a driver input or real motion is missed (the floor only steps on the 50 Hz send slot):
+      * really moving (vEgo >= FCA11_EH_REARM_V_MPS), a raw planner ask > 0 or the driver's gas / brake DISARM it until the
+        next reset: the stop is then one openpilot drives into (the clamp and the strong hold arm on that same frame), a
+        launch, or the driver's - none of them the floor's again;
+      * no stop demand (the law's own bn <= 0, which is when the law itself releases) or disarmed: unlatched, so an engaged
+        floor hands the wire back to the law on the next sent frame (whose level is computed exactly as without it);
+      * otherwise an armed stop at CarState.standstill latches (the engage frame included), and a latched one STAYS latched
+        while the standstill flag drops (a creep below FCA11_EH_REARM_V_MPS is exactly what it must hold)."""
+    if self._eh_fault:
+      return
+    try:
+      v = float(CS.out.vEgo)
+      if not math.isfinite(v):
+        self._eh_latched = False         # a speed we cannot read is not a stop: today's law this frame
+        return
+      if v >= FCA11_EH_REARM_V_MPS or float(self._planner_ask) > 0.0 or bool(CS.out.gasPressed) or \
+          bool(CS.out.brakePressed):
+        self._eh_armed = False
+      if not (self._eh_armed and fca11_cont_brake_need(max(0.0, -float(accel)), v) > 0.0):
+        self._eh_latched = False
+      elif bool(getattr(CS.out, "standstill", False)):
+        self._eh_latched = True
+    except Exception:  # the floor may only ever fall back to today's law
+      self._eh_fault = True
+      self.eh_faults += 1
+      self._eh_latched = False
+
+  def _eh_step(self, dec_in: int, CS) -> int:
+    """0070: the wire level for one SENT frame with the floor ON. ``dec_in`` is the law + clamp + strong hold level for this
+    frame, computed exactly as without the floor. Returns ``dec_in`` or a floor above it. FAIL-SAFE: any exception latches
+    the floor off for the ignition and returns ``dec_in`` (the fault latch is enforced by `_eh_watch`, the only writer of
+    `_eh_latched = True`, which returns early once `_eh_fault` is set - so a faulted floor is never latched again)."""
+    try:
+      return self._eh_step_checked(int(dec_in), CS)
+    except Exception:  # the floor may only ever fall back to today's law
+      self._eh_fault = True
+      self.eh_faults += 1
+      self._eh_retire()
+      self._eh_latched = False
+      return int(dec_in)
+
+  def _eh_step_checked(self, dec_in: int, CS) -> int:
+    if not self._eh_latched:
+      self._eh_retire()
+      return dec_in
+    hold = min(int(FCA11_CONT_CEIL_LSB), int(fca11_standstill_hold_lsb()))
+    # the level on the wire now - the floor's own, the law's, or the 0 of a passive close (an owed one, a veto's) or of a
+    # refused echo's re-ramp. Every step is taken from it, so the floor can never leave the panda's +4 gate, whatever
+    # rewrote the wire since its last frame.
+    wire = int(self._dec_last_sent)
+    if float(CS.out.vEgo) <= FCA11_EH_V_MPS:
+      lvl = min(hold, wire + int(FCA11_EH_STEP_LSB))   # up at the panda's own +4 onset gate, to the hold (flag or not)
+    else:
+      lvl = min(hold, wire)              # a creep keeps the level: no rise on a moving car, never lowered while latched
+    if lvl <= dec_in:
+      self._eh_retire()                  # the law + clamp + strong hold are at or above it: no floor and no step
+      return dec_in
+    if not self._eh_engaged:
+      self._eh_engaged = True
+      self.eh_engagements += 1
+    self._eh_wire = lvl
+    self._eh_off_sent = dec_in           # what the inner layers put out under it (their wire reference next frame)
+    self.eh_frames += 1
+    return lvl
 
   def _shape_band_clear(self) -> None:
     """WI3: forget the hold band's standstill-gate state (band exit, episode (re)open, disable, cal edge)."""
@@ -4830,6 +5015,8 @@ class Fca11LongBrake:
       self._ss_watch(CS, accel)   # 0056: EVERY longActive frame (any send slot, any veto): arming + the hand-back rules
     if self.sh_mode:
       self._sh_watch(CS, accel)   # 0057: the same, for the strong hold
+    if self.eh_on:
+      self._eh_watch(CS, accel)   # 0070: the same, for the engage-at-standstill hold floor
     ok, _why = self.fca11_ok(CS, frame)
     self._last_why = _why  # 0040: this frame's gate reason -> the episode's end_reason if !ok
 
