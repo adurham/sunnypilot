@@ -580,6 +580,66 @@ class TestGateOnTheLaw(unittest.TestCase):
       r = _twin(lambda d: d.run(150, **CRAWL, acl=True))
     self.assertEqual(r["0"].wire(), r["1"].wire())
 
+  def test_pressed_is_the_veto_predicate(self):
+    """THE predicate: on every frame, `dt.pressed` is True exactly where fca11_ok refuses as "driver_light_gas" - except
+    where an earlier rule (the driver's real gas) answered first"""
+    earlier = ("gas_pressed", "gas_holdoff")
+    for mode in ("0", "1", "2"):
+      for seed in range(6):
+        with self.subTest(mode=mode, seed=seed):
+          d = _Drive(mode)
+          seen = 0
+          for v, ask, acl, gas, lead, pedal in _scenario(seed):
+            d.step(ask, v, acl=acl, gas=gas, lead=lead, pedal=pedal)
+            f = d.f - 1
+            pressed = d.b.dt.pressed
+            seen += pressed
+            if d.why[f] == "driver_light_gas":
+              self.assertTrue(pressed, f"frame {f}")
+            if pressed:
+              self.assertIn(d.why[f], ("driver_light_gas", *earlier), f"frame {f}")
+          if mode != "0":
+            self.assertGreater(seen, 0, "activity")
+          else:
+            self.assertEqual(0, seen, "OFF: never pressed")
+
+  def test_the_hold_layers_disarm_on_the_predicate(self):
+    """0056 (clamp) / 0057 (strong hold) watchers: at a standstill the predicate disarms them exactly like gasPressed"""
+    b = _brake("1")
+    for layer, armed in (("_ss_watch", "_ss_armed"), ("_sh_watch", "_sh_armed")):
+      for pressed, gas, want in ((False, False, True), (True, False, False), (False, True, False)):
+        with self.subTest(layer=layer, pressed=pressed, gas=gas):
+          setattr(b, armed, True)
+          b.dt.pressed = pressed
+          b._planner_ask = -1.0
+          getattr(b, layer)(_CS(v_ego=0.0, standstill=True, gas=gas), -1.0)
+          self.assertEqual(want, getattr(b, armed))
+    b.dt.pressed = False
+    self.assertFalse(b._driver_gas(_CS(v_ego=0.0, standstill=True)))
+    self.assertTrue(b._driver_gas(_CS(v_ego=0.0, standstill=True, gas=True)))
+
+  def test_a_light_press_at_a_stop_is_gas_for_the_hold_layers(self):
+    """A stop reached with the driver's light throttle on: after the flag clears and the 0.5 s hold-off ends, the planner
+    still asks to stop. The standstill clamp must stay disarmed for the stop - exactly as after a gasPressed press of the
+    same length (frame for frame the same wire) - so it cannot come back at +4 per sent frame under the foot. A variant
+    whose hold layers ignore the predicate shows the clamp coming back (the test can see it)."""
+    def script(d, foot):
+      d.run(100, -1.0, 3.0)                                       # moving: the clamp arms for the next stop
+      d.run(40, -1.0, 0.0, standstill=True, **{foot: True})       # the stop, foot on from its first frame
+      d.run(300, -1.0, 0.0, standstill=True)                      # foot gone, the planner still asks to stop
+      return d
+
+    light = script(_Drive("1"), "acl")
+    gas = script(_Drive("1"), "gas")
+    self.assertTrue(light.actuating(200), "activity: the law brakes again after the hold-off")
+    self.assertEqual(0, light.b.ss_clamp_engagements)
+    self.assertEqual((gas.b.ss_clamp_engagements, gas.b.sh_engagements), (light.b.ss_clamp_engagements, light.b.sh_engagements))
+    self.assertEqual(gas.wire(140), light.wire(140), "a light press is gas for the brake: the same wire after it")
+    with unittest.mock.patch.object(fl.Fca11LongBrake, "_driver_gas", lambda self, CS: bool(CS.out.gasPressed)):
+      broken = script(_Drive("1"), "acl")
+    self.assertEqual(1, broken.b.ss_clamp_engagements, "the unwired variant: the clamp comes back after the hold-off")
+    self.assertNotEqual(light.wire(140), broken.wire(140))
+
   def test_the_reason_order(self):
     """the driver's inputs are judged before the car's own vetoes (a stale camera here), like gasPressed: the episode's
     end reason names the driver"""

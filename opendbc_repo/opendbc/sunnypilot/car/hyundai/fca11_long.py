@@ -2573,6 +2573,12 @@ class Fca11LongBrake:
       return True
     return (frame - self._gas_release_frame) >= GAS_HOLDOFF_FRAMES
 
+  def _driver_gas(self, CS) -> bool:
+    """0074 (F3): the driver's foot on the throttle, for every hold layer that disarms on gas: gasPressed, or the light
+    throttle the gate acts on this frame (`DriverThrottleGate.pressed`, the frames fca11_ok refuses as
+    "driver_light_gas"). Read by the 0056 / 0057 watchers (and the 0070 floor's where that lane is present)."""
+    return bool(CS.out.gasPressed) or bool(self.dt.pressed)
+
   def fca11_ok(self, CS, frame: int = 0) -> tuple[bool, str]:
     """(ok, why-not) from the CarState-provided inputs. The panda re-polices everything anyway."""
     if not self.enabled:
@@ -3638,7 +3644,7 @@ class Fca11LongBrake:
         if self._ss_engaged:
           self._ss_handback = True
       move_ask = fca11_cont_brake_need(max(0.0, -float(accel)), max(0.0, v)) <= 0.0
-      if standstill and (move_ask or bool(CS.out.gasPressed) or bool(CS.out.brakePressed)):
+      if standstill and (move_ask or self._driver_gas(CS) or bool(CS.out.brakePressed)):   # 0074: + the light throttle
         self._ss_armed = False
         if self._ss_engaged:
           self._ss_handback = True
@@ -3817,7 +3823,7 @@ class Fca11LongBrake:
           self._sh_handback = True
       move_ask = fca11_cont_brake_need(max(0.0, -float(accel)), max(0.0, v)) <= 0.0
       soft_ask = float(self._planner_ask) > FCA11_SH_HOLD_ASK_MPS2
-      pedal = bool(CS.out.gasPressed) or bool(CS.out.brakePressed)
+      pedal = self._driver_gas(CS) or bool(CS.out.brakePressed)   # 0074 (F3): + the driver's light throttle
       if standstill and (move_ask or pedal):
         self._sh_armed = False
       if self._sh_engaged and (move_ask or soft_ask or pedal):

@@ -191,6 +191,13 @@ class DriverThrottleGate:
   off), and any hard request cancels it: the brake a hard request puts on is not a brake/gas fight to debounce, so a
   hard -> soft ask change never drops it. OFF (mode FCA11_DT_OFF) answers '' on every frame and never changes a decision,
   so the law is today's byte for byte.
+
+  `pressed` is THE predicate (set by step, every frame): the gate acts on the driver's light throttle this frame - the
+  trusted flag with our pedal off, the mode's range, not a hard request. fca11_ok refuses on exactly these frames
+  ("driver_light_gas"), and every hold layer that disarms on gasPressed disarms on it too, through
+  Fca11LongBrake._driver_gas: the 0056 standstill clamp, the 0057 strong hold - and the 0070 engage-hold floor on a tree
+  that has it - so none of them can come back at the panda's +4 per sent frame after the hold-off while the foot is
+  still there (they stay disarmed for the stop, exactly as after gasPressed).
   """
 
   def __init__(self, mode: int):
@@ -203,6 +210,7 @@ class DriverThrottleGate:
     self._veto_prev = False
     self._log_n = 0
     self.light = False                        # this frame: the driver's light throttle, trusted, our pedal off
+    self.pressed = False                      # this frame: the gate ACTS on it (light, in range, not hard) - THE predicate
     self.vetoes = 0                           # frames refused (diagnostic)
     self.episodes = 0                         # refusals that started on a light-throttle frame (diagnostic, logged)
 
@@ -238,6 +246,7 @@ class DriverThrottleGate:
     self._light_prev = light
     self._acting_prev = acting
     self.light = light
+    self.pressed = bool(light and acting)
     return light
 
   def _in_range(self, CS) -> bool:
