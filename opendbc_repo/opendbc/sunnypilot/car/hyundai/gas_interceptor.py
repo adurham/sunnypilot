@@ -1099,7 +1099,6 @@ class GasInterceptorCarController:
     CS.fca11_cut_source = int(self.fca11_brake.fca11_cut_source)   # 0044: the SOURCE bitfield behind it (qlog only)
     CS.fca11_latch_reason = int(self.fca11_brake.fca11_latch_reason)   # L5 C: which branch raised it (qlog only)
     CS.fca11_latch_detail = int(self.fca11_brake.fca11_latch_detail)   # L5 C: the frame data behind it (qlog only)
-    CS.fca11_rearm_request = int(self.fca11_brake.rearm_request)       # L5 B: the re-arm pandad acts on (flag only)
     CS.fca11_camera_braking = bool(self.fca11_brake.camera_braking_alert)
     CS.fca11_divergence = bool(self.fca11_brake.fca11_divergence)
     # 0040: publish the three FCA11 braking alerts (read by CarStateExt -> CarStateSP, then car_specific.py -> events.py).

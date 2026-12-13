@@ -90,20 +90,6 @@ class Fca11LatchHook:
     except Exception:
       pass
 
-  @staticmethod
-  def feed_rearm_ack(sm, CI) -> None:
-    """L5 B (OWNER DECISION, default OFF): hand pandaStates.fca11RearmAck to the FCA11 car layer every frame. Inert
-    unless the controller runs the re-arm (HyundaiFca11PedalGuard bit 2); never raises."""
-    try:
-      brake = getattr(getattr(CI, "CC", None), "fca11_brake", None)
-      if brake is None or not getattr(brake, "rearm_enabled", False):
-        return
-      ps = sm['pandaStates']
-      if len(ps) > 0:
-        brake.observe_rearm_ack(int(getattr(ps[0], "fca11RearmAck", 0) or 0))
-    except Exception:  # a missing / old pandaStates: no ACK, the latch stays
-      pass
-
   def _remove(self) -> None:
     try:
       os.remove(self.path)

@@ -134,34 +134,9 @@ def test_disabled_hook_writes_and_restores_nothing(tmp_path):
   assert not _hook(tmp_path, enabled=False).restore(_ci())
 
 
-def _brake_rearm(rearm=True):
-  cp_sp = structs.CarParamsSP()
-  cp_sp.fca11Brake = True
-  cp_sp.enableGasInterceptor = True
-  cp_sp.fca11PedalGuard = 4 if rearm else 0
-  return fl.Fca11LongBrake(structs.CarParams(), cp_sp)
-
-
-def test_feed_rearm_ack_hands_the_panda_ack_to_the_car_layer():
-  """L5 B: pandaStates.fca11RearmAck reaches the controller only when it runs the re-arm (flag bit 2)."""
-  ci = SimpleNamespace(CC=SimpleNamespace(fca11_brake=_brake_rearm(True)))
-  Fca11LatchHook.feed_rearm_ack({'pandaStates': [SimpleNamespace(fca11RearmAck=4242)]}, ci)
-  assert ci.CC.fca11_brake.rearm_ack == 4242
-  off = SimpleNamespace(CC=SimpleNamespace(fca11_brake=_brake_rearm(False)))
-  Fca11LatchHook.feed_rearm_ack({'pandaStates': [SimpleNamespace(fca11RearmAck=4242)]}, off)
-  assert off.CC.fca11_brake.rearm_ack == 0, "flag off: untouched"
-  Fca11LatchHook.feed_rearm_ack({'pandaStates': []}, ci)                    # no panda yet: keeps the last value
-  assert ci.CC.fca11_brake.rearm_ack == 4242
-  Fca11LatchHook.feed_rearm_ack({}, ci)                                      # a broken sm: no raise
-  Fca11LatchHook.feed_rearm_ack({'pandaStates': [SimpleNamespace()]}, ci)    # an old pandaStates without the field: 0
-  assert ci.CC.fca11_brake.rearm_ack == 0
-  Fca11LatchHook.feed_rearm_ack({'pandaStates': [SimpleNamespace(fca11RearmAck=1)]}, SimpleNamespace())  # other cars
-
-
 def test_card_wires_the_hook():
   """card.py builds the hook with enabled=not REPLAY, restores BEFORE the first frame, and steps it every frame."""
   src = open(os.path.join(os.path.dirname(__file__), "..", "..", "..", "selfdrive", "car", "card.py")).read()
   assert "self.fca11_latch_hook = Fca11LatchHook(self.params, enabled=not REPLAY)" in src
   assert src.index("self.fca11_latch_hook.restore(self.CI)") < src.index("def state_update")
   assert "self.fca11_latch_hook.step(CS_SP)" in src
-  assert src.index("self.fca11_latch_hook.feed_rearm_ack(self.sm, self.CI)") > src.index("self.sm.update(0)")

@@ -54,9 +54,6 @@ class CarStateExt:
     self.interceptor_fault_run = 0
     self.interceptor_fault_state = 0    # L5 C (log-only): the STATE of the window's first fault frame (0 = none)
     self.interceptor_fault_frames = 0   # L5 C (log-only): the number of fault frames in the window
-    self.interceptor_frames = 1         # L5 B: 0x701 frames in the window (re-arm window's gap check)
-    self.interceptor_counter_skip = False   # L5 B: PEDAL_COUNTER skipped in the window (re-arm window)
-    self._pedal_counter_prev: int | None = None
     self.pedal_fault_monitor = PedalFaultMonitor()
     # fork: FCA11 long braking (HyundaiFca11Brake) inputs the controller reads off CS: the freshest raw bus-2 camera
     # 0x38D frame (t_nanos, dat) for the byte-exact mirror, and the "now" the freshness check compares it against
@@ -229,16 +226,6 @@ class CarStateExt:
       faults = [int(s) for s in state_frames if int(s) not in HYUNDAI_FCA11_PEDAL_STATE_OK]
       self.interceptor_fault_state = faults[0] if faults else 0
       self.interceptor_fault_frames = len(faults)
-      # L5 B (read only by the default-OFF re-arm window): how many 0x701 frames this window carried (0 = a gap tick) and
-      # whether PEDAL_COUNTER skipped - a pedal frame the panda saw and we did not, whose STATE we cannot vouch for.
-      self.interceptor_frames = len(state_frames)
-      counters = cp_gas.vl_all[sensor_msg].get("PEDAL_COUNTER", []) if sensor_msg in cp_gas.vl_all else []
-      skip = False
-      for c in counters:
-        if self._pedal_counter_prev is not None and int(c) != ((self._pedal_counter_prev + 1) & 0xF):
-          skip = True
-        self._pedal_counter_prev = int(c)
-      self.interceptor_counter_skip = skip
       # 0045 (PROPOSAL): the TRAILING consecutive fault run (newest first), the evidence the pedal-fault guards read.
       # A persisting fault ends the window in a fault state, so the run grows tick after tick; a recovered pedal ends it
       # at 0. Cheap: the window is ~50 frames and the loop stops at the first accepted state.
@@ -329,8 +316,6 @@ class CarStateExt:
     # pattern; kept between the edges so a qlog sample still sees it. Observability only - nothing consumes it.
     ret_sp.fca11LatchReason = int(getattr(self, "fca11_latch_reason", 0)) if bool(self.CP_SP.fca11Brake) else 0
     ret_sp.fca11LatchDetail = int(getattr(self, "fca11_latch_detail", 0)) if bool(self.CP_SP.fca11Brake) else 0
-    # L5 B (OWNER DECISION, default OFF): the re-arm request pandad acts on (0 = none; never non-zero with the flag off)
-    ret_sp.fca11RearmRequest = int(getattr(self, "fca11_rearm_request", 0)) if bool(self.CP_SP.fca11Brake) else 0
     # 0053: the transient camera hand-back and the Python <-> panda divergence fault (same 1-frame pattern).
     ret_sp.fca11CameraBraking = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_camera_braking", False))
     ret_sp.fca11Divergence = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_divergence", False))

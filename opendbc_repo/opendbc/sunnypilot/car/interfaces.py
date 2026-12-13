@@ -200,8 +200,8 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
   if CP_SP.fca11Brake and not shadow:
     raw_guard = _param_int(params_dict.get("HyundaiFca11PedalGuard"))
     guard = raw_guard & HYUNDAI_FCA11_PEDAL_GUARD_MASK
-    # L5 B+E (OWNER DECISION, default OFF): bit 2 = the FCA11 latch re-arm recovery. Carried to the car layer ONLY - it
-    # has no panda mirror bit, so the safetyParam below is identical with it on or off.
+    # L5 E (default OFF): bit 2 = the byte-matched FCA11 proof-heal. Carried to the car layer ONLY - it has no panda
+    # mirror bit, so the safetyParam below is identical with it on or off.
     CP_SP.fca11PedalGuard = guard | (raw_guard & HYUNDAI_FCA11_PEDAL_GUARD_REARM)
     if guard & HYUNDAI_FCA11_PEDAL_GUARD_GRACE:
       CP_SP.safetyParam |= HyundaiSafetyFlagsSP.PEDAL_FAULT_GRACE

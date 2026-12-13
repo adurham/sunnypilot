@@ -23,10 +23,6 @@
 
 ExitHandler do_exit;
 
-// fork (L5 B, OWNER DECISION, default OFF): the last verified FCA11 latch re-arm (PandaSafety::serviceFca11Rearm),
-// published in every pandaStates as fca11RearmAck. Written and read on the main loop thread only.
-static uint32_t fca11_rearm_ack_published = 0;
-
 bool check_connected(Panda *panda) {
   if (!panda->connected()) {
     do_exit = true;
@@ -231,7 +227,6 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
 
   auto ps = pss[0];
   fill_panda_state(ps, panda->hw_type, health);
-  ps.setFca11RearmAck(fca11_rearm_ack_published);   // fork (L5 B): 0 unless a re-arm was done and verified
 
   auto cs = std::array{ps.initCanState0(), ps.initCanState1(), ps.initCanState2()};
   for (uint32_t j = 0; j < PANDA_CAN_CNT; j++) {
@@ -387,7 +382,7 @@ void pandad_run(Panda *panda) {
   std::thread send_thread(can_send_thread, panda, fake_send);
 
   RateKeeper rk("pandad", 100);
-  SubMaster sm({"selfdriveState", "deviceState", "selfdriveStateSP", "carStateSP"});
+  SubMaster sm({"selfdriveState", "deviceState", "selfdriveStateSP"});
   PubMaster pm({"can", "pandaStates", "peripheralState"});
   PandaSafety panda_safety(panda);
   bool engaged = false;
@@ -415,13 +410,6 @@ void pandad_run(Panda *panda) {
       always_offroad = panda_safety.getOffroadMode();
       process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
       panda_safety.configureSafetyMode(is_onroad);
-      // fork (L5 B, OWNER DECISION, default OFF): the car layer's FCA11 latch re-arm request (0 = none; see
-      // panda_safety.cc). The ACK it earns is published from the next pandaStates on.
-      if (is_onroad) {
-        panda_safety.serviceFca11Rearm(sm.allAliveAndValid({"carStateSP"}) ?
-                                       sm["carStateSP"].getCarStateSP().getFca11RearmRequest() : 0U);
-      }
-      fca11_rearm_ack_published = panda_safety.fca11RearmAck();
     }
 
     // Send out peripheralState at 2Hz

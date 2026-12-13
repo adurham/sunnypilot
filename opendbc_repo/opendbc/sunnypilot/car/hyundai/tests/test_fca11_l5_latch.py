@@ -13,7 +13,6 @@ Route d7 (000001d7, 2026-12-11): one STATE-3 pedal frame at 31:27.105 in Park la
 to stop a RES press from engaging pedal long; route 1a0 did engage, 3.7 s with 187/187 brake frames refused.
 """
 import unittest
-from unittest import mock
 
 from opendbc.car import structs
 from opendbc.car.car_helpers import interfaces
@@ -205,191 +204,6 @@ class TestReasonCode(unittest.TestCase):
     self.assertEqual(run(False), run(True))
 
 
-PARK = structs.CarState.GearShifter.park
-DRIVE = structs.CarState.GearShifter.drive
-
-
-def _park_cs(state=0, v_ego=0., gear=PARK, fault_seen=False, gas=False, can_valid=True):
-  cs = _CS(v_ego=v_ego, gear=gear, state=state, cam=_cam(), standstill=v_ego == 0., fault_seen=fault_seen, gas=gas)
-  cs.out.canValid = can_valid
-  return cs
-
-
-def _off():
-  return _cc(accel=0., engaged=False, long_active=False)
-
-
-def _latched_rearm(guard=fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM):
-  """A flag-on controller latched by one STATE-3 frame in Park at frame 0 (route d7)."""
-  b = _brake_guard(guard)
-  b.update(_off(), _park_cs(state=3), 0)
-  assert b.fca11_unavailable and b._pedal_cut
-  return b
-
-
-def _run(b, frames, cs_fn=_park_cs, cc_fn=_off):
-  first = None
-  for f in frames:
-    b.update(cc_fn(), cs_fn(), f)
-    if first is None and b.rearm_request:
-      first = f
-  return first
-
-
-class TestRearm(unittest.TestCase):
-  """L5 B+E (flag HyundaiFca11PedalGuard bit 2, default OFF): re-qualify only after 5 s healthy, parked, disengaged, and
-  clear ONLY on the panda's ACK of that request."""
-
-  def test_flag_off_never_requests_and_stays_latched(self):
-    b = _brake()
-    b.update(_off(), _park_cs(state=3), 0)
-    self.assertIsNone(_run(b, range(1, 2000)))
-    self.assertTrue(b.fca11_unavailable)
-    self.assertFalse(b.rearm_enabled)
-
-  def test_the_request_goes_out_after_exactly_5s_healthy(self):
-    b = _latched_rearm()
-    self.assertEqual(fl.FCA11_REARM_HEALTHY_FRAMES, _run(b, range(1, 700)), "frames 1..500 healthy -> request at 500")
-    self.assertTrue(b.fca11_unavailable, "a request alone clears nothing")
-
-  def test_the_ack_clears_the_latch_and_says_requalified(self):
-    b = _latched_rearm()
-    _run(b, range(1, fl.FCA11_REARM_HEALTHY_FRAMES + 1))
-    req = b.rearm_request
-    self.assertNotEqual(0, req)
-    b.observe_rearm_ack(req)
-    b.update(_off(), _park_cs(), 600)
-    self.assertFalse(b.fca11_unavailable)
-    self.assertEqual(0, b.rearm_request, "withdrawn once served")
-    self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL | fl.FCA11_LATCH_REASON_REQUALIFIED, b.fca11_latch_reason)
-    b.update(_off(), _park_cs(state=3), 601)
-    self.assertTrue(b.fca11_unavailable, "a new fault frame latches again at once")
-
-  def test_no_ack_keeps_it_latched_and_retries(self):
-    b = _latched_rearm()
-    reqs = []
-    for f in range(1, 2000):
-      b.update(_off(), _park_cs(), f)
-      reqs.append(b.rearm_request)
-      self.assertTrue(b.fca11_unavailable, f"frame {f}: no ACK, no clear (a pandad without the re-arm)")
-    on = [i for i in range(1, len(reqs)) if reqs[i] and not reqs[i - 1]]
-    self.assertGreaterEqual(len(on), 2, "it asks again after the timeout and another healthy window")
-
-  def test_never_while_moving_or_out_of_park(self):
-    for v, gear in ((0.3, DRIVE), (2.0, DRIVE), (0., DRIVE), (0., structs.CarState.GearShifter.reverse),
-                    (0., structs.CarState.GearShifter.neutral), (0.5, PARK)):
-      b = _latched_rearm()
-      self.assertIsNone(_run(b, range(1, 1500), cs_fn=lambda v=v, gear=gear: _park_cs(v_ego=v, gear=gear)), (v, gear))
-      self.assertTrue(b.fca11_unavailable)
-
-  def test_never_while_anything_is_engaged(self):
-    def cc_lat():
-      cc = _off()
-      cc.latActive = True
-      return cc
-    for cc_fn in (lambda: _cc(accel=0., engaged=True, long_active=False), lambda: _cc(accel=0.), cc_lat):
-      b = _latched_rearm()
-      self.assertIsNone(_run(b, range(1, 1500), cc_fn=cc_fn))
-      self.assertTrue(b.fca11_unavailable)
-
-  def test_gas_or_invalid_can_hold_it_off(self):
-    for cs_fn in (lambda: _park_cs(gas=True), lambda: _park_cs(can_valid=False)):
-      b = _latched_rearm()
-      self.assertIsNone(_run(b, range(1, 1500), cs_fn=cs_fn))
-
-  def test_any_fault_frame_skip_or_gap_restarts_the_window(self):
-    def cs_at(bad, f):
-      def fn():
-        cs = _park_cs()
-        if fn.f == f:
-          if bad == "fault":
-            cs.interceptor_fault_seen = True
-          elif bad == "skip":
-            cs.interceptor_counter_skip = True
-        if bad == "gap" and f - fl.FCA11_REARM_PEDAL_GAP_FRAMES <= fn.f <= f:
-          cs.interceptor_frames = 0
-        fn.f += 1
-        return cs
-      fn.f = 1
-      return fn
-    for bad in ("fault", "skip", "gap"):
-      b = _latched_rearm()
-      first = _run(b, range(1, 1200), cs_fn=cs_at(bad, 400))
-      self.assertEqual(400 + fl.FCA11_REARM_HEALTHY_FRAMES, first, bad)
-
-  def test_a_short_pedal_gap_is_tolerated(self):
-    def fn():
-      cs = _park_cs()
-      if 100 <= fn.f < 100 + fl.FCA11_REARM_PEDAL_GAP_FRAMES:
-        cs.interceptor_frames = 0
-      fn.f += 1
-      return cs
-    fn.f = 1
-    b = _latched_rearm()
-    self.assertEqual(fl.FCA11_REARM_HEALTHY_FRAMES, _run(b, range(1, 700), cs_fn=fn))
-
-  def test_motion_after_the_request_withdraws_it_and_a_late_ack_is_ignored(self):
-    b = _latched_rearm()
-    _run(b, range(1, fl.FCA11_REARM_HEALTHY_FRAMES + 1))
-    req = b.rearm_request
-    b.update(_off(), _park_cs(gear=DRIVE), 501)
-    self.assertEqual(0, b.rearm_request)
-    b.observe_rearm_ack(req)
-    for f in range(502, 600):
-      b.update(_off(), _park_cs(gear=DRIVE), f)
-      self.assertTrue(b.fca11_unavailable)
-
-  def test_a_fault_on_the_ack_frame_wins(self):
-    b = _latched_rearm()
-    _run(b, range(1, fl.FCA11_REARM_HEALTHY_FRAMES + 1))
-    b.observe_rearm_ack(b.rearm_request)
-    b.update(_off(), _park_cs(state=3), 501)
-    self.assertTrue(b.fca11_unavailable, "the panda may have re-latched on that frame: the car layer stays latched")
-
-  def test_a_stale_ack_never_counts(self):
-    b = _latched_rearm()
-    stale = 4242
-    b.observe_rearm_ack(stale)
-    with mock.patch.object(fl.time, "monotonic", return_value=stale / 1000.):   # the next request would be the stale
-      _run(b, range(1, fl.FCA11_REARM_HEALTHY_FRAMES + 1))                      # value: it is bumped past it
-    self.assertNotEqual(stale, b.rearm_request)
-    b.update(_off(), _park_cs(), 501)
-    self.assertTrue(b.fca11_unavailable, "an ACK that already held this value proves nothing")
-
-  def test_e_foreign_src128_frame_never_heals_with_the_flag(self):
-    foreign = bytes([0x19, 0x04, 0x18, 0x00, 0xe0, 0x7f, 0xfe, 0x61])   # a camera braking-class frame (DecCmd 4)
-    for flag, healed in ((False, True), (True, False)):
-      b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM if flag else 0)
-      b.update(_cc(), _CS(state=3, cam=_cam()), 0)
-      b.observe_echo([(128, foreign)])
-      b.update(_cc(), _CS(cam=_cam()), 1)
-      self.assertEqual(not healed, b.fca11_unavailable, f"flag={flag}: deployed heals on any src-128 actuating frame")
-
-  def test_e_our_own_echo_still_heals_with_the_flag(self):
-    b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM)
-    sent = []
-    for f in range(40):
-      sends = b.update(_cc(), _CS(state=3 if f == 30 else 0, cam=_cam()), f)
-      sent += [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] != 0]
-    self.assertTrue(b.fca11_unavailable)
-    self.assertTrue(sent, "control: the law sent actuating frames")
-    tampered = bytes([sent[-1][0] ^ 0x01]) + sent[-1][1:]
-    b.observe_echo([(128, tampered)])
-    b.update(_cc(), _CS(cam=_cam()), 40)
-    self.assertTrue(b.fca11_unavailable, "one flipped bit is not our frame")
-    b.observe_echo([(128, sent[-1])])
-    b.update(_cc(), _CS(cam=_cam()), 41)
-    self.assertFalse(b.fca11_unavailable, "our own accepted actuating frame is still the proof")
-
-  def test_interfaces_carry_bit2_with_no_panda_bit(self):
-    on = _get_ci_fca11(guard="5")
-    off = _get_ci_fca11(guard="1")
-    self.assertTrue(on.CC.fca11_brake.rearm_enabled)
-    self.assertFalse(off.CC.fca11_brake.rearm_enabled)
-    self.assertEqual(off.CP_SP.safetyParam, on.CP_SP.safetyParam, "the panda's safety param is identical")
-    self.assertEqual(off.CC.fca11_brake.pedal_guard, on.CC.fca11_brake.pedal_guard, "the guards are unchanged")
-
-
 def _get_ci_fca11(fca11="1", guard=None):
   fingerprint = {i: {} for i in range(8)}
   fingerprint[0] = {**BASE_FINGERPRINT, **STD}
@@ -543,80 +357,36 @@ def _real_camera_frame(**kw):
   return frame(**kw)
 
 
-def _healthy_cs(**over):
-  """A parked, stopped, healthy frame for the re-arm window; `over` breaks exactly one condition."""
-  cs = _CS(v_ego=0., gear=PARK, cam=_cam(), standstill=True)
-  cs.out.canValid = True
-  for k, v in over.items():
-    if k == "wheel_fl":
-      cs.out.wheelSpeeds.fl = v
-    elif k in ("standstill", "vEgo"):
-      setattr(cs.out, k, v)
-    else:
-      setattr(cs, k, v)
-  return cs
+FOREIGN_CAM_BRAKING = bytes([0x19, 0x04, 0x18, 0x00, 0xe0, 0x7f, 0xfe, 0x61])   # a camera braking-class frame (DecCmd 4)
 
 
-class TestRearmCoverage(unittest.TestCase):
-  """L5 B+E: every condition of the window on its own, the pins, and the paths the controller does not run itself."""
+class TestHealByteMatch(unittest.TestCase):
+  """L5 E: the proof-heal counts only an accepted echo of OUR OWN actuating frame (here still behind
+  HyundaiFca11PedalGuard bit 2; the B re-arm that shared the bit is shelved)."""
 
-  def test_the_window_is_5s(self):
-    self.assertEqual(500, fl.FCA11_REARM_HEALTHY_FRAMES, "N = 5 s at 100 Hz")
-    b = _latched_rearm()
-    self.assertIsNone(_run(b, range(1, 500), cs_fn=_healthy_cs))
-    b.update(_off(), _healthy_cs(), 500)
-    self.assertNotEqual(0, b.rearm_request)
+  def test_e_foreign_src128_frame_never_heals_with_the_flag(self):
+    for flag, healed in ((False, True), (True, False)):
+      b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM if flag else 0)
+      b.update(_cc(), _CS(state=3, cam=_cam()), 0)
+      b.observe_echo([(128, FOREIGN_CAM_BRAKING)])
+      b.update(_cc(), _CS(cam=_cam()), 1)
+      self.assertEqual(not healed, b.fca11_unavailable, f"flag={flag}: deployed heals on any src-128 actuating frame")
 
-  def test_each_condition_alone_holds_it_off(self):
-    def cc_long():
-      cc = _off()
-      cc.longActive = True
-      return cc
-    cases = {"standstill": (lambda: _healthy_cs(standstill=False), _off),
-             "moving": (lambda: _healthy_cs(vEgo=0.35), _off),
-             "a wheel turning": (lambda: _healthy_cs(wheel_fl=0.2), _off),
-             "longActive alone": (_healthy_cs, cc_long)}
-    for name, (cs_fn, cc_fn) in cases.items():
-      b = _latched_rearm()
-      self.assertIsNone(_run(b, range(1, 800), cs_fn=cs_fn, cc_fn=cc_fn), name)
-
-  def test_park_speed_noise_is_not_motion(self):
-    """Route d7: vEgo read 0.01-0.18 m/s in Park for 1.6 s after the car stopped."""
-    b = _latched_rearm()
-    self.assertEqual(500, _run(b, range(1, 700), cs_fn=lambda: _healthy_cs(vEgo=0.18)))
-    self.assertEqual(0.3, fl.FCA11_REARM_STOPPED_V_MS)
-
-  def test_an_ack_falling_to_0_after_a_withdrawal_clears_nothing(self):
-    b = _latched_rearm()
-    b.observe_rearm_ack(777)                   # an earlier re-arm of this session
-    _run(b, range(1, 501), cs_fn=_healthy_cs)
-    self.assertNotEqual(0, b.rearm_request)
-    b.update(_off(), _park_cs(gear=DRIVE), 502)   # withdrawn
-    self.assertEqual(0, b.rearm_request)
-    b.observe_rearm_ack(0)                     # pandad restarted: its ACK is 0 again
-    for f in range(503, 520):
-      b.update(_off(), _healthy_cs(), f)
-      self.assertTrue(b.fca11_unavailable, f"frame {f}: no request out, no clear")
-
-  def test_the_ack_clears_a_refusal_wall_too(self):
+  def test_e_our_own_echo_still_heals_with_the_flag(self):
     b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM)
-    _wall(b)
-    self.assertTrue(b._refused_cut and b.fca11_unavailable)
-    first = _run(b, range(100, 700), cs_fn=_healthy_cs)
-    self.assertIsNotNone(first)
-    b.observe_rearm_ack(b.rearm_request)
-    b.update(_off(), _healthy_cs(), 701)
-    self.assertFalse(b.fca11_unavailable)
-    self.assertEqual(fl.FCA11_LATCH_REASON_REFUSED | fl.FCA11_LATCH_REASON_REQUALIFIED, b.fca11_latch_reason)
-
-  def test_a_new_request_waits_a_whole_new_window_after_a_timeout(self):
-    b = _latched_rearm()
-    reqs = [(f, b.rearm_request) for f in range(1, 1400) if b.update(_off(), _healthy_cs(), f) is not None]
-    on = [f for i, (f, r) in enumerate(reqs) if r and (i == 0 or not reqs[i - 1][1])]
-    off = [f for i, (f, r) in enumerate(reqs) if not r and i > 0 and reqs[i - 1][1]]
-    self.assertEqual(500, on[0])
-    self.assertEqual(on[0] + fl.FCA11_REARM_ACK_TIMEOUT_FRAMES + 1, off[0], "withdrawn just past the 3 s timeout")
-    self.assertEqual(off[0] + fl.FCA11_REARM_HEALTHY_FRAMES, on[1], "the next one only after 5 s more")
+    sent = []
+    for f in range(40):
+      sends = b.update(_cc(), _CS(state=3 if f == 30 else 0, cam=_cam()), f)
+      sent += [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] != 0]
+    self.assertTrue(b.fca11_unavailable)
+    self.assertTrue(sent, "control: the law sent actuating frames")
+    tampered = bytes([sent[-1][0] ^ 0x01]) + sent[-1][1:]
+    b.observe_echo([(128, tampered)])
+    b.update(_cc(), _CS(cam=_cam()), 40)
+    self.assertTrue(b.fca11_unavailable, "one flipped bit is not our frame")
+    b.observe_echo([(128, sent[-1])])
+    b.update(_cc(), _CS(cam=_cam()), 41)
+    self.assertFalse(b.fca11_unavailable, "our own accepted actuating frame is still the proof")
 
   def test_e_matches_only_our_recent_frames(self):
     b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM)
@@ -636,37 +406,21 @@ class TestRearmCoverage(unittest.TestCase):
     b.update(_cc(), _CS(cam=(0, _real_camera_frame(alive=5))), 41)
     self.assertFalse(b.fca11_unavailable, "any of our frames of the last 100 ms is the proof")
 
-  def test_the_request_reaches_carstate_and_is_published_when_armed(self):
-    ci = _get_ci_fca11(guard="5")
-    b = ci.CC.fca11_brake
-    b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL)
-    b.rearm_request = 4242
-    cs = _GasCS(v_ego=0.)
-    b.update = lambda *a, **k: []              # the law itself is not under test: only the relay after it
-    ci.CC.create_gas_command(_gcc(0.), cs, 0, 0)
-    self.assertEqual(4242, cs.fca11_rearm_request)
-    for fca11, want in (("1", 4242), ("0", 0)):
-      CI = _ci_remapped(fca11)
-      CI.CS.fca11_rearm_request = 4242
-      self.assertEqual(want, _pedal_window(CI, int(0.01e9), [0], 0)[1].fca11RearmRequest, fca11)
+  def test_interfaces_carry_bit2_with_no_panda_bit(self):
+    on = _get_ci_fca11(guard="5")
+    off = _get_ci_fca11(guard="1")
+    self.assertTrue(on.CC.fca11_brake.heal_byte_match)
+    self.assertFalse(off.CC.fca11_brake.heal_byte_match)
+    self.assertEqual(off.CP_SP.safetyParam, on.CP_SP.safetyParam, "the panda's safety param is identical")
+    self.assertEqual(off.CC.fca11_brake.pedal_guard, on.CC.fca11_brake.pedal_guard, "the guards are unchanged")
 
-  def test_carstate_ext_counts_pedal_frames_and_catches_a_counter_skip(self):
-    CI = _ci_remapped()
-    t = int(0.01e9)
-    _pedal_window(CI, t, [0, 0], 0)            # counters 0, 1
-    self.assertEqual((2, False), (CI.CS.interceptor_frames, CI.CS.interceptor_counter_skip))
-    t += int(0.01e9)
-    _pedal_window(CI, t, [0], 2)               # 2: in sequence
-    self.assertFalse(CI.CS.interceptor_counter_skip)
-    t += int(0.01e9)
-    _pedal_window(CI, t, [0], 4)               # 3 never arrived
-    self.assertTrue(CI.CS.interceptor_counter_skip)
-    t += int(0.01e9)
-    _pedal_window(CI, t, [0], 5)
-    self.assertFalse(CI.CS.interceptor_counter_skip, "per window")
-    t += int(0.01e9)
-    CI.update([(t, [])])                       # a window with no 0x701 frame
-    self.assertEqual(0, CI.CS.interceptor_frames)
+  def test_the_b_re_arm_is_gone(self):
+    """B shelved: no re-arm request/ACK anywhere in the car layer, so nothing can wait on the panda re-arm."""
+    b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_REARM)
+    for name in ("rearm_request", "observe_rearm_ack", "_rearm_step"):
+      self.assertFalse(hasattr(b, name), name)
+    self.assertFalse(any(n.startswith("FCA11_REARM_") for n in dir(fl)))
+    self.assertNotIn("fca11RearmRequest", structs.CarStateSP.__dataclass_fields__)
 
 
 if __name__ == "__main__":

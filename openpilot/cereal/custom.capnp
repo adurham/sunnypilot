@@ -617,10 +617,6 @@ struct CarStateSP @0xb86e6369214c01c8 {
   fca11LatchDetail @24 :UInt16;  # fork (L5 C): the frame data behind it: pedal = STATE nibble << 8 | fault frames (or
                                  # the trailing run with a guard); refusal wall / probation = refused echoes; restored
                                  # = the stored cut source. Observability only.
-  fca11RearmRequest @25 :UInt32; # fork (L5 B, OWNER DECISION, default OFF: HyundaiFca11PedalGuard bit 2): the panda re-arm
-                                 # the car layer wants NOW (0 = none) - set only while latched, after 5 s of a healthy
-                                 # pedal + CAN, parked at a dead stop, nothing engaged; withdrawn on any unhealthy frame.
-                                 # pandad re-runs setSafetyMode for a new value and echoes it in pandaStates.fca11RearmAck.
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

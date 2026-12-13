@@ -240,9 +240,6 @@ class CarStateSP:
   # fca11LatchDetail (@24).
   fca11LatchReason: int = auto_field()
   fca11LatchDetail: int = auto_field()
-  # L5 B (OWNER DECISION, default OFF): the panda re-arm the FCA11 car layer wants now (0 = none). Coupled with
-  # custom.capnp CarStateSP.fca11RearmRequest (@25); pandad answers in pandaStates.fca11RearmAck.
-  fca11RearmRequest: int = auto_field()
   # 0053: TRANSIENT - the stock camera is BRAKING (braking-class FCA11 frame within the last ~1.5 s of camera frames):
   # openpilot braking is paused and resumes on its own when the camera stops. Coupled with custom.capnp CarStateSP.
   fca11CameraBraking: bool = auto_field()

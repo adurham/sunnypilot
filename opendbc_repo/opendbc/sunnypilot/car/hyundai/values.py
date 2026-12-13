@@ -118,10 +118,10 @@ HYUNDAI_FCA11_PEDAL_FAULT_FRAMES = 3          # option (b): 3 consecutive @ 100 
 HYUNDAI_FCA11_PEDAL_GUARD_GRACE = 1           # HyundaiFca11PedalGuard bit 0
 HYUNDAI_FCA11_PEDAL_GUARD_FRAMES = 2          # HyundaiFca11PedalGuard bit 1
 HYUNDAI_FCA11_PEDAL_GUARD_MASK = 3            # any other value is junk -> treated as 0 (deployed)
-# L5 B+E (2026-12-12, OWNER DECISION, default OFF): HyundaiFca11PedalGuard bit 2 = re-qualify the FCA11 latch by
-# re-arming the panda (pandad re-runs setSafetyMode) after 5 s healthy while parked and disengaged, and byte-match the
-# proof-heal to our own frames. NOT a guard and NOT in HYUNDAI_FCA11_PEDAL_GUARD_MASK: it changes no panda bit, so the
-# panda's latch rule and safetyParam are identical with it on or off (fca11_long.py FCA11_REARM_*).
+# L5 E (2026-12-12, default OFF): HyundaiFca11PedalGuard bit 2 = byte-match the FCA11 proof-heal to our own frames
+# (fca11_long.py FCA11_ECHO_MATCH_FRAMES). NOT a guard and NOT in HYUNDAI_FCA11_PEDAL_GUARD_MASK: it changes no panda bit,
+# so the panda's latch rule and safetyParam are identical with it on or off. (The L5 B panda re-arm it also switched is
+# shelved and reverted.)
 HYUNDAI_FCA11_PEDAL_GUARD_REARM = 4           # HyundaiFca11PedalGuard bit 2
 # *** TEST-ONLY parked LKAS11 sweep (LKAS_PARK_TEST) constants; unit tests pin each against safety/modes/hyundai.h ***
 HYUNDAI_LKAS_PARK_MAX_TORQUE = 384      # = CarControllerParams STEER_MAX
