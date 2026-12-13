@@ -284,6 +284,18 @@ def test_d_the_argument_is_read_once_and_selfdrived_passes_self_enabled():
   assert mods and not [m for m in mods if "selfdrive" in m or "openpilot" in m], f"the pedal gate imports {mods}"
 
 
+def test_with_lateral_not_engaged_the_takeover_promises_no_steering(monkeypatch):
+  """L5 Y2 (delta review defect 3, his probe c2): UEM off, long engaged by RES alone, lateral NOT engaged - the real
+  takeover on screen must not say that steering stays on (the Mads toggle is on, live lateral is off)."""
+  s = Sd(monkeypatch, {"MadsUnifiedEngagementMode": False})
+  out = _engage_long(s)
+  assert out["mads"] is False, f"control: lateral is not engaged: {out}"
+  out = s.step(latched=True)
+  assert out["dropped"] and out["sound"] == AudibleAlert.warningImmediate, out
+  a = s.d.AM.current_alert
+  assert (a.alert_text_1, a.alert_text_2) == ("TAKE CONTROL OF SPEED", "FCA11 braking failed: speed control is off")
+
+
 def test_unlatched_control_engages_and_the_override_is_silent_of_alerts(monkeypatch):
   """Control: without a latch the same gas override raises no FCA11 alert at all."""
   s = Sd(monkeypatch)

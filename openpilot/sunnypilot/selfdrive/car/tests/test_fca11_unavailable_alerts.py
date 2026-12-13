@@ -3,8 +3,8 @@ L5 transitions (2026-12-12): "FCA11 Braking Unavailable" is never silent at an e
 
   * engaged -> dropped: pcmDisable is stripped by MADS before selfdrived builds its alerts, so with lateral still steering
     the interlock's drop would be SILENT and read as "still engaged". A loud long-only takeover (fca11LongDropped) is
-    raised on the drop frame; its text says plainly that gas and brake are off and steering stays (or, without MADS,
-    that openpilot is off);
+    raised on the drop frame; its text says plainly that braking failed and speed control is off (or, without MADS,
+    that openpilot is off) - never that steering stays on (L5 Y2: the toggle is not live lateral);
   * a refused engage (RES while latched) gets fca11EngageRefused: the reason and the remedy, with the refuse sound;
   * leaving Park re-announces the banner with a chime (fca11UnavailableReminder);
   * every text names the remedy: stop in P, turn the car off and on (L5 X6: an ignition cycle is enough).
@@ -103,8 +103,9 @@ def test_the_drop_frame_raises_the_long_only_takeover(rig):
   a = got[0]
   assert a.alert_status == AlertStatus.critical and a.priority == Priority.HIGHEST
   assert a.audible_alert == AudibleAlert.warningImmediate
-  assert "speed" in a.alert_text_1.lower() and "steering stays on" in a.alert_text_2.lower()
-  assert "braking failed" in a.alert_text_2.lower()
+  # L5 Y2: neutral about steering (the variant follows the Mads toggle, not live lateral - delta review defect 3)
+  assert (a.alert_text_1, a.alert_text_2) == ("TAKE CONTROL OF SPEED", "FCA11 braking failed: speed control is off")
+  assert "steering" not in a.alert_text_2.lower()
 
 
 def test_without_mads_the_takeover_does_not_promise_steering(rig):

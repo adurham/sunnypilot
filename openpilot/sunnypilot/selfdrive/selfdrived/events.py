@@ -69,7 +69,10 @@ def fca11_stop_complete_alert(CP: car.CarParams, CS: car.CarState, sm: messaging
 # Widths (Inter, alert_renderer.py sizes; scripts/alert_text_width.py): every mid-size line fits 1660 px, i.e. even with
 # a 300 px sidebar showing, because _draw_centered does not wrap (this one: 1359.5 px).
 FCA11_REMEDY_TEXT = "To restore: stop in P, turn the car off and on"
-FCA11_LONG_DROPPED_LATERAL_ALERT = Alert("TAKE CONTROL OF SPEED", "FCA11 braking failed, steering stays on",
+# L5 Y2 (delta review defect 3): the long-only takeover's second line is NEUTRAL about steering. The variant is picked
+# from the Mads TOGGLE (CarParams), not live lateral: with UEM off and long engaged by RES alone, or lateral turned off
+# with LKAS, MADS is not steering, so "steering stays on" would promise what is not there.
+FCA11_LONG_DROPPED_LATERAL_ALERT = Alert("TAKE CONTROL OF SPEED", "FCA11 braking failed: speed control is off",
                                          AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
                                          AudibleAlert.warningImmediate, 4.)
 FCA11_LONG_DROPPED_ALL_ALERT = Alert("TAKE CONTROL IMMEDIATELY", "FCA11 braking failed: openpilot is off",
