@@ -73,12 +73,17 @@ class GasTrim:
   """Owned by LongitudinalPlanner. ``update`` returns the (possibly trimmed) final ask."""
 
   def __init__(self, params=None, dt: float = DT_MDL, ab_start_bit: int | None = None,
-               default_on: bool = DEFAULT_ON, default_ab: bool = DEFAULT_AB, kill_file: str | None = KILL_FILE):
+               default_on: bool = DEFAULT_ON, default_ab: bool = DEFAULT_AB, kill_file: str | None = KILL_FILE,
+               forced_off: bool = False):
     self.dt = dt
     self._params = params
     self._default_on = default_on
     self._default_ab = default_ab
     self._kill_file = kill_file
+    # 0063 (CruiseDeliveryMap, default OFF): the refitted pedal map replaces the trim, so the planner builds the trim with
+    # forced_off=True while that param is ON - the same path as the kill file (enabled=False, reset() every frame). The
+    # param is read once at startup (CarParamsSP.cruiseDeliveryMap), so the trim cannot flip mid-drive. False = as before.
+    self._forced_off = bool(forced_off)
     self.enabled = False
     self.ab_enabled = False
     self.key_known = False
@@ -111,6 +116,8 @@ class GasTrim:
       new_ab = new_ab or self._default_ab
       if self._kill_file and os.path.exists(self._kill_file):
         new, new_ab = False, False
+    if self._forced_off:
+      new, new_ab = False, False
     changed = (new != self.enabled) or (new_ab != self.ab_enabled)
     self.enabled, self.ab_enabled = new, new_ab
     if not new:

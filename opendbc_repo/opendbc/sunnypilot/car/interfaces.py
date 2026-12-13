@@ -233,6 +233,14 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
   # armed). Read at CarParams build time => a toggle takes effect at the NEXT ignition. OFF = byte for byte deployed.
   if _param_truthy(params_dict.get("HyundaiGasRiseLag")):
     CP_SP.gasRiseLag = True
+  # 0063 CRUISE DELIVERY MAP (CruiseDeliveryMap, PERSISTENT BOOL, default "0" = OFF): the positive-ask pedal law above
+  # 8 m/s becomes the refitted 2-D (speed x ask) map with a gear (engine rpm per m/s) term, in NORMAL drive mode only;
+  # the planner reads the same flag to force GasTrim off and to cap a positive ask at what the map delivers at the 0.35
+  # pedal cap. Same truthy parser and same "missing key on a stale libparams -> OFF" rule as the sibling pedal keys; it
+  # rides the pedal feature (this function only runs with the pedal armed). Read at CarParams build time => a toggle
+  # takes effect at the NEXT ignition. OFF = byte for byte deployed (car layer and planner).
+  if _param_truthy(params_dict.get("CruiseDeliveryMap")):
+    CP_SP.cruiseDeliveryMap = True
   # 0056 STANDSTILL CLAMP (HyundaiFca11StandstillClamp, PERSISTENT BOOL, default "0" = OFF): at a stop, raise the
   # continuous law's standstill hold to its 30-step level at the panda's +4 per sent frame (7 -> 30 in ~0.12 s instead of
   # ~0.7 s). Written HERE because the car layer only READS getattr(CP_SP, "fca11StandstillClamp", False) - without this

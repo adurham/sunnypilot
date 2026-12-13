@@ -337,6 +337,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // are untouched). Inert unless HyundaiGasInterceptor is armed (opendbc setup_interfaces). Read at CarParams build
     // time => a toggle takes effect at the NEXT ignition. OFF (the default) = the deployed pedal law, byte for byte.
     {"HyundaiPedalHoldFit", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"CruiseDeliveryMap", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork (0063): refitted cruise pedal map + GasTrim off + planner 0.35-cap ceiling, default OFF
     {"DriveModePersonality", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork: drive mode -> personality + N lockout (default OFF)
     // fork: offload mode gate (Mac model offload). Absent/empty => every offload path stays inert.
     // Values: "shadow" (frame+model on Mac, return path in shadow names) or "drive" (arbiter may

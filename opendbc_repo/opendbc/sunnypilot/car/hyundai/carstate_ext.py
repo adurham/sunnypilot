@@ -15,6 +15,7 @@ from opendbc.car.hyundai.values import HyundaiFlags, CAR
 from opendbc.sunnypilot.car.hyundai.gas_interceptor import GAS_INTERCEPTOR_BUS_KEY, HYUNDAI_GAS_INTERCEPTOR_THRESHOLD, \
                                                          PedalFaultMonitor, get_interceptor_gas, get_interceptor_ids
 from opendbc.sunnypilot.car.hyundai.drive_mode import DRIVE_MODE_MSG, DRIVE_MODE_SIGNAL, DriveModeDebouncer
+from opendbc.sunnypilot.car.hyundai.cruise_delivery import ENGINE_RPM_HOLD_TICKS, ENGINE_RPM_RANGE
 from opendbc.sunnypilot.car.hyundai.fuel_level import FUEL_MSG, FUEL_SIGNAL, FuelLevelTracker
 from opendbc.sunnypilot.car.hyundai.fca11_long import FCA11_ADDR
 from opendbc.sunnypilot.car.hyundai.pause_resume import PauseResumeTracker
@@ -66,6 +67,11 @@ class CarStateExt:
     # 18x (b): the driveline's creep torque (TCU_DCT13 0x162 Clutch_Driving_Tq, Nm). None = no frame this tick (or no
     # such message on this platform). Read by the level trace (fca11_long._log_dyn_send) and never by the law itself.
     self.fca11_clutch_tq_nm: float | None = None
+    # 0063 (CruiseDeliveryMap ON only): the engine speed for the cruise map's gear term, TCU_DCT13 0x162 Cluster_Engine_RPM
+    # (already subscribed at a NaN rate, so it can never time a parser out). The newest frame of the tick; a tick without
+    # one keeps the last value for ENGINE_RPM_HOLD_TICKS, then None (= no gear term). Never read with the param OFF.
+    self.engine_rpm: float | None = None
+    self._engine_rpm_age = 0
     # 0029 CAL command mode: the lead's distance (the cal sequencer skips a rep when a lead is within
     # plan.conditions.min_lead_m), and the cal-hold flag the controller publishes so the gas
     # neutralization below reads it. Both are inert (False / None) unless cal mode is running.
@@ -128,6 +134,20 @@ class CarStateExt:
     value across gaps and rejects transients; 0.0 = no valid level accepted yet."""
     frames = cp.vl_all[FUEL_MSG].get(FUEL_SIGNAL, []) if FUEL_MSG in cp.vl_all else []
     return self.fuel_level_tracker.update(frames)
+
+  def update_engine_rpm(self, cp) -> float | None:
+    """0063: the newest TCU_DCT13 Cluster_Engine_RPM of this tick (rpm; the DBC applies the 0.9766 factor). A value
+    outside ENGINE_RPM_RANGE (a silent bus leaves raw 0) is not a reading; no reading for ENGINE_RPM_HOLD_TICKS ticks
+    -> None, so the cruise map's gear term switches itself off (g = 1) instead of acting on a stale gear."""
+    frames = cp.vl_all["TCU_DCT13"].get("Cluster_Engine_RPM", []) if "TCU_DCT13" in cp.vl_all else []
+    rpm = float(frames[-1]) if frames else None
+    if rpm is not None and ENGINE_RPM_RANGE[0] <= rpm <= ENGINE_RPM_RANGE[1]:
+      self.engine_rpm, self._engine_rpm_age = rpm, 0
+    else:
+      self._engine_rpm_age += 1
+      if self._engine_rpm_age > ENGINE_RPM_HOLD_TICKS:
+        self.engine_rpm = None
+    return self.engine_rpm
 
   def update_telemetry(self, ret_sp, cp) -> None:
     """0048: KDMLink-derived telemetry off the C-CAN parser (messages folded in by patch 0046;
@@ -256,6 +276,8 @@ class CarStateExt:
         tq_frames = cp.vl_all["TCU_DCT13"].get("Clutch_Driving_Tq", []) if "TCU_DCT13" in cp.vl_all else []
         tq = float(tq_frames[-1]) if tq_frames else None
         self.fca11_clutch_tq_nm = tq if (tq is not None and -100.0 <= tq <= 100.0) else None
+      if getattr(self.CP_SP, "cruiseDeliveryMap", False):
+        self.update_engine_rpm(cp)
 
       # Factory cruise lockout: openpilot sends no CLU11 in this mode (no CANCEL), so it must never have to fight the
       # factory cruise. The factory cruise can only engage while its MAIN is armed (EMS16 CRUISE_LAMP_M; off at every

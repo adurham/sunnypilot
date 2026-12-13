@@ -25,6 +25,7 @@ from openpilot.sunnypilot.fork.no_close import NoCloseCap
 from openpilot.sunnypilot.fork.min_gap_floor import MinGapFloor
 from openpilot.sunnypilot.fork.gas_trim import GasTrim
 from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold, finite_or_none
+from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_DRIVE_MODES, cruise_delivery_ceiling
 
 DRIVER_GO_BUTTONS = ('resumeCruise', 'accelCruise')  # fork (lane G1): RES / SET+ = "go" (selfdrive/car/cruise.py:220)
 
@@ -183,7 +184,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._log_fill_failed = False   # the publish guard already logged its one error (see publish_fork_plan_log)
     # fork (lane-zeroask 2026-11-27): gas-side integral trim for the steady-state accel error left by kiV=0/kf=0 on
     # this car (fork/gas_trim.py, param GasTrim, default OFF)
-    self.gas_trim = GasTrim()
+    # fork (0063, param CruiseDeliveryMap, default OFF; read once, from CarParamsSP, the same flag the car layer reads):
+    # the refitted pedal map replaces the trim (forced off) and the positive ask gets the map's 0.35-cap ceiling below.
+    self.cruise_delivery = bool(getattr(CP_SP, 'cruiseDeliveryMap', False))
+    self.gas_trim = GasTrim(forced_off=self.cruise_delivery)
     # fork (lane-zeroask): log-only, filled in update() and read by publish_fork_plan_log()
     self._log_ask_pre_trim = 0.
     self._log_ask_post_trim = 0.
@@ -408,6 +412,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                                                                              sm['carState'].standstill, not reset_state,
                                                                              finite_or_none(v_ego),
                                                                              model_plan_travel(sm['modelV2'].position.x))
+    # fork (0063, CruiseDeliveryMap ON, NORMAL drive mode only): a positive ask never exceeds what the pedal map can
+    # deliver at the 0.35 pedal cap (cruise_delivery_ceiling: no bound up to 19 m/s, then the map's cap row minus a
+    # margin). min() with a positive ceiling only ever LOWERS a positive ask, so a brake / coast frame, the no_close
+    # factor (decided upstream from the lead alone) and every launch (< 19 m/s) are untouched. OFF: not evaluated.
+    if self.cruise_delivery and int(getattr(sm['carStateSP'], 'driveMode', 0)) in CRUISE_MAP_DRIVE_MODES:
+      output_a_target = min(output_a_target, cruise_delivery_ceiling(v_ego))
     # fork (lane-zeroask 2026-11-27): gas-side integral trim, param-gated (GasTrim, default OFF). Last stage, so no
     # candidate can raise it back; it only ever touches a POSITIVE ask and never runs below V_MIN, so a brake frame is
     # byte-identical to stock. Inert unless the param is set.

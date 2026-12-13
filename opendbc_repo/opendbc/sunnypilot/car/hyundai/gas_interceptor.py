@@ -30,6 +30,8 @@ from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car import create_gas_interceptor_command
 from opendbc.sunnypilot.car.hyundai.fca11_long import Fca11LongBrake, fca11_cont_coast
 from opendbc.sunnypilot.car.hyundai.drive_mode import DRIVE_MODE_NORMAL
+from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_BLEND_HI_V, CRUISE_MAP_BLEND_LO_V, \
+  CRUISE_MAP_DRIVE_MODES, cruise_map_pedal
 from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP
 
 GAS_INTERCEPTOR_DBC = "hyundai_gas_interceptor_generated"
@@ -443,6 +445,24 @@ def get_pedal_map_command(accel: float, v_ego: float, personality=PERSONALITY_ST
   return float((1. - w) * deployed + w * mapped)
 
 
+def get_cruise_delivery_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: bool = False,
+                                engine_rpm=None) -> float:
+  """0063 (param CruiseDeliveryMap, default OFF): the refitted 2-D positive-ask map with its gear term (cruise_delivery.py),
+  anchored on this evaluation's own hold at ask 0, clipped to the personality ceiling (0.35 cap included) and blended to
+  the deployed law over CRUISE_MAP_BLEND_LO_V..HI_V: EXACTLY the deployed law at/below 8 m/s, so every launch is
+  untouched. The ask is personality-scaled like 0060's (standard = 1.0); the hold is not (physics)."""
+  deployed = get_pedal_command(accel, v_ego, personality, hold_fit)
+  w = _smoothstep((v_ego - CRUISE_MAP_BLEND_LO_V) / (CRUISE_MAP_BLEND_HI_V - CRUISE_MAP_BLEND_LO_V))
+  if w <= 0.:
+    return deployed
+  a = max(float(accel), 0.) * personality_scale(personality)
+  mapped = float(np.clip(cruise_map_pedal(a, v_ego, get_hold_command(v_ego, personality, hold_fit), engine_rpm),
+                         0., get_personality_ceiling(v_ego, personality)))
+  if w >= 1.:
+    return mapped
+  return float((1. - w) * deployed + w * mapped)
+
+
 def get_pedal_rate_up(v_ego: float, launching: bool = False) -> float:
   """Upward slew limit, pedal fraction per second. Not personality-scaled: the rise limit is the same for every tier
   (personality changes where the ramp lands, not how fast it climbs).
@@ -824,7 +844,8 @@ def get_delivery_pedal_command(accel: float, v_ego: float, personality=PERSONALI
 # *** 0047 REVISION 3: one frame of the pedal law as a PURE function of the state it is stepped from ***
 def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: float, accel_raw: float,
                   v_ego: float, personality: int, delivery_on: bool, delivery_ask: float,
-                  hand_over: bool, launching: bool, small_falls: bool, map_on: bool = False) -> float:
+                  hand_over: bool, launching: bool, small_falls: bool, map_on: bool = False,
+                  cruise_map: bool = False, engine_rpm=None) -> float:
   """The pedal law's arithmetic for one frame, with NO state of its own: `gas_last` is the carried pedal the frame is
   stepped from, and every former `self.gas` read is that argument.
 
@@ -843,7 +864,11 @@ def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: flo
     coast = fca11_cont_coast(v_ego)
     pedal_target = get_hold_command(v_ego, hold_fit=hold_fit) * max(0., 1. - (-accel) / coast) if coast > 1e-3 else 0.
     return rate_limit_pedal_command(pedal_target, gas_last, v_ego, small_falls=small_falls)
-  if map_on and accel >= 0.:
+  if cruise_map and accel >= 0.:
+    # 0063 (CruiseDeliveryMap): the refitted 2-D map + gear term for a positive ask; anchored on THIS evaluation's hold
+    # at ask 0, so it meets the unchanged negative branches below exactly there; the deployed law below 8 m/s
+    pedal_target = get_cruise_delivery_command(accel, v_ego, personality, hold_fit, engine_rpm)
+  elif map_on and accel >= 0.:
     # 0060: the measured positive-ask inverse, blended to the deployed law below PEDAL_MAP_BLEND_HI_V
     pedal_target = get_pedal_map_command(accel, v_ego, personality, hold_fit)
   elif delivery_on:
@@ -974,6 +999,9 @@ class GasInterceptorCarController:
     self.fca11_brake = Fca11LongBrake(CP, CP_SP, dbc_names)
     # 0060 runtime enable (see PedalMapRuntimeEnable): one read at build, then re-read every 2 s from the frame counter.
     self.pedal_map_enable = PedalMapRuntimeEnable()
+    # 0063 (CruiseDeliveryMap, default OFF): the refitted 2-D positive-ask map + gear term. Read once at build time like
+    # the sibling flags (a toggle takes effect at the NEXT ignition); OFF = not one frame of the path below changes.
+    self.cruise_map = bool(getattr(CP_SP, 'cruiseDeliveryMap', False))
 
   def _coast_zero(self, accel: float, v_ego: float) -> bool:
     """0037/M5: True -> the pedal must be at EXACTLY 0 (ENABLE=0 pass-through) because the ask is at/past the coast.
@@ -1018,6 +1046,11 @@ class GasInterceptorCarController:
     # N measured 37 % stronger and keeps the deployed law), never on an inactive frame, and only while the runtime
     # enable says so (build switch or /data/pedal_map_on; the file is re-read every 2 s, not per frame).
     map_on = bool(active and int(drive_mode or 0) in PEDAL_MAP_DRIVE_MODES) and self.pedal_map_enable.update(frame)
+    # 0063: the cruise delivery map runs only with its param, on an active frame, in the drive mode it was measured in
+    # (NORMAL); the engine rpm for its gear term comes from CarStateExt (TCU_DCT13 Cluster_Engine_RPM, None if absent).
+    # It takes precedence over 0060 in get_law_pedal. OFF: cruise_on is False and engine_rpm is never read.
+    cruise_on = bool(self.cruise_map and active and int(drive_mode or 0) in CRUISE_MAP_DRIVE_MODES)
+    engine_rpm = getattr(CS, 'engine_rpm', None) if cruise_on else None
     # *** 185 HAND-OVER: gas must not dip at the driver -> openpilot hand-over ***
     # Route 185 (deployed build, measured at the 100 Hz pedal frames): the rise limiter below starts every episode from
     # 0 (the command is 0 while inactive), so the FIRST engaged frame commanded gas 0.0-1.9 % while the driver's foot
@@ -1227,13 +1260,15 @@ class GasInterceptorCarController:
     else:
       self._gas_law = get_law_pedal(self._gas_law, False, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
                                     delivery_on, self.delivery_ask, hand_over, self.gas_launching,
-                                    small_falls=not self.gas_rise_lag, map_on=map_on)
+                                    small_falls=not self.gas_rise_lag, map_on=map_on,
+                                    cruise_map=cruise_on, engine_rpm=engine_rpm)
       if self.hold_fit and not (map_on and CS.out.vEgo >= PEDAL_MAP_BLEND_HI_V):
         # 0047: the fitted table only LOWERS the published pedal. Written as `fit if fit < deployed else deployed` so a
         # NaN (a broken table) falls back to the deployed value instead of NaN-ing onto the wire.
         fit = get_law_pedal(self.gas, True, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
                             delivery_on, self.delivery_ask, hand_over, self.gas_launching,
-                            small_falls=not self.gas_rise_lag, map_on=map_on)
+                            small_falls=not self.gas_rise_lag, map_on=map_on,
+                            cruise_map=cruise_on, engine_rpm=engine_rpm)
         self.gas = fit if fit < self._gas_law else self._gas_law
       else:
         self.gas = self._gas_law
