@@ -166,6 +166,10 @@ class CarSpecificEventsSP:
           events_sp.add(EventNameSP.fca11Divergence)
         elif self.CP_SP.fca11Brake and CS_SP.fca11CameraBraking:
           events_sp.add(EventNameSP.fca11CameraBraking)
+        elif self.CP_SP.fca11Brake and getattr(CS_SP, "fca11DriverThrottle", False):
+          # 0074 v2 (D5): the driver's light throttle withheld openpilot braking (<= 0.3 s per press; the cue stays
+          # 0.5 s). The SAME event as the camera's pause (no new ordinal); events.py words it for the foot.
+          events_sp.add(EventNameSP.fca11CameraBraking)
 
         # fork (17c FEEDBACK): the TRANSIENT driver-mark confirmation ("Marked GOOD" / "Marked BAD", 2 s). The car layer
         # arms CarStateSP.driverMark for exactly MARK_ALERT_FRAMES after a burst of bookmark presses is typed, so this

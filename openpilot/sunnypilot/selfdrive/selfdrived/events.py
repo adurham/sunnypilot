@@ -171,6 +171,26 @@ class EventsSP(EventsBase):
     return custom.OnroadEventSP.Event
 
 
+FCA11_CAMERA_PAUSE_ALERT = Alert("camera braking", "openpilot braking paused",
+                                 AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.none,
+                                 AudibleAlert.warningSoft, .2)
+FCA11_FOOT_PAUSE_ALERT = Alert("foot on throttle", "openpilot braking paused",
+                               AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.none,
+                               AudibleAlert.warningSoft, .2)
+
+
+def fca11_braking_paused_alert(CP, CS, sm, metric: bool, soft_disable_time: int, personality) -> Alert:
+  """fca11CameraBraking: the camera's pause, or (0074 v2, D5) the driver's light throttle's - worded by which
+  CarStateSP bit raised it (the camera wins when both are set). Anything unreadable words it as the camera's."""
+  try:
+    cs_sp = sm['carStateSP']
+    if bool(cs_sp.fca11DriverThrottle) and not bool(cs_sp.fca11CameraBraking):
+      return FCA11_FOOT_PAUSE_ALERT
+  except Exception:  # no SubMaster / no carStateSP (tests, replays): the camera's text, as before
+    pass
+  return FCA11_CAMERA_PAUSE_ALERT
+
+
 EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # sunnypilot
   EventNameSP.lkasEnable: {
@@ -487,8 +507,9 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
     # AUDIBLE on purpose (review 2026-10-21): the hand-back pauses openpilot braking while the car may
     # still be cruising toward a lead, so the driver has to hear it, not just catch a small text line.
     # warningSoft (not warningImmediate) keeps it below a take-control alarm and it does not mask one.
-    ET.WARNING: Alert("camera braking", "openpilot braking paused",
-                      AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.none, AudibleAlert.warningSoft, .2),
+    # 0074 v2 (D5): the same pause, caused by the driver's light throttle (CarStateSP.fca11DriverThrottle without
+    # fca11CameraBraking), is worded for the foot - same status, size, priority and sound, no new event ordinal.
+    ET.WARNING: fca11_braking_paused_alert,
   },
 
   # fork (adurham), patch 0053: the panda refused FCA11 frames that only its camera hand-back can refuse while the car

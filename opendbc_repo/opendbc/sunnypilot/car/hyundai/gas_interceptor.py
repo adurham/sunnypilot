@@ -1135,6 +1135,8 @@ class GasInterceptorCarController:
     CS.fca11_latch_detail = int(self.fca11_brake.fca11_latch_detail)   # L5 C: the frame data behind it (qlog only)
     CS.fca11_camera_braking = bool(self.fca11_brake.camera_braking_alert)
     CS.fca11_divergence = bool(self.fca11_brake.fca11_divergence)
+    # 0074 v2 (D5): braking withheld under the driver's light throttle within the last 0.5 s - the driver cue
+    CS.fca11_driver_throttle = bool(self.fca11_brake.dt.cue_at(frame))
     # 0040: publish the three FCA11 braking alerts (read by CarStateExt -> CarStateSP, then car_specific.py -> events.py).
     CS.fca11_supervise_stop = bool(self.fca11_brake.supervise_stop)
     CS.fca11_stop_complete = bool(self.fca11_brake.stop_complete)
@@ -1294,6 +1296,7 @@ class GasInterceptorCarController:
     if send_slot:
       can_sends.append(create_gas_interceptor_command(self.interceptor_packer, 0. if clear else self.gas, frame // 2,
                                                      self.interceptor_ids.command_msg))
+      self.fca11_brake.dt.note_pedal(frame, 0. if clear else self.gas)   # 0074 (F3): what our pedal frame carried
 
     # 0038-excl (lane F): a SUB-BITE brake frame is never offered alongside throttle. The pedal frame above is what the
     # panda judges first, so the value it will carry is already known here: if this slot commands gas and the brake
