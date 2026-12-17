@@ -32,8 +32,10 @@ a stop is needed (latched for that brake episode) - ONLY while every one of thes
     B2) a stopped or slower lead that needs >= 0.5 m/s^2 to stop 4 m short of it (inside 4 m any closing lead) keeps
     today's braking - latched for the whole brake episode it starts (v2, review D2: no chatter at the boundary), and
     the flag's hold-off does not apply then either;
-  * the car moves (>= 0.3 m/s; v2: a hold is never released, nor a new one withheld, by a light foot), the law has no
-    episode open (v2: braking in progress is never cut), and the press has grace left (v2: <= 0.3 s of brake demand);
+  * the car moves (>= 0.3 m/s; v2: a hold is never released, nor a new one withheld, by a light foot) with no CarState
+    standstill and no stop-hold layer engaged / latched (review A1; the hold layers never read the gate), the law has
+    no episode open (v2: braking in progress is never cut), and the press has grace left (v2: <= 0.3 s of brake
+    demand per press, counted in demand frames - the approach total and the wall time are not capped);
   * the mode switch allows it (below).
 gasPressed itself, openpilot's override line, the panda's 420 line and every other fca11_ok rule are untouched. The
 panda needs nothing: withholding a brake frame is always legal.
@@ -93,6 +95,9 @@ FCA11_DT_STOP_DECEL = 0.5        # m/s^2: a stopped/slower lead needing this to 
 FCA11_DT_EXCL_FRAMES = 10
 FCA11_DT_LOG_MAX = 30            # carlog lines per controller (the build line is extra)
 FCA11_DT_CUE_FRAMES = 50         # v2 (D5): the driver cue stays up 0.5 s after the last withheld frame
+# review A1 (REVIEW-f3v2-2026-12-16 item 7): the law's stop-hold flags under which the gate never acts - the 0056 clamp
+# and the 0057 strong hold ENGAGED, the 0070 floor engaged, LATCHED or walking down (Fca11LongBrake attributes)
+FCA11_DT_HOLD_FLAGS = ("_ss_engaged", "_sh_engaged", "_eh_engaged", "_eh_latched", "_eh_decay")
 
 # ---- EMS16 (hyundai_kia_generic BO_ 608, Intel): the production decode, re-checked the panda's way ----
 EMS16_MSG = "EMS16"
@@ -222,8 +227,9 @@ class DriverThrottleGate:
   v2 (REVIEW-f3-driver-throttle.md D1 / D2; owner: never brake and throttle together, BUT fail toward braking when a
   real stop is needed). The gate may only keep a brake from STARTING under the driver's light foot, briefly, while the
   car moves and nothing says a stop is needed - everywhere else it is today's law:
-    * never below FCA11_DT_MOVING_V (0.3 m/s): no hold is released and no new hold withheld by a light foot, so the
-      0056 / 0057 (/ 0070) hold layers never see it either (`pressed` stays False there);
+    * never below FCA11_DT_MOVING_V (0.3 m/s): no hold is released and no new hold withheld by a light foot; review A1:
+      never at a CarState standstill nor while a hold layer is engaged, latched or walking down (_hold_applies), and no
+      hold layer (0056 / 0057 / 0070) ever reads `pressed` - they disarm on the real gasPressed only;
     * never while the law has an episode OPEN (braking, or ramping a release): braking in progress is never cut;
     * never while a stop is NEEDED (see `needed`), and that verdict is LATCHED for the brake episode it starts: it is
       released only after the law has been idle with nothing needed for FCA11_DT_HOLDOFF_FRAMES (0.5 s). A hard ask or a
@@ -244,9 +250,10 @@ class DriverThrottleGate:
 
   `pressed` is THE predicate (set by step, every frame): the gate acts on the driver's light throttle this frame - the
   trusted flag backed by the driver's ADC >= 395 for 3 frames, with our pedal off, moving in the mode's range, nothing
-  needed or latched, no episode open, grace left. fca11_ok refuses on exactly these frames ("driver_light_gas"), and
-  every hold layer that disarms on gasPressed disarms on it too, through Fca11LongBrake._driver_gas (0056, 0057, and the
-  0070 floor where that lane is present). v2: those layers act at a standstill, where `pressed` is never True.
+  needed or latched, no episode open, grace left, no hold applies. fca11_ok refuses on exactly these frames
+  ("driver_light_gas"). Review A1: NO hold layer reads it (0056, 0057 and the 0070 floor disarm on the real gasPressed
+  only, their pre-0074 text; Fca11LongBrake._driver_gas has no hold-layer reader); `pressed` is never True at a
+  CarState standstill or on an engaged / latched hold.
   `withheld` (set by veto): this frame refused a frame with a brake demand. `cue_at(frame)` (v2, D5): a withheld frame
   within the last FCA11_DT_CUE_FRAMES - the controller publishes it as CarStateSP.fca11DriverThrottle, which raises the
   existing fca11CameraBraking event with its own text ("foot on throttle" / "openpilot braking paused"). OFF: never.
@@ -315,8 +322,8 @@ class DriverThrottleGate:
       open_ep = bool(brake is not None and getattr(brake, "_actuating", False))
       self._latch_step(needed, open_ep)
       demand = self._demand_of(CS, accel)
-      acting = bool(self.mode != FCA11_DT_OFF and self._in_range(CS) and not needed and not self._latched and
-                    not open_ep and self._grace_used < FCA11_DT_GRACE_FRAMES)
+      acting = bool(self.mode != FCA11_DT_OFF and self._in_range(CS) and not self._hold_applies(CS, brake) and
+                    not needed and not self._latched and not open_ep and self._grace_used < FCA11_DT_GRACE_FRAMES)
     except Exception:  # cannot judge: no light throttle, a needed stop (today's law)
       self._run = 0
       light, needed, acting, demand = False, True, False, False
@@ -358,6 +365,17 @@ class DriverThrottleGate:
       return False
     adc = float(adc)
     return bool(math.isfinite(adc) and adc >= FCA11_DT_ADC_MIN)
+
+  @staticmethod
+  def _hold_applies(CS, brake) -> bool:
+    """Review A1 (REVIEW-f3v2-2026-12-16 item 7): a stop hold owns this frame, so the gate never acts - CarState reports a
+    standstill (where the 0056 clamp, the 0057 strong hold and the 0070 floor check their arming, latch and engage), or
+    a hold layer holds or is committed to hold (FCA11_DT_HOLD_FLAGS: engaged, latched, walking down). `pressed` is then
+    never True where a hold layer may act (the review's H2), and the gate's veto never delays or retires a hold. The
+    hold layers themselves never read the gate: they disarm on the real gasPressed only (their pre-0074 text)."""
+    if bool(getattr(CS.out, "standstill", False)):
+      return True
+    return bool(brake is not None and any(bool(getattr(brake, n, False)) for n in FCA11_DT_HOLD_FLAGS))
 
   def _in_range(self, CS) -> bool:
     """v2: MOVING (>= FCA11_DT_MOVING_V) and in the mode's range - every speed (broad), below FCA11_DT_NARROW_V

@@ -71,6 +71,9 @@ STOP_DECEL = 0.5      # v2 (B2): m/s^2 - a closing lead needing this to stop STO
 CUE = 50              # v2 (D5): frames the driver cue stays up after the last withheld frame (0.5 s)
 COUNTS = PERSIST - 1  # the frame (from the foot's first) on which the foot counts
 CRAWL = dict(v=0.66, accel=-0.30, lead=(6.7, -0.56))   # route 1dc 4:59.55
+# review A1: the law's stop-hold flags under which the gate never acts (0056 / 0057 engaged, 0070 engaged / latched /
+# walking down), as literals
+HOLDING_FLAGS = ("_ss_engaged", "_sh_engaged", "_eh_engaged", "_eh_latched", "_eh_decay")
 
 
 @contextlib.contextmanager
@@ -873,38 +876,43 @@ class TestGateOnTheLaw(unittest.TestCase):
       else:
         self.assertEqual(0, seen, "OFF: never pressed")
 
-  def test_the_hold_layers_disarm_on_the_predicate(self):
-    """0056 (clamp) / 0057 (strong hold) watchers: at a standstill the predicate disarms them exactly like gasPressed
-    (v2: the gate never sets it below 0.3 m/s - the plumbing stays, for any hold layer that acts while moving)"""
+  def test_the_hold_layers_ignore_the_predicate(self):
+    """review A1 (REVIEW-f3v2-2026-12-16 item 7) inverts D9: the 0056 (clamp) / 0057 (strong hold) watchers disarm at a
+    standstill on the driver's REAL gasPressed only (their pre-0074 text) - the gate acting (`dt.pressed`) leaves them armed
+    exactly as switch OFF does. On 889c9c71ce it disarmed them: a light foot at 0.3-0.5 m/s with the standstill flag
+    then cost the next stop its clamp and strong hold."""
     b = _brake("1")
     for layer, armed in (("_ss_watch", "_ss_armed"), ("_sh_watch", "_sh_armed")):
-      for pressed, gas, want in ((False, False, True), (True, False, False), (False, True, False)):
+      for pressed, gas, want in ((False, False, True), (True, False, True), (False, True, False)):
         with self.subTest(layer=layer, pressed=pressed, gas=gas):
           setattr(b, armed, True)
           b.dt.pressed = pressed
           b._planner_ask = -1.0
           getattr(b, layer)(_CS(v_ego=0.0, standstill=True, gas=gas), -1.0)
           self.assertEqual(want, getattr(b, armed))
+    b.dt.pressed = True
+    self.assertTrue(b._driver_gas(_CS(v_ego=0.0, standstill=True)), "the gate's own view counts it; no hold layer reads it")
     b.dt.pressed = False
     self.assertFalse(b._driver_gas(_CS(v_ego=0.0, standstill=True)))
-    self.assertTrue(b._driver_gas(_CS(v_ego=0.0, standstill=True, gas=True)))
 
-  def test_every_hold_layer_that_yields_to_gas_yields_to_the_light_throttle(self):
-    """Merge tripwire (L4(ii) delta review D9): a hold-layer watcher (Fca11LongBrake._<x>_watch) that lets the driver's
-    gas disarm it must consult the light-throttle predicate too, or it re-applies its brake at +4 per frame after the
-    0.5 s hold-off while the driver's foot rests below 420. A lane merged onto this one with such a watcher (the 0070
-    floor's _eh_watch reads gasPressed only) fails here until it reads self._driver_gas(CS) - a clean textual merge can
-    never ship the overlap silently. On this lane alone: the 0056 / 0057 watchers. v2: the gate never sets the predicate
-    below 0.3 m/s, so at a standstill it changes nothing; the invariant is kept so every hold layer reads ONE predicate."""
+  def test_no_hold_layer_yields_to_the_light_throttle(self):
+    """Merge tripwire, INVERTED by review A1 (REVIEW-f3v2-2026-12-16 item 7; it replaces L4(ii) D9's): a hold-layer
+    watcher (Fca11LongBrake._<x>_watch) that lets the driver's gas disarm it reads the REAL gasPressed (its pre-0074
+    text) and never the light-throttle gate (`_driver_gas`, `dt.pressed`): through the v2 predicate
+    a light foot at 0.3-0.5 m/s disarmed the 0070 floor, and with the standstill flag the 0056 / 0057 holds, that OFF
+    keeps - the next stop then held with the law alone. A lane merged onto this one whose watcher reads the gate's
+    predicate fails here."""
     import inspect
     watchers = {n: inspect.getsource(f) for n, f in inspect.getmembers(fl.Fca11LongBrake, inspect.isfunction)
                 if re.fullmatch(r"_[a-z0-9]+_watch", n)}
-    self.assertLessEqual({"_ss_watch", "_sh_watch"}, set(watchers), "activity: the 0056 / 0057 watchers are found")
+    self.assertLessEqual({"_ss_watch", "_sh_watch", "_eh_watch"}, set(watchers),
+                         "activity: the 0056 / 0057 / 0070 watchers are found")
     for name, src in sorted(watchers.items()):
       with self.subTest(watcher=name):
-        if "CS.out.gasPressed" in src or "_driver_gas" in src:
-          self.assertTrue("self._driver_gas(CS)" in src or "self.dt.pressed" in src,
-                          f"{name} yields to gasPressed but not to the driver's light throttle (FORK 202 / D9)")
+        self.assertNotIn("_driver_gas", src, f"{name} reads the light-throttle predicate (review A1)")
+        self.assertNotIn("dt.pressed", src, f"{name} reads the light-throttle gate (review A1)")
+        if name in ("_ss_watch", "_sh_watch", "_eh_watch"):
+          self.assertIn("bool(CS.out.gasPressed)", src, f"{name}: the driver's real gas still disarms it")
 
   def test_a_light_press_at_a_stop_never_releases_the_hold(self):
     """review B2: a stop reached with the driver's light foot on: the hold layers (0056 clamp, 0057 strong hold) stay
@@ -1450,9 +1458,10 @@ class _Model:
     room = d - STOP_GAP
     return room <= 0.0 or closing * closing / (2.0 * room) >= STOP_DECEL
 
-  def frame(self, f, v, ask, acl, lead, adc, gas, open_ep):
+  def frame(self, f, v, ask, acl, lead, adc, gas, open_ep, hold=False):
     """(the gate's answer, whether an earlier fca11_ok rule - the driver's real gas or its 0.5 s hold-off - answers
-    first). `open_ep` is the law's episode state the gate sees (the previous frame's)."""
+    first). `open_ep` is the law's episode state the gate sees (the previous frame's); `hold` (review A1) the law's
+    stop-hold layers holding or latched as the gate sees them (the previous frame's), or a CarState standstill."""
     if self.gas_prev and not gas:
       self.gas_release = f
     self.gas_prev = gas
@@ -1479,7 +1488,7 @@ class _Model:
           self.latched, self.idle = False, 0
     demand = (-accel) - 0.365 * (1.0 - math.exp(-max(0.0, v) / 6.4)) > 0.0
     in_range = v >= MOVING_V and (self.mode == "1" or v < NARROW_V)
-    acting = (self.mode != "0" and in_range and not needed and not self.latched and not open_ep and
+    acting = (self.mode != "0" and in_range and not hold and not needed and not self.latched and not open_ep and
               self.used < GRACE)
     if self.light_prev and not light and self.acting_prev:
       self.release = f
@@ -1538,7 +1547,8 @@ def _lockstep(seed, mode, gate_cls=None, law_patch=None):
       d.b.dt.__class__ = gate_cls
     m = _Model(mode)
     for f, (v, ask, acl, gas, lead, pedal, adc) in enumerate(sc):
-      want, earlier = m.frame(f, v, ask, acl, lead, adc, gas, bool(d.b._actuating))
+      hold = v < 0.05 or any(bool(getattr(d.b, n, False)) for n in HOLDING_FLAGS)   # _Drive: standstill = v < 0.05
+      want, earlier = m.frame(f, v, ask, acl, lead, adc, gas, bool(d.b._actuating), hold)
       d.step(ask, v, acl=acl, gas=gas, lead=lead, pedal=pedal, adc=adc)
       if f % 2 == 0:
         m.pedal(f, pedal)
@@ -1615,6 +1625,11 @@ class TestLockstep(unittest.TestCase):
       def needed(self, CS, ask):
         return self.hard(CS, ask)
 
+    class NoHold(dt.DriverThrottleGate):   # review A1: blind to an engaged / latched stop hold
+      @staticmethod
+      def _hold_applies(CS, brake):
+        return False
+
     class AllDemand(dt.DriverThrottleGate):   # v2: every refused frame spends grace, demand or not
       @staticmethod
       def _demand_of(CS, accel):
@@ -1635,7 +1650,8 @@ class TestLockstep(unittest.TestCase):
                                    ("adc", "1", NoAdc, None), ("persist", "1", None, no_persist),
                                    ("latch", "1", NoLatch, None), ("cuts_open", "1", CutsOpen, None),
                                    ("standstill", "1", Standstill, None), ("stop_aware", "1", NoStopAware, None),
-                                   ("all_demand", "1", AllDemand, None), ("grace", "1", None, no_grace)):
+                                   ("all_demand", "1", AllDemand, None), ("grace", "1", None, no_grace),
+                                   ("hold", "1", NoHold, None)):
       with self.subTest(broken=name):
         self.assertTrue(any(_lockstep(seed, mode, cls, patch) for seed in self.SEEDS), f"{name}: the property held")
 

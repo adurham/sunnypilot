@@ -2574,9 +2574,12 @@ class Fca11LongBrake:
     return (frame - self._gas_release_frame) >= GAS_HOLDOFF_FRAMES
 
   def _driver_gas(self, CS) -> bool:
-    """0074 (F3): the driver's foot on the throttle, for every hold layer that disarms on gas: gasPressed, or the light
-    throttle the gate acts on this frame (`DriverThrottleGate.pressed`, the frames fca11_ok refuses as
-    "driver_light_gas"). Read by the 0056 / 0057 watchers (and the 0070 floor's where that lane is present)."""
+    """0074 (F3): the driver's foot on the throttle as the GATE sees it: gasPressed, or the light throttle the gate acts
+    on this frame (`DriverThrottleGate.pressed`, the frames fca11_ok refuses as "driver_light_gas"). Review A1
+    (REVIEW-f3v2-2026-12-16 item 7): NO hold layer reads it. Through it a light foot at 0.3-0.5 m/s disarmed the 0070
+    floor, and with the standstill flag the 0056 / 0057 holds, that OFF keeps (the next stop then held with the law
+    alone), so the 0056 / 0057 / 0070 watchers disarm on the driver's REAL gasPressed only - their pre-0074 text, byte
+    for byte - and the gate never acts where they act or hold (DriverThrottleGate._hold_applies)."""
     return bool(CS.out.gasPressed) or bool(self.dt.pressed)
 
   def fca11_ok(self, CS, frame: int = 0) -> tuple[bool, str]:
@@ -3645,7 +3648,7 @@ class Fca11LongBrake:
         if self._ss_engaged:
           self._ss_handback = True
       move_ask = fca11_cont_brake_need(max(0.0, -float(accel)), max(0.0, v)) <= 0.0
-      if standstill and (move_ask or self._driver_gas(CS) or bool(CS.out.brakePressed)):   # 0074: + the light throttle
+      if standstill and (move_ask or bool(CS.out.gasPressed) or bool(CS.out.brakePressed)):
         self._ss_armed = False
         if self._ss_engaged:
           self._ss_handback = True
@@ -3825,7 +3828,6 @@ class Fca11LongBrake:
       move_ask = fca11_cont_brake_need(max(0.0, -float(accel)), max(0.0, v)) <= 0.0
       soft_ask = float(self._planner_ask) > FCA11_SH_HOLD_ASK_MPS2
       pedal = bool(CS.out.gasPressed) or bool(CS.out.brakePressed)
-      pedal = pedal or bool(self.dt.pressed)   # 0074 (F3): + the driver's light throttle (the _driver_gas predicate)
       if standstill and (move_ask or pedal):
         self._sh_armed = False
       if self._sh_engaged and (move_ask or soft_ask or pedal):
@@ -4176,7 +4178,7 @@ class Fca11LongBrake:
         self._eh_why = "speed"
         return
       go = float(self._planner_ask) > 0.0
-      if go or self._driver_gas(CS) or bool(CS.out.brakePressed):   # 0074 x 0070: + the driver's light throttle (D9)
+      if go or bool(CS.out.gasPressed) or bool(CS.out.brakePressed):
         if self._eh_armed or self._eh_latched or self._eh_decay:
           self._eh_why = "go" if go else "pedal"
         self._eh_armed = self._eh_latched = self._eh_decay = False
