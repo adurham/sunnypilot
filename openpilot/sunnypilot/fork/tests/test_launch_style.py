@@ -154,6 +154,16 @@ def test_floor_follows_the_table_with_rise_slew_and_cap():
   assert fl[0] == 0.3                      # first frame after the arm: tau 0.05, table 0.09 < e2e: inert
 
 
+def test_rise_slew_is_a_working_backstop(monkeypatch):
+  # the shipped table's steepest rise is 3.2 m/s^3, so the 5 m/s^3 slew never binds on it; a step table must still be slewed
+  monkeypatch.setattr(ls, "STYLE_A", [2.0] * len(ls.STYLE_TAU))
+  s = armed()
+  out = run(s, 12, e2e=0.0)
+  steps = [out[0]] + [out[k] - out[k - 1] for k in range(1, len(out))]
+  assert max(steps) <= ls.STYLE_RISE_JERK * DT + 1e-9
+  assert out[7] == pytest.approx(2.0, abs=1e-3) and out[6] < 2.0 - 0.2   # 8 frames of 0.25 to reach the step
+
+
 def test_floor_never_lowers_the_e2e():
   rng = random.Random(3)
   s = armed()
