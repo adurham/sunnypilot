@@ -2,12 +2,15 @@
 import argparse
 from collections import Counter
 from concurrent.futures import as_completed, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+import faulthandler
 from itertools import batched
 import math
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import unittest
@@ -19,6 +22,9 @@ IGNORED = (
   ROOT / "openpilot/tools/sim",
 )
 FAILURES = {"failed", "error", "xpassed"}
+# A single batch that blocks (a msgq wait, a subprocess that never comes up) used to hang the whole
+# job until the 25-minute mark; with this it fails loudly, with the stuck test and its stack.
+BATCH_TIMEOUT = float(os.environ.get("OPENPILOT_TEST_BATCH_TIMEOUT", "420"))
 STATUS_MARKS = {
   "passed": (".", 32),
   "skipped": ("s", 33),
@@ -197,14 +203,42 @@ def make_batches(tests, workers):
   return sorted(batches, key=len, reverse=True)
 
 
-def run_batch(test_ids, capture_output):
+def _arm_watchdog(timeout_s, result):
+  """A batch that never returns must not turn a ~3-minute suite into a 25-minute CI hang.
+
+  On timeout: write the test it is stuck in plus every thread's stack to the job log (the worker's
+  own stderr, not the per-test capture, which is lost when the process dies), then kill this worker
+  so the pool reports the batch as failed instead of waiting forever.
+  """
+  if timeout_s <= 0:
+    return None
+  log_fd = os.dup(2)
+
+  def fire():
+    current = (result.current or {}).get("id") or "<no test running: stuck in setUpClass/setUpModule>"
+    out = os.fdopen(os.dup(log_fd), "w", buffering=1)
+    out.write(f"\n{'=' * 8} HUNG BATCH: no progress for {timeout_s:.0f}s, stuck in {current} {'=' * 8}\n")
+    faulthandler.dump_traceback(file=out, all_threads=True)
+    out.flush()
+    os._exit(70)
+
+  timer = threading.Timer(timeout_s, fire)
+  timer.daemon = True
+  timer.start()
+  return timer
+
+
+def run_batch(test_ids, capture_output, batch_timeout=BATCH_TIMEOUT):
   result = Result(capture_output)
   outside = Capture(capture_output)
   os.chdir(ROOT)
+  watchdog = _arm_watchdog(batch_timeout, result)
   outside.start()
   try:
     unittest.TestLoader().loadTestsFromNames(test_ids).run(result)
   finally:
+    if watchdog is not None:
+      watchdog.cancel()
     stdout, stderr = outside.stop()
   failures = [item for item in result.records if item["status"] in FAILURES]
   if failures:  # attach class/module fixture output to the first related failure
@@ -219,6 +253,10 @@ def run_parallel(batches, workers, warning_action, capture_output):
     for future in as_completed(futures):
       try:
         yield future.result()
+      except BrokenProcessPool:
+        yield [make_record(futures[future][0], "error",
+                           "worker died -- killed by the batch watchdog after a hang, or it crashed; "
+                           "the HUNG BATCH dump above names the test it was stuck in")]
       except Exception:
         yield [make_record(futures[future][0], "error", traceback.format_exc())]
 
@@ -277,6 +315,8 @@ def main():
   workers = min(args.jobs, len(batches))
   summary = f"collected {len(tests)} test{'s' if len(tests) != 1 else ''} in {time.monotonic() - started:.2f}s "
   summary += f"• {workers} worker{'s' if workers != 1 else ''}"
+  if BATCH_TIMEOUT > 0:
+    summary += f" • {BATCH_TIMEOUT:.0f}s batch watchdog"
   print(summary)
   records = []
   column = 0
