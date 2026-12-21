@@ -112,6 +112,10 @@ E2E_GATE_MAX_RAISE = 0.4      # m/s^2, ceiling on the accel the gate itself may 
 E2E_GATE_STOP_PLAN_V = 2.0    # m/s
 
 
+class _NoLaunchStyleField(Exception):
+  """fork (lane launch-style): the cereal in use predates longitudinalPlanSP.launchStyle - skip its fill silently."""
+
+
 def model_plans_stop(plan_v) -> bool:
   """lane C stop-plan veto: True while the model's own velocity plan falls to <= E2E_GATE_STOP_PLAN_V somewhere in its
   horizon. An empty or non-finite plan is NOT a stop (the gate keeps its old behaviour)."""
@@ -187,6 +191,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # field is read for it and the e2e candidate is passed through as the same object.
     self.launch_style = LaunchStyle()
     self._ls_err_logged = False
+    self._ls_fill_err_logged = False
     self._ls_eng_open = False   # an engagement at standstill is being confirmed (10 go frames, consult amendment 4)
     self._ls_eng_go = 0
     # fork (2026-11-19): LOG-ONLY planner telemetry, published on longitudinalPlanSP.noClose (custom.capnp) every frame.
@@ -701,6 +706,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # (log call included) guarded. `latched` is ALSO what controlsd relays to the car layer (carControlSP.launchStyle): a
     # failed fill leaves the schema default False there, which is the safe side (the car layer then does nothing).
     try:
+      lsf = plan_sp.launchStyle
+    except Exception:
+      lsf = None   # a cereal build that predates the field: nothing to fill, nothing to log (as gasTrim below)
+    try:
+      if lsf is None:
+        raise _NoLaunchStyleField
       ls = self.launch_style
       lv = {
         'enabled': bool(ls.enabled),
@@ -723,16 +734,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       for key, hi in (('state', 255), ('exitReason', 255), ('arms', 65535)):
         if not 0 <= lv[key] <= hi:
           raise ValueError(f'{key} out of range: {lv[key]}')
-      lsf = plan_sp.launchStyle
       try:
         for key, value in lv.items():
           setattr(lsf, key, value)
       except Exception:
         plan_sp.init('launchStyle')
         raise
+    except _NoLaunchStyleField:
+      pass
     except Exception as e:
-      if not self._ls_err_logged:
-        self._ls_err_logged = True
+      if not self._ls_fill_err_logged:
+        self._ls_fill_err_logged = True
         try:
           cloudlog.error("fork: launchStyle log fields not filled (%s); the plan publish is unaffected", type(e).__name__,
                          exc_info=e)

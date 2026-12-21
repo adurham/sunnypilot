@@ -35,7 +35,7 @@ Aborts (the floor drops to 0 on the SAME frame; every test reads PRE-floor value
 candidates, driver inputs - never the post-floor ask, which the floor itself masks):
   raw model ask (modelV2.action.desiredAcceleration) < 0.2 m/s^2, or < 0.5 x its peak since the arm;
   the model's own shouldStop, or a published stop (any candidate's stop flag / the standstill hold);
-  planned intent gone: the model's planned speed at 4 s < 4 m/s, or at its horizon end < 2 m/s;
+  planned intent gone: the model's planned speed at 4 s < 3 m/s (arm needs 4: hysteresis), or at its horizon end < 2 m/s;
   MPC candidate <= 0 or cruise candidate <= 0 (a lead / stop / set speed the other planners see);
   NoClose capping, or the stop commitment deepening the e2e;
   a lead within 20 m (leadOne / leadTwo), any blinker / hazard, |steering| > 30 deg;
@@ -84,7 +84,10 @@ LEAD_D_MAX = 20.0          # m: a lead (leadOne or leadTwo) at or inside this = 
 # ---- aborts (every active frame) ----------------------------------------------------------------------------------------------
 ABORT_RAW_MIN = 0.20       # m/s^2
 ABORT_RAW_FRAC = 0.5       # x the raw ask's peak since the arm
-ABORT_V4_MIN = 4.0         # m/s
+# m/s: the intent ABORT sits 1 m/s below the arm's 4.0 (hysteresis). On the real-planner replay of the 6 census-armable
+# launches the model's planned v(4 s) wandered 3.76-5.75 frame to frame while it kept planning a launch; at 4.0 that noise
+# aborted 2 of the 6 (19f, tau 0.55 / 0.65 s). Below 3.0 the model plans a creep, not a launch.
+ABORT_V4_MIN = 3.0
 ABORT_VEND_MIN = 2.0       # m/s
 ABORT_STEER_DEG = 30.0
 PLAN_T4 = 4.0              # s

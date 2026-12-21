@@ -177,7 +177,7 @@ ABORTS = [
   (dict(active=False), "long_off"), (dict(gas=True), "gas"), (dict(brake=True), "brake"), (dict(gear_drive=False), "gear"),
   (dict(personality=0), "mode"), (dict(drive_mode=2), "mode"), (dict(esp=True), "esp"), (dict(blinker=True), "blinker"),
   (dict(steer=30.5), "steer"), (dict(lead_d=19.0), "lead"), (dict(model_stop=True), "model_stop"),
-  (dict(raw=0.19), "raw_low"), (dict(v4=3.9), "intent"), (dict(v_end=1.9), "intent"), (dict(v4=None), "intent"),
+  (dict(raw=0.19), "raw_low"), (dict(v4=2.9), "intent"), (dict(v_end=1.9), "intent"), (dict(v4=None), "intent"),
   (dict(mpc=0.0), "mpc_le0"), (dict(cruise=-0.1), "cruise_le0"), (dict(raw=float("nan")), "bad_input"),
 ]
 
@@ -190,6 +190,21 @@ def test_every_abort_drops_the_floor_on_the_same_frame(kw, reason):
   out = s.step_floor(0.5, good(v_ego=4.0, standstill=False, **kw))
   assert out == 0.5 and s.state == ls.IDLE and s.floor == 0.0
   assert ls.EXIT_REASONS[s.exit_reason] == reason
+
+
+def test_intent_hysteresis_arm_4_abort_3():
+  assert ls.ARM_V4_MIN == 4.0 and ls.ABORT_V4_MIN == 3.0
+  s = armed()
+  for k, v4 in enumerate([3.78, 3.5, 3.01, 5.0, 3.76]):   # the model's own wander on real launches (19f): keeps the latch
+    s.step_floor(0.4, good(v_ego=0.1 * k, standstill=False, v4=v4))
+    s.step_post(False, False, False, False)
+    assert s.state == ls.ACTIVE, v4
+  s.step_floor(0.4, good(v_ego=0.5, standstill=False, v4=2.99))
+  assert s.state == ls.IDLE and ls.EXIT_REASONS[s.exit_reason] == "intent"
+  s2 = ls.LaunchStyle(enabled=True)
+  s2.step_floor(0.4, good(v4=3.99))
+  s2.step_post(True, False, False, False)
+  assert s2.state == ls.IDLE                               # the ARM still needs 4.0
 
 
 def test_raw_frac_abort_uses_the_raw_peak_not_the_post_floor_ask():
