@@ -1,10 +1,10 @@
 """
 Fork (0063, switch file /data/cruise_delivery_map, default OFF): the planner half of the cruise delivery lane.
 
-With the lane ON (read once, from CarParamsSP.cruiseDeliveryMap - the flag the car layer set from the file) the planner builds
-GasTrim forced off and caps a positive ask at what the refitted pedal map delivers at the 0.35 pedal cap
-(cruise_delivery_ceiling, NORMAL drive mode only). Exercised through the REAL LongitudinalPlanner.update path (MPC,
-cruise, e2e gate, turn limit, AccelBoost, min(), no_close, the trim) in lock-step OFF vs ON on identical inputs.
+With the lane ON (read once, from CarParamsSP.cruiseDeliveryMap - the flag the car layer set from the file) the planner
+caps a positive ask at what the refitted pedal map delivers at the 0.35 pedal cap (cruise_delivery_ceiling, NORMAL drive
+mode only). Exercised through the REAL LongitudinalPlanner.update path (MPC, cruise, e2e gate, turn limit, AccelBoost,
+min(), no_close) in lock-step OFF vs ON on identical inputs.
 """
 from unittest import mock
 
@@ -17,7 +17,6 @@ from openpilot.selfdrive.car.helpers import convert_to_capnp
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.modeld.constants import ModelConstants
 import openpilot.selfdrive.controls.lib.longitudinal_planner as lp
-from openpilot.sunnypilot.fork import gas_trim as gt
 from openpilot.sunnypilot.fork import no_close as nc
 from opendbc.sunnypilot.car.hyundai.cruise_delivery import cruise_delivery_ceiling
 
@@ -45,9 +44,6 @@ def make_planner(cruise, no_close=True, cp_sp_capnp=False, field=True):
   if cp_sp_capnp:
     CP_SP = convert_to_capnp(CP_SP).as_reader()      # the plannerd path: CarParamsSP read back from its capnp bytes
   p = lp.LongitudinalPlanner(CP, CP_SP, init_v=20.)
-  # the deployed trim (DEFAULT_ON + A/B) with a params double, so the OFF arm really trims and the ON arm must not
-  p.gas_trim = gt.GasTrim(params=FakeParams({gt.PARAM: False, gt.PARAM_AB: False}), kill_file=None, ab_start_bit=0,
-                          forced_off=p.cruise_delivery)
   p.no_close = nc.NoCloseCap(params=FakeParams({nc.PARAM: no_close}))
   return p
 
@@ -92,7 +88,7 @@ def planner_sm(v_ego, desired_accel, v_cruise_kph=200., lead=None, drive_mode=1,
 
 def lockstep(frames, **kw):
   on, off = make_planner(True, **kw), make_planner(False, **kw)
-  rec = {"on": [], "off": [], "nc_on": [], "nc_off": [], "trim_on": [], "trim_off": [], "pre_on": [], "pre_off": []}
+  rec = {"on": [], "off": [], "nc_on": [], "nc_off": [], "pre_on": [], "pre_off": []}
   for f in frames:
     sm = planner_sm(**f)
     on.update(sm)
@@ -101,28 +97,12 @@ def lockstep(frames, **kw):
     rec["off"].append(float(off.output_a_target))
     rec["nc_on"].append((float(on.no_close.factor), bool(on.no_close.applies), bool(on.no_close.closing)))
     rec["nc_off"].append((float(off.no_close.factor), bool(off.no_close.applies), bool(off.no_close.closing)))
-    rec["trim_on"].append(float(on.gas_trim.applied))
-    rec["trim_off"].append(float(off.gas_trim.applied))
     rec["pre_on"].append(float(on._log_pre_cap))
     rec["pre_off"].append(float(off._log_pre_cap))
   return {k: (np.array(v) if k[:2] != "nc" else v) for k, v in rec.items()}
 
 
-class _RngNeutral(OpenpilotTestCase):
-  """Every LongitudinalPlanner draws GasTrim's random A/B start bit from numpy's GLOBAL generator. Restore that state
-  after each test here, so adding this file cannot reorder the arms other planner tests draw later in the same process
-  (test_planner_earlier's lock-step pair compares two planners whose trims must land on the same arm)."""
-
-  def setUp(self):
-    super().setUp()
-    self._np_rng_state = np.random.get_state()  # noqa: NPY002  (GasTrim draws from the LEGACY global generator)
-
-  def tearDown(self):
-    np.random.set_state(self._np_rng_state)  # noqa: NPY002
-    super().tearDown()
-
-
-class TestCruiseDeliveryFlag(_RngNeutral):
+class TestCruiseDeliveryFlag(OpenpilotTestCase):
   def test_flag_read_from_carparamssp(self):
     from opendbc.car.honda.interface import CarInterface
     from opendbc.car.honda.values import CAR
@@ -136,7 +116,6 @@ class TestCruiseDeliveryFlag(_RngNeutral):
           CP_SP = convert_to_capnp(CP_SP).as_reader()
         p = lp.LongitudinalPlanner(CP, CP_SP, init_v=20.)
         self.assertIs(p.cruise_delivery, flag)
-        self.assertIs(p.gas_trim._forced_off, flag)   # the planner's OWN trim is built forced off with the flag
     # the capnp field exists and round-trips (the plannerd path reads CarParamsSP from its bytes)
     for flag in (True, False):
       cp_sp = custom.CarParamsSP.new_message()
@@ -156,37 +135,10 @@ class TestCruiseDeliveryFlag(_RngNeutral):
     self.assertFalse(bool(getattr(OldCPSP(), 'cruiseDeliveryMap', False)))
 
 
-class TestGasTrimForcedOff(_RngNeutral):
-  def test_forced_off_beats_the_param_and_the_default(self):
-    t = gt.GasTrim(params=FakeParams({gt.PARAM: True, gt.PARAM_AB: True}), kill_file=None, forced_off=True)
-    t.update_params()
-    self.assertFalse(t.enabled)
-    self.assertFalse(t.ab_enabled)
-    for _ in range(400):
-      self.assertEqual(t.update(0.5, 0.0, 25.0, False, True), 0.5)
-    self.assertEqual(t.trim, 0.0)
-    self.assertEqual(t.applied, 0.0)
-
-  def test_not_forced_is_the_deployed_trim(self):
-    t = gt.GasTrim(params=FakeParams({gt.PARAM: False, gt.PARAM_AB: False}), kill_file=None, ab_start_bit=0)
-    t.update_params()
-    self.assertTrue(t.enabled)                       # DEFAULT_ON, as deployed
-    out = 0.0
-    for _ in range(400):
-      out = t.update(0.5, 0.0, 25.0, False, True)
-    self.assertGreater(out, 0.5)
-
-
-class TestPlannerCeiling(_RngNeutral):
-  def test_trim_runs_off_and_never_on(self):
-    r = lockstep([{'v_ego': 25., 'desired_accel': 0.3, 'v_cruise_kph': 95.}] * 200)
-    self.assertGreater(r["trim_off"].max(), 0.05)     # the deployed trim does wind in on this input
-    self.assertEqual(r["trim_on"].max(), 0.0)
-
+class TestPlannerCeiling(OpenpilotTestCase):
   def test_positive_ask_capped_above_20_mps(self):
     for v in (21., 25., 29., 33.):
       on, off = make_planner(True), make_planner(False)
-      off.gas_trim = gt.GasTrim(forced_off=True)       # isolate the ceiling: neither arm trims
       a_on, a_off = [], []
       for _ in range(120):
         sm = planner_sm(v, 1.5, v_cruise_kph=200.)
@@ -201,9 +153,9 @@ class TestPlannerCeiling(_RngNeutral):
       #                                                  map can deliver at the 0.35 cap
       self.assertGreater(a_on.max(), cap - 0.05)       # ...without cutting below it
 
-  def test_no_change_below_19_mps_on_a_trim_free_ask(self):
-    # below 19 m/s the ceiling is ACCEL_MAX and the trim never runs below V_MIN (10 m/s): byte-identical
-    for v in (3., 8., 9.5):
+  def test_no_change_below_19_mps(self):
+    # below 19 m/s the ceiling is ACCEL_MAX: byte-identical
+    for v in (3., 8., 9.5, 14., 18.5):
       r = lockstep([{'v_ego': v, 'desired_accel': 1.2, 'v_cruise_kph': 200.}] * 80)
       np.testing.assert_array_equal(r["on"], r["off"])
 
@@ -215,7 +167,6 @@ class TestPlannerCeiling(_RngNeutral):
   def test_other_drive_modes_have_no_ceiling(self):
     for mode in (0, 2, 3, 7):
       on, off = make_planner(True), make_planner(False)
-      off.gas_trim = gt.GasTrim(forced_off=True)       # isolate the ceiling: neither arm trims
       for _ in range(100):
         sm = planner_sm(25., 1.5, drive_mode=mode)
         on.update(sm)
@@ -249,7 +200,7 @@ def bind_frames(n_bound, n_free, v=29.):
   return [(v, 1.5, 200.)] * n_bound + [(v, 0.0, v * 3.6)] * n_free
 
 
-class TestCeilingBindLog(_RngNeutral):
+class TestCeilingBindLog(OpenpilotTestCase):
   """review D2: the ceiling's binding is counted and logged (cloudlog 'cruise_delivery_ceiling', one event per ended
   episode, rate-limited), and the logging never changes the ask - with the lane OFF it is not even evaluated."""
 
@@ -261,7 +212,6 @@ class TestCeilingBindLog(_RngNeutral):
         raise RuntimeError("logger down")
       events.append((name, kw))
     on, off = make_planner(True), make_planner(False)
-    off.gas_trim = gt.GasTrim(forced_off=True)
     out_on = []
     with mock.patch.object(lp, "cloudlog") as cl:
       cl.event.side_effect = event

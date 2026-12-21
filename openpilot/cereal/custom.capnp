@@ -365,9 +365,11 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     e2eFinal @22 :Float32;       # e2e candidate after AccelBoost + stop commitment -- what entered the min()
   }
 
-  gasTrim @9 :GasTrim;
+  gasTrim @9 :GasTrim;   # RETIRED 2026-12-21: the planner gas trim (fork/gas_trim.py) is gone and nothing writes this struct any
+                         # more. Kept because a capnp schema is append-only: logs from 2026-11-28 .. 2026-12-21 still decode, new logs
+                         # carry the defaults (enabled / keyKnown False, askPreTrim / askPostTrim 0 = NOT the ask). DO NOT REUSE @9.
 
-  struct GasTrim {
+  struct GasTrim {   # RETIRED with gasTrim @9; the field notes below describe the logs that carry it
     # fork (lane-zeroask 2026-11-27): the gas-side integral trim's own state, so an offline review can separate the
     # planner's ask from what the trim added. WITHOUT askPreTrim the published ask already contains the trim and the
     # delivered/asked ratio reads near baseline by construction, which would make the whole trial look like a no-op.
@@ -502,7 +504,7 @@ struct CarParamsSP @0x80ae746ee2596b11 {
   fca11StandstillClamp @14 :Bool;  # fork (0056, TEST SETTING): FCA11 standstill clamp - the stopped hold reaches its 30 steps at the panda's +4 per sent frame (param HyundaiFca11StandstillClamp, default OFF); mirrors opendbc CarParamsSP. Also the A/B arm marker in every rlog
   pedalHoldFit @15 :Bool;  # fork (0047): the pedal law's MEASURED low/mid-speed hold table (param HyundaiPedalHoldFit, default OFF); identical to the deployed hold at 0 m/s and at 20 m/s and up; mirrors opendbc CarParamsSP
   fca11StrongHold @16 :UInt8;  # fork (0057, TEST SETTING): "Stronger Hold At Stops" - 0 off / 1 on (a held stop may rise from 30 to 40 steps at a real standstill) / 2 the parked staircase test 32-46 (param HyundaiFca11StrongHold, INT, default 0); mirrors opendbc CarParamsSP. Also the arm marker in every rlog
-  cruiseDeliveryMap @17 :Bool;  # fork (0063): refitted 2-D cruise pedal map + gear term, GasTrim forced off, planner 0.35-cap accel ceiling (switch file /data/cruise_delivery_map, default OFF; set once at CarParams build, so the logged value says whether the lane was active); mirrors opendbc CarParamsSP
+  cruiseDeliveryMap @17 :Bool;  # fork (0063): refitted 2-D cruise pedal map + gear term, planner 0.35-cap accel ceiling (switch file /data/cruise_delivery_map, default OFF; set once at CarParams build, so the logged value says whether the lane was active); mirrors opendbc CarParamsSP
 
   neuralNetworkLateralControl @2 :NeuralNetworkLateralControl;
 

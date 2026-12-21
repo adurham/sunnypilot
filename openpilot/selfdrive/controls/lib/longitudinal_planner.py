@@ -23,7 +23,6 @@ from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import Lon
 from openpilot.sunnypilot.fork.stop_commit import StopCommit
 from openpilot.sunnypilot.fork.no_close import NoCloseCap
 from openpilot.sunnypilot.fork.min_gap_floor import MinGapFloor
-from openpilot.sunnypilot.fork.gas_trim import GasTrim
 from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold, finite_or_none, LAUNCH_CONFIRM_FRAMES
 from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_DRIVE_MODES, cruise_delivery_ceiling
 from openpilot.sunnypilot.fork.curve_speed import CurveSpeedPreview
@@ -205,12 +204,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._log_e2e_gate = False      # the gate's state this frame
     self._log_lead_present = False  # radarState.leadOne.present
     self._log_fill_failed = False   # the publish guard already logged its one error (see publish_fork_plan_log)
-    # fork (lane-zeroask 2026-11-27): gas-side integral trim for the steady-state accel error left by kiV=0/kf=0 on
-    # this car (fork/gas_trim.py, param GasTrim, default OFF)
     # fork (0063, switch /data/cruise_delivery_map, default OFF; read once, from CarParamsSP, the flag the car layer set):
-    # the refitted pedal map replaces the trim (forced off) and the positive ask gets the map's 0.35-cap ceiling below.
+    # the refitted pedal map runs in the car layer and the positive ask gets the map's 0.35-cap ceiling below.
     self.cruise_delivery = bool(getattr(CP_SP, 'cruiseDeliveryMap', False))
-    self.gas_trim = GasTrim(forced_off=self.cruise_delivery)
     # fork (0063, review D2): LOG-ONLY ceiling-bind counters (see _note_cruise_ceiling); never read by the ask
     self.cruise_ceiling_bound_ticks = 0    # planner ticks on which the ceiling lowered the ask (lane ON, NORMAL)
     self.cruise_ceiling_episodes = 0       # bind episodes that ended
@@ -218,9 +214,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._ceil_tick = 0
     self._ceil_last_log = -CEIL_LOG_MIN_GAP
     self._ceil_suppressed = 0
-    # fork (lane-zeroask): log-only, filled in update() and read by publish_fork_plan_log()
-    self._log_ask_pre_trim = 0.
-    self._log_ask_post_trim = 0.
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -471,16 +464,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       ceiling = cruise_delivery_ceiling(v_ego)
       self._note_cruise_ceiling(output_a_target, ceiling, v_ego)   # log-only (review D2): counts / logs a bind
       output_a_target = min(output_a_target, ceiling)
-    # fork (lane-zeroask 2026-11-27): gas-side integral trim, param-gated (GasTrim, default OFF). Last stage, so no
-    # candidate can raise it back; it only ever touches a POSITIVE ask and never runs below V_MIN, so a brake frame is
-    # byte-identical to stock. Inert unless the param is set.
-    self.gas_trim.update_params()
-    self._log_ask_pre_trim = float(output_a_target)   # fork (lane-zeroask): log-only, the ask handed to the trim
-    output_a_target = self.gas_trim.update(output_a_target, sm['carState'].aEgo, v_ego,
-                                           bool(sm['carState'].gasPressed), not reset_state,
-                                           cap_factor=float(self.no_close.factor))
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
-    self._log_ask_post_trim = float(self.output_a_target)  # fork (lane-zeroask): log-only
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
@@ -708,7 +692,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     try:
       lsf = plan_sp.launchStyle
     except Exception:
-      lsf = None   # a cereal build that predates the field: nothing to fill, nothing to log (as gasTrim below)
+      lsf = None   # a cereal build that predates the field: nothing to fill, nothing to log
     try:
       if lsf is None:
         raise _NoLaunchStyleField
@@ -750,20 +734,3 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                          exc_info=e)
         except Exception:
           pass
-    # fork (lane-zeroask 2026-11-27): the gas trim's own state. Its own try/except for the same reason as the block
-    # above: a cereal build that predates the field must publish the plan unchanged, never take it down.
-    try:
-      gt = plan_sp.gasTrim
-    except Exception:
-      return
-    g = self.gas_trim
-    gt.enabled = bool(g.enabled)
-    gt.keyKnown = bool(g.key_known)
-    gt.abEnabled = bool(g.ab_enabled)
-    gt.armWanted = int(g.arm_wanted)
-    gt.armEffective = int(g.arm_effective)
-    gt.askPreTrim = float(self._log_ask_pre_trim)
-    gt.askPostTrim = float(self._log_ask_post_trim)
-    gt.trimState = float(g.trim)
-    gt.trimApplied = float(g.applied)
-    gt.capFactor = float(self.no_close.factor)
