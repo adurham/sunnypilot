@@ -488,7 +488,9 @@ struct CarParamsSP @0x80ae746ee2596b11 {
   enableGasInterceptor @5 :Bool;
   fca11Brake @6 :Bool;  # fork: production FCA11 longitudinal braking toggle (HyundaiFca11Brake), default OFF
   fca11AffineGain @7 :Bool;  # fork (0041): affine-gain law opt-in (HyundaiFca11AffineGain, default OFF); mirrors opendbc CarParamsSP
-  fca11Shadow @8 :Bool;  # fork (0045): FCA11 SHADOW log-only mode (HyundaiFca11Shadow, default OFF); never sends; mirrors opendbc CarParamsSP
+  fca11Shadow @8 :Bool;  # RETIRED 2026-12-21 (patch 0077): the FCA11 SHADOW log-only mode is gone (no param, no reader, no writer, no field in
+                         # the opendbc CarParamsSP dataclass). The slot stays because a capnp schema is append-only: old logs still decode,
+                         # new logs carry False. DO NOT REUSE @8 or the name.
   fca11DynamicBrakes @10 :Bool;  # fork (18x): dynamic brakes - every episode ramps in from 1 LSB (jerk-limited rise), rate-limited decrease, soft release ramp, k="b" trace (HyundaiFca11DynamicBrakes, default OFF); mirrors opendbc CarParamsSP
   fca11StopHoldClutch @11 :Bool;  # RETIRED 2026-11-10 (patch 0044): the stop-hold PAIR lane is gone from the host (no param, no
                                   # reader, no writer, no field in the opendbc CarParamsSP dataclass). The slot is kept because a capnp

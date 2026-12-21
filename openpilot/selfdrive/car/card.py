@@ -22,7 +22,6 @@ from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
 from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_capnp
 
-from openpilot.sunnypilot.fork.fca11_shadow_hook import fca11_shadow_post_send
 from openpilot.sunnypilot.fork.fca11_latch_hook import Fca11LatchHook
 from openpilot.sunnypilot.fork.driver_mark_hook import DriverMarkHook
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
@@ -301,9 +300,6 @@ class Car:
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
-      # fork (0045): FCA11 SHADOW - compute + log V3 for this frame AFTER sendcan is published, so V3 can never delay or
-      # alter the OLD-LAW frames already sent. No-op unless Shadow; never raises.
-      fca11_shadow_post_send(self.CI)
 
       self.CC_prev = CC
 

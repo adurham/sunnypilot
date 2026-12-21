@@ -166,14 +166,6 @@ def initialize_params(params) -> list[dict[str, Any]]:
   # OFF, never a raise.  Takes effect at the next ignition.
   params_list.append({"HyundaiFca11AffineGain": hyundai[LEGACY_SHAPING_KEY]})
 
-  # fork (0045): FCA11 SHADOW mode. Same stale-libparams guard: a missing key leaves Shadow off. When ON, opendbc
-  # setup_interfaces keeps the wire OLD-LAW (HyundaiFca11Brake as today, shaping forced off) and the FCA11 module computes +
-  # logs V3 alongside (never sent). Takes effect at the next ignition.
-  try:
-    params_list.append({"HyundaiFca11Shadow": params.get("HyundaiFca11Shadow", return_default=True)})
-  except UnknownKeyName:
-    cloudlog.warning("HyundaiFca11Shadow param unknown to libparams (not rebuilt?); FCA11 shadow mode stays disabled")
-
   # fork (18x): dynamic-release build of the FCA11 law. Same stale-libparams guard: a missing key leaves the build OFF
   # (the deployed law + the three unconditional 18x rules). Takes effect at the next ignition.
   try:
@@ -191,14 +183,14 @@ def initialize_params(params) -> list[dict[str, Any]]:
     cloudlog.warning("HyundaiFca11PedalGuard param unknown to libparams (not rebuilt?); the pedal-fault guard stays OFF (deployed rule)")
   # fork (0056, TEST SETTING): the FCA11 standstill clamp. Same stale-libparams guard as the siblings: a missing key leaves
   # the clamp OFF (today's law). opendbc setup_interfaces writes CP_SP.fca11StandstillClamp only with HyundaiFca11Brake
-  # ON and Shadow OFF; the car layer additionally requires the continuous law. Takes effect at the next ignition.
+  # ON; the car layer additionally requires the continuous law. Takes effect at the next ignition.
   try:
     params_list.append({"HyundaiFca11StandstillClamp": params.get("HyundaiFca11StandstillClamp", return_default=True)})
   except UnknownKeyName:
     cloudlog.warning("HyundaiFca11StandstillClamp param unknown to libparams (not rebuilt?); the standstill clamp stays OFF")
   # fork (0057, TEST SETTING): "Stronger Hold At Stops" (INT 0 Off / 1 On / 2 Parked test). Same stale-libparams guard as
   # the siblings: a missing key leaves it OFF (today's law). opendbc setup_interfaces writes CP_SP.fca11StrongHold only
-  # with HyundaiFca11Brake ON and Shadow OFF and only for 1 or 2; the car layer additionally requires the continuous law.
+  # with HyundaiFca11Brake ON and only for 1 or 2; the car layer additionally requires the continuous law.
   # Takes effect at the next ignition.
   try:
     params_list.append({"HyundaiFca11StrongHold": params.get("HyundaiFca11StrongHold", return_default=True)})

@@ -274,10 +274,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // HyundaiFca11Brake is also ON (enforced in opendbc setup_interfaces). Read at CarParams build time => a toggle takes
     // effect at the NEXT ignition; the UI only enables it offroad.
     {"HyundaiFca11AffineGain", {PERSISTENT | BACKUP, BOOL, "0"}},
-    // fork (0045): log-only shadow of the FCA11 V3 shaping law; computes + logs V3's would-be output; V3 NEVER sends;
-    // next-ignition; for fresh-route data. The wire stays OLD-LAW (the deployed law): HyundaiFca11Brake keeps its meaning,
-    // HyundaiFca11AffineGain is ignored (opendbc setup_interfaces). Writes /data/fca11-log/fca11-shadow.jsonl. Default OFF.
-    {"HyundaiFca11Shadow", {PERSISTENT | BACKUP, BOOL, "0"}},
     // fork (18x): the DYNAMIC-RELEASE build of the FCA11 law - gentle 1 LSB onset, a per-sent-frame decrease limit, a soft
     // release ramp, and the k="b" level trace (level + measured aEgo + ask, per sent frame, in the FCA11 shadow log file).
     // Read at CarParams build time => takes effect at the NEXT ignition. Inert unless HyundaiFca11Brake is also ON

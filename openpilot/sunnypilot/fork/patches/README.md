@@ -20,11 +20,13 @@ its parent number. `check_patch_numbers.py` is the guard.
 | 0074 | `0074-fork-hyundai-fca11-f3v2-driver-throttle.patch` | F3 v2 driver-throttle overlap + A1 (row 202); switch file `/data/fca11_driver_throttle`; code tag 0074 = file number |
 | 0075 | `0075-fork-hyundai-launch-lag-bypass.patch` | launch rise-lag bypass (row 173; `/data/launch_lag_bypass_on`); 919 added lines equal B8's 0062 |
 | 0076 | `0076-fork-hyundai-launch-style.patch` | launch style car half (row 203; `/data/launch_style_on`) |
+| 0077 | `0077-fork-hyundai-retire-fca11-shadow-mode.patch` | RETIRE patch: removes the FCA11 Shadow mode (row 72, code tag 0045) and the idle records only it wrote (row 90); lands with its superproject half |
 
 ## Never reuse (B8-only / retired / reserved)
 
 - **0061**, **0062**, 0064, 0065, 0065a, 0066, 0068, 0069: B8 (`sync1-2026-12-07` series) only. 0064-0069 are the
   reviewed safety port set (S4); 0061/0062 are never reused (0062's text = 0075).
-- 0077, 0078, 0079: reserved for the S2 RETIRE patches (FCA11 Shadow, 0059+0060*, StrongHold mode-1 writer).
+- 0078, 0079: reserved for the D3-gated RETIRE patches (0059+0060*, StrongHold writer); 0081: the row-173 standalone
+  file input folded into launch style. All three are prepared on `lane/sync-cons-s2-d3`, not in this series.
 - 0080: reserved for main's `0059-fork-hyundai-optional-telemetry-ignore-alive.patch` if D6 carries it.
 - Numbers are scanned on every ref and worktree on the box before a new file is added (`LC_ALL=C` order matters).
