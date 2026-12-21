@@ -203,6 +203,9 @@ class CarControlSP:
   # 7 N; 0 = unknown). The Hyundai pedal DELIVERY law is only valid in the mode it was measured in (NORMAL): the pedal
   # map, and so the delivered decel for a given lift, changes with the mode. Defaults to 0 = unknown = deployed law.
   driveMode: int = field(default=0)
+  # fork (lane launch-style 2026-12-21): the planner's launch latch, relayed by controlsd (custom.capnp
+  # CarControlSP.launchStyle @7). Read by the Hyundai pedal law's launch ceiling. Defaults to False = today's law.
+  launchStyle: bool = field(default=False)
 
   @auto_dataclass
   class Param:

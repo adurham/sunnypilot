@@ -382,6 +382,33 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     trimApplied @8 :Float32;   # the ramped-in part actually added this frame
     capFactor @9 :Float32 = 1; # the no_close factor; < 1 freezes the trim (the cap owns the ask)
   }
+
+  # fork (lane launch-style 2026-12-21; switch FILE /data/launch_style_on, read once at plannerd start, default OFF):
+  # the launch floor's per-frame state (openpilot/sunnypilot/fork/launch_style.py). SENDER plannerd. APPENDED at ordinal
+  # 10: nothing renumbered. `latched` is relayed by controlsd into carControlSP.launchStyle for the car layer's launch
+  # pedal ceiling; everything else is log-only. With the switch OFF: enabled/latched False, state 0, floor 0, and the
+  # candidate values (raw / pre-floor e2e / MPC / cruise) still filled from what the planner computed anyway.
+  # NOTE: lane/l4-arrive-latched-2026-12-12 (unlanded) also appends @10 (arriveStop); whichever lands second renumbers.
+  launchStyle @10 :LaunchStyle;
+
+  struct LaunchStyle {
+    enabled @0 :Bool;          # the switch file was present at plannerd start and no error has latched the feature off
+    state @1 :UInt8;           # 0 idle, 1 active (the schedule), 2 tail (the scheduled fade)
+    latched @2 :Bool;          # state != idle: what controlsd relays to the car layer
+    tau @3 :Float32;           # s since the arm (the standstill debounce's release frame)
+    rawAccel @4 :Float32;      # modelV2.action.desiredAcceleration this frame (the RAW model ask every abort reads)
+    rawPeak @5 :Float32;       # its peak since the arm
+    e2ePreFloor @6 :Float32;   # the e2e candidate after gate / turn limit / AccelBoost (the floor's input)
+    floor @7 :Float32;         # the floor this frame (0 when idle)
+    e2eOut @8 :Float32;        # max(e2ePreFloor, floor): handed to the stop commitment and the min()
+    mpcAccel @9 :Float32;      # the MPC candidate (not logged anywhere else when it is not the min)
+    cruiseAccel @10 :Float32;  # the cruise candidate
+    planV4 @11 :Float32;       # the model's planned speed at 4 s (intent; NaN when not evaluated)
+    planVEnd @12 :Float32;     # ... at its horizon end
+    exitReason @13 :UInt8;     # the last end / abort reason (codes: launch_style.EXIT_REASONS), held until the next arm
+    arms @14 :UInt16;          # arms since plannerd start
+    failed @15 :Bool;          # an exception latched the feature OFF for this drive
+  }
 }
 
 struct OnroadEventSP @0xda96579883444c35 {
@@ -503,6 +530,11 @@ struct CarControlSP @0xa5cd762cd951a455 {
   # CarStateSP.driveMode. The Hyundai pedal DELIVERY law is only valid in the mode it was measured in (NORMAL), so the
   # car layer gates the measured inverse on this value instead of applying it blindly in ECO/SPORT.
   driveMode @6 :UInt8;
+  # fork (lane launch-style 2026-12-21): the planner's launch latch (longitudinalPlanSP.launchStyle.latched), relayed by
+  # controlsd only while that message is alive and valid (else False). RECEIVER: the Hyundai pedal law's launch ceiling
+  # (opendbc .../hyundai/launch_style.py, with its own file sample and hard timeout). Always False with the switch OFF.
+  # NOTE: lane/l4-arrive-latched-2026-12-12 (unlanded) also appends @7 (stopIntent); whichever lands second renumbers.
+  launchStyle @7 :Bool;
 
   struct Param {
     key @0 :Text;
