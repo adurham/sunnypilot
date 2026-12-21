@@ -12,16 +12,26 @@ Latch ownership (planner and car layer are separate processes)
 -------------------------------------------------------------
 * The car layer samples /data/launch_style_on ONCE, when its controller is built (card starts with the drive). Absent /
   unreadable = OFF = this class returns weight 0 on every frame and the pedal law is the deployed one byte for byte.
+  The planner samples the same file on its own, once, at plannerd start: a toggle between the two starts (or a plannerd
+  restart after a toggle) gives planner-ON / car-OFF, where the floored ask runs through the SHIPPED ceiling - a launch
+  somewhat faster than OFF, bounded by shipped authority (review S2). The car's sample is the `launch_style_car start
+  on=` carlog line written at controller build; the planner's is longitudinalPlanSP.launchStyle.enabled on every frame.
 * The planner's latch reaches the car layer as carControlSP.launchStyle (relayed by controlsd only while
   longitudinalPlanSP is alive and valid). The car latch ARMS only on a RISING edge of that flag, with long control active,
-  the standard tier, NORMAL drive mode, vEgo <= CAR_ARM_V_MAX, no pedal and both wheel-speed extremes available. It ENDS on
-  the flag dropping, its OWN hard timeout (CAR_TIMEOUT_S after its own arm, counted in its own 100 Hz frames, whatever the
-  flag says), vEgo >= CAR_V_END, a tier / mode change, long control off, a driver pedal, or wheel slip. A stuck-True flag
-  therefore cannot hold the ceiling up for more than CAR_TIMEOUT_S, and cannot re-arm without first going False.
-* Ceiling weight w: 1 while latched. After a SOFT end (flag dropped, timeout, v end, mode change) it BLENDS down to 0 over
-  CAR_BLEND_S (a 4 s exit at ~4 m/s would otherwise step the ceiling 0.23 -> 0.184, ~90 raw, in one frame). After a HARD
-  end (long off, driver pedal, wheel slip, a missing wheel speed) it is 0 at once: the pedal falls to the shipped ceiling
-  on that frame (falls are never delayed by the pedal limiter).
+  the standard tier, NORMAL drive mode, vEgo <= CAR_ARM_V_MAX, no pedal, ESC (TCS11 ABS_ACT) not active and both
+  wheel-speed extremes available. It ENDS on the flag dropping, its OWN hard timeout (CAR_TIMEOUT_S after its own arm,
+  counted in its own 100 Hz frames, whatever the flag says), vEgo >= CAR_V_END, a tier / mode change, long control off, a
+  driver pedal, ESC active, or wheel slip. A stuck-True flag therefore cannot hold the ceiling up for more than
+  CAR_TIMEOUT_S, and cannot re-arm without first going False.
+* Ceiling weight w: 1 while latched. After a SOFT end (the flag dropping at/after CAR_FLAG_HARD_S, timeout, v end, mode
+  change) it BLENDS down to 0 over CAR_BLEND_S (a 4 s exit at ~4 m/s would otherwise step the ceiling 0.23 -> 0.184, ~90
+  raw, in one frame). After a HARD end it is 0 at once: the pedal falls to the shipped ceiling on that frame (falls are
+  never delayed by the pedal limiter). HARD = long off, driver pedal, ESC active, wheel slip, a missing wheel speed, and
+  the flag dropping while the car latch is YOUNGER than CAR_FLAG_HARD_S ("flag_abort", review S1). The relay is one Bool,
+  so the car cannot tell a planner ABORT from the scheduled end by the flag alone; but the planner's scheduled end cannot
+  drop the flag before 4.0 s after its arm (it enters its tail at tau >= 4.0 and the flag falls one planner frame later at
+  the earliest), so an earlier drop is an abort (or a dead / stale planner) and takes the raise away on the same frame. The
+  one early non-abort drop is the planner's v >= 8 m/s tail, where the raise is exactly 0 anyway (style_ceiling).
 Traction: carState.wheelSpeeds is not populated on this car, so the planner cannot see slip; this side reads the four
 WHL_SPD11 wheels (CS.fca11_wheel_min_kph / _max_kph) and ends the latch HARD when max - min > CAR_SLIP_MPS (dry manual
 launches never exceeded 0.742 m/s front-minus-rear over 38 launches; launch-style-build/analysis/GATES-AND-CENSUS.md G6).
@@ -36,12 +46,16 @@ STYLE_CEIL_V = [0.15, 0.20, 0.22, 0.23, 0.23]        # pedal fraction; the 8 m/s
 CAR_ARM_V_MAX = 0.5      # m/s: the planner arms at a standstill; the relayed flag arrives within a few car frames
 CAR_TIMEOUT_S = 5.0      # s: the car latch's own hard limit (planner: 4.0 s schedule + <= ~1.3 s fade)
 CAR_BLEND_S = 1.0        # s: soft-end blend of the ceiling weight 1 -> 0
+CAR_FLAG_HARD_S = 3.9    # s: a flag drop on a car latch younger than this is a planner abort -> HARD (review S1). The
+#                          planner's scheduled end cannot drop the flag before 4.0 s (+ one planner frame); 0.1 s margin
+#                          for the relay's arm-vs-end jitter, so the scheduled end keeps the consult's timeout blend.
 CAR_V_END = 8.0          # m/s: the raised ceiling equals the shipped one from here anyway
 CAR_SLIP_MPS = 1.5       # m/s: max - min of the four wheel speeds
 PERSONALITY_STANDARD = 1
 DRIVE_MODE_NORMAL = 1
-CAR_EXIT_REASONS = ("none", "flag_off", "timeout", "v_end", "mode", "long_off", "gas", "brake", "slip", "no_wheels")
-_HARD = {"long_off", "gas", "brake", "slip", "no_wheels"}
+CAR_EXIT_REASONS = ("none", "flag_off", "timeout", "v_end", "mode", "long_off", "gas", "brake", "slip", "no_wheels",
+                    "flag_abort", "esp")
+_HARD = {"long_off", "gas", "brake", "slip", "no_wheels", "flag_abort", "esp"}
 
 
 def launch_style_file_on(path: str | None = LAUNCH_STYLE_ON_FILE) -> bool:
@@ -91,10 +105,13 @@ class LaunchStyleCar:
     del self.events[:-16]       # bounded even if nobody drains it
 
   def update(self, frame: int, flag: bool, active: bool, personality: int, drive_mode: int, v_ego: float,
-             gas: bool, brake: bool, wheel_min_kph, wheel_max_kph) -> float:
+             gas: bool, brake: bool, wheel_min_kph, wheel_max_kph, esp: bool = False) -> float:
+    """esp: CS.out.espActive (TCS11 ABS_ACT). The controller always passes it (test_on_esp_active_ends_the_latch_hard pins
+    that through the real create_gas_command); the default only keeps older offline callers working."""
     if not self.on:
       return 0.
     flag = bool(flag)
+    esp = bool(esp)
     rising = flag and not self.flag_prev
     self.flag_prev = flag
     try:
@@ -115,8 +132,10 @@ class LaunchStyleCar:
         end = "no_wheels"
       elif slip > CAR_SLIP_MPS:
         end = "slip"
+      elif esp:
+        end = "esp"
       elif not flag:
-        end = "flag_off"
+        end = "flag_abort" if self.frames * DT_CTRL < CAR_FLAG_HARD_S - 1e-9 else "flag_off"
       elif self.frames * DT_CTRL >= CAR_TIMEOUT_S - 1e-9:
         end = "timeout"
       elif int(personality) != PERSONALITY_STANDARD or int(drive_mode or 0) != DRIVE_MODE_NORMAL:
@@ -130,7 +149,7 @@ class LaunchStyleCar:
           self.w = 0.
         self._event((frame, "end", end, float(v_ego)))
     elif (rising and active and int(personality) == PERSONALITY_STANDARD and int(drive_mode or 0) == DRIVE_MODE_NORMAL
-          and v_ego <= CAR_ARM_V_MAX and not gas and not brake and wheels_ok and slip <= CAR_SLIP_MPS):
+          and v_ego <= CAR_ARM_V_MAX and not gas and not brake and not esp and wheels_ok and slip <= CAR_SLIP_MPS):
       self.latch = True
       self.frames = 0
       self.arms += 1

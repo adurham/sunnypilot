@@ -1257,7 +1257,8 @@ class GasInterceptorCarController:
     try:
       w = ls.update(frame, bool(flag), bool(active), int(personality), int(drive_mode or 0), float(CS.out.vEgo),
                     bool(CS.out.gasPressed), bool(CS.out.brakePressed),
-                    getattr(CS, 'fca11_wheel_min_kph', None), getattr(CS, 'fca11_wheel_max_kph', None))
+                    getattr(CS, 'fca11_wheel_min_kph', None), getattr(CS, 'fca11_wheel_max_kph', None),
+                    esp=bool(CS.out.espActive))   # review S1: ESC active = HARD end (a read error -> except below: OFF)
       if ls.events:
         for f, what, reason, v in ls.events:
           launch_style_log(what, frame=f, v=v, reason=reason, arms=ls.arms)

@@ -24,6 +24,8 @@ def test_constants_are_pinned():
   assert lsc.STYLE_CEIL_BP == [0., 0.5, 1.5, 3., 6., 8.]
   assert lsc.STYLE_CEIL_V == [0.15, 0.20, 0.22, 0.23, 0.23]
   assert lsc.CAR_TIMEOUT_S == 5.0 and lsc.CAR_BLEND_S == 1.0 and lsc.CAR_V_END == 8.0 and lsc.CAR_SLIP_MPS == 1.5
+  assert lsc.CAR_FLAG_HARD_S == 3.9                      # review S1: younger flag drops are planner aborts (HARD)
+  assert {"flag_abort", "esp"} <= lsc._HARD and "flag_off" not in lsc._HARD
   assert gi.LAUNCH_CEILING_OPEN_ENABLED is False         # 0059 stays shipped-off
   assert gi.LAUNCH_STYLE_SHIPPED_AT_V_END == gi._personality_ceiling(8.0, STD)
 
@@ -77,10 +79,10 @@ def _latch(on=True):
   return lsc.LaunchStyleCar(on=on)
 
 
-def _step(c, f, flag=True, active=True, p=STD, mode=1, v=0.0, gas=False, brake=False, wmin=None, wmax=None):
+def _step(c, f, flag=True, active=True, p=STD, mode=1, v=0.0, gas=False, brake=False, wmin=None, wmax=None, esp=False):
   wmin = v * 3.6 if wmin is None else wmin
   wmax = v * 3.6 if wmax is None else wmax
-  return c.update(f, flag, active, p, mode, v, gas, brake, wmin, wmax)
+  return c.update(f, flag, active, p, mode, v, gas, brake, wmin, wmax, esp=esp)
 
 
 def test_file_absent_is_off(tmp_path):
@@ -105,7 +107,7 @@ def test_arms_on_a_rising_flag_only():
 
 @pytest.mark.parametrize("kw", [dict(active=False), dict(p=AGG), dict(p=REL), dict(mode=0), dict(mode=3), dict(v=0.51),
                                 dict(gas=True), dict(brake=True), dict(wmin=None, wmax=float("nan")),
-                                dict(wmin=0.0, wmax=6.0)])
+                                dict(wmin=0.0, wmax=6.0), dict(esp=True)])
 def test_each_car_gate_blocks_the_arm(kw):
   c = _latch()
   _step(c, 0, flag=False)
@@ -127,26 +129,57 @@ def test_hard_timeout_with_a_stuck_flag_and_no_rearm_without_a_falling_edge():
 
 
 def test_soft_end_blends_down_over_one_second():
+  # the planner's SCHEDULED end: its flag falls one planner frame after tau 4.0 s at the earliest (car age ~4.05 s)
   c = _latch()
   _step(c, 0, flag=False)
-  assert _step(c, 1, flag=True, v=0.0) == 1.                # armed at rest
-  for f in range(2, 101):
+  assert _step(c, 1, flag=True, v=0.0) == 1.                # armed at rest (car age 0 on frame 1)
+  for f in range(2, 406):
     assert _step(c, f, flag=True, v=2.0) == 1.
-  ws = [_step(c, f, flag=False, v=2.0) for f in range(101, 260)]
+  ws = [_step(c, f, flag=False, v=2.0) for f in range(406, 565)]
   assert c.exit_reason == "flag_off"
   assert all(0 <= ws[k - 1] - ws[k] <= 0.01 + 1e-12 for k in range(1, len(ws)))
   assert ws[0] == pytest.approx(0.99) and ws[99] == 0.
 
 
+@pytest.mark.parametrize("age_frames,hard", [(1, True), (100, True), (245, True), (389, True), (390, False), (405, False),
+                                             (480, False)])
+def test_flag_drop_on_a_young_latch_is_a_hard_end(age_frames, hard):
+  """review S1: the relay is one Bool, but the planner's scheduled end cannot drop the flag before 4.0 s, so a drop on a
+  car latch younger than CAR_FLAG_HARD_S (3.9 s) is a planner ABORT: the raise goes on the same frame. Older = the
+  scheduled end: the consult's 1 s blend is kept."""
+  c = _latch()
+  _step(c, 0, flag=False)
+  assert _step(c, 1, flag=True, v=0.0) == 1.
+  for f in range(2, 1 + age_frames):
+    assert _step(c, f, flag=True, v=3.0) == 1.
+  w = _step(c, 1 + age_frames, flag=False, v=3.0)            # car age = age_frames * 10 ms on this frame
+  assert not c.latch
+  if hard:
+    assert w == 0. and c.exit_reason == "flag_abort"
+  else:
+    assert w == pytest.approx(0.99) and c.exit_reason == "flag_off"
+
+
+def test_young_flag_drop_then_a_new_rising_edge_rearms_only_at_rest():
+  c = _latch()
+  _step(c, 0, flag=False)
+  _step(c, 1, flag=True, v=0.0)
+  assert _step(c, 2, flag=False, v=0.3) == 0. and c.exit_reason == "flag_abort"
+  assert _step(c, 3, flag=True, v=0.3) == 1. and c.arms == 2    # a flicker at rest may re-arm (inside the 0.20 envelope)
+  assert _step(c, 4, flag=False, v=0.6) == 0.
+  assert _step(c, 5, flag=True, v=0.6) == 0. and c.arms == 2    # not while moving
+
+
 @pytest.mark.parametrize("kw,reason", [(dict(active=False), "long_off"), (dict(gas=True), "gas"), (dict(brake=True), "brake"),
-                                       (dict(wmin=10.0, wmax=16.0), "slip")])
+                                       (dict(wmin=10.0, wmax=16.0), "slip"), (dict(esp=True), "esp"),
+                                       (dict(flag=False), "flag_abort")])
 def test_hard_ends_drop_the_weight_at_once(kw, reason):
   c = _latch()
   _step(c, 0, flag=False)
   assert _step(c, 1, flag=True, v=0.0) == 1.                # armed at rest
   for f in range(2, 50):
     assert _step(c, f, flag=True, v=3.0) == 1.
-  assert _step(c, 50, flag=True, v=3.0, **kw) == 0.
+  assert _step(c, 50, **{**dict(flag=True, v=3.0), **kw}) == 0.
   assert c.exit_reason == reason and not c.latch
 
 
@@ -193,8 +226,9 @@ def _controller(tmp_path, on, fca11="0", bypass_file=False):
   return CI
 
 
-def _drive(CI, seq, personality=STD, mode=1):
-  """seq: (accel, vEgo, gas, brake, flag). Returns per frame: pedal word, 0x38D payloads, published gas, style w, lag latch."""
+def _drive(CI, seq, personality=STD, mode=1, esp_at=None):
+  """seq: (accel, vEgo, gas, brake, flag). Returns per frame: pedal word, 0x38D payloads, published gas, style w, lag latch.
+  esp_at: CS.out.espActive is True from that frame on."""
   from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
   cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
   out = []
@@ -205,6 +239,7 @@ def _drive(CI, seq, personality=STD, mode=1):
     cs.out.vEgo = v
     cs.out.gasPressed = gas
     cs.out.brakePressed = brake
+    cs.out.espActive = esp_at is not None and f >= esp_at
     cs.fca11_wheel_min_kph = cs.fca11_wheel_max_kph = v * 3.6
     sends = CI.CC.create_gas_command(cc.as_reader(), cs, f, 0, personality, mode, flag)
     d = [bytes(dat) for addr, dat, _ in sends if addr in (0x200, 0x700)]
@@ -277,9 +312,42 @@ def test_on_the_style_latch_arms_the_rise_lag_bypass(tmp_path):
 
 
 def test_on_flag_drop_blends_the_ceiling(tmp_path):
-  s = _launch(n=700, flag_off_at=250)
+  # the scheduled end: the car arms on frame 5, the flag falls at car age 4.05 s (the earliest the planner's tail allows)
+  s = _launch(n=700, flag_off_at=410)
   on = _drive(_controller(tmp_path, True), s)
   ws = [x[3] for x in on]
-  k = 250
+  k = 410
   assert ws[k - 1] == 1. and 0.98 < ws[k] < 1.
   assert all(0 <= ws[i - 1] - ws[i] <= 0.01 + 1e-12 for i in range(k, k + 120))
+
+
+def _shipped_ok(rows, seq, k0, k1):
+  """published gas <= the SHIPPED standard ceiling (style weight 0) on frames k0..k1-1 (float32 vEgo: 1e-6)."""
+  return all(rows[k][2] <= gi.get_personality_ceiling(seq[k][1], STD) + 1e-6 for k in range(k0, k1))
+
+
+def test_on_early_flag_drop_takes_the_raise_away_on_the_same_frame(tmp_path):
+  """review S1: a planner ABORT (flag drop at car age 2.45 s) is a HARD end - no 1 s blend above the shipped ceiling."""
+  s = _launch(n=700, flag_off_at=250)
+  CI = _controller(tmp_path, True)
+  on = _drive(CI, s)
+  ws = [x[3] for x in on]
+  assert ws[249] == 1. and ws[250] == 0. and all(w == 0. for w in ws[250:])
+  assert CI.CC.launch_style.exit_reason == "flag_abort"
+  assert any(on[k][2] > gi.get_personality_ceiling(s[k][1], STD) + 0.005 for k in range(100, 250))   # it was raised
+  assert _shipped_ok(on, s, 250, 700)                                                                # and is not now
+
+
+def test_on_esp_active_ends_the_latch_hard(tmp_path):
+  """review S1: CS.out.espActive (TCS11 ABS_ACT) is a HARD car end, read by the real create_gas_command."""
+  s = _launch(n=500)
+  CI = _controller(tmp_path, True)
+  on = _drive(CI, s, esp_at=200)
+  ws = [x[3] for x in on]
+  assert ws[199] == 1. and ws[200] == 0. and all(w == 0. for w in ws[200:])
+  assert CI.CC.launch_style.exit_reason == "esp"
+  assert _shipped_ok(on, s, 200, 500)
+  # ESC already active at the rising edge: never arms
+  CI2 = _controller(tmp_path, True)
+  on2 = _drive(CI2, s, esp_at=0)
+  assert all(x[3] == 0. for x in on2) and CI2.CC.launch_style.arms == 0
