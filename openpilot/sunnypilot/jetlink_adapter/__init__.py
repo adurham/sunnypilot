@@ -58,6 +58,17 @@ BUMPLESS_FLAG = Path('/data/jetlink_bumpless_on')
 # next link has it. Removed while a link is up, it does not stop a large model already driving over Ethernet; that
 # goes when its link ends or it hands back
 ETHERNET_DRIVE_FLAG = Path('/data/jetlink_ethernet_drive_on')
+# The shadow-while-engaged switch (jetlink joining's shadow_while_engaged, interface.ModelSide.shadow_while_engaged;
+# FORK.md row 204): a file and not a Params key, for the same reason. Present: a phone's large model that runs in SHADOW
+# (the Ethernet drive switch above off, so its link may not drive) is also swapped in, and back in after a let-go or a
+# link loss, while openpilot or MADS is in control, at most once every 5 s in control (joining.SHADOW_ENGAGED_RETRY);
+# still never published, never in control, never offered, the small model driving every frame, its cost on that frame
+# bounded as before (joining.SHADOW_*: let go past its budget, rests, 12 let-gos a modeld run). Absent, unreadable or
+# anything else: a shadow waits for a frame with nothing in control, as before. Read by shadow_while_engaged() on
+# jetlink's join thread once per link that runs in shadow, never for a link that may drive and never on the frame
+# thread. Its answer holds for that link's life: `touch` or `rm` it while parked, and the next link has it; removed while
+# a shadow runs, that shadow goes on until it is let go or its link ends
+SHADOW_ENGAGED_FLAG = Path('/data/jetlink_shadow_engaged_on')
 
 
 def _params_dir() -> Path:
@@ -229,6 +240,37 @@ def _adapter_class():
         return ETHERNET_DRIVE_FLAG.is_file()
       except Exception:
         return False
+
+    def shadow_while_engaged(self) -> bool:
+      # jetlink.openpilot.interface.ModelSide.shadow_while_engaged (optional): may a phone's large model that runs in
+      # shadow (its link may not drive: ethernet_drive above says no) be swapped in, and back in after a let-go, while
+      # openpilot or MADS is in control? Without a yes a shadow is swapped in only on a frame with nothing in control
+      # (in_control False): on a MADS drive that is never, so one let-go or link loss ended the shadow for the drive
+      # (F-JETLINK-LARGE-MODEL-2026-12-21: 21 of 21 swaps fell in a second with enabled 0 and MADS 0). A shadow never
+      # publishes; the small model drives every frame either way. Off unless SHADOW_ENGAGED_FLAG exists; jetlink takes
+      # a raise or any answer but True as off, asks once per link that runs in shadow (never for one that may drive)
+      # on its join thread, and only while JetlinkLink is on
+      try:
+        return SHADOW_ENGAGED_FLAG.is_file()
+      except Exception:
+        return False
+
+    def control_said(self) -> str:
+      # jetlink.openpilot.interface.ModelSide.control_said (optional): what is in control, for jetlink's once-a-minute
+      # 'link ready N s, waiting for nothing in control (openpilot X, MADS Y)' line while a ready link waits for its
+      # window (joining.GATED_LOG_PERIOD). Read on jetlink's join thread off the messages in_control() last read on
+      # modeld's frame thread; a log line only, decides nothing. Never raises
+      try:
+        sm = self._sm
+        if sm is None:
+          return 'openpilot ?, MADS ?: nothing read yet'
+        said = f"openpilot {int(bool(sm['carControl'].enabled))}, MADS {int(bool(sm['carControlSP'].mads.enabled))}"
+        services = self.IN_CONTROL_SERVICES
+        if not (sm.all_alive(services) and sm.all_valid(services)):
+          said += '; a service is late or invalid, which counts as in control'
+        return said
+      except Exception as e:
+        return f'openpilot ?, MADS ?: {type(e).__name__}'
 
   return Adapter
 
