@@ -1,0 +1,220 @@
+0060a fork hyundai: runtime enable for the pedal map (file flag /data/pedal_map_on, no libparams rebuild)
+Converted by lane SYNC-CONS-S1 (2026-12-21) from car-lineage range 66525032b89454083c1d4c84a1975cde2540a1df..590fd14bb47033bf6b74691820c4cf29dcf78121 (dev line of 4b119c7638),
+generated as `git diff 66525032b8:opendbc_repo 590fd14bb4:opendbc_repo -- opendbc/`. Commits in the range touching opendbc_repo/:
+  590fd14bb4 opendbc 0060a: runtime enable for the pedal map (file flag, no libparams rebuild)
+This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
+
+diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+index 83d9a06ec5..d1805301bb 100644
+--- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
++++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+@@ -19,6 +19,7 @@ Driver-supervisory contract (this module drives the pedal only - it never comman
+ """
+ from collections import deque
+ from dataclasses import dataclass
++import os
+ 
+ import numpy as np
+ 
+@@ -364,6 +365,63 @@ PEDAL_MAP_BLEND_LO_V = 8.0
+ PEDAL_MAP_BLEND_HI_V = 10.0
+ PEDAL_MAP_DRIVE_MODES = (0, 1, 3)   # unknown / normal / sport; N (7) measured 37 % stronger -> keep deployed
+ 
++# *** 0060 runtime enable: no libparams rebuild, no reboot ***
++# The switch above is a BUILD constant: flipping it needs a new opendbc build on the car. The owner's car already runs
++# a param-fed car layer (HyundaiPedalHoldFit / HyundaiFca11StrongHold come from params at build time), but a NEW param
++# needs libparams_c.so rebuilt on the device (the key has to be registered) plus a CarParamsSP field, i.e. more work
++# than the feature. So the enable is a FILE FLAG, exactly the pattern the planner already uses for the roll-in hold
++# (/data/rollin_hold_off): `touch /data/pedal_map_on` arms the map, `rm` disarms it. Read once when the controller is
++# built and re-read every PEDAL_MAP_FILE_CHECK_FRAMES frames (2 s at 100 Hz) - never on every frame, and every read is
++# inside a try/except: a stat failure keeps the previous value, and the value starts at the shipped answer (OFF).
++# Absent file => the shipped law, byte for byte; that is what `test_absent_file_is_bit_identical_off` pins.
++# PEDAL_MAP_FILE_ARMS False makes the file inert even if some stale copy exists on /data (a build-time veto).
++PEDAL_MAP_ON_FILE = "/data/pedal_map_on"
++PEDAL_MAP_FILE_CHECK_FRAMES = 200
++PEDAL_MAP_FILE_ARMS = True
++
++
++def pedal_map_file_on(path: str = PEDAL_MAP_ON_FILE) -> bool:
++  """Does the runtime enable file exist? Never raises: any failure (bad path, EIO, no /data) reads as OFF."""
++  try:
++    return bool(path) and os.path.exists(path)
++  except Exception:
++    return False
++
++
++class PedalMapRuntimeEnable:
++  """Effective 0060 enable = build switch OR (runtime file AND the build allows the file to arm it).
++
++  Constructed once per controller (one read at build) and advanced from the controller's own frame counter.
++  `update` is O(1) per frame; the filesystem is touched only every PEDAL_MAP_FILE_CHECK_FRAMES frames.
++  """
++
++  def __init__(self, path: str = PEDAL_MAP_ON_FILE, build_on: bool | None = None, arms: bool = PEDAL_MAP_FILE_ARMS):
++    self.path = path
++    self._build_on = build_on       # None = follow the module constant live (so tests/replay can monkeypatch it)
++    self._arms = bool(arms)
++    self._file_on = False
++    self._tick = -10 ** 9
++    self.refresh()
++
++  def refresh(self) -> bool:
++    if self._arms:
++      self._file_on = pedal_map_file_on(self.path)
++    return self.on()
++
++  def on(self) -> bool:
++    build = PEDAL_MAP_FIT_ENABLED if self._build_on is None else bool(self._build_on)
++    return bool(build or (self._arms and self._file_on))
++
++  def update(self, frame: int) -> bool:
++    if self._arms and (frame - self._tick) >= PEDAL_MAP_FILE_CHECK_FRAMES:
++      self._tick = frame
++      try:
++        self._file_on = pedal_map_file_on(self.path)
++      except Exception:
++        pass                        # keep the previous value; the first value is the shipped one (OFF)
++    return self.on()
++
++
+ 
+ def get_pedal_map_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD,
+                           hold_fit: bool = False) -> float:
+@@ -914,6 +972,8 @@ class GasInterceptorCarController:
+     self.interceptor_ids = get_interceptor_ids(CP_SP)
+     self.interceptor_packer = CANPacker(dbc_names[GAS_INTERCEPTOR_BUS_KEY]) if CP_SP.enableGasInterceptor else None
+     self.fca11_brake = Fca11LongBrake(CP, CP_SP, dbc_names)
++    # 0060 runtime enable (see PedalMapRuntimeEnable): one read at build, then re-read every 2 s from the frame counter.
++    self.pedal_map_enable = PedalMapRuntimeEnable()
+ 
+   def _coast_zero(self, accel: float, v_ego: float) -> bool:
+     """0037/M5: True -> the pedal must be at EXACTLY 0 (ENABLE=0 pass-through) because the ask is at/past the coast.
+@@ -955,8 +1015,9 @@ class GasInterceptorCarController:
+     # (no low-speed cut: a pause/resume engagement may start from a standstill; LOW_SPEED_MAX_GAS limits the launch)
+     active = CC.longActive
+     # 0060: the measured positive-ask map runs only in the modes it was measured in (unknown/normal/sport;
+-    # N measured 37 % stronger and keeps the deployed law), and never on an inactive frame.
+-    map_on = bool(PEDAL_MAP_FIT_ENABLED) and active and int(drive_mode or 0) in PEDAL_MAP_DRIVE_MODES
++    # N measured 37 % stronger and keeps the deployed law), never on an inactive frame, and only while the runtime
++    # enable says so (build switch or /data/pedal_map_on; the file is re-read every 2 s, not per frame).
++    map_on = bool(active and int(drive_mode or 0) in PEDAL_MAP_DRIVE_MODES) and self.pedal_map_enable.update(frame)
+     # *** 185 HAND-OVER: gas must not dip at the driver -> openpilot hand-over ***
+     # Route 185 (deployed build, measured at the 100 Hz pedal frames): the rise limiter below starts every episode from
+     # 0 (the command is 0 while inactive), so the FIRST engaged frame commanded gas 0.0-1.9 % while the driver's foot
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py b/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
+index f8590d512d..0a398150e0 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
+@@ -5,6 +5,7 @@ wsSTOP/pedalmap/replay_pedalmap.py is what proves the OFF path bit-identical on
+ """
+ import numpy as np
+ import pytest
++from unittest import mock
+ 
+ from opendbc.sunnypilot.car.hyundai import gas_interceptor as gi
+ 
+@@ -86,3 +87,104 @@ def test_map_at_the_measured_knee():
+   assert abs(gi.get_pedal_map_command(0.3, 16.) - (0.112 + d)) < 1e-9
+   # the old linear law asked 0.165 there: the map adds +19 % pedal at this point
+   assert gi.get_pedal_map_command(0.3, 16.) > gi.get_pedal_command(0.3, 16.)
++
++
++# *** 0060 runtime enable: /data/pedal_map_on (no libparams rebuild, no reboot) ***
++def _flag(tmp_path, name="pedal_map_on", **kw):
++  return gi.PedalMapRuntimeEnable(path=str(tmp_path / name), **kw)
++
++
++def test_runtime_flag_absent_file_is_off(tmp_path):
++  f = _flag(tmp_path, build_on=False)
++  assert f.on() is False
++  for frame in range(0, 2000, 7):
++    assert f.update(frame) is False
++
++
++def test_runtime_flag_file_arms_without_a_rebuild(tmp_path):
++  (tmp_path / "pedal_map_on").write_text("")
++  f = _flag(tmp_path, build_on=False)
++  assert f.on() is True
++  assert f.update(0) is True
++
++
++def test_runtime_flag_is_re_read_at_the_slow_cadence_not_every_frame(tmp_path):
++  f = _flag(tmp_path, build_on=False)
++  assert f.update(0) is False
++  (tmp_path / "pedal_map_on").write_text("")
++  n = gi.PEDAL_MAP_FILE_CHECK_FRAMES
++  assert f.update(n - 1) is False          # never on the very next frame
++  assert f.update(n) is True               # first read after the cadence elapses
++  (tmp_path / "pedal_map_on").unlink()
++  assert f.update(2 * n - 1) is True
++  assert f.update(2 * n) is False
++
++
++def test_runtime_flag_file_cannot_arm_when_the_build_vetoes_it(tmp_path):
++  (tmp_path / "pedal_map_on").write_text("")
++  f = _flag(tmp_path, build_on=False, arms=False)
++  assert f.on() is False
++  assert f.update(10 * gi.PEDAL_MAP_FILE_CHECK_FRAMES) is False
++
++
++def test_runtime_flag_build_switch_still_arms_it(tmp_path):
++  # the review/replay arm: the constant alone turns it on with no file at all
++  f = _flag(tmp_path, build_on=True)
++  assert f.on() is True and f.update(0) is True
++
++
++def test_runtime_flag_never_raises(tmp_path):
++  assert gi.pedal_map_file_on("\0bad path") is False
++  f = gi.PedalMapRuntimeEnable(path="\0bad path", build_on=False)
++  assert f.on() is False and f.update(0) is False
++  assert f.update(10 ** 6) is False
++
++
++# --- through the real controller: absent file == the shipped law, bit for bit ---------------
++def _drive(CI, seq):
++  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
++  from opendbc.car import structs
++  cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
++  words = []
++  for f, (accel, v) in enumerate(seq):
++    cc = structs.CarControl()
++    cc.enabled = cc.latActive = cc.longActive = True
++    cc.actuators.accel = accel
++    cs.out.vEgo = v
++    sends = CI.CC.create_gas_command(cc.as_reader(), cs, f, 0)
++    d = [bytes(dat) for addr, dat, _ in sends if addr in (0x200, 0x700)]
++    words.append(None if not d else (d[0][0] << 8) | d[0][1])
++  return words
++
++
++SEQ = [(0.3, 11.0), (0.5, 14.0), (0.2, 18.0), (0.6, 22.0), (0.1, 26.0)] * 8
++
++
++def test_absent_file_is_bit_identical_off(tmp_path):
++  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
++  CarInterface, CP, CP_SP = _get_ci_fca11("0")
++  CI = CarInterface(CP, CP_SP)
++  CI.CC.pedal_map_enable = _flag(tmp_path, build_on=False)          # absent file
++  with mock.patch.object(gi, "PEDAL_MAP_FIT_ENABLED", False):
++    a = _drive(CI, SEQ)
++  CI2 = CarInterface(CP, CP_SP)
++  CI2.CC.pedal_map_enable = _flag(tmp_path, build_on=False, arms=False)   # hard veto: the shipped law
++  with mock.patch.object(gi, "PEDAL_MAP_FIT_ENABLED", False):
++    b = _drive(CI2, SEQ)
++  assert a == b and any(w is not None for w in a)
++
++
++def test_file_arms_the_map_through_the_controller(tmp_path):
++  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
++  CarInterface, CP, CP_SP = _get_ci_fca11("0")
++  CI = CarInterface(CP, CP_SP)
++  CI.CC.pedal_map_enable = _flag(tmp_path, build_on=False)
++  with mock.patch.object(gi, "PEDAL_MAP_FIT_ENABLED", False):
++    off = _drive(CI, SEQ)
++  (tmp_path / "pedal_map_on").write_text("")
++  CI2 = CarInterface(CP, CP_SP)
++  CI2.CC.pedal_map_enable = _flag(tmp_path, build_on=False)
++  with mock.patch.object(gi, "PEDAL_MAP_FIT_ENABLED", False):
++    on = _drive(CI2, SEQ)
++  diffs = [abs(x - y) for x, y in zip(on, off) if x is not None and y is not None]
++  assert max(diffs) >= 2, max(diffs)          # >1 wire count: the map really ran

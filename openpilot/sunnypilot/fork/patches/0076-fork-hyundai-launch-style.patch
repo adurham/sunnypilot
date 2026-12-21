@@ -1,0 +1,868 @@
+0076 fork hyundai: launch style, car half (FORK row 203; /data/launch_style_on) + tests
+Converted by lane SYNC-CONS-S1 (2026-12-21) from car-lineage range 6268d744a99251b0f3b8fabf34a243d5fbf95403..2066a96aa4bbf7e7d98c97fdcf66c8ad81203802 (dev line of 4b119c7638),
+generated as `git diff 6268d744a9:opendbc_repo 2066a96aa4:opendbc_repo -- opendbc/`. Commits in the range touching opendbc_repo/:
+  721d53b19b launch style v1: the owner's no-lead take-off from a held stop - planner launch floor + launch pedal ceiling (default OFF, file /data/launch_style_
+  c8dc315530 launch style FU (review S1): car latch - a flag drop on a latch younger than 3.9 s is a HARD end (flag_abort); CS.out.espActive is a HARD end and b
+This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
+
+diff --git a/opendbc/car/hyundai/carcontroller.py b/opendbc/car/hyundai/carcontroller.py
+index 545259bcd7..0c629cd363 100644
+--- a/opendbc/car/hyundai/carcontroller.py
++++ b/opendbc/car/hyundai/carcontroller.py
+@@ -155,8 +155,11 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
+                                             stopping, hud_control, actuators, CS, CC))
+ 
+       # comma pedal (no-op unless CP_SP.enableGasInterceptor)
++      # lane launch-style (2026-12-21): + the planner's relayed launch latch (CarControlSP.launchStyle; False on a struct
++      # without the field = today's law). The car layer acts on it only if its own /data/launch_style_on sample was ON.
+       can_sends.extend(GasInterceptorCarController.create_gas_command(self, CC, CS, self.frame, now_nanos, CC_SP.personality,
+-                                                                     int(getattr(CC_SP, 'driveMode', 0) or 0)))
++                                                                     int(getattr(CC_SP, 'driveMode', 0) or 0),
++                                                                     bool(getattr(CC_SP, 'launchStyle', False))))
+       # engagement state the pause/resume button is judged against on the next CarState update (carstate_ext.py)
+       CS.pedal_long_engaged = CC.enabled
+ 
+diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
+index 99fbdf062e..7d1be22c36 100644
+--- a/opendbc/car/structs.py
++++ b/opendbc/car/structs.py
+@@ -203,6 +203,9 @@ class CarControlSP:
+   # 7 N; 0 = unknown). The Hyundai pedal DELIVERY law is only valid in the mode it was measured in (NORMAL): the pedal
+   # map, and so the delivered decel for a given lift, changes with the mode. Defaults to 0 = unknown = deployed law.
+   driveMode: int = field(default=0)
++  # fork (lane launch-style 2026-12-21): the planner's launch latch, relayed by controlsd (custom.capnp
++  # CarControlSP.launchStyle @7). Read by the Hyundai pedal law's launch ceiling. Defaults to False = today's law.
++  launchStyle: bool = field(default=False)
+ 
+   @auto_dataclass
+   class Param:
+diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+index 38ba534bbd..c79e4ef223 100644
+--- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
++++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+@@ -31,6 +31,7 @@ from opendbc.car.carlog import carlog
+ from opendbc.sunnypilot.car import create_gas_interceptor_command
+ from opendbc.sunnypilot.car.hyundai.fca11_long import Fca11LongBrake, fca11_cont_coast
+ from opendbc.sunnypilot.car.hyundai.drive_mode import DRIVE_MODE_NORMAL
++from opendbc.sunnypilot.car.hyundai.launch_style import LaunchStyleCar, style_ceiling, CAR_V_END
+ from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_BLEND_HI_V, CRUISE_MAP_BLEND_LO_V, \
+   CRUISE_MAP_DRIVE_MODES, cruise_map_pedal
+ from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP
+@@ -295,8 +296,21 @@ LAUNCH_CEILING_V_LO = 2.5           # m/s: no opening at/below this speed
+ LAUNCH_CEILING_V_FULL = 3.5         # m/s: the full opening at/above this speed (linear blend between)
+ 
+ 
+-def get_personality_ceiling(v_ego: float, personality=PERSONALITY_STANDARD) -> float:
+-  """Launch ceiling (pedal fraction) for this personality at this speed."""
++def get_personality_ceiling(v_ego: float, personality=PERSONALITY_STANDARD, style_w: float = 0.) -> float:
++  """Launch ceiling (pedal fraction) for this personality at this speed.
++  style_w (lane launch-style 2026-12-21; opendbc .../hyundai/launch_style.py): the car layer's launch-style ceiling weight
++  in [0, 1], > 0 only inside its latch (file /data/launch_style_on, default OFF). On the STANDARD tier the ceiling is then
++  raised toward the owner's pedal envelope, max(shipped, envelope(v)), blended by the weight and never above
++  MAX_INTERCEPTOR_GAS. 0 (every caller's default) returns the shipped function's value itself."""
++  ceiling = _personality_ceiling(v_ego, personality)
++  if style_w and int(personality) == PERSONALITY_STANDARD:
++    ceiling = style_ceiling(v_ego, ceiling, LAUNCH_STYLE_SHIPPED_AT_V_END, min(max(float(style_w), 0.), 1.),
++                            MAX_INTERCEPTOR_GAS)
++  return ceiling
++
++
++def _personality_ceiling(v_ego: float, personality=PERSONALITY_STANDARD) -> float:
++  """The shipped get_personality_ceiling body (unchanged; the launch-style raise is applied by its caller above)."""
+   tier = int(personality)
+   if tier not in LOW_SPEED_MAX_GAS_V_OFFSET:
+     tier = PERSONALITY_STANDARD   # unknown value: the standard row, exactly as before
+@@ -314,6 +328,11 @@ def get_personality_ceiling(v_ego: float, personality=PERSONALITY_STANDARD) -> f
+   return float(shipped + w * (opened - shipped))
+ 
+ 
++# lane launch-style: the envelope's last node is the SHIPPED standard ceiling at CAR_V_END (from the function itself, not a
++# retyped literal), so at and above 8 m/s the raised ceiling equals the shipped one exactly
++LAUNCH_STYLE_SHIPPED_AT_V_END = _personality_ceiling(CAR_V_END, PERSONALITY_STANDARD)
++
++
+ def get_pedal_scale(v_ego: float, personality=PERSONALITY_STANDARD) -> float:
+   """Pedal fraction per m/s^2 at this speed, scaled by personality."""
+   return personality_scale(personality) * float(np.interp(v_ego, PEDAL_SCALE_BP, PEDAL_SCALE_V))
+@@ -427,10 +446,10 @@ class PedalMapRuntimeEnable:
+ 
+ 
+ def get_pedal_map_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD,
+-                          hold_fit: bool = False) -> float:
++                          hold_fit: bool = False, style_w: float = 0.) -> float:
+   """0060: the measured positive-ask inverse. Monotone in ask, clipped to the ceiling; exactly the
+-  deployed law at/below PEDAL_MAP_BLEND_LO_V."""
+-  deployed = get_pedal_command(accel, v_ego, personality, hold_fit)
++  deployed law at/below PEDAL_MAP_BLEND_LO_V. style_w: the launch-style ceiling weight (0 = shipped)."""
++  deployed = get_pedal_command(accel, v_ego, personality, hold_fit, style_w)
+   x = min(max((v_ego - PEDAL_MAP_BLEND_LO_V) / (PEDAL_MAP_BLEND_HI_V - PEDAL_MAP_BLEND_LO_V), 0.), 1.)
+   w = x * x * (3. - 2. * x)
+   if w <= 0.:
+@@ -440,25 +459,25 @@ def get_pedal_map_command(accel: float, v_ego: float, personality=PERSONALITY_ST
+   k1 = float(np.interp(v_ego, PEDAL_MAP_V, PEDAL_MAP_K1_V))
+   a = max(float(accel), 0.) * personality_scale(personality)
+   d = (-k0 + float(np.sqrt(k0 * k0 + 2. * k1 * a))) / k1 if k1 > 1e-9 else a / k0
+-  mapped = float(np.clip(hold + d, 0., get_personality_ceiling(v_ego, personality)))
++  mapped = float(np.clip(hold + d, 0., get_personality_ceiling(v_ego, personality, style_w)))
+   if w >= 1.:
+     return mapped
+   return float((1. - w) * deployed + w * mapped)
+ 
+ 
+ def get_cruise_delivery_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: bool = False,
+-                                engine_rpm=None) -> float:
++                                engine_rpm=None, style_w: float = 0.) -> float:
+   """0063 (switch /data/cruise_delivery_map, default OFF): the refitted 2-D positive-ask map with its gear term (cruise_delivery.py),
+   anchored on this evaluation's own hold at ask 0, clipped to the personality ceiling (0.35 cap included) and blended to
+   the deployed law over CRUISE_MAP_BLEND_LO_V..HI_V: EXACTLY the deployed law at/below 8 m/s, so every launch is
+   untouched. The ask is personality-scaled like 0060's (standard = 1.0); the hold is not (physics)."""
+-  deployed = get_pedal_command(accel, v_ego, personality, hold_fit)
++  deployed = get_pedal_command(accel, v_ego, personality, hold_fit, style_w)
+   w = _smoothstep((v_ego - CRUISE_MAP_BLEND_LO_V) / (CRUISE_MAP_BLEND_HI_V - CRUISE_MAP_BLEND_LO_V))
+   if w <= 0.:
+     return deployed
+   a = max(float(accel), 0.) * personality_scale(personality)
+   mapped = float(np.clip(cruise_map_pedal(a, v_ego, get_hold_command(v_ego, personality, hold_fit), engine_rpm),
+-                         0., get_personality_ceiling(v_ego, personality)))
++                         0., get_personality_ceiling(v_ego, personality, style_w)))
+   if w >= 1.:
+     return mapped
+   return float((1. - w) * deployed + w * mapped)
+@@ -476,11 +495,13 @@ def get_pedal_rate_up(v_ego: float, launching: bool = False) -> float:
+   return PEDAL_JERK_UP * float(np.interp(v_ego, PEDAL_SCALE_BP, PEDAL_SCALE_V))
+ 
+ 
+-def get_pedal_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: bool = False) -> float:
++def get_pedal_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: bool = False,
++                      style_w: float = 0.) -> float:
+   """accel request -> pedal fraction. Accelerator only: <= 0 means coast, never brake.
+-  hold_fit (0047) selects the measured hold table; see get_hold_command."""
++  hold_fit (0047) selects the measured hold table; see get_hold_command. style_w: the launch-style ceiling weight
++  (get_personality_ceiling); 0 = the shipped ceiling."""
+   return float(np.clip(get_pedal_scale(v_ego, personality) * accel + get_hold_command(v_ego, personality, hold_fit),
+-                       0., get_personality_ceiling(v_ego, personality)))
++                       0., get_personality_ceiling(v_ego, personality, style_w)))
+ 
+ 
+ # *** over-speed gas release (route 16a, measured) ***
+@@ -929,6 +950,24 @@ def launch_lag_bypass_end_reason(enabled, active, ask, ask_prev, v_ego, gas_pres
+     return "error"
+ 
+ 
++LAUNCH_STYLE_LOG_EVENT = "launch_style_car"
++
++
++def launch_style_log(what: str, frame=None, v=None, **kw) -> None:
++  """lane launch-style: one carlog line of the car latch (what: start / arm / end / error; at most two per launch).
++  Never raises; nothing reads it back."""
++  try:
++    rec = {"event": LAUNCH_STYLE_LOG_EVENT, "what": what}
++    if frame is not None:
++      rec["frame"] = int(frame)
++    if v is not None:
++      rec["v"] = round(float(v), 3)
++    rec.update(kw)
++    carlog.info(rec)
++  except Exception:
++    pass
++
++
+ def launch_lag_bypass_log(what: str, frame=None, v=None, ask=None, **kw) -> None:
+   """One log line of the launch rise-lag bypass (what: start / flag / arm / end). Never raises."""
+   try:
+@@ -946,39 +985,41 @@ def launch_lag_bypass_log(what: str, frame=None, v=None, ask=None, **kw) -> None
+ 
+ 
+ def get_delivery_pedal_command_highway(accel: float, v_ego: float, personality=PERSONALITY_STANDARD,
+-                                       hold_fit: bool = False) -> float:
++                                       hold_fit: bool = False, style_w: float = 0.) -> float:
+   """The measured-inverse law alone (blend weight 1). Accelerator only: <= 0 means the plateau floor or a coast,
+-  never brake."""
++  never brake. style_w: the launch-style ceiling weight (0 = shipped)."""
+   if accel >= 0.:
+-    return get_pedal_command(accel, v_ego, personality, hold_fit)
++    return get_pedal_command(accel, v_ego, personality, hold_fit, style_w)
+   if -accel >= DELIVERY_COAST_ACCEL:
+     return 0.
+-  ceiling = get_personality_ceiling(v_ego, personality)
++  ceiling = get_personality_ceiling(v_ego, personality, style_w)
+   return float(np.clip(get_hold_command(v_ego, hold_fit=hold_fit) - get_delivery_pedal_drop(accel, v_ego, hold_fit), 0., ceiling))
+ 
+ 
+ def get_delivery_pedal_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD,
+-                               hold_fit: bool = False) -> float:
++                               hold_fit: bool = False, style_w: float = 0.) -> float:
+   """accel request -> pedal fraction. The positive branch is exactly get_pedal_command (the deployed linear law);
+   the negative branch is the measured inverse cross-faded with the deployed law over DELIVERY_BLEND_LO_V ..
+-  DELIVERY_BLEND_HI_V, and exactly the deployed law at/below the low end (review C2/C3)."""
++  DELIVERY_BLEND_HI_V, and exactly the deployed law at/below the low end (review C2/C3). style_w: the launch-style
++  ceiling weight (0 = shipped)."""
+   if accel >= 0.:
+-    return get_pedal_command(accel, v_ego, personality, hold_fit)
+-  ceiling = get_personality_ceiling(v_ego, personality)
++    return get_pedal_command(accel, v_ego, personality, hold_fit, style_w)
++  ceiling = get_personality_ceiling(v_ego, personality, style_w)
+   w = get_delivery_blend_weight(v_ego)
+   if w <= 0.:
+-    return get_pedal_command(accel, v_ego, personality, hold_fit)
+-  highway = get_delivery_pedal_command_highway(accel, v_ego, personality, hold_fit)
++    return get_pedal_command(accel, v_ego, personality, hold_fit, style_w)
++  highway = get_delivery_pedal_command_highway(accel, v_ego, personality, hold_fit, style_w)
+   if w >= 1.:
+     return highway
+-  return float(np.clip((1. - w) * get_pedal_command(accel, v_ego, personality, hold_fit) + w * highway, 0., ceiling))
++  return float(np.clip((1. - w) * get_pedal_command(accel, v_ego, personality, hold_fit, style_w) + w * highway, 0.,
++                       ceiling))
+ 
+ 
+ # *** 0047 REVISION 3: one frame of the pedal law as a PURE function of the state it is stepped from ***
+ def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: float, accel_raw: float,
+                   v_ego: float, personality: int, delivery_on: bool, delivery_ask: float,
+                   hand_over: bool, launching: bool, small_falls: bool, map_on: bool = False,
+-                  cruise_map: bool = False, engine_rpm=None) -> float:
++                  cruise_map: bool = False, engine_rpm=None, style_w: float = 0.) -> float:
+   """The pedal law's arithmetic for one frame, with NO state of its own: `gas_last` is the carried pedal the frame is
+   stepped from, and every former `self.gas` read is that argument.
+ 
+@@ -1000,19 +1041,19 @@ def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: flo
+   if cruise_map and accel >= 0.:
+     # 0063 (cruise delivery lane): the refitted 2-D map + gear term for a positive ask; anchored on THIS evaluation's hold
+     # at ask 0, so it meets the unchanged negative branches below exactly there; the deployed law below 8 m/s
+-    pedal_target = get_cruise_delivery_command(accel, v_ego, personality, hold_fit, engine_rpm)
++    pedal_target = get_cruise_delivery_command(accel, v_ego, personality, hold_fit, engine_rpm, style_w)
+   elif map_on and accel >= 0.:
+     # 0060: the measured positive-ask inverse, blended to the deployed law below PEDAL_MAP_BLEND_HI_V
+-    pedal_target = get_pedal_map_command(accel, v_ego, personality, hold_fit)
++    pedal_target = get_pedal_map_command(accel, v_ego, personality, hold_fit, style_w)
+   elif delivery_on:
+     weight = get_delivery_blend_weight(v_ego)
+     ask = accel + weight * (delivery_ask - accel) if accel < 0. else accel
+-    pedal_target = get_delivery_pedal_command(ask, v_ego, personality, hold_fit)
++    pedal_target = get_delivery_pedal_command(ask, v_ego, personality, hold_fit, style_w)
+     if accel_raw < 0. and weight > 0. and pedal_target > 0.:
+       # review C5: bound a shallow-band fall to get_pedal_rate_down(v) (the band test is the RAW ask, Opus re-review N1b)
+       pedal_target = max(pedal_target, gas_last - weight * get_pedal_rate_down(v_ego) * DT_CTRL)
+   else:
+-    pedal_target = get_pedal_command(accel, v_ego, personality, hold_fit)
++    pedal_target = get_pedal_command(accel, v_ego, personality, hold_fit, style_w)
+   # 185 HAND-OVER SEED: on the FIRST active frame of an episode start the ramp at the hold instead of 0. The min() chain
+   # keeps it strictly conservative: never above this frame's own law target, never above the launch ceiling.
+   gas_seed = gas_last
+@@ -1139,6 +1180,11 @@ class GasInterceptorCarController:
+     self._lag_log_edges = 0             # latch transitions since that line
+     self._lag_log_edge = None           # the latest transition: (frame, v, ask, end reason or None)
+     launch_lag_bypass_log("start", on=self._lag_flag_logged, rise_lag=bool(self.gas_rise_lag))
++    # lane launch-style (2026-12-21): the car side of the launch-style latch (opendbc .../hyundai/launch_style.py) - its own
++    # one-time sample of /data/launch_style_on (default OFF), its own latch + hard timeout, and the launch ceiling weight.
++    # OFF: update() is never called and the ceiling weight is 0 on every frame (the shipped ceiling, byte for byte).
++    self.launch_style = LaunchStyleCar()
++    launch_style_log("start", on=bool(self.launch_style.on))
+     self.interceptor_ids = get_interceptor_ids(CP_SP)
+     self.interceptor_packer = CANPacker(dbc_names[GAS_INTERCEPTOR_BUS_KEY]) if CP_SP.enableGasInterceptor else None
+     self.fca11_brake = Fca11LongBrake(CP, CP_SP, dbc_names)
+@@ -1204,8 +1250,33 @@ class GasInterceptorCarController:
+     except Exception:
+       pass
+ 
++  def _launch_style_step(self, frame: int, flag: bool, active, personality, drive_mode, CS) -> float:
++    """lane launch-style: one car-latch step; returns the ceiling weight. Called only with the file ON at build. Any
++    exception turns the feature OFF for this controller (weight 0 = the shipped ceiling) and never raises."""
++    ls = self.launch_style
++    try:
++      w = ls.update(frame, bool(flag), bool(active), int(personality), int(drive_mode or 0), float(CS.out.vEgo),
++                    bool(CS.out.gasPressed), bool(CS.out.brakePressed),
++                    getattr(CS, 'fca11_wheel_min_kph', None), getattr(CS, 'fca11_wheel_max_kph', None),
++                    esp=bool(CS.out.espActive))   # review S1: ESC active = HARD end (a read error -> except below: OFF)
++      if ls.events:
++        for f, what, reason, v in ls.events:
++          launch_style_log(what, frame=f, v=v, reason=reason, arms=ls.arms)
++        ls.events.clear()
++      return w
++    except Exception:
++      try:
++        ls.on = False
++        ls.latch = False
++        ls.w = 0.
++        launch_style_log("error")
++      except Exception:
++        pass
++      return 0.
++
+   def create_gas_command(self, CC: structs.CarControl, CS, frame: int, now_nanos: int = 0,
+-                         personality: int = PERSONALITY_STANDARD, drive_mode: int = 0) -> list[CanData]:
++                         personality: int = PERSONALITY_STANDARD, drive_mode: int = 0,
++                         launch_style: bool = False) -> list[CanData]:
+     can_sends: list[CanData] = []
+     if not self.CP_SP.enableGasInterceptor:
+       return can_sends
+@@ -1238,6 +1309,10 @@ class GasInterceptorCarController:
+     # at the hold (see the seed in the law branch below); the seed is min()'d against this frame's own law target and
+     # the launch ceiling, so it can never command more than the law already justifies and a lift is never delayed.
+     hand_over = active and not self._was_active
++    # lane launch-style (2026-12-21): the car latch and its ceiling weight (0 unless /data/launch_style_on was present at
++    # this controller's build AND the planner's relayed latch rose). OFF: not evaluated, weight 0.
++    style_w = self._launch_style_step(frame, launch_style, active, personality, drive_mode, CS) \
++      if self.launch_style.on else 0.
+     # 17c delivery (opt-in): advance the pedal-path ask filter on EVERY active frame, ahead of the paths below that
+     # can zero or bypass the law (over-speed release, FCA11 brake, cal hold, cam-brake, gas override). It is cleared
+     # only by a disengage, so the hand-back from any of those zero states - and from a coast - is filtered as well
+@@ -1272,6 +1347,10 @@ class GasInterceptorCarController:
+       # the planner's own ask (no lag) until LAUNCH_LAG_BYPASS_V_MAX, ask <= 0, a one-frame fall > LAUNCH_LAG_BYPASS_FALL_EPS, a
+       # pedal or long off (launch_lag_bypass_latch; a slow ease does not end it). Off = this line changes nothing.
+       lag_flag = self.launch_lag_bypass_enable.update(frame)
++      # lane launch-style: the bypass is ALSO armed by the launch-style car latch (same rules from there on: armed at
++      # v <= 0.2 with a positive ask, ended by a one-frame fall, ask <= 0, 6 m/s, a pedal, long off, or the latch ending).
++      # Style latch False (always, with /data/launch_style_on absent) = row 173's own flag exactly.
++      lag_flag = lag_flag or bool(self.launch_style.latch)
+       lag_launch = launch_lag_bypass_latch(self._lag_launch, lag_flag, bool(active), ask_raw, self._lag_ask_prev, CS.out.vEgo,
+                                            bool(CS.out.gasPressed), bool(CS.out.brakePressed))
+       # lane FU2 (sign-off 16 SF3): the event log - three compares per frame; the logger runs only on a change (or while a coalesced
+@@ -1445,17 +1524,19 @@ class GasInterceptorCarController:
+       self._gas_law = 0.
+       self.gas = 0.
+     else:
++      # lane launch-style: style_w (0 unless the car latch holds or is blending out) raises the STANDARD launch ceiling in
++      # BOTH evaluations, so the fitted one cannot clip the deployed one back to the shipped ceiling.
+       self._gas_law = get_law_pedal(self._gas_law, False, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
+                                     delivery_on, self.delivery_ask, hand_over, self.gas_launching,
+                                     small_falls=not self.gas_rise_lag, map_on=map_on,
+-                                    cruise_map=cruise_on, engine_rpm=engine_rpm)
++                                    cruise_map=cruise_on, engine_rpm=engine_rpm, style_w=style_w)
+       if self.hold_fit and not (map_on and CS.out.vEgo >= PEDAL_MAP_BLEND_HI_V):
+         # 0047: the fitted table only LOWERS the published pedal. Written as `fit if fit < deployed else deployed` so a
+         # NaN (a broken table) falls back to the deployed value instead of NaN-ing onto the wire.
+         fit = get_law_pedal(self.gas, True, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
+                             delivery_on, self.delivery_ask, hand_over, self.gas_launching,
+                             small_falls=not self.gas_rise_lag, map_on=map_on,
+-                            cruise_map=cruise_on, engine_rpm=engine_rpm)
++                            cruise_map=cruise_on, engine_rpm=engine_rpm, style_w=style_w)
+         self.gas = fit if fit < self._gas_law else self._gas_law
+       else:
+         self.gas = self._gas_law
+diff --git a/opendbc/sunnypilot/car/hyundai/launch_style.py b/opendbc/sunnypilot/car/hyundai/launch_style.py
+new file mode 100644
+index 0000000000..3abfe6d08d
+--- /dev/null
++++ b/opendbc/sunnypilot/car/hyundai/launch_style.py
+@@ -0,0 +1,162 @@
++"""
++Fork (lane launch-style, 2026-12-21): the CAR side of the launch-style latch - the launch pedal ceiling. Default OFF.
++
++The planner (openpilot/sunnypilot/fork/launch_style.py) floors the e2e ask on a qualifying no-lead launch from a held stop.
++Today's pedal launch ceiling (gas_interceptor LOW_SPEED_MAX_GAS_V, standard 0.12 -> 0.20 over 0-5 m/s) sits 100-160 raw
++counts below the owner's own pedal at every speed 0-5 m/s (F-LAUNCH-STYLE-2026-12-21.md §2), so even a perfect ask cannot
++reproduce his launch. Inside the latch the STANDARD-tier ceiling becomes max(shipped, his pedal envelope):
++    interp(v, [0, 0.5, 1.5, 3, 6, 8], [0.15, 0.20, 0.22, 0.23, 0.23, shipped(8 m/s)])
++never above MAX_INTERCEPTOR_GAS (0.35; the panda's raw ceiling is unchanged). 0059's LAUNCH_CEILING_OPEN_ENABLED stays False.
++
++Latch ownership (planner and car layer are separate processes)
++-------------------------------------------------------------
++* The car layer samples /data/launch_style_on ONCE, when its controller is built (card starts with the drive). Absent /
++  unreadable = OFF = this class returns weight 0 on every frame and the pedal law is the deployed one byte for byte.
++  The planner samples the same file on its own, once, at plannerd start: a toggle between the two starts (or a plannerd
++  restart after a toggle) gives planner-ON / car-OFF, where the floored ask runs through the SHIPPED ceiling - a launch
++  somewhat faster than OFF, bounded by shipped authority (review S2). The car's sample is the `launch_style_car start
++  on=` carlog line written at controller build; the planner's is longitudinalPlanSP.launchStyle.enabled on every frame.
++* The planner's latch reaches the car layer as carControlSP.launchStyle (relayed by controlsd only while
++  longitudinalPlanSP is alive and valid). The car latch ARMS only on a RISING edge of that flag, with long control active,
++  the standard tier, NORMAL drive mode, vEgo <= CAR_ARM_V_MAX, no pedal, ESC (TCS11 ABS_ACT) not active and both
++  wheel-speed extremes available. It ENDS on the flag dropping, its OWN hard timeout (CAR_TIMEOUT_S after its own arm,
++  counted in its own 100 Hz frames, whatever the flag says), vEgo >= CAR_V_END, a tier / mode change, long control off, a
++  driver pedal, ESC active, or wheel slip. A stuck-True flag therefore cannot hold the ceiling up for more than
++  CAR_TIMEOUT_S, and cannot re-arm without first going False.
++* Ceiling weight w: 1 while latched. After a SOFT end (the flag dropping at/after CAR_FLAG_HARD_S, timeout, v end, mode
++  change) it BLENDS down to 0 over CAR_BLEND_S (a 4 s exit at ~4 m/s would otherwise step the ceiling 0.23 -> 0.184, ~90
++  raw, in one frame). After a HARD end it is 0 at once: the pedal falls to the shipped ceiling on that frame (falls are
++  never delayed by the pedal limiter). HARD = long off, driver pedal, ESC active, wheel slip, a missing wheel speed, and
++  the flag dropping while the car latch is YOUNGER than CAR_FLAG_HARD_S ("flag_abort", review S1). The relay is one Bool,
++  so the car cannot tell a planner ABORT from the scheduled end by the flag alone; but the planner's scheduled end cannot
++  drop the flag before 4.0 s after its arm (it enters its tail at tau >= 4.0 and the flag falls one planner frame later at
++  the earliest), so an earlier drop is an abort (or a dead / stale planner) and takes the raise away on the same frame. The
++  one early non-abort drop is the planner's v >= 8 m/s tail, where the raise is exactly 0 anyway (style_ceiling).
++Traction: carState.wheelSpeeds is not populated on this car, so the planner cannot see slip; this side reads the four
++WHL_SPD11 wheels (CS.fca11_wheel_min_kph / _max_kph) and ends the latch HARD when max - min > CAR_SLIP_MPS (dry manual
++launches never exceeded 0.742 m/s front-minus-rear over 38 launches; launch-style-build/analysis/GATES-AND-CENSUS.md G6).
++"""
++import os
++
++from opendbc.car import DT_CTRL
++
++LAUNCH_STYLE_ON_FILE = "/data/launch_style_on"
++STYLE_CEIL_BP = [0., 0.5, 1.5, 3., 6., 8.]          # vEgo, m/s
++STYLE_CEIL_V = [0.15, 0.20, 0.22, 0.23, 0.23]        # pedal fraction; the 8 m/s node is the shipped standard ceiling there
++CAR_ARM_V_MAX = 0.5      # m/s: the planner arms at a standstill; the relayed flag arrives within a few car frames
++CAR_TIMEOUT_S = 5.0      # s: the car latch's own hard limit (planner: 4.0 s schedule + <= ~1.3 s fade)
++CAR_BLEND_S = 1.0        # s: soft-end blend of the ceiling weight 1 -> 0
++CAR_FLAG_HARD_S = 3.9    # s: a flag drop on a car latch younger than this is a planner abort -> HARD (review S1). The
++#                          planner's scheduled end cannot drop the flag before 4.0 s (+ one planner frame); 0.1 s margin
++#                          for the relay's arm-vs-end jitter, so the scheduled end keeps the consult's timeout blend.
++CAR_V_END = 8.0          # m/s: the raised ceiling equals the shipped one from here anyway
++CAR_SLIP_MPS = 1.5       # m/s: max - min of the four wheel speeds
++PERSONALITY_STANDARD = 1
++DRIVE_MODE_NORMAL = 1
++CAR_EXIT_REASONS = ("none", "flag_off", "timeout", "v_end", "mode", "long_off", "gas", "brake", "slip", "no_wheels",
++                    "flag_abort", "esp")
++_HARD = {"long_off", "gas", "brake", "slip", "no_wheels", "flag_abort", "esp"}
++
++
++def launch_style_file_on(path: str | None = LAUNCH_STYLE_ON_FILE) -> bool:
++  """True only if the switch file positively exists. Missing path / no /data / any error -> False (OFF)."""
++  if not path:
++    return False
++  try:
++    return os.path.exists(path)
++  except Exception:
++    return False
++
++
++def style_ceiling(v_ego: float, shipped: float, shipped_at_v_end: float, w: float, cap: float) -> float:
++  """The launch ceiling at weight w in [0, 1]: shipped + w * max(0, envelope(v) - shipped), never above cap."""
++  v = float(v_ego)
++  xs = STYLE_CEIL_BP
++  ys = STYLE_CEIL_V + [shipped_at_v_end]
++  if v <= xs[0]:
++    env = ys[0]
++  elif v >= xs[-1]:
++    env = ys[-1]
++  else:
++    env = ys[-1]
++    for i in range(1, len(xs)):
++      if v <= xs[i]:
++        f = (v - xs[i - 1]) / (xs[i] - xs[i - 1])
++        env = ys[i - 1] + f * (ys[i] - ys[i - 1])
++        break
++  return min(cap, shipped + w * max(0., env - shipped))
++
++
++class LaunchStyleCar:
++  """Owned by GasInterceptorCarController. update() once per controller frame; returns the ceiling weight w."""
++
++  def __init__(self, path: str | None = None, on: bool | None = None):
++    self.on = launch_style_file_on(LAUNCH_STYLE_ON_FILE if path is None else path) if on is None else bool(on)
++    self.latch = False
++    self.w = 0.
++    self.frames = 0
++    self.flag_prev = True       # a flag already True when the controller starts is not a rising edge
++    self.exit_reason = "none"
++    self.arms = 0
++    self.events: list[tuple] = []   # (frame, what, reason, v) for the controller's event log; drained by the caller
++
++  def _event(self, ev: tuple) -> None:
++    self.events.append(ev)
++    del self.events[:-16]       # bounded even if nobody drains it
++
++  def update(self, frame: int, flag: bool, active: bool, personality: int, drive_mode: int, v_ego: float,
++             gas: bool, brake: bool, wheel_min_kph, wheel_max_kph, esp: bool = False) -> float:
++    """esp: CS.out.espActive (TCS11 ABS_ACT). The controller always passes it (test_on_esp_active_ends_the_latch_hard pins
++    that through the real create_gas_command); the default only keeps older offline callers working."""
++    if not self.on:
++      return 0.
++    flag = bool(flag)
++    esp = bool(esp)
++    rising = flag and not self.flag_prev
++    self.flag_prev = flag
++    try:
++      slip = (float(wheel_max_kph) - float(wheel_min_kph)) / 3.6
++      wheels_ok = slip == slip   # not NaN
++    except (TypeError, ValueError):
++      slip, wheels_ok = 0., False
++    if self.latch:
++      self.frames += 1
++      end = None
++      if not active:
++        end = "long_off"
++      elif gas:
++        end = "gas"
++      elif brake:
++        end = "brake"
++      elif not wheels_ok:
++        end = "no_wheels"
++      elif slip > CAR_SLIP_MPS:
++        end = "slip"
++      elif esp:
++        end = "esp"
++      elif not flag:
++        end = "flag_abort" if self.frames * DT_CTRL < CAR_FLAG_HARD_S - 1e-9 else "flag_off"
++      elif self.frames * DT_CTRL >= CAR_TIMEOUT_S - 1e-9:
++        end = "timeout"
++      elif int(personality) != PERSONALITY_STANDARD or int(drive_mode or 0) != DRIVE_MODE_NORMAL:
++        end = "mode"
++      elif v_ego >= CAR_V_END:
++        end = "v_end"
++      if end is not None:
++        self.latch = False
++        self.exit_reason = end
++        if end in _HARD:
++          self.w = 0.
++        self._event((frame, "end", end, float(v_ego)))
++    elif (rising and active and int(personality) == PERSONALITY_STANDARD and int(drive_mode or 0) == DRIVE_MODE_NORMAL
++          and v_ego <= CAR_ARM_V_MAX and not gas and not brake and not esp and wheels_ok and slip <= CAR_SLIP_MPS):
++      self.latch = True
++      self.frames = 0
++      self.arms += 1
++      self.exit_reason = "none"
++      self._event((frame, "arm", None, float(v_ego)))
++    if self.latch:
++      self.w = 1.
++    elif self.w > 0.:
++      self.w = max(0., self.w - DT_CTRL / CAR_BLEND_S)
++    return self.w
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_launch_style.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_launch_style.py
+new file mode 100644
+index 0000000000..fe75a0e759
+--- /dev/null
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_launch_style.py
+@@ -0,0 +1,353 @@
++"""lane launch-style (2026-12-21): the car side - the launch pedal ceiling behind the relayed planner latch.
++
++Pins: style weight 0 = the shipped get_personality_ceiling / pedal law bit for bit; the envelope (0.15 .. 0.23, then the
++shipped value at 8 m/s), never below shipped, never above MAX_INTERCEPTOR_GAS, STANDARD tier only; the car latch (own file
++sample, arm only on a RISING planner flag at rest with standard / NORMAL / no pedal / wheel speeds present, its own hard
++timeout, soft ends blend the ceiling down over CAR_BLEND_S, hard ends drop it at once, wheel slip ends it, no re-arm without
++a falling edge); through the real controller: file absent == the shipped controller frame for frame whatever the flag says,
++ON never lowers the pedal, never changes a 0x38D frame, and arms the row-173 rise-lag bypass while it holds.
++"""
++import random
++
++import pytest
++
++from opendbc.car import structs
++from opendbc.sunnypilot.car.hyundai import gas_interceptor as gi
++from opendbc.sunnypilot.car.hyundai import launch_style as lsc
++
++STD, AGG, REL = gi.PERSONALITY_STANDARD, gi.PERSONALITY_AGGRESSIVE, gi.PERSONALITY_RELAXED
++
++
++# --- the ceiling ---------------------------------------------------------------------------------------------------------------
++def test_constants_are_pinned():
++  assert lsc.LAUNCH_STYLE_ON_FILE == "/data/launch_style_on"
++  assert lsc.STYLE_CEIL_BP == [0., 0.5, 1.5, 3., 6., 8.]
++  assert lsc.STYLE_CEIL_V == [0.15, 0.20, 0.22, 0.23, 0.23]
++  assert lsc.CAR_TIMEOUT_S == 5.0 and lsc.CAR_BLEND_S == 1.0 and lsc.CAR_V_END == 8.0 and lsc.CAR_SLIP_MPS == 1.5
++  assert lsc.CAR_FLAG_HARD_S == 3.9                      # review S1: younger flag drops are planner aborts (HARD)
++  assert {"flag_abort", "esp"} <= lsc._HARD and "flag_off" not in lsc._HARD
++  assert gi.LAUNCH_CEILING_OPEN_ENABLED is False         # 0059 stays shipped-off
++  assert gi.LAUNCH_STYLE_SHIPPED_AT_V_END == gi._personality_ceiling(8.0, STD)
++
++
++def test_weight_zero_is_the_shipped_ceiling_bit_for_bit():
++  for p in (AGG, STD, REL, 3, 7):
++    for k in range(0, 4001):
++      v = k * 0.01
++      assert gi.get_personality_ceiling(v, p) == gi.get_personality_ceiling(v, p, 0.) == gi._personality_ceiling(v, p)
++
++
++@pytest.mark.parametrize("v,want", [(0.0, 0.15), (0.5, 0.20), (1.5, 0.22), (3.0, 0.23), (6.0, 0.23)])
++def test_envelope_nodes_at_full_weight(v, want):
++  assert gi.get_personality_ceiling(v, STD, 1.) == pytest.approx(max(want, gi._personality_ceiling(v, STD)))
++
++
++def test_raised_ceiling_bounds():
++  for k in range(0, 4001):
++    v = k * 0.01
++    s = gi._personality_ceiling(v, STD)
++    for w in (0.25, 0.5, 1.0):
++      c = gi.get_personality_ceiling(v, STD, w)
++      assert s <= c <= gi.MAX_INTERCEPTOR_GAS
++      if v >= 8.0:
++        assert c == s                                       # identical from 8 m/s up
++    if v < 8.0:
++      assert gi.get_personality_ceiling(v, STD, 1.) <= 0.2729   # below 8 m/s the envelope tops out at shipped(8 m/s)
++  # the raise at ~4 m/s (the consult's '0.23 -> shipped, ~90 raw' step) is what the soft-end blend walks down
++  assert gi.get_personality_ceiling(4.0, STD, 1.) - gi._personality_ceiling(4.0, STD) == pytest.approx(0.23 - 0.184, abs=1e-6)
++
++
++@pytest.mark.parametrize("p", [AGG, REL, 3])
++def test_other_tiers_are_never_raised(p):
++  for k in range(0, 1000):
++    v = k * 0.01
++    assert gi.get_personality_ceiling(v, p, 1.) == gi._personality_ceiling(v, p)
++
++
++def test_pedal_law_weight_zero_is_shipped_bit_for_bit():
++  rng = random.Random(5)
++  for _ in range(20000):
++    a, v = rng.uniform(-3, 3), rng.uniform(0, 35)
++    for hf in (False, True):
++      assert gi.get_pedal_command(a, v, STD, hf) == gi.get_pedal_command(a, v, STD, hf, 0.)
++      assert gi.get_delivery_pedal_command(a, v, STD, hf) == gi.get_delivery_pedal_command(a, v, STD, hf, 0.)
++      assert gi.get_pedal_map_command(a, v, STD, hf) == gi.get_pedal_map_command(a, v, STD, hf, 0.)
++
++
++# --- the car latch (pure) ---------------------------------------------------------------------------------------------------------
++def _latch(on=True):
++  return lsc.LaunchStyleCar(on=on)
++
++
++def _step(c, f, flag=True, active=True, p=STD, mode=1, v=0.0, gas=False, brake=False, wmin=None, wmax=None, esp=False):
++  wmin = v * 3.6 if wmin is None else wmin
++  wmax = v * 3.6 if wmax is None else wmax
++  return c.update(f, flag, active, p, mode, v, gas, brake, wmin, wmax, esp=esp)
++
++
++def test_file_absent_is_off(tmp_path):
++  c = lsc.LaunchStyleCar(path=str(tmp_path / "launch_style_on"))
++  assert c.on is False
++  for f in range(50):
++    assert c.update(f, f > 2, True, STD, 1, 0.0, False, False, 0.0, 0.0) == 0.
++  assert c.latch is False and c.arms == 0
++
++
++def test_file_present_is_on(tmp_path):
++  (tmp_path / "launch_style_on").write_text("")
++  assert lsc.LaunchStyleCar(path=str(tmp_path / "launch_style_on")).on is True
++
++
++def test_arms_on_a_rising_flag_only():
++  c = _latch()
++  assert _step(c, 0, flag=True) == 0.          # True at controller start is not a rising edge
++  assert _step(c, 1, flag=False) == 0.
++  assert _step(c, 2, flag=True) == 1. and c.latch and c.arms == 1
++
++
++@pytest.mark.parametrize("kw", [dict(active=False), dict(p=AGG), dict(p=REL), dict(mode=0), dict(mode=3), dict(v=0.51),
++                                dict(gas=True), dict(brake=True), dict(wmin=None, wmax=float("nan")),
++                                dict(wmin=0.0, wmax=6.0), dict(esp=True)])
++def test_each_car_gate_blocks_the_arm(kw):
++  c = _latch()
++  _step(c, 0, flag=False)
++  if "wmax" in kw and kw["wmax"] != kw["wmax"]:
++    w = c.update(1, True, True, STD, 1, 0.0, False, False, None, None)
++  else:
++    w = _step(c, 1, flag=True, **kw)
++  assert w == 0. and not c.latch, kw
++
++
++def test_hard_timeout_with_a_stuck_flag_and_no_rearm_without_a_falling_edge():
++  c = _latch()
++  _step(c, 0, flag=False)
++  ws = [_step(c, f, flag=True, v=min(7.0, 0.01 * f)) for f in range(1, 1200)]
++  n_full = sum(1 for w in ws if w == 1.)
++  assert n_full == int(lsc.CAR_TIMEOUT_S / 0.01)          # 5.0 s of full weight, then the blend
++  assert c.exit_reason == "timeout" and c.arms == 1
++  assert ws[-1] == 0.
++
++
++def test_soft_end_blends_down_over_one_second():
++  # the planner's SCHEDULED end: its flag falls one planner frame after tau 4.0 s at the earliest (car age ~4.05 s)
++  c = _latch()
++  _step(c, 0, flag=False)
++  assert _step(c, 1, flag=True, v=0.0) == 1.                # armed at rest (car age 0 on frame 1)
++  for f in range(2, 406):
++    assert _step(c, f, flag=True, v=2.0) == 1.
++  ws = [_step(c, f, flag=False, v=2.0) for f in range(406, 565)]
++  assert c.exit_reason == "flag_off"
++  assert all(0 <= ws[k - 1] - ws[k] <= 0.01 + 1e-12 for k in range(1, len(ws)))
++  assert ws[0] == pytest.approx(0.99) and ws[99] == 0.
++
++
++@pytest.mark.parametrize("age_frames,hard", [(1, True), (100, True), (245, True), (389, True), (390, False), (405, False),
++                                             (480, False)])
++def test_flag_drop_on_a_young_latch_is_a_hard_end(age_frames, hard):
++  """review S1: the relay is one Bool, but the planner's scheduled end cannot drop the flag before 4.0 s, so a drop on a
++  car latch younger than CAR_FLAG_HARD_S (3.9 s) is a planner ABORT: the raise goes on the same frame. Older = the
++  scheduled end: the consult's 1 s blend is kept."""
++  c = _latch()
++  _step(c, 0, flag=False)
++  assert _step(c, 1, flag=True, v=0.0) == 1.
++  for f in range(2, 1 + age_frames):
++    assert _step(c, f, flag=True, v=3.0) == 1.
++  w = _step(c, 1 + age_frames, flag=False, v=3.0)            # car age = age_frames * 10 ms on this frame
++  assert not c.latch
++  if hard:
++    assert w == 0. and c.exit_reason == "flag_abort"
++  else:
++    assert w == pytest.approx(0.99) and c.exit_reason == "flag_off"
++
++
++def test_young_flag_drop_then_a_new_rising_edge_rearms_only_at_rest():
++  c = _latch()
++  _step(c, 0, flag=False)
++  _step(c, 1, flag=True, v=0.0)
++  assert _step(c, 2, flag=False, v=0.3) == 0. and c.exit_reason == "flag_abort"
++  assert _step(c, 3, flag=True, v=0.3) == 1. and c.arms == 2    # a flicker at rest may re-arm (inside the 0.20 envelope)
++  assert _step(c, 4, flag=False, v=0.6) == 0.
++  assert _step(c, 5, flag=True, v=0.6) == 0. and c.arms == 2    # not while moving
++
++
++@pytest.mark.parametrize("kw,reason", [(dict(active=False), "long_off"), (dict(gas=True), "gas"), (dict(brake=True), "brake"),
++                                       (dict(wmin=10.0, wmax=16.0), "slip"), (dict(esp=True), "esp"),
++                                       (dict(flag=False), "flag_abort")])
++def test_hard_ends_drop_the_weight_at_once(kw, reason):
++  c = _latch()
++  _step(c, 0, flag=False)
++  assert _step(c, 1, flag=True, v=0.0) == 1.                # armed at rest
++  for f in range(2, 50):
++    assert _step(c, f, flag=True, v=3.0) == 1.
++  assert _step(c, 50, **{**dict(flag=True, v=3.0), **kw}) == 0.
++  assert c.exit_reason == reason and not c.latch
++
++
++def test_slip_threshold():
++  c = _latch()
++  _step(c, 0, flag=False)
++  _step(c, 1, flag=True, v=0.0)
++  assert _step(c, 2, flag=True, v=3.0, wmin=10.8, wmax=10.8 + 1.5 * 3.6 - 0.01) == 1.   # just under 1.5 m/s
++  assert _step(c, 3, flag=True, v=3.0, wmin=10.8, wmax=10.8 + 1.5 * 3.6 + 0.05) == 0.   # just over
++
++
++def test_speed_and_mode_ends_are_soft():
++  for kw, reason in ((dict(v=8.0), "v_end"), (dict(mode=3), "mode"), (dict(p=AGG), "mode")):
++    c = _latch()
++    _step(c, 0, flag=False)
++    _step(c, 1, flag=True, v=0.0)
++    w = _step(c, 2, flag=True, **{**dict(v=4.0), **kw})
++    assert c.exit_reason == reason and w == pytest.approx(0.99)
++
++
++def test_events_are_bounded():
++  c = _latch()
++  for f in range(2000):
++    _step(c, f, flag=(f // 3) % 2 == 0, v=0.0)
++  assert len(c.events) <= 16
++
++
++# --- through the real controller ---------------------------------------------------------------------------------------------------
++def _controller(tmp_path, on, fca11="0", bypass_file=False):
++  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
++  CarInterface, CP, CP_SP = _get_ci_fca11(fca11)
++  CI = CarInterface(CP, CP_SP)
++  CI.CC.gas_rise_lag = True                                     # the car runs HyundaiGasRiseLag = 1
++  CI.CC.hold_fit = True                                         # ... and HyundaiPedalHoldFit = 1
++  d = tmp_path / ("on" if on else "off")
++  d.mkdir(exist_ok=True)
++  if bypass_file:
++    (d / "launch_lag_bypass_on").write_text("")
++  CI.CC.launch_lag_bypass_enable = gi.LaunchLagBypassEnable(path=str(d / "launch_lag_bypass_on"))
++  if on:
++    (d / "launch_style_on").write_text("")
++  CI.CC.launch_style = lsc.LaunchStyleCar(path=str(d / "launch_style_on"))
++  assert CI.CC.launch_style.on is on
++  return CI
++
++
++def _drive(CI, seq, personality=STD, mode=1, esp_at=None):
++  """seq: (accel, vEgo, gas, brake, flag). Returns per frame: pedal word, 0x38D payloads, published gas, style w, lag latch.
++  esp_at: CS.out.espActive is True from that frame on."""
++  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
++  cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
++  out = []
++  for f, (accel, v, gas, brake, flag) in enumerate(seq):
++    cc = structs.CarControl()
++    cc.enabled = cc.latActive = cc.longActive = True
++    cc.actuators.accel = accel
++    cs.out.vEgo = v
++    cs.out.gasPressed = gas
++    cs.out.brakePressed = brake
++    cs.out.espActive = esp_at is not None and f >= esp_at
++    cs.fca11_wheel_min_kph = cs.fca11_wheel_max_kph = v * 3.6
++    sends = CI.CC.create_gas_command(cc.as_reader(), cs, f, 0, personality, mode, flag)
++    d = [bytes(dat) for addr, dat, _ in sends if addr in (0x200, 0x700)]
++    b = tuple(bytes(dat) for addr, dat, _ in sends if addr == 0x38D)
++    out.append(((d[0][0] << 8) | d[0][1] if d else None, b, float(CI.CC.gas), float(CI.CC.launch_style.w),
++                bool(CI.CC._lag_launch)))
++  return out
++
++
++def _launch(n=600, a_veh=2.0, ask_max=2.0, hold=40, flag_at=5, flag_off_at=None):
++  seq, v = [], 0.0
++  for k in range(n):
++    ask = min(ask_max, 0.25 + 3.0 * k * 0.01)
++    if k >= hold:
++      v += a_veh * 0.01
++    flag = flag_at <= k and (flag_off_at is None or k < flag_off_at)
++    seq.append((ask, v, False, False, flag))
++  return seq
++
++
++def test_file_absent_is_the_shipped_controller_whatever_the_flag_says(tmp_path):
++  rng = random.Random(11)
++  seqs = [_launch(), _launch(flag_off_at=300)]
++  for _ in range(4):
++    v, s = 0.0, []
++    for _k in range(800):
++      v = max(0.0, v + rng.uniform(-0.03, 0.05))
++      s.append((rng.uniform(-0.6, 2.0), v, rng.random() < 0.01, rng.random() < 0.005, rng.random() < 0.5))
++    seqs.append(s)
++  for s in seqs:
++    a = _drive(_controller(tmp_path, False), s)
++    b = _drive(_controller(tmp_path, False), [x[:4] + (False,) for x in s])
++    assert [x[:3] for x in a] == [x[:3] for x in b]
++    assert all(x[3] == 0. for x in a)
++
++
++def test_on_raises_the_launch_pedal_never_lowers_it_and_never_touches_0x38d(tmp_path):
++  s = _launch()
++  off = _drive(_controller(tmp_path, False), s)
++  on = _drive(_controller(tmp_path, True), s)
++  assert [x[1] for x in on] == [x[1] for x in off]                 # brake frames identical
++  assert all(x[2] >= y[2] - 1e-12 for x, y in zip(on, off))       # pedal never below OFF
++  assert any(x[2] > y[2] + 0.01 for x, y in zip(on, off))         # and higher somewhere in the launch
++  for (pw, _b, g, w, _l), (accel, v, *_r) in zip(on, s):
++    # the controller's CarState carries vEgo as float32: compare at 1e-6
++    assert g <= gi.get_personality_ceiling(v, STD, w) + 1e-6 and g <= gi.MAX_INTERCEPTOR_GAS
++
++
++def test_on_but_flag_never_rises_is_off(tmp_path):
++  s = [x[:4] + (False,) for x in _launch()]
++  off = _drive(_controller(tmp_path, False), s)
++  on = _drive(_controller(tmp_path, True), s)
++  assert [x[:3] for x in on] == [x[:3] for x in off]
++
++
++@pytest.mark.parametrize("p,mode", [(AGG, 1), (REL, 1), (STD, 3), (STD, 2), (STD, 0)])
++def test_on_other_tiers_and_modes_are_unchanged(tmp_path, p, mode):
++  s = _launch()
++  off = _drive(_controller(tmp_path, False), s, p, mode)
++  on = _drive(_controller(tmp_path, True), s, p, mode)
++  assert [x[:3] for x in on] == [x[:3] for x in off]
++
++
++def test_on_the_style_latch_arms_the_rise_lag_bypass(tmp_path):
++  s = _launch()
++  on = _drive(_controller(tmp_path, True), s)
++  off = _drive(_controller(tmp_path, False), s)
++  assert any(x[4] for x in on)                       # the bypass latched during the style latch (row 173 file absent)
++  assert not any(x[4] for x in off)                  # file absent: the row-173 bypass is dead code
++
++
++def test_on_flag_drop_blends_the_ceiling(tmp_path):
++  # the scheduled end: the car arms on frame 5, the flag falls at car age 4.05 s (the earliest the planner's tail allows)
++  s = _launch(n=700, flag_off_at=410)
++  on = _drive(_controller(tmp_path, True), s)
++  ws = [x[3] for x in on]
++  k = 410
++  assert ws[k - 1] == 1. and 0.98 < ws[k] < 1.
++  assert all(0 <= ws[i - 1] - ws[i] <= 0.01 + 1e-12 for i in range(k, k + 120))
++
++
++def _shipped_ok(rows, seq, k0, k1):
++  """published gas <= the SHIPPED standard ceiling (style weight 0) on frames k0..k1-1 (float32 vEgo: 1e-6)."""
++  return all(rows[k][2] <= gi.get_personality_ceiling(seq[k][1], STD) + 1e-6 for k in range(k0, k1))
++
++
++def test_on_early_flag_drop_takes_the_raise_away_on_the_same_frame(tmp_path):
++  """review S1: a planner ABORT (flag drop at car age 2.45 s) is a HARD end - no 1 s blend above the shipped ceiling."""
++  s = _launch(n=700, flag_off_at=250)
++  CI = _controller(tmp_path, True)
++  on = _drive(CI, s)
++  ws = [x[3] for x in on]
++  assert ws[249] == 1. and ws[250] == 0. and all(w == 0. for w in ws[250:])
++  assert CI.CC.launch_style.exit_reason == "flag_abort"
++  assert any(on[k][2] > gi.get_personality_ceiling(s[k][1], STD) + 0.005 for k in range(100, 250))   # it was raised
++  assert _shipped_ok(on, s, 250, 700)                                                                # and is not now
++
++
++def test_on_esp_active_ends_the_latch_hard(tmp_path):
++  """review S1: CS.out.espActive (TCS11 ABS_ACT) is a HARD car end, read by the real create_gas_command."""
++  s = _launch(n=500)
++  CI = _controller(tmp_path, True)
++  on = _drive(CI, s, esp_at=200)
++  ws = [x[3] for x in on]
++  assert ws[199] == 1. and ws[200] == 0. and all(w == 0. for w in ws[200:])
++  assert CI.CC.launch_style.exit_reason == "esp"
++  assert _shipped_ok(on, s, 200, 500)
++  # ESC already active at the rising edge: never arms
++  CI2 = _controller(tmp_path, True)
++  on2 = _drive(CI2, s, esp_at=0)
++  assert all(x[3] == 0. for x in on2) and CI2.CC.launch_style.arms == 0

@@ -28,12 +28,16 @@ class DesireHelper:
     self.alc = AutoLaneChangeController(self)
     self.lane_turn_controller = LaneTurnController(self)
     self.lane_turn_direction = TurnDirection.none
+    # lane TA turn gate: what the model gets. model_turn_direction is the turn direction the model has (published as
+    # laneTurnDirection); model_desire is desire minus a turn desire the gate is deferring (never a lane-change desire then).
+    self.model_turn_direction = TurnDirection.none
+    self.model_desire = log.Desire.none
 
   @staticmethod
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
-  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False):
+  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False, plan_v=None):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
@@ -103,5 +107,15 @@ class DesireHelper:
           self.desire = log.Desire.laneChangeLeft
         elif self.lane_change_direction == LaneChangeDirection.right:
           self.desire = log.Desire.laneChangeRight
+
+    # lane TA turn gate: only the model's input (and the published turn direction) change; desire, lane_turn_direction and
+    # the lane-change state are as before. With LaneTurnDesire off, lane_turn_direction is none on every frame, so
+    # model_turn_direction is none and model_desire == desire.
+    self.model_turn_direction = self.lane_turn_controller.gate_turn_direction(
+      self.lane_turn_direction, getattr(carstate, 'standstill', True), v_ego, plan_v, carstate.leftBlinker or carstate.rightBlinker)
+    if self.lane_turn_direction != TurnDirection.none:
+      self.model_desire = TURN_DESIRES[self.model_turn_direction]
+    else:
+      self.model_desire = self.desire
 
     self.alc.update_state()

@@ -76,7 +76,9 @@ def get_usb_state() -> list[dict]:
   return devices
 
 
-def set_usb_state(device_state, devices: list[dict]) -> None:
+def set_usb_state(device_state, devices: list[dict], connected: bool | None = None) -> None:
+  """connected: the USB-C cable state as the caller last read it. hardwared passes its SensorSampler's reading so its
+  2 Hz deviceState thread never reads sysfs here (2026-12-12 fork); None reads typec_cc_orientation here, as before."""
   entries = device_state.usbState.init('devices', len(devices))
 
   chestnut_present = False
@@ -95,4 +97,4 @@ def set_usb_state(device_state, devices: list[dict]) -> None:
       chestnut_present = True
 
   device_state.chestnutPresent = chestnut_present
-  device_state.usbState.connected = cable_connected()
+  device_state.usbState.connected = cable_connected() if connected is None else connected
