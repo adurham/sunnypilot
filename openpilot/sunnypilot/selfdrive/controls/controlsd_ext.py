@@ -13,6 +13,7 @@ from opendbc.car import structs
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.fork.launch_style import relay_launch_style
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
@@ -31,7 +32,9 @@ class ControlsExt(ModelStateBase):
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
     cloudlog.info("controlsd_ext got CarParamsSP")
 
-    self.sm_services_ext = ['radarState', 'selfdriveStateSP', 'carStateSP']
+    # fork (lane launch-style 2026-12-21): + longitudinalPlanSP, for the launch latch relayed into carControlSP.launchStyle
+    # (only read per service - controlsd never runs an all-services check, so no other valid/alive decision can change)
+    self.sm_services_ext = ['radarState', 'selfdriveStateSP', 'carStateSP', 'longitudinalPlanSP']
     self.pm_services_ext = ['carControlSP']
 
   def initialize_lateral_control(self, lac, CI, dt):
@@ -113,6 +116,10 @@ class ControlsExt(ModelStateBase):
     # the pedal map (and so the delivered decel for a given lift) changes with the drive mode, so the law must know
     # which mode it is in. 0 = unknown (no carStateSP yet), which the car layer treats as "keep the deployed law".
     CC_SP.driveMode = int(sm['carStateSP'].driveMode) if sm.seen.get('carStateSP') else 0
+    # fork (lane launch-style 2026-12-21): relay the planner's launch latch (SENDER plannerd, longitudinalPlanSP.launchStyle)
+    # to the car layer's launch pedal ceiling (RECEIVER opendbc hyundai/launch_style.py). False unless the plan message is
+    # alive and valid - a stale or dead planner never holds the ceiling up. Always False with the switch OFF.
+    CC_SP.launchStyle = relay_launch_style(sm)
 
     return CC_SP
 

@@ -24,9 +24,11 @@ from openpilot.sunnypilot.fork.stop_commit import StopCommit
 from openpilot.sunnypilot.fork.no_close import NoCloseCap
 from openpilot.sunnypilot.fork.min_gap_floor import MinGapFloor
 from openpilot.sunnypilot.fork.gas_trim import GasTrim
-from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold, finite_or_none
+from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold, finite_or_none, LAUNCH_CONFIRM_FRAMES
 from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_DRIVE_MODES, cruise_delivery_ceiling
 from openpilot.sunnypilot.fork.curve_speed import CurveSpeedPreview
+from openpilot.sunnypilot.fork.launch_style import LaunchStyle, LaunchInputs, nearest_lead_d, plan_speed_at, PLAN_T4, \
+  EXIT_REASONS, IDLE as LS_IDLE
 
 DRIVER_GO_BUTTONS = ('resumeCruise', 'accelCruise')  # fork (lane G1): RES / SET+ = "go" (selfdrive/car/cruise.py:220)
 # fork (0063, review D2): LOG-ONLY telemetry of the cruise-delivery ceiling binding (cloudlog, no message field). An
@@ -180,6 +182,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # fork (lane L1, 2026-12-12): slow down before a curve the model can see (fork/curve_speed.py; file switch
     # /data/curve_speed_preview = 1|2, read once here, default OFF). SCC-V yields only while the stage holds a curve.
     self.curve_speed = CurveSpeedPreview(scc_vision=self.scc.vision)
+    # fork (lane launch-style, 2026-12-21): the owner's no-lead take-off as a floor on the e2e candidate after a released
+    # held stop (fork/launch_style.py; FILE switch /data/launch_style_on, read once here, default OFF). OFF: no message
+    # field is read for it and the e2e candidate is passed through as the same object.
+    self.launch_style = LaunchStyle()
+    self._ls_err_logged = False
+    self._ls_eng_open = False   # an engagement at standstill is being confirmed (10 go frames, consult amendment 4)
+    self._ls_eng_go = 0
     # fork (2026-11-19): LOG-ONLY planner telemetry, published on longitudinalPlanSP.noClose (custom.capnp) every frame.
     # Written in update() and read only by publish_fork_plan_log(); no control path reads them, so they cannot change
     # the ask. The offline reviews had to rebuild these from longitudinalPlan.speeds/accels + modelV2.
@@ -350,6 +359,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                                               action_t=action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
+    self.launch_style.log_raw = output_a_target_e2e  # fork (lane launch-style): log-only, the raw model ask read above
     # fork (cycle 1): far-lead e2e gate. Applied to the RAW e2e value, before the turn limit (raising e2e after the
     # turn limit would delete curve braking). Raise-only: never lowers e2e, never touches the MPC/cruise candidates.
     output_a_target_e2e = self.update_e2e_gate(sm['radarState'].leadOne, v_ego, output_a_target_e2e,
@@ -374,6 +384,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
+    # fork (lane launch-style, 2026-12-21): the launch floor on the e2e candidate - after the far-lead gate, the turn limit
+    # and AccelBoost, BEFORE the stop commitment, the min() and NoClose (so the MPC, a stop commitment and the cap still
+    # bind). OFF (no /data/launch_style_on at plannerd start): not evaluated, no message field read, same object.
+    if self.launch_style.enabled:
+      output_a_target_e2e = self._launch_style_floor(sm, output_a_target_e2e, v_ego, steer_angle_without_offset,
+                                                     output_a_target_mpc, self.a_cruise, not reset_state)
+    else:
+      self.launch_style.log_e2e_in = self.launch_style.log_e2e_out = output_a_target_e2e   # log-only
+    _ls_e2e_pre_commit = output_a_target_e2e
     # fork (17c): no-lead stop-approach commitment (sunnypilot/fork/stop_commit.py, param StopApproachCommit, default
     # OFF = identity). Applied to the FINAL e2e candidate (after gate / turn limit / boost, so nothing downstream can
     # raise it back); only ever deepens it, never touches the MPC or cruise candidates.
@@ -427,10 +446,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.standstill_launch.in_driver_go = _driver_go  # call below keeps the shipped 6 positional args). gas / brake: the
     self.standstill_launch.in_gas = _gas              # go-ahead survives the reset its own gas press causes, a brake
     self.standstill_launch.in_brake = _blinker and bool(_cs.brakePressed)  # takes it back (sign-off 8 SF2)
+    _ls_held_before = self.standstill_launch.held   # fork (lane launch-style): the debounce's state before this frame
     self.output_should_stop, output_a_target = self.standstill_launch.update(self.output_should_stop, output_a_target,
                                                                              sm['carState'].standstill, not reset_state,
                                                                              finite_or_none(v_ego),
                                                                              model_plan_travel(sm['modelV2'].position.x))
+    # fork (lane launch-style): arm on the debounce's release of a held stop, or abort on what the stages after the floor
+    # did this frame (a published stop, NoClose capping, the stop commitment deepening). Never changes this frame's ask.
+    if self.launch_style.enabled:
+      self._launch_style_post(_ls_held_before, sm['carState'].standstill,
+                              output_a_target_e2e < _ls_e2e_pre_commit, not reset_state)
+    self.launch_style.log_mpc = output_a_target_mpc     # log-only (longitudinalPlanSP.launchStyle), values computed above
+    self.launch_style.log_cruise = self.a_cruise
     # fork (0063, cruise delivery lane ON, NORMAL drive mode only): a positive ask never exceeds what the pedal map can
     # deliver at the 0.35 pedal cap (cruise_delivery_ceiling: no bound up to 19 m/s, then the map's cap row minus a
     # margin). min() with a positive ceiling only ever LOWERS a positive ask, so a brake / coast frame, the no_close
@@ -478,6 +505,90 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     pm.send('longitudinalPlan', plan_send)
 
     self.publish_longitudinal_plan_sp(sm, pm)
+
+  def _launch_style_floor(self, sm, e2e, v_ego, steer_deg, mpc, cruise, active):
+    """fork (lane launch-style): read this frame's inputs and step the latch's floor (fork/launch_style.py). Called only
+    with the feature ON. Any exception passes the e2e candidate through unmodified and turns the feature OFF for the drive."""
+    ls = self.launch_style
+    prev = ls.state
+    try:
+      cs = sm['carState']
+      md = sm['modelV2']
+      rs = sm['radarState']
+      vx = md.velocity.x
+      v_end = float(vx[-1]) if len(vx) else None
+      v_end = v_end if v_end is not None and math.isfinite(v_end) else None
+      v4 = plan_speed_at(vx, md.velocity.t, PLAN_T4)
+      pers = sm['selfdriveState'].personality
+      inp = LaunchInputs(active=bool(active), v_ego=float(v_ego), standstill=bool(cs.standstill),
+                         raw=float(md.action.desiredAcceleration), model_stop=bool(md.action.shouldStop),
+                         v4=v4, v_end=v_end, curv=float(md.action.desiredCurvature), steer=float(steer_deg),
+                         blinker=bool(cs.leftBlinker or cs.rightBlinker), gas=bool(cs.gasPressed),
+                         brake=bool(cs.brakePressed), gear_drive=(str(cs.gearShifter) == 'drive'),
+                         personality=int(getattr(pers, 'raw', pers)), drive_mode=int(sm['carStateSP'].driveMode),
+                         lead_d=nearest_lead_d(rs.leadOne, rs.leadTwo), esp=bool(cs.espActive),
+                         mpc=float(mpc), cruise=float(cruise),
+                         steer_ratio=float(self.CP.steerRatio), wheelbase=float(self.CP.wheelbase))
+      ls.log_v4 = v4 if v4 is not None else float('nan')
+      ls.log_vend = v_end if v_end is not None else float('nan')
+      out = ls.step_floor(e2e, inp)
+      if prev != LS_IDLE and ls.state == LS_IDLE:
+        self._launch_style_event('launch_style_end', inp)
+      return out
+    except Exception as e:
+      self._launch_style_failed(e)
+      return e2e
+
+  def _launch_style_post(self, held_before, standstill, stop_commit_deepened, active) -> None:
+    """fork (lane launch-style): arm on the standstill debounce's release of a held stop (its STANDSTILL rule: never the
+    roll-in rule, never a moving car), or - for an engagement AT a standstill, which the debounce never sees (the planner
+    was reset, so nothing is held) - on the SAME 10-frame confirm: 10 consecutive published go frames since the engagement
+    with the car still at standstill (consult amendment 4). Or abort on what the stages after the floor did this frame.
+    Never changes this frame's ask."""
+    ls = self.launch_style
+    prev = ls.state
+    try:
+      sl = self.standstill_launch
+      release = bool(held_before and not self.output_should_stop and not sl.holding and not sl.run_rollin
+                     and sl.go_frames >= LAUNCH_CONFIRM_FRAMES and standstill)
+      if not active:
+        self._ls_eng_open, self._ls_eng_go = True, 0     # reset: the next engagement starts a confirm window
+      elif self._ls_eng_open:
+        if not standstill or self.output_should_stop:
+          self._ls_eng_open = False                      # moved, or a stop was published (the debounce owns it now)
+        else:
+          self._ls_eng_go += 1
+          if self._ls_eng_go >= LAUNCH_CONFIRM_FRAMES:
+            release = True
+            self._ls_eng_open = False                    # one try per engagement
+      ls.step_post(release, bool(self.output_should_stop), float(self.no_close.factor) < 1., bool(stop_commit_deepened))
+      if prev == LS_IDLE and ls.state != LS_IDLE:
+        self._launch_style_event('launch_style_arm', ls.inp)
+      elif prev != LS_IDLE and ls.state == LS_IDLE:
+        self._launch_style_event('launch_style_end', ls.inp)
+    except Exception as e:
+      self._launch_style_failed(e)
+
+  def _launch_style_event(self, name, inp) -> None:
+    """One cloudlog event per arm / end (rare: at most two per launch). Never raises."""
+    try:
+      ls = self.launch_style
+      cloudlog.event(name, reason=EXIT_REASONS[ls.exit_reason], arms=int(ls.arms), tau=round(float(ls.tau), 2),
+                     v=round(float(inp.v_ego), 2) if inp is not None else None,
+                     raw=round(float(inp.raw), 3) if inp is not None else None, raw_peak=round(float(ls.raw_peak), 3),
+                     v4=round(float(ls.log_v4), 2), mpc=round(float(ls.log_mpc), 3))
+    except Exception:
+      pass
+
+  def _launch_style_failed(self, e) -> None:
+    self.launch_style.fail()
+    if not self._ls_err_logged:
+      self._ls_err_logged = True
+      try:
+        cloudlog.error("fork: launch style latched OFF for this drive after an error (%s); the plan is unaffected",
+                       type(e).__name__, exc_info=e)
+      except Exception:
+        pass
 
   def _note_cruise_ceiling(self, ask: float, ceiling: float, v_ego: float) -> None:
     """fork (0063, review D2): LOG-ONLY telemetry of the cruise-delivery ceiling (lane ON, NORMAL). Counts the planner
@@ -585,6 +696,48 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                          "are not logged", type(e).__name__, exc_info=e)
         except Exception:
           pass   # the log line is best-effort: nothing in this function may raise
+    # fork (lane launch-style 2026-12-21): LOG-ONLY launch-floor state (custom.capnp LongitudinalPlanSP.launchStyle). Same
+    # three layers as the noClose fill above: convert + range-check first, write with a reset-on-failure, the whole body
+    # (log call included) guarded. `latched` is ALSO what controlsd relays to the car layer (carControlSP.launchStyle): a
+    # failed fill leaves the schema default False there, which is the safe side (the car layer then does nothing).
+    try:
+      ls = self.launch_style
+      lv = {
+        'enabled': bool(ls.enabled),
+        'state': int(ls.state),
+        'latched': bool(ls.latched),
+        'tau': float(ls.tau),
+        'rawAccel': float(ls.log_raw),
+        'rawPeak': float(ls.raw_peak),
+        'e2ePreFloor': float(ls.log_e2e_in),
+        'floor': float(ls.floor),
+        'e2eOut': float(ls.log_e2e_out),
+        'mpcAccel': float(ls.log_mpc),
+        'cruiseAccel': float(ls.log_cruise),
+        'planV4': float(ls.log_v4),
+        'planVEnd': float(ls.log_vend),
+        'exitReason': int(ls.exit_reason),
+        'arms': int(ls.arms),
+        'failed': bool(ls.failed),
+      }
+      for key, hi in (('state', 255), ('exitReason', 255), ('arms', 65535)):
+        if not 0 <= lv[key] <= hi:
+          raise ValueError(f'{key} out of range: {lv[key]}')
+      lsf = plan_sp.launchStyle
+      try:
+        for key, value in lv.items():
+          setattr(lsf, key, value)
+      except Exception:
+        plan_sp.init('launchStyle')
+        raise
+    except Exception as e:
+      if not self._ls_err_logged:
+        self._ls_err_logged = True
+        try:
+          cloudlog.error("fork: launchStyle log fields not filled (%s); the plan publish is unaffected", type(e).__name__,
+                         exc_info=e)
+        except Exception:
+          pass
     # fork (lane-zeroask 2026-11-27): the gas trim's own state. Its own try/except for the same reason as the block
     # above: a cereal build that predates the field must publish the plan unchanged, never take it down.
     try:
