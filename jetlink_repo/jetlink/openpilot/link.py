@@ -194,6 +194,27 @@ def cable_carrier() -> tuple[str, str]:
   return 'unknown', f"the owner's record says medium {medium!r}"
 
 
+# what a link-not-ready line adds over a phone's cable whose USB Ethernet
+# adapter has no carrier: the comma listens and nothing is linked at the far
+# end of the wire (the phone, its own adapter, or the cable between them)
+NO_CARRIER = '; the Ethernet adapter has no carrier (nothing linked at the far end)'
+
+
+def no_carrier() -> str:
+  """NO_CARRIER when the owner's live record says the phone's cable is a USB
+  Ethernet adapter whose carrier is down, else ''. A tmpfs read, for a retry's
+  line on the join thread; never raises."""
+  try:
+    record = gadget.owner_status()
+    if record is None or not gadget.owner_alive(record) or record.get('medium') != 'eth':
+      return ''
+    eth = record.get('eth')
+    carrier = eth.get('carrier') if isinstance(eth, dict) else None
+    return NO_CARRIER if carrier is not None and not carrier else ''
+  except Exception:
+    return ''
+
+
 def drive_gate(parts, client) -> str | None:
   """Why the large model may not drive over `client`'s link, or None when it
   may: the joining model's drive gate (JoiningModelState `shadow`).
@@ -376,7 +397,10 @@ def connect_patiently(link: Link):
       # nothing is held here: this is a gadget we could not open at all,
       # usually a provisioning run still finishing an exchange on the endpoints
       raise last if last is not None else TimeoutError("could not open the link")
-    link.log.warning("jetlink: link not ready (%s), retrying", last)
+    if carrier := no_carrier():
+      link.log.warning("jetlink: link not ready (%s), retrying%s", last, carrier)
+    else:
+      link.log.warning("jetlink: link not ready (%s), retrying", last)
     time.sleep(CONNECT_DELAY)
 
 

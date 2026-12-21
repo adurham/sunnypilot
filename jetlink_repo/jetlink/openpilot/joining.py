@@ -51,6 +51,15 @@ driver sees or a hand-back reads moves. SHADOW_LET_GO_MAX let-gos and it is off
 until modeld restarts, and none is swapped in while modeld still drops frames
 (SHADOW_SWAP_DROP_RATIO).
 
+With the adapter's shadow_while_engaged() saying True (interface.ModelSide;
+asked with the gate, once per link that runs in shadow, on the join thread;
+a raise or any other answer is no), that shadow is also swapped in, and back
+in after a let-go, on a frame something IS in control: it never publishes and
+the small model drives every frame, so the window below, which keeps a
+DRIVING swap off the plan, is not its to wait for; its own budgets are, and a
+swap back in while something is in control waits SHADOW_ENGAGED_RETRY after
+its last let-go. A link that may drive is never asked and keeps the window.
+
 Two rules the swap keeps:
 
 - tinygrad work happens on modeld's thread. The joining thread does link IO
@@ -60,7 +69,8 @@ Two rules the swap keeps:
   planned path, and the swap costs a frame or two. The adapter says before
   every frame whether anything is in control (in_control), from openpilot's
   own messages; standstill alone is not enough, longitudinal control may still
-  hold the brake.
+  hold the brake. (A shadow, which never steers, only with the adapter's
+  shadow_while_engaged(), above.)
 """
 from __future__ import annotations
 
@@ -124,8 +134,11 @@ DROP_LIMIT = 0.0075
 # fallback frame would pay (25 dropped frames, commIssue) if the large model
 # drove from frame one. Nothing is in control at a modeld start
 SMALL_WARMUP_FRAMES = 3
-# the panel's line while a ready link waits for the window
-READY = 're-engage to switch'
+# the panel's line while a ready link waits for the window: a frame with
+# nothing in control, openpilot's or MADS's (in_control). A re-engage alone
+# does not open it while MADS stays on, so the line does not tell the driver
+# to re-engage
+READY = 'switches when openpilot and MADS are both off'
 # and while the large model runs in shadow (the drive gate)
 SHADOW = 'running in shadow, not driving'
 # why a demote happened, as the log says it
@@ -226,6 +239,19 @@ SHADOW_SWAP_DROP_RATIO = DROP_LIMIT / 2
 SHADOW_OFF = 'not running in shadow again until modeld restarts'
 # and while it rests between streaks (SHADOW_REST_QUIET), which comes back
 SHADOW_REST = 'the large model in shadow is resting; it tries again shortly'
+# A shadow the adapter lets run while something is in control
+# (shadow_while_engaged): after a let-go of the shadow, or a build of it that
+# failed, its next swap on a frame with something in control waits at least
+# this long, not the quick retry (REJOIN_DELAY_QUICK): a marginal phone costs
+# at most a swap and a let-go every few seconds while the car is driven, and
+# the streak, rests and run budget above bound the run as before. A swap with
+# nothing in control is not held back by it
+SHADOW_ENGAGED_RETRY = 5.0
+# a ready link that waits for nothing in control says so this often, with how
+# long it has been ready and what is in control (control_said); the first
+# line once it has waited this long. A drive with MADS on all the way is a
+# drive of this line, not of silence
+GATED_LOG_PERIOD = 60.0
 # The warm hand-back (JoiningModelState(warm_handback=True); off by default,
 # and off is main's frame path call for call). A hand-back resets the small
 # model, and its first frames from the reset plan whatever their empty history
@@ -381,6 +407,14 @@ def _copied(values: dict) -> dict:
   return {key: value.copy() if hasattr(value, 'copy') else value for key, value in values.items()}
 
 
+def _said_error(e: BaseException) -> str:
+  """An exception as a log line says it; never raises (its str() may)."""
+  try:
+    return f'{type(e).__name__}: {e}'
+  except Exception:
+    return type(e).__name__
+
+
 def ethernet_carrier() -> bool | None:
   """Whether the USB Ethernet adapter that carries a phone's cable has its
   carrier (the wire to the phone's own adapter), as the owner's live status
@@ -408,11 +442,17 @@ class JoiningModelState:
   link that is ready (link.drive_gate); without one, as by default, it may
   drive over any, and none of the shadow below ever runs. `event`, the
   structured log line, also takes the owner's link counters (jetlinkLink).
+  `shadow_engaged`, the adapter's shadow_while_engaged, () -> True when a
+  link's shadow may also be swapped in while something is in control, asked
+  with the gate for each link that runs in shadow; without one, or with any
+  other answer, a shadow waits for nothing in control as before.
+  `control_said`, the adapter's, () -> what is in control, for the line of a
+  ready link that waits for nothing in control (GATED_LOG_PERIOD).
   """
 
   def __init__(self, small, connect, build, prepare=None, reset_small=None, *, progress, log, in_control=None,
                name=None, warm_handback=False, marks=None, event=None, bumpless=False, driver_override=None,
-               shadow=None):
+               shadow=None, shadow_engaged=None, control_said=None):
     self._small = small
     self._active = small
     # the bumpless hand-back (BUMPLESS_*), all of it the frame thread's.
@@ -544,6 +584,22 @@ class JoiningModelState:
     # whether a ready shadow held back from its swap (SHADOW_SWAP_DROP_RATIO)
     # has been said, once a wait
     self._shadow_wait_said = False
+    # shadow_while_engaged, none of it used without `shadow_engaged`: the
+    # adapter's answer for the ready link (the join thread's, set under the
+    # lock with _shadow_why and _joined, and never True for a link that may
+    # drive), its last refusal said, the earliest a shadow may be swapped in
+    # again while something is in control (from its last let-go or failed
+    # build, SHADOW_ENGAGED_RETRY), and its swaps in control this run
+    self._ask_shadow_engaged = shadow_engaged
+    self._shadow_engaged = False
+    self._shadow_engaged_said: str | None = None
+    self._shadow_retry_at = 0.0
+    self._shadow_swaps_engaged = 0
+    # what is in control, for a ready link's line while it waits for nothing
+    # in control, and the seconds ready links waited for that this run: the
+    # join thread's keepalive samples it once a KEEPALIVE_PERIOD (jetlinkLink)
+    self._ask_control_said = control_said
+    self._ready_gated_s = 0.0
 
     # whether the large model has produced a frame; a first inference that
     # fails never announces readiness. Travels in modelV2.big and
@@ -1149,6 +1205,9 @@ class JoiningModelState:
     delay = REJOIN_DELAY_QUICK if n <= QUICK_RETRIES else min(REJOIN_DELAY * 2 ** (n - QUICK_RETRIES - 1),
                                                               REJOIN_DELAY_MAX)
     self._rejoin_at = time.monotonic() + delay
+    # the earliest it is swapped back in while something is in control, for
+    # a shadow that may run then (shadow_while_engaged); read for nothing else
+    self._shadow_retry_at = self._rejoin_at - delay + SHADOW_ENGAGED_RETRY
     self._rejoin.set()
     self._log.warning("jetlink: next attempt in %.0f s (shadow failure %d, held %.0f s; let go %d times this run)",
                       delay, n, held, self._shadow_let_gos_run)
@@ -1179,6 +1238,10 @@ class JoiningModelState:
     then runs in shadow (_run_shadow) and the small model stays the one that
     drives. Such a link waits instead while the shadow is off for this run,
     or modeld still drops frames (_shadow_wait); one that drives never does.
+    With the adapter's yes for that link (shadow_while_engaged, _shadow_engaged)
+    its shadow is swapped in on a frame with something in control too, but
+    not before SHADOW_ENGAGED_RETRY after its last let-go; a link that may
+    drive (_shadow_why None) keeps the window whatever else is set.
 
     Nothing here or anywhere else takes a large model in shadow for one that
     drives: _big set with _active the small model is a shadow exactly when
@@ -1186,13 +1249,23 @@ class JoiningModelState:
     only a gate that said None (shadow is None below) makes _active anything
     but the small model. A shadow is never promoted: it is let go, and a
     driving model is only ever a new link's, built afresh."""
-    if self._joined is None or self._in_control or self._small_frames < SMALL_WARMUP_FRAMES:
+    if self._joined is None or self._small_frames < SMALL_WARMUP_FRAMES:
       return
+    in_control = self._in_control
+    if in_control and not self._shadow_engaged:
+      # the window: nothing is swapped in while something is in control
+      return
+    now = time.monotonic()
     # a rest that has run its course frees the shadow again, on a fresh streak
-    self._shadow_rest_over(time.monotonic())
+    # (in control too, for a shadow that may run then)
+    self._shadow_rest_over(now)
     with self._lock:
       # the gate's answer for this link, set with it under the lock
       shadow = self._shadow_why
+      if in_control and not (shadow is not None and self._shadow_engaged and now >= self._shadow_retry_at):
+        # in control only a shadow the adapter let run then, for this link, and
+        # SHADOW_ENGAGED_RETRY after its last let-go: never a link that may drive
+        return
       wait = self._shadow_wait() if shadow is not None and self._joined is not None else None
       if wait is None:
         joined, self._joined = self._joined, None
@@ -1260,6 +1333,12 @@ class JoiningModelState:
       except Exception:
         pass
       self._log.warning("jetlink: the large model runs in shadow and will not drive: %s", shadow)
+      if in_control:
+        # only the adapter's yes swaps a shadow in with something in control:
+        # said once a swap and counted (jetlinkLink)
+        self._shadow_swaps_engaged += 1
+        self._log.warning("jetlink: the large model runs in shadow while openpilot is in control "
+                          "(shadow_while_engaged)")
       return
     self._active = big
     if self._bumpless:
@@ -1553,12 +1632,16 @@ class JoiningModelState:
         continue
       # the drive gate, asked here, off the frame thread: files and the hello
       shadow = self._may_not_drive(client)
+      # and for a link that runs in shadow only, whether its shadow may run
+      # while something is in control; never asked for a link that may drive
+      engaged = shadow is not None and self._may_shadow_engaged()
       with self._lock:
         if self._stop.is_set():
           client.close()
           return
         self._available = shadow is None
         self._shadow_why = shadow
+        self._shadow_engaged = engaged
         self._joined = (client, spec)
       if shadow is not None and self._shadow_off is not None:
         # nothing is offered and nothing swaps it in yet (_shadow_wait):
@@ -1604,6 +1687,66 @@ class JoiningModelState:
         self._log.exception("jetlink: the drive gate failed; the large model runs in shadow")
       return f"the drive gate failed: {text}"
 
+  def _may_shadow_engaged(self) -> bool:
+    """The adapter's shadow_while_engaged() (`shadow_engaged`) for a ready
+    link that runs in shadow: True, and nothing else, lets its shadow be
+    swapped in, and back in after a let-go, while something is in control
+    (_maybe_swap). Asked once per such link, here on the join thread, with the
+    gate, and never for a link that may drive; its answer holds for the link's
+    life, so a fork's switch removed (on sunnypilot, the file
+    /data/jetlink_shadow_engaged_on) takes effect at the next link, and a
+    shadow already running goes on until it is let go or its link ends. Fails
+    closed: a raise or any other answer is no, said once until it changes."""
+    ask = self._ask_shadow_engaged
+    if ask is None:
+      return False
+    try:
+      answer = ask()
+      if answer is True:
+        self._shadow_engaged_said = None
+        return True
+      if answer is None or answer is False:
+        return False
+      said = f'answered {answer!r}, not True or False'
+    except Exception as e:
+      said = f'failed: {_said_error(e)}'
+    if said != self._shadow_engaged_said:
+      self._shadow_engaged_said = said
+      self._log.error("jetlink: the adapter's shadow_while_engaged() %s; the shadow waits for nothing in control", said)
+    return False
+
+  def _control_said(self) -> str:
+    """What is in control as the adapter says it (control_said), for the log
+    alone. Never raises."""
+    ask = self._ask_control_said
+    if ask is None:
+      return 'the adapter does not say what'
+    try:
+      said = ask()
+      return said[:120] if isinstance(said, str) and said else 'the adapter said nothing'
+    except Exception as e:
+      return f'what is in control could not be read: {_said_error(e)}'
+
+  def _note_gated(self, ready_at: float, sampled: float, said_at: float) -> tuple[float, float]:
+    """On the join thread, once a KEEPALIVE_PERIOD while a ready link waits:
+    the seconds it waited for nothing in control (_ready_gated_s, for
+    jetlinkLink) and, once a GATED_LOG_PERIOD, the line that says so. A link
+    the adapter lets swap in while something is in control is not waiting for
+    that. The frame thread's state is only read. Never raises: (sampled,
+    said_at) for the next call."""
+    try:
+      now = time.monotonic()
+      if self._joined is None or not self._in_control or self._shadow_engaged:
+        return now, said_at
+      self._ready_gated_s += max(0.0, now - sampled)
+      if now - said_at >= GATED_LOG_PERIOD:
+        said_at = now
+        self._log.warning("jetlink: link ready %.0f s, waiting for nothing in control (%s)", now - ready_at,
+                          self._control_said())
+      return now, said_at
+    except Exception:
+      return sampled, said_at
+
   def _wait_out_back_off(self) -> bool:
     """Until the next attempt is due, or a host configures the gadget again
     after it went away. Once per failure streak: a host that flaps, a marginal
@@ -1630,10 +1773,15 @@ class JoiningModelState:
 
     The client is taken out of _joined for the ping and put back after, so the
     frame loop sees a whole one or none, and never waits on the lock.
+
+    Each wake also counts the second it waited for nothing in control, and
+    says so once a GATED_LOG_PERIOD (_note_gated).
     """
+    ready_at = sampled = said_at = time.monotonic()
     while not self._stop.is_set():
       if self._rejoin.wait(KEEPALIVE_PERIOD):
         return
+      sampled, said_at = self._note_gated(ready_at, sampled, said_at)
       with self._lock:
         joined, self._joined = self._joined, None
       if joined is None:
@@ -1825,10 +1973,15 @@ class JoiningModelState:
       return
     self._link_logged_at = now
     # the line's own names (and cloudlog.event's) are never taken from the record
-    own = ('shadow', 'shadow_off', 'shadow_let_gos', 'shadow_rests', 'shadow_let_gos_run', 'event', 'args', 'self')
+    own = ('shadow', 'shadow_off', 'shadow_let_gos', 'shadow_rests', 'shadow_let_gos_run', 'shadow_swaps_engaged',
+           'ready_gated_s', 'event', 'args', 'self')
+    # and the shadow's swaps with something in control this run
+    # (shadow_while_engaged), and the seconds ready links waited for nothing in
+    # control (_note_gated)
     self._link_event('jetlinkLink', shadow=self._shadowing, shadow_off=self._shadow_off,
                      shadow_let_gos=self._shadow_let_gos, shadow_rests=self._shadow_rests,
-                     shadow_let_gos_run=self._shadow_let_gos_run,
+                     shadow_let_gos_run=self._shadow_let_gos_run, shadow_swaps_engaged=self._shadow_swaps_engaged,
+                     ready_gated_s=round(self._ready_gated_s, 1),
                      **{k: v for k, v in eth.items() if k not in own})
 
   def _name_of(self, sha: str, names: dict) -> str:
@@ -1929,7 +2082,9 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
                            name=parts.models.name_for, warm_handback=warm_handback(op, parts.log),
                            marks=marks, event=op.event, bumpless=bumpless_handback(op, parts.log),
                            driver_override=getattr(op, 'driver_override', None),
-                           shadow=lambda client: links.drive_gate(parts, client))
+                           shadow=lambda client: links.drive_gate(parts, client),
+                           shadow_engaged=getattr(op, 'shadow_while_engaged', None),
+                           control_said=getattr(op, 'control_said', None))
 
 
 def bumpless_handback(op, log) -> bool:

@@ -200,6 +200,25 @@ class ModelSide(WorkerSide, Protocol):
     fork that switches it without declaring a param (a file, say). Asked on
     the join thread once per link that is ready, never for a gadget's."""
 
+  def shadow_while_engaged(self) -> bool:
+    """Optional (OPTIONAL): may a large model that runs in shadow over a
+    link (one the drive gate keeps from driving) be swapped in, and back in
+    after a let-go, while openpilot or MADS is in control? True and nothing
+    else is a yes; anything else, or a raise, keeps the shadow waiting for a
+    frame with nothing in control, as without the member. A shadow never
+    publishes and the small model drives every frame, so only its own budgets
+    bound it then (joining.SHADOW_*, and SHADOW_ENGAGED_RETRY between a
+    let-go and a swap back in while something is in control). Asked on the
+    join thread once per link that runs in shadow, never for one that may
+    drive; the answer holds for that link."""
+
+  def control_said(self) -> str:
+    """Optional (OPTIONAL): what is in control, as a log line says it, e.g.
+    'openpilot 0, MADS 1', from the messages in_control() last read. For the
+    line of a ready link that waits for nothing in control
+    (joining.GATED_LOG_PERIOD), on the join thread at most once a minute;
+    never raises. Without the member the line does not say what."""
+
   def model_warp(self, small: Any, cam_w: int, cam_h: int, model_w: int, model_h: int) -> FrameWarp | None:
     """Optional (OPTIONAL): the warp the link sends frames through, warmed,
     or None for openpilot's driving warp pickle at warp_path (warp.Warp). For
@@ -277,7 +296,8 @@ class FrameWarp(Protocol):
 # the protocols, where a name would be a member itself; a type checker still
 # asks for these, as typing has no optional member
 OPTIONAL: dict[type, tuple[str, ...]] = {
-  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'bumpless_handback', 'driver_override', 'ethernet_drive'),
+  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'bumpless_handback', 'driver_override', 'ethernet_drive',
+              'shadow_while_engaged', 'control_said'),
   SmallModel: ('desire_key', 'numpy_inputs', 'lat_delay', 'PLANPLUS_CONTROL'),
   JoinedModel: ('get_action_from_model', 'constants', 'LAT_SMOOTH_SECONDS', 'LONG_SMOOTH_SECONDS', 'lat_delay'),
 }
