@@ -338,10 +338,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // time => a toggle takes effect at the NEXT ignition. OFF (the default) = the deployed pedal law, byte for byte.
     {"HyundaiPedalHoldFit", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"DriveModePersonality", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork: drive mode -> personality + N lockout (default OFF)
-    // fork: offload mode gate (Mac model offload). Absent/empty => every offload path stays inert.
-    // Values: "shadow" (frame+model on Mac, return path in shadow names) or "drive" (arbiter may
-    // select remote outputs). See openpilot/offload/INTERFACES.md.
-    {"OffloadMode", {PERSISTENT, STRING}},
     {"HyundaiLongitudinalTuning", {PERSISTENT | BACKUP, INT, "0"}},
     {"SubaruStopAndGo", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"SubaruStopAndGoManualParkingBrake", {PERSISTENT | BACKUP, BOOL, "0"}},

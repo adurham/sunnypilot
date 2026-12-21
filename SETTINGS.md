@@ -27,8 +27,8 @@ This is the place to look up a fork key. The header keeps the registration
 (type/default/flags) and a pointer here; its inline comments are local notes, not the reference.
 
 Scope: every fork-owned key the Hyundai vehicle page can show or the car stores, plus the three
-longitudinal rail switches that share that page. `OffloadMode` belongs to the Mac-offload lane and
-is out of scope.
+longitudinal rail switches that share that page. (`OffloadMode` is gone: the Mac offload path was dropped 2026-12-21,
+FORK.md row 56.)
 
 ## The model
 
