@@ -2,7 +2,7 @@
 
 Applied in `LC_ALL=C` filename order on the pinned opendbc checkout (`git ls-tree HEAD opendbc_repo`, currently
 `4cae2ae05b`) by the build / CI. Every file applies with plain `git apply` and with `patch -p1 --fuzz=0`, without offsets.
-Numeric prefixes are unique across this directory and `panda/`; a letter suffix (`0060a`, `0061a`) is legal and
+Numeric prefixes are unique across this directory and `panda/`; a letter suffix (`0058a`, `0060a`, `0061a`) is legal and
 sorts after its parent number. `check_patch_numbers.py` is the guard.
 
 The gitlink stays on upstream's commit. Never pin a branch that already carries the series: the build would apply it twice.
@@ -14,6 +14,7 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0001-0057, 0059 | `0001-fork-hyundai-shared-file-edits.patch` ... `0059-fork-hyundai-launch-ceiling-opening.patch` | the fork's original opendbc series (0059 = launch ceiling opening, SHIPPED OFF; **not** main's `0059-fork-hyundai-optional-telemetry-ignore-alive.patch`, which is a different patch) |
 | 0004 | `panda/0004-panda-safety-rx-hook-before-fwd.patch` | panda safety RX-before-forward hook (panda submodule) |
 | 0058 | `0058-fork-hyundai-fca11-fast-launch-release.patch` | fast FCA11 launch release; code tag 0058 (FORK row 158's code) |
+| 0058a | `0058a-fork-hyundai-fast-launch-release-tests.patch` | tests only: 0058's own tests run again, and the launch scenarios recorded before 0058 are checked frame by frame |
 | 0060 | `0060-fork-hyundai-pedal-map.patch` | measured positive-ask pedal map, switch `PEDAL_MAP_FIT_ENABLED`, shipped OFF |
 | 0060a | `0060a-fork-hyundai-pedal-map-runtime-enable.patch` | runtime enable for 0060 via `/data/pedal_map_on`; `PedalMapRuntimeEnable` is the base class 0075 subclasses |
 | 0060b | `0060b-fork-hyundai-pedal-map-hold-clamp-below-blend.patch` | keep the fitted-hold clamp below the blend when 0060 is ON |
