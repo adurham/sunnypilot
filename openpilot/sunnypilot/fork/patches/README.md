@@ -2,7 +2,7 @@
 
 Applied in `LC_ALL=C` filename order on the pinned opendbc checkout (`git ls-tree HEAD opendbc_repo`, currently
 `4cae2ae05b`) by the build / CI. Every file applies with plain `git apply` and with `patch -p1 --fuzz=0`, without offsets.
-Numeric prefixes are unique across this directory and `panda/`; a letter suffix (`0058a`, `0060a`, `0061a`) is legal and
+Numeric prefixes are unique across this directory and `panda/`; a letter suffix (`0058a`, `0060a`, `0061a`, `0065a`) is legal and
 sorts after its parent number. `check_patch_numbers.py` is the guard.
 
 The gitlink stays on upstream's commit. Never pin a branch that already carries the series: the build would apply it twice.
@@ -20,6 +20,11 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0060b | `0060b-fork-hyundai-pedal-map-hold-clamp-below-blend.patch` | keep the fitted-hold clamp below the blend when 0060 is ON |
 | 0061a | `0061a-fork-hyundai-fca11-l5-latch.patch` | L5 latch (rows 192/193/195): braking-unavailable engagement interlock, reason code, proof-heal; the code tag **L5** names this file. Suffix only: 0061 was December's |
 | 0063 | `0063-fork-hyundai-cruise-delivery-map.patch` | cruise delivery map (row 197); switch file `/data/cruise_delivery_map`; code tag 0063 = file number |
+| 0064 | `0064-fork-hyundai-safety-dual-computation-port.patch` | row 187: the fork's safety state inside upstream's engine, which computes every safety decision twice and compares |
+| 0065, 0065a | `0065-fork-hyundai-fault-reaction-2star.patch`, `0065a-fork-hyundai-2star-copies-tx-frozen-while-latched.patch` | row 187: what the panda does when the two copies disagree (stop at once, back to the stock car). Work only together with `panda/0067` |
+| 0066 | `0066-fork-hyundai-safety-tests-s2b4-dispositions.patch` | row 187: safety tests only |
+| 0068, 0069 | `0068-fork-hyundai-mads-backstop-b6-semantics.patch`, `0069-fork-hyundai-mads-e6t-lag-only-b6-semantics.patch` | row 187: when the panda drops steering permission, as the car does today |
+| 0067 | `panda/0067-panda-safety-fault-silent-and-take-pending.patch` | row 187: panda half of 0065 (panda submodule) |
 | 0070 | `0070-fork-hyundai-fca11-engage-standstill-floor.patch` | engage-at-standstill hold floor (row 196); code tag 0070 = file number |
 | 0074 | `0074-fork-hyundai-fca11-f3v2-driver-throttle.patch` | F3 v2 driver-throttle overlap + A1 (row 202); switch file `/data/fca11_driver_throttle`; code tag 0074 = file number |
 | 0075 | `0075-fork-hyundai-launch-lag-bypass.patch` | launch rise-lag bypass (row 173; `/data/launch_lag_bypass_on`) |
@@ -30,8 +35,6 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 
 - **0061**, **0062**: December's series only (`wsSTOP/upstream-sync-2026-12-07/s4/series-r6`). 0061 = creep no-drop floor, not
   carried; 0062's text is 0075 here.
-- 0064 to 0069 and `panda/0067`: the safety port (FORK row 187), a commit of its own on this lane. **Until those files are here, the fork's
-  safety code does not compile against this pin: do not build from this state.**
 - 0078, 0079, 0081: the RETIRE patches for 0059 + 0060*, for the StrongHold writer, and for row 173's own switch file. They wait
   on `lane/sync-cons-s2-d3` until the launch-style drives are scored.
 - 0080: main's `0059-fork-hyundai-optional-telemetry-ignore-alive.patch`. **Not carried:** with it the car layer no longer

@@ -100,10 +100,19 @@ class TestPandaRxOrderGuard(unittest.TestCase):
     _, errors = _check(upstream)
     self.assertTrue(any("runs BEFORE" in e for e in errors), "upstream pin no longer has the defect: drop the panda patch")
     with tempfile.TemporaryDirectory() as d:
-      (Path(d) / "board" / "drivers").mkdir(parents=True)
-      (Path(d) / "board" / "drivers" / "fdcan.h").write_text(upstream)
       subprocess.run(["git", "init", "-q", d], check=True)
-      for p in sorted(PANDA_PATCH_DIR.glob("*.patch")):
+      patches = sorted(PANDA_PATCH_DIR.glob("*.patch"))
+      # every file a shipped panda patch touches, at the pinned upstream revision (B8: 0067 also edits board/main.c)
+      touched = sorted({ln.split("\t")[2] for p in patches
+                        for ln in subprocess.run(["git", "apply", "--numstat", str(p)], capture_output=True, text=True,
+                                                 check=True, cwd=d).stdout.splitlines()})
+      self.assertIn("board/drivers/fdcan.h", touched)
+      for rel in touched:
+        text = upstream if rel == "board/drivers/fdcan.h" else subprocess.run(
+          ["git", "-C", str(PANDA), "show", f"{pin}:{rel}"], capture_output=True, text=True, check=True).stdout
+        (Path(d) / rel).parent.mkdir(parents=True, exist_ok=True)
+        (Path(d) / rel).write_text(text)
+      for p in patches:
         subprocess.run(["git", "-C", d, "apply", str(p)], check=True)
       self.assertEqual(G.main(["--panda", d]), 0)
 

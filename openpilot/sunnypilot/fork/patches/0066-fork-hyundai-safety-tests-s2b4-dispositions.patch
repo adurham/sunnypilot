@@ -1,0 +1,281 @@
+0066 fork hyundai safety tests (TEST ONLY): lane S2B-4's dispositions of the 50 generic upstream test failures on the fork's
+test-mode classes (44 harness fixes, 6 not-applicable skips + new tests pinning each mode's own contract) + the park-mode
+'no engagement re-opens a refused LKAS11 frame' test. Closes review R2 S-3 (s2b4/S2B4-REPORT.md). Changes only
+opendbc/safety/tests/test_hyundai.py; independent of the PHASE 2 group. Series S2C (2026-12-08): diff body byte-identical
+to git diff e0935dedaaa69adf3179fe3e2b8808568930084c 495f12e7e8b337547e3545557042fec1f1343a81 (opendbc sync/b8-s2b4-tests: 61ed6b716 + 495f12e7e, both signed).
+Generated as: git diff --binary --full-index b586a738cf9aff94ad5647601895a772e8a6316f 87dafccf33be8c29ec7f2920e81012ab7ae4fbbb
+  (opendbc branch sync/b8-s2c-series; result tree 62c43575bc5b7351351604b3f366234ff7856ad2; commit signed, see git log)
+
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index 9ffdd5e429f320d19b046de85bca3ceae407aa05..d2d2607fa1d2d48ea1c00ce5fafe6922e6db0fb3 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -1,9 +1,11 @@
+ #!/usr/bin/env python3
+ from opendbc.testing import parameterized_class
++import functools
+ import os
+ import random
+ import re
+ import unittest
++from unittest import mock
+ 
+ from opendbc.car.hyundai.values import HyundaiSafetyFlags
+ from opendbc.car.structs import CarParams
+@@ -17,6 +19,7 @@ from opendbc.safety.tests.hyundai_common import Buttons, HyundaiButtonBase, Hyun
+ import numpy as np
+ 
+ from opendbc.can import CANPacker
++from opendbc.can.packer import set_value
+ from opendbc.sunnypilot.car import crc8_pedal, create_gas_interceptor_command
+ from opendbc.sunnypilot.car.hyundai.gas_interceptor import GAS_INTERCEPTOR_DBC, HYUNDAI_GAS_INTERCEPTOR_THRESHOLD, \
+                                                          MAX_INTERCEPTOR_GAS, REMAPPED_IDS, STANDARD_IDS
+@@ -1123,6 +1126,124 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+     # a corrupt frame is not parsed
+     self.assertEqual(0, self.safety.get_gas_interceptor_prev())
+ 
++  # *** upstream's generic RX-check tests (common.py test_rx_checksum / _counter / _quality_flag / _reads_only_signal_bits,
++  # new at c9f9841e) build every RX-checked msg from self.packer = hyundai_can_generated. The pedal GAS_SENSOR check
++  # (HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK in modes/hyundai.h) is a msg of the PEDAL DBC, and its checksum is the pedal CRC8
++  # (hyundai_interceptor_crc8 == crc8_pedal), which the packer does not compute. So the generic tests run over every
++  # other RX check of this mode (_rx_check_builders below), and the pedal check gets the same properties from the pedal
++  # DBC (test_pedal_rx_*). S2B-4 (R2 S-3): harness fix, test code only. ***
++
++  def _pedal_rx_check(self):
++    """(index, msg check) of the pedal sensor RX check: exactly one per mode, the active dialect's sensor, no alternative"""
++    cfg = self.safety.safety_a.setup.current_safety_config
++    pedal_addrs = (STANDARD_IDS.sensor_addr, REMAPPED_IDS.sensor_addr)
++    found = [(i, m) for i in range(cfg.rx_checks_len) for m in cfg.rx_checks[i].msg if m.addr in pedal_addrs]
++    self.assertEqual(1, len(found), [(i, hex(m.addr)) for i, m in found])
++    i, m = found[0]
++    self.assertEqual(self.PEDAL_IDS.sensor_addr, m.addr)
++    self.assertEqual([m.addr], [x.addr for x in cfg.rx_checks[i].msg if x.addr != 0])
++    return i, m
++
++  def _rx_check_builders(self):
++    # upstream's builder (common.py CarSafetyTest._rx_check_builders), minus the pedal check (pedal DBC, see above)
++    pedal_i, _ = self._pedal_rx_check()
++    cfg = self.safety.safety_a.setup.current_safety_config
++    builders = []
++    for i in range(cfg.rx_checks_len):
++      if i == pedal_i:
++        continue
++      msgs = [m for m in cfg.rx_checks[i].msg if m.addr in self.packer.dbc.addr_to_msg]
++      self.assertTrue(msgs, f"RX check {i}: none of its msgs are in {self.DBC}")
++      builders += [(i, m, functools.partial(self._rx_check_msg, m.addr, m.bus)) for m in msgs]
++    return builders
++
++  def test_rx_check_builders_cover_all_but_the_pedal(self):
++    # guards the override: every RX check of the mode is exercised by the generic tests except exactly the pedal one
++    pedal_i, _ = self._pedal_rx_check()
++    covered = {i for i, _, _ in self._rx_check_builders()}
++    self.assertEqual(set(range(self.safety.get_rx_checks_len())) - {pedal_i}, covered)
++
++  def _pedal_frame(self, dat) -> bytearray:
++    """dat with the pedal CRC8 in byte 5 (the pedal DBC's PEDAL_CHECKSUM)"""
++    out = bytearray(dat)
++    out[5] = crc8_pedal(out[:5])
++    return out
++
++  def test_pedal_rx_checksum(self):
++    # test_rx_checksum for the pedal check: the C CRC8 agrees with crc8_pedal on every bit flip of a random frame and of
++    # its complement, and a frame failing it fails RX (disengages, changes nothing but the RX status and the MADS edges)
++    i, m = self._pedal_rx_check()
++    self.assertFalse(m.ignore_checksum)
++    rand = random.Random(m.addr).randbytes(m.len)
++    for dat in (self._pedal_frame(rand), self._pedal_frame(bytes(b ^ 0xFF for b in rand))):
++      self._reset_safety_hooks()
++      self.assertTrue(self._rx(libsafety_py.make_CANPacket(m.addr, m.bus, bytes(dat))))
++      self.assertTrue(self.safety.safety_a.state.rx_status[i].valid_checksum)
++      for byte in range(m.len):
++        for bit in range(8):
++          err_msg = f"{m.addr=:#x} {m.bus=} {byte=} {bit=}"
++          flipped = bytearray(dat)
++          flipped[byte] ^= 1 << bit
++          valid = crc8_pedal(flipped[:5]) == flipped[5]
++          msg = libsafety_py.make_CANPacket(m.addr, m.bus, bytes(flipped))
++          self._reset_safety_hooks()
++          if valid:
++            self._rx(msg)
++          else:
++            self.assertTrue(self._rx_invalid(msg, err_msg), err_msg)
++          self.assertEqual(valid, self.safety.safety_a.state.rx_status[i].valid_checksum, err_msg)
++
++  def test_pedal_rx_counter(self):
++    # test_rx_counter for the pedal check: a PEDAL_COUNTER sequence with rollover is valid; replayed or skipped counters
++    # fail RX from the MAX_WRONG_COUNTERS'th on, and valid frames recover
++    i, m = self._pedal_rx_check()
++    self.assertFalse(m.ignore_counter)
++    self.assertEqual(15, m.max_counter)
++    build = functools.partial(self._interceptor_user_gas, 0)
++    self._reset_safety_hooks()
++    for n in range(m.max_counter + 2):
++      msg = build()
++      self.assertTrue(self._rx(msg), f"frame {n}")
++      if n > 0:  # the first frame's counter has nothing to follow
++        self.assertEqual(0, self.safety.safety_a.state.rx_status[i].wrong_counters, f"frame {n}")
++    for name in ("replay", "skip"):
++      for n in range(common.MAX_WRONG_COUNTERS + 1):
++        if name == "skip":
++          build()
++          msg = build()
++        err_msg = f"{name} {n}"
++        if n < common.MAX_WRONG_COUNTERS - 1:
++          self.assertTrue(self._rx(msg), err_msg)
++        else:
++          self.assertTrue(self._rx_invalid(msg, err_msg), err_msg)
++      for n in range(common.MAX_WRONG_COUNTERS):
++        self.assertTrue(self._rx(build()), f"{name} recovery {n}")
++
++  def test_pedal_rx_reads_only_signal_bits(self):
++    # test_rx_reads_only_signal_bits for the pedal check (pedal DBC): the bits outside its signals, in the frame and past
++    # its length, change nothing, whatever they hold
++    i, m = self._pedal_rx_check()
++    msg = self._interceptor_user_gas(0)  # keep the packet alive while reading its data
++    dat = bytes(msg[0].data)[:m.len]
++    sigs = self.pedal_packer.dbc.addr_to_msg[m.addr].sigs.values()
++    signal_bits = bytearray(m.len)
++    for sig in sigs:
++      set_value(signal_bits, sig, (1 << sig.size) - 1)
++    noisy_dat = self._pedal_frame(bytearray(byte | (~mask & 0xFF) for byte, mask in zip(dat, signal_bits, strict=True)))
++    states = []
++    for frame, fill in ((dat, 0x00), (bytes(noisy_dat), 0xFF)):
++      self._reset_safety_hooks()
++      self.assertTrue(self._rx(libsafety_py.make_CANPacket(m.addr, m.bus, frame, fill)), f"{fill=:#x}")
++      states.append(common.state_buffer("safety_a")[:])
++    self.assertEqual(states[0], states[1])
++
++  def test_pedal_rx_quality_flag(self):
++    # test_rx_quality_flag skips RX checks with ignore_quality_flag: the pedal check is one (GAS_SENSOR carries no
++    # quality-flag signal), so the generic test has nothing to vary for it
++    _, m = self._pedal_rx_check()
++    self.assertTrue(m.ignore_quality_flag)
++    self.assertNotIn(self.pedal_packer.dbc.addr_to_msg[m.addr].name, self.RX_QUALITY_FLAGS)
++
+   # *** mode gating ***
+ 
+   def test_pedal_blocked_without_sp_flag(self):
+@@ -1750,6 +1871,25 @@ class TestHyundaiNonSCCFCA11BrakeTestSafety(TestHyundaiNonSCCSafety):
+   def test_realtime_limits(self):
+     pass
+ 
++  # sunnypilot's generic MADS test (mads_common.py, new at c9f9841e) expects LKAS11 accepted under controls_allowed and
++  # under the lateral-only MADS engagement: not applicable, LKAS11 is never transmittable in this mode (TX list = CLU11 +
++  # FCA11). test_lkas_tx_rejected_mads_lateral pins the mode's own contract for the MADS lateral flag. S2B-4 (R2 S-3).
++  @unittest.skip("LKAS11 not in the FCA11 test TX list (see test_lkas_tx_rejected, test_lkas_tx_rejected_mads_lateral)")
++  def test_controls_allowed_lateral_steering(self):
++    pass
++
++  def test_lkas_tx_rejected_mads_lateral(self):
++    # no engagement opens an LKAS11 / LFAHDA_MFC path in test mode, the MADS lateral-only engagement included
++    for controls_allowed, controls_allowed_lateral in ((True, False), (False, True), (True, True), (False, False)):
++      with self.subTest(controls_allowed=controls_allowed, controls_allowed_lateral=controls_allowed_lateral):
++        self.safety.set_mads_params(True, False, False)
++        self.safety.set_controls_allowed(controls_allowed)
++        self.safety.set_controls_allowed_lateral(controls_allowed_lateral)
++        self.assertEqual(controls_allowed_lateral, self.safety.get_controls_allowed_lateral())
++        self.assertFalse(self._tx(self._torque_cmd_msg(0, steer_req=0)))
++        self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
++        self.assertFalse(self._tx(common.make_msg(0, 0x485, 4)))
++
+   def test_test_bit_overrides_gas_interceptor(self):
+     for dialect in (0, HyundaiSafetyFlagsSP.GAS_INTERCEPTOR_REMAPPED):
+       self.safety.set_current_safety_param_sp(self._test_sp() | HyundaiSafetyFlagsSP.GAS_INTERCEPTOR | dialect)
+@@ -1929,6 +2069,21 @@ class TestHyundaiNonSCCFCA11RollingTestSafety(TestHyundaiNonSCCFCA11BrakeTestSaf
+     self._rearm()
+     super().test_enable_control_allowed_with_manual_mads_button_state()
+ 
++  # generic tests new at c9f9841e that also assume a silent setUp (this setUp opens the window: EMS16 with CRUISE_LAMP_M=1
++  # sets acc_main_on, and RX-checked frames set msg_seen): run them from a fresh arm. S2B-4 (R2 S-3).
++  def test_rx_checks_unused_msgs(self):
++    self._rearm()
++    super().test_rx_checks_unused_msgs()
++
++  def test_scc11_acc_main_on(self):
++    self._rearm()
++    super().test_scc11_acc_main_on()
++
++  def test_mads_inputs_ignored_on_other_bus(self):
++    # the generic test calls self.setUp() before every subtest: make that a fresh arm, for this test only
++    with mock.patch.object(self, "setUp", self._rearm):
++      super().test_mads_inputs_ignored_on_other_bus()
++
+   # *** the window ***
+ 
+   def test_c_python_speed_window_match(self):
+@@ -4372,6 +4527,21 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
+     self._rearm()
+     super().test_enable_control_allowed_with_manual_mads_button_state()
+ 
++  # generic tests new at c9f9841e that also assume a silent setUp (this setUp parks the car: EMS16 with CRUISE_LAMP_M=1
++  # sets acc_main_on, and RX-checked frames set msg_seen): run them from a fresh arm. S2B-4 (R2 S-3).
++  def test_rx_checks_unused_msgs(self):
++    self._rearm()
++    super().test_rx_checks_unused_msgs()
++
++  def test_scc11_acc_main_on(self):
++    self._rearm()
++    super().test_scc11_acc_main_on()
++
++  def test_mads_inputs_ignored_on_other_bus(self):
++    # the generic test calls self.setUp() before every subtest: make that a fresh arm, for this test only
++    with mock.patch.object(self, "setUp", self._rearm):
++      super().test_mads_inputs_ignored_on_other_bus()
++
+   def test_button_sends(self):
+     # CLU11 is NOT in this mode's TX list: no button frame of any kind, whatever controls_allowed / cruise state
+     for ca in (False, True):
+@@ -4477,6 +4647,37 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
+         self.safety.set_controls_allowed(ca)
+         self.assertTrue(self._tx(self._lkas(3)))
+ 
++  def test_independent_of_mads_lateral(self):
++    # the same contract for the MADS lateral-only engagement: the parked rules alone decide (S2B-4, R2 S-3)
++    for ca, lateral in ((True, False), (False, True), (True, True), (False, False)):
++      with self.subTest(controls_allowed=ca, controls_allowed_lateral=lateral):
++        self._rearm()
++        self._park()
++        self.safety.set_mads_params(True, False, False)
++        self.safety.set_controls_allowed(ca)
++        self.safety.set_controls_allowed_lateral(lateral)
++        self.assertEqual(lateral, self.safety.get_controls_allowed_lateral())
++        self.assertTrue(self._tx(self._lkas(3)))
++
++  def test_refusals_independent_of_engagement(self):
++    # ... and no engagement re-opens a refused frame: a broken parked window refuses under every engagement (S2B-4)
++    cap_us = int(HYUNDAI_LKAS_PARK_MAX_ARM_S * 1e6)
++    breaks = {
++      "wheel moving": lambda: self._rx(self._wheel_msg(HYUNDAI_LKAS_PARK_WHEEL_MAX_RAW + 1)),
++      "driver-torque cut": lambda: self._rx(self._mdps12(CR_Mdps_StrTq=HYUNDAI_LKAS_PARK_MAX_DRIVER_TQ_NM + 0.02)),
++      "past the time cap": lambda: (self.safety.set_timer(self.T0 + cap_us + 1), self._park()),
++    }
++    for name, break_window in breaks.items():
++      for ca, lateral in ((True, False), (False, True), (True, True), (False, False)):
++        with self.subTest(window=name, controls_allowed=ca, controls_allowed_lateral=lateral):
++          self._rearm()
++          self._park()
++          self.safety.set_mads_params(True, False, False)
++          self.safety.set_controls_allowed(ca)
++          self.safety.set_controls_allowed_lateral(lateral)
++          break_window()
++          self.assertFalse(self._tx(self._lkas(3)))
++
+   def test_full_ladder_to_384_accepted(self):
+     # the runner's ladder cadence: +3 per 10 ms frame -> 0..384 in 128 frames (1.28 s), each step inside 112/250 ms
+     t = self.T0
+@@ -4911,6 +5112,15 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
+   def test_steer_req_bit_realtime(self):
+     pass
+ 
++  # sunnypilot's generic MADS test (mads_common.py, new at c9f9841e) expects LKAS11 accepted only under an engagement:
++  # not applicable, the parked rules are independent of controls_allowed and of the MADS lateral flag by design
++  # (hyundai_lkas_park_tx has no engagement term). Its own frames would not reach that question anyway: its MDPS12 helper
++  # packs CR_Mdps_StrTq raw 0 = -20.48 Nm, which latches this mode's driver-torque cut. S2B-4 (R2 S-3).
++  @unittest.skip("parked LKAS rules replace the controls_allowed steering suite (see test_independent_of_controls_allowed, "
++                 "test_independent_of_mads_lateral)")
++  def test_controls_allowed_lateral_steering(self):
++    pass
++
+ 
+ if __name__ == "__main__":
+   unittest.main()

@@ -1,0 +1,3016 @@
+0064 fork hyundai: safety dual-computation port (MECHANICAL part; lane SYNC-S2B1, 2026-12-08)
+The fork's 81 Hyundai safety variables moved into upstream's per-copy SafetyState/SafetySetup (c9f9841e engine:
+every hook runs on copy B then copy A, the 1 Hz tick compares the copies); D-TS (one safety_ts sample per hook,
+incl. 2 statements in upstream safety.h), D-DEAD, size-grouped layout + compile-time region check, J1-J3 kept;
+test harness onto upstream's c9f9841e test API; tests/test_hyundai_dual.py (gate G3); strict test_globals.py.
+NOT included (owner decision D-G4 open): any reaction to safety_redundancy_fault, the D-TX pending-frame protocol.
+The fake-cruise CLU11 can_send is unchanged and marked /* D-TX site */: it still queues once per copy.
+Series S2C (2026-12-08): regenerated on top of 0061/0062 (disjoint files); diff body byte-identical to the reviewed
+s2b/series-b8 0064 (= git diff c1060d610a6fb689d84b957c075914b7ae6d2519 e0935dedaaa69adf3179fe3e2b8808568930084c). Original commits: 2fd42c133 d50efaf3a 2168071e9 4f007da77 058634737 9cbf462e4 e0935deda.
+Generated as: git diff --binary --full-index 561ca969e6ef3d5b6a61f06b783b1222d24a264c e8312e4d543bbfe0c4de7783aa3a703e264ef6d0
+  (opendbc branch sync/b8-s2c-series; result tree 6599df22ee769814f6b085f3377fbd3a2e0b9cb0; commit signed, see git log)
+
+diff --git a/opendbc/safety/declarations.h b/opendbc/safety/declarations.h
+index 498193c5867d0db35566ce3ea9ee1b1fbdbf1517..bfb40920c4b614b6bf7177718072d67e20dbab23 100644
+--- a/opendbc/safety/declarations.h
++++ b/opendbc/safety/declarations.h
+@@ -362,6 +362,95 @@ typedef struct {
+   bool controls_allowed_lateral;
+   bool heartbeat_engaged_mads;                 // MADS enabled, passed in heartbeat USB command
+   uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral
++
++  // sunnypilot fork (patch 0064): the Hyundai non-SCC state of modes/hyundai.h and modes/hyundai_common.h, one
++  // instance per copy so the dual computation steps and compares it. Same names as the old file-scope variables.
++  // Grouped by size (all 4-byte fields, then all 1-byte fields): no padding inside the block. Every field is reset
++  // by set_hooks_copy (zero) and, where non-zero, by the mode's own resets (hyundai_init).
++  // -- 4-byte fields --
++  // fake-cruise CANCEL episode (hyundai_common.h)
++  uint32_t hyundai_fc_cancel_start_ts;              // trigger time
++  uint32_t hyundai_fc_cancel_next_us;               // earliest TX, microseconds after the trigger (attempt gap)
++  uint32_t hyundai_fc_cancel_last_tx_ts;            // time of our last CLU11 (15 ms gap, lamp lag)
++  uint32_t hyundai_fc_ems16_ts;                     // time of the latest bus-0 EMS16 (lamp freshness)
++  // FCA11-long arm (hyundai.h)
++  uint32_t hyundai_fca11_long_seen;                 // HYUNDAI_LONG_SEEN_* bits
++  uint32_t hyundai_fca11_long_speed_max;            // raw, FASTEST wheel (stop-hold walking-pace bound)
++  uint32_t hyundai_fca11_long_ts_speed;
++  uint32_t hyundai_fca11_long_ts_gear;
++  uint32_t hyundai_fca11_long_ts_brake;
++  uint32_t hyundai_fca11_long_ts_gas;
++  uint32_t hyundai_fca11_long_cam_quiet;            // non-braking camera 0x38D frames, saturating at HYUNDAI_FCA11_CAM_QUIET_FRAMES
++  uint32_t hyundai_fca11_long_ts_tx;                // time of the last accepted 0x38D
++  int hyundai_fca11_long_dec_last;                  // last ACCEPTED CR_VSM_DecCmd (rate-limit reference; -1 = none this arm)
++  uint32_t hyundai_fca11_long_gas_released_ts;      // time of the last gas release edge
++  uint32_t hyundai_fca11_long_host_hb_ts;           // time of the previous host TX hook call (0 = none yet this arm)
++  uint32_t hyundai_fca11_long_host_brake_active_ts; // last host 0x38D with actuating brake fields (0 = none)
++  // pedal fault (hyundai.h, 0045)
++  uint32_t hyundai_init_ts;                         // time of the last hyundai_init (grace-window anchor)
++  uint32_t hyundai_interceptor_pedal_fault_ts;      // time of the last pedal-fault observation
++  uint32_t hyundai_interceptor_pedal_fault_run;     // consecutive pedal-fault frames
++  // FCA11 rolling-test arm (hyundai.h)
++  uint32_t hyundai_fca11_roll_seen;                 // HYUNDAI_ROLL_SEEN_* bits
++  uint32_t hyundai_fca11_roll_speed_min;            // raw, slowest wheel
++  uint32_t hyundai_fca11_roll_speed_max;            // raw, fastest wheel
++  uint32_t hyundai_fca11_roll_ts_speed;
++  uint32_t hyundai_fca11_roll_ts_gear;
++  uint32_t hyundai_fca11_roll_ts_brake;
++  uint32_t hyundai_fca11_roll_ts_gas;
++  uint32_t hyundai_fca11_roll_ts_tx;                // time of the last accepted 0x38D
++  uint32_t hyundai_fca11_roll_ts_act;               // start of the continuous actuation
++  // parked LKAS11 test arm (hyundai.h)
++  uint32_t hyundai_lkas_park_seen;                  // HYUNDAI_PARK_SEEN_* bits
++  uint32_t hyundai_lkas_park_ts_arm;                // init time (the 60 s cap runs from here)
++  uint32_t hyundai_lkas_park_ts_mdps;
++  uint32_t hyundai_lkas_park_ts_speed;
++  uint32_t hyundai_lkas_park_ts_gear;
++  uint32_t hyundai_lkas_park_ts_angle;
++  uint32_t hyundai_lkas_park_ts_gas;
++  uint32_t hyundai_lkas_park_gear_ref;              // gear at the first LVR12 of this arm (must be P or N, must not change)
++  uint32_t hyundai_lkas_park_gear;                  // latest LVR12 gear
++  uint32_t hyundai_lkas_park_wheel_max;             // latest WHL_SPD11, fastest wheel (raw)
++  uint32_t hyundai_lkas_park_ts_tx;                 // time of the last accepted 0x340
++  int hyundai_lkas_park_torque_last;                // last ACCEPTED torque (rate reference)
++  int hyundai_lkas_park_rt_last;                    // real-time reference torque
++  uint32_t hyundai_lkas_park_ts_rt;                 // time the real-time reference was set
++  // -- 1-byte fields --
++  // factory MAIN lockout and pause/resume debounce (gas interceptor, hyundai_common.h)
++  bool hyundai_factory_main_on;                     // EMS16 CRUISE_LAMP_M, latest sample (lockout)
++  bool hyundai_pause_armed;                         // the current/last press will resume on its debounced release
++  uint8_t hyundai_pause_released_cnt;               // consecutive NONE samples since the button was last 4
++  // fake-cruise CANCEL episode (hyundai_common.h)
++  bool hyundai_fc_active;                           // EMS16 CRUISE_LAMP_S, latest bus-0 sample
++  bool hyundai_fc_cancel_armed;                     // a cancel episode is running
++  bool hyundai_fc_cancel_done;                      // episode over: no new one until CRUISE_LAMP_S falls
++  uint8_t hyundai_fc_cancel_attempt;
++  uint8_t hyundai_fc_cancel_attempt_frames;
++  uint8_t hyundai_fc_cancel_frames;                 // frames transmitted this episode
++  uint8_t hyundai_fc_cancel_confirm;                // CRUISE_LAMP_S = 1 samples >= LAMP_LAG after the last attempt
++  // pedal fault (hyundai_common.h)
++  bool hyundai_interceptor_pedal_fault;             // pedal STATE is a fault (not 0/4/5), latest sensor frame
++  // FCA11-long arm (hyundai.h)
++  bool hyundai_fca11_long_cut;                      // LATCHED (pedal fault): no further actuation until the next init
++  bool hyundai_fca11_long_gear_d;
++  bool hyundai_fca11_long_esc_ack;                  // TCS13 FCA_ACK of the last frame
++  bool hyundai_fca11_long_esc_standstill;           // TCS13 StandStill of the last frame
++  bool hyundai_fca11_long_cam_brake;                // camera braking-class 0x38D within the last CAM_QUIET_FRAMES camera frames
++  bool hyundai_fca11_long_tx_seen;                  // an accepted 0x38D since this arm
++  bool hyundai_fca11_long_driver_cut;               // LATCHED (brake / gear != D) until a clean frame after a resume edge
++  bool hyundai_fca11_long_controls_prev;            // resume-edge tracker (controls_allowed prev sample)
++  bool hyundai_fca11_long_driver_cut_pending;
++  bool hyundai_fca11_long_gas_release_seen;         // a gas release edge was observed this arm
++  bool hyundai_fca11_long_gas_prev;                 // previous RX sample's gas_pressed (release-edge tracker)
++  // FCA11 rolling-test arm (hyundai.h)
++  bool hyundai_fca11_roll_cut;                      // LATCHED: no further actuation until the next init
++  bool hyundai_fca11_roll_gear_d;
++  bool hyundai_fca11_roll_camera_owns;              // LATCHED: camera requested actuation
++  bool hyundai_fca11_roll_tx_seen;                  // an accepted 0x38D since this arm
++  bool hyundai_fca11_roll_act_active;               // inside a continuous actuation
++  // parked LKAS11 test arm (hyundai.h)
++  bool hyundai_lkas_park_cut;                       // LATCHED: only passive frames until the next init
++  bool hyundai_lkas_park_tx_seen;                   // an accepted 0x340 since this arm
+ } SafetyState;
+ 
+ typedef struct {
+@@ -430,6 +519,18 @@ typedef struct {
+ 
+   bool tesla_fsd_14;
+   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
++
++  // sunnypilot fork (patch 0064): Hyundai config flags, assigned on EVERY Hyundai init by hyundai_common_init
++  // (SafetySetup is not zero-filled by set_hooks_copy); the legacy and CAN-FD inits then force 6 of them false
++  bool hyundai_cn7_steer_ramp;                      // CN7 Elantra N: LKAS11 torque rate-up 4 instead of 3 (only with non-SCC)
++  bool hyundai_gas_interceptor;                     // comma pedal longitudinal (non-SCC ICE only)
++  bool hyundai_gas_interceptor_remapped;            // pedal on 0x700/0x701 instead of 0x200/0x201
++  bool hyundai_fca11_brake_test;                    // TEST-ONLY parked FCA11 (0x38D) brake injection
++  bool hyundai_fca11_rolling_test;                  // TEST-ONLY rolling-window extension of the FCA11 brake test
++  bool hyundai_fca11_long;                          // PRODUCTION FCA11 braking on top of the gas interceptor
++  bool hyundai_fca11_pedal_grace;                   // pedal-fault guard (a): no latch within the grace window after hyundai_init
++  bool hyundai_fca11_pedal_frames_guard;            // pedal-fault guard (b): latch only after N consecutive fault frames
++  bool hyundai_lkas_park_test;                      // TEST-ONLY parked LKAS11 steering-torque sweep
+ } SafetySetup;
+ 
+ typedef struct {
+@@ -437,6 +538,17 @@ typedef struct {
+   SafetySetup setup;
+ } SafetyCopy;
+ 
++// sunnypilot fork (patch 0064): the panda linker script puts safety_a, safety_b, current_copy (4 B on the panda) and
++// safety_redundancy_fault (1 B) into ONE 2048 B MPU region ("safety state doesn't fit its MPU region"), so
++// 2 * sizeof(SafetyCopy) + 5 <= 2048, i.e. sizeof(SafetyCopy) <= 1020 at 4-byte alignment. 8 B per copy stay reserved
++// for the D-TX pending CLU11 frame (phase 2), so state added by any other rider fails HERE, at compile time, once
++// sizeof(SafetyCopy) > 1012. Host builds (libsafety, 8-byte pointers) are held to the same number.
++#define SAFETY_MPU_REGION_BYTES 2048U
++#define SAFETY_REGION_OVERHEAD_BYTES 5U
++#define SAFETY_COPY_RESERVED_BYTES 8U
++_Static_assert(((2U * (sizeof(SafetyCopy) + SAFETY_COPY_RESERVED_BYTES)) + SAFETY_REGION_OVERHEAD_BYTES) <= SAFETY_MPU_REGION_BYTES,
++               "SafetyCopy too large for the 2 KiB safety MPU region (with the D-TX reserve)");
++
+ extern SafetyCopy safety_a;
+ extern SafetyCopy safety_b;
+ extern SafetyCopy *current_copy;
+diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
+index f78c9513cb752ddf3dda24e9900417a54fec373d..9730046cbe839b25160fa47dbd60c43410e9ba92 100644
+--- a/opendbc/safety/modes/hyundai.h
++++ b/opendbc/safety/modes/hyundai.h
+@@ -4,6 +4,20 @@
+ #include "opendbc/safety/declarations.h"
+ #include "opendbc/safety/modes/hyundai_common.h"
+ 
++// sunnypilot fork (0064): helpers for the removed SAFETY_MIN/SAFETY_MAX/SAFETY_ABS macros. Wheel speeds are raw
++// uint32_t (no signed/unsigned mixing); the int uses take upstream's safety_min_int/safety_max_int.
++static uint32_t hyundai_u32_min(uint32_t a, uint32_t b) {
++  return (a < b) ? a : b;
++}
++
++static uint32_t hyundai_u32_max(uint32_t a, uint32_t b) {
++  return (a > b) ? a : b;
++}
++
++static int hyundai_abs_int(int a) {
++  return (a < 0) ? -a : a;
++}
++
+ #define HYUNDAI_LIMITS(steer, rate_up, rate_down) { \
+   .max_torque = (steer), \
+   .max_rate_up = (rate_up), \
+@@ -231,26 +245,12 @@ enum {
+   HYUNDAI_LONG_SEEN_GAS = 8,
+   HYUNDAI_LONG_SEEN_ALL = 15,
+ };
+-static bool hyundai_fca11_long_cut;         // LATCHED (pedal fault only since 0053): no further actuation until the next init
+-static uint32_t hyundai_fca11_long_seen;    // HYUNDAI_LONG_SEEN_* bits
+-static bool hyundai_fca11_long_gear_d;
+-static uint32_t hyundai_fca11_long_speed_min;  // raw, slowest wheel
+-static uint32_t hyundai_fca11_long_speed_max;  // 0033: raw, FASTEST wheel (the stop-hold lane's walking-pace bound)
+-static bool hyundai_fca11_long_esc_ack;        // 0036: TCS13 FCA_ACK (bit 18) of the last frame - the ESC executes our brake
+-static bool hyundai_fca11_long_esc_standstill; // 0036: TCS13 StandStill (bit 47) of the last frame - the ESC's own standstill
+-static uint32_t hyundai_fca11_long_ts_speed;
+-static uint32_t hyundai_fca11_long_ts_gear;
+-static uint32_t hyundai_fca11_long_ts_brake;
+-static uint32_t hyundai_fca11_long_ts_gas;
++// SafetyState.hyundai_fca11_long_* (11 fields, declarations.h): one per copy of the dual computation
+ // 0053: the camera hand-back is NOT latched any more. cam_brake is set by any braking-class bus-2 0x38D and cleared
+ // after HYUNDAI_FCA11_CAM_QUIET_FRAMES consecutive non-braking camera frames. While set: every host 0x38D is refused
+ // (TX hook), the camera's own 0x38D is forwarded to the ESC (fwd hook), and a non-zero pedal GAS_COMMAND is refused.
+ // Never gated on engagement (an engagement gate is exactly what diverged on drive 14d). Only hyundai_init resets it.
+-static bool hyundai_fca11_long_cam_brake;
+-static uint32_t hyundai_fca11_long_cam_quiet;  // saturating at HYUNDAI_FCA11_CAM_QUIET_FRAMES
+-static bool hyundai_fca11_long_tx_seen;       // panda has transmitted an accepted 0x38D since this arm
+-static uint32_t hyundai_fca11_long_ts_tx;     // ... last one at
+-static int hyundai_fca11_long_dec_last;       // last ACCEPTED CR_VSM_DecCmd (rate-limit reference; -1 = none this arm)
++// SafetyState.hyundai_fca11_long_* (5 fields, declarations.h): one per copy of the dual computation
+ // G9 (R7-B): the DRIVER-INPUT cut (brake / gear != D) is kept in its own latch so it can re-arm on the
+ // openpilot resume edge (controls_allowed rising), mirroring the car layer's blocked_until_resume. The camera
+ // hand-back and the pedal-fault cut stay in hyundai_fca11_long_cut, latched for the whole arm (fail-closed).
+@@ -258,12 +258,11 @@ static int hyundai_fca11_long_dec_last;       // last ACCEPTED CR_VSM_DecCmd (ra
+ // short elapsed-time hold-off (hyundai_fca11_long_gas_holdoff_ok); see the block comment below. The latch now
+ // covers brake and gear != D ONLY - both are deliberate "I own this car right now" assertions, and a brake press
+ // already drops controls_allowed (generic_rx_checks), so the latch is mostly belt-and-braces on top of that.
+-static bool hyundai_fca11_long_driver_cut;    // LATCHED (brake / gear != D) until the first CLEAN frame after the next openpilot RESUME edge
+-static bool hyundai_fca11_long_controls_prev; // resume-edge tracker (controls_allowed prev sample)
++// SafetyState.{hyundai_fca11_long_driver_cut, hyundai_fca11_long_controls_prev} (declarations.h): one per copy of the dual computation
+ // G9b (drive-14): the resume edge only ARMS the re-arm; the latch clears on the first CLEAN frame after the grant.
+ // A driver input merely HELD at the grant (the drive-14 case: engage with the foot still on the gas) therefore keeps
+ // the latch for that frame but stops barring actuation the moment it is actually released.
+-static bool hyundai_fca11_long_driver_cut_pending;
++// SafetyState.hyundai_fca11_long_driver_cut_pending (declarations.h): one per copy of the dual computation
+ 
+ // *** 0038: gas = per-frame suppression + a short hold-off, NOT a latch ***
+ // The owner's requirement: hitting the gas to escape an over-brake must override the CURRENT frame (human always
+@@ -282,9 +281,7 @@ static bool hyundai_fca11_long_driver_cut_pending;
+ // and NOT a hold cap: it self-clears purely on elapsed time, needs no edge, and a NEW braking request after it is
+ // served normally (first frame at the onset floor, then ramping as usual).
+ #define HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US 500000U  // 0.5 s
+-static uint32_t hyundai_fca11_long_gas_released_ts;  // ts of the last gas release edge
+-static bool hyundai_fca11_long_gas_release_seen;     // a release edge has been observed this arm (avoids the ts==0 sentinel aliasing a real release at t=0)
+-static bool hyundai_fca11_long_gas_prev;             // previous RX sample's gas_pressed (release-edge tracker)
++// SafetyState.{hyundai_fca11_long_gas_released_ts, hyundai_fca11_long_gas_release_seen, hyundai_fca11_long_gas_prev} (declarations.h): one per copy of the dual computation
+ 
+ // *** 0038: panda heartbeat / host-liveness watchdog (~500 ms), a LIVENESS bound, never a hold cap ***
+ // If the host stops streaming frames for this long, the controls loop that produces the brake command is gone;
+@@ -297,7 +294,7 @@ static bool hyundai_fca11_long_gas_prev;             // previous RX sample's gas
+ // BEFORE any new command. It acts on ACTUATING frames only: the passive close frame (how the car layer releases)
+ // is never gated by it, and neither is any non-brake host frame.
+ #define HYUNDAI_FCA11_LONG_HOST_HB_TIMEOUT_US 500000U  // 0.5 s
+-static uint32_t hyundai_fca11_long_host_hb_ts;  // ts of the previous host TX hook call (0 = none yet this arm)
++// SafetyState.hyundai_fca11_long_host_hb_ts (declarations.h): one per copy of the dual computation
+ 
+ // *** 0038: throttle exclusivity ***
+ // While the host is commanding ACTUATING brake fields, strip throttle pass-through: a host frame at the pedal's
+@@ -306,7 +303,7 @@ static uint32_t hyundai_fca11_long_host_hb_ts;  // ts of the previous host TX ho
+ // a couple of camera periods wide so the FCA11 mirror and the GAS_COMMAND frame (separate TX-hook calls in the same
+ // ~20 ms tick) are caught in either order. A wedged host can therefore never brake AND throttle simultaneously.
+ #define HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US 100000U  // 100 ms
+-static uint32_t hyundai_fca11_long_host_brake_active_ts;  // last host 0x38D frame that carried actuating brake fields (0 = none)
++// SafetyState.hyundai_fca11_long_host_brake_active_ts (declarations.h): one per copy of the dual computation
+ 
+ // *** PROPOSAL (0045, OWNER DECISION): the two pedal-fault guards ***
+ // The deployed rule latches hyundai_fca11_long_cut on ANY 0x701 frame whose STATE is a fault (not 0/4/5), and only
+@@ -326,82 +323,78 @@ static uint32_t hyundai_fca11_long_host_brake_active_ts;  // last host 0x38D fra
+ // 0045: the last pedal-fault OBSERVATION (its frame time, not the evaluation time - a grace-suppressed frame must never
+ // latch later on a stale flag) and its CONSECUTIVE run, both reset by any accepted 0x701 frame. hyundai_init_ts is
+ // stamped by every hyundai_init (the panda's ignition / re-arm edge) in hyundai_fca11_long_reset().
+-static uint32_t hyundai_init_ts;
+-static uint32_t hyundai_interceptor_pedal_fault_ts;
+-static uint32_t hyundai_interceptor_pedal_fault_run;
++// SafetyState.{hyundai_init_ts, hyundai_interceptor_pedal_fault_ts, hyundai_interceptor_pedal_fault_run} (declarations.h): one per copy of the dual computation
+ 
+ // 0045: may the CURRENT pedal-fault observation latch the cut? Both guards are vetoes, so with their safetyParam bits
+ // clear this is exactly the deployed `fault -> cut` rule. A persisting fault keeps sending frames, so guard (a) only
+ // DELAYS the latch to the first observation outside the window, and guard (b) to the Nth consecutive frame.
+ static bool hyundai_fca11_pedal_fault_cut_ok(void) {
+-  if (!hyundai_interceptor_pedal_fault) {
+-    return false;
+-  }
+-  if (hyundai_fca11_pedal_grace &&
+-      (safety_get_ts_elapsed(hyundai_interceptor_pedal_fault_ts, hyundai_init_ts) < HYUNDAI_FCA11_PEDAL_FAULT_GRACE_US)) {
+-    return false;
++  // 0064: one exit (MISRA 15.5), same truth table: no fault -> false; a guard's veto -> false; else true
++  bool ok = safety.hyundai_interceptor_pedal_fault;
++  if (ok && safety_setup.hyundai_fca11_pedal_grace &&
++      (safety_get_ts_elapsed(safety.hyundai_interceptor_pedal_fault_ts, safety.hyundai_init_ts) < HYUNDAI_FCA11_PEDAL_FAULT_GRACE_US)) {
++    ok = false;
+   }
+-  if (hyundai_fca11_pedal_frames_guard && (hyundai_interceptor_pedal_fault_run < HYUNDAI_FCA11_PEDAL_FAULT_FRAMES)) {
+-    return false;
++  if (ok && safety_setup.hyundai_fca11_pedal_frames_guard && (safety.hyundai_interceptor_pedal_fault_run < HYUNDAI_FCA11_PEDAL_FAULT_FRAMES)) {
++    ok = false;
+   }
+-  return true;
++  return ok;
+ }
+ 
+ static void hyundai_fca11_long_reset(void) {
+-  hyundai_fca11_long_cut = false;
++  safety.hyundai_fca11_long_cut = false;
+   // G9: the driver-input latch starts SET. hyundai_init also clears brake_pressed/gas_pressed, so a mid-drive
+   // re-init (0xdc re-arm / pandad restart) while the driver physically holds the brake would otherwise read the
+   // parsed brake "up" until the next pedal frame; the seed keeps that window closed. The edge tracker is seeded
+   // from controls_allowed, the canonical "no edge until a genuine fresh sample" idiom: set_safety_hooks (the
+-  // function the panda's 0xdc re-arm calls) forces controls_allowed = false BEFORE the mode init runs, so at init
+-  // it is always false and this is exactly `controls_prev = false` today -- but writing it this way keeps the
++  // function the panda's 0xdc re-arm calls) zero-fills controls_allowed (in both copies) BEFORE the mode init runs, so
++  // at init it is always false and this is exactly `controls_prev = false` today -- but writing it this way keeps the
+   // "clearing driver_cut needs a genuine controls_allowed rising edge" property locally true, so it does not depend
+-  // on the init-time controls_allowed = false invariant holding forever.
+-  hyundai_fca11_long_driver_cut = true;
+-  hyundai_fca11_long_controls_prev = controls_allowed;
++  // on the init-time controls_allowed == false invariant holding forever.
++  safety.hyundai_fca11_long_driver_cut = true;
++  safety.hyundai_fca11_long_controls_prev = safety.controls_allowed;
+   // G9b: no resume edge has been OBSERVED yet, so no re-arm is pending. A cut carried across the re-init (driver
+   // physically holding a pedal / the gear out of D) therefore stays latched, exactly like the G9 rule: only a
+   // genuine controls_allowed rising edge this arm observed may arm its clearing.
+-  hyundai_fca11_long_driver_cut_pending = false;
++  safety.hyundai_fca11_long_driver_cut_pending = false;
+   // 0038: a fresh arm starts with no gas release on record and no host-liveness evidence (host_hb_ts = 0 reads as
+   // "not stale" so the FIRST brake of an engagement is never refused by the watchdog).
+-  hyundai_fca11_long_gas_released_ts = 0U;
+-  hyundai_fca11_long_gas_release_seen = false;
+-  hyundai_fca11_long_gas_prev = false;
+-  hyundai_fca11_long_host_hb_ts = 0U;
+-  hyundai_fca11_long_host_brake_active_ts = 0U;
+-  hyundai_fca11_long_seen = 0U;
+-  hyundai_fca11_long_gear_d = false;
+-  hyundai_fca11_long_speed_min = 0U;
+-  hyundai_fca11_long_speed_max = 0xFFFFU;  // fail-closed until a real WHL_SPD11 lands (above any raw wheel value)
+-  hyundai_fca11_long_esc_ack = false;          // 0036: fail-closed until a TCS13 frame reports them
+-  hyundai_fca11_long_esc_standstill = false;
+-  hyundai_fca11_long_ts_speed = 0U;
+-  hyundai_fca11_long_ts_gear = 0U;
+-  hyundai_fca11_long_ts_brake = 0U;
+-  hyundai_fca11_long_ts_gas = 0U;
+-  hyundai_fca11_long_cam_brake = false;
+-  hyundai_fca11_long_cam_quiet = HYUNDAI_FCA11_CAM_QUIET_FRAMES;
+-  hyundai_fca11_long_tx_seen = false;
+-  hyundai_fca11_long_ts_tx = 0U;
+-  hyundai_fca11_long_dec_last = -1;
++  safety.hyundai_fca11_long_gas_released_ts = 0U;
++  safety.hyundai_fca11_long_gas_release_seen = false;
++  safety.hyundai_fca11_long_gas_prev = false;
++  safety.hyundai_fca11_long_host_hb_ts = 0U;
++  safety.hyundai_fca11_long_host_brake_active_ts = 0U;
++  safety.hyundai_fca11_long_seen = 0U;
++  safety.hyundai_fca11_long_gear_d = false;
++  safety.hyundai_fca11_long_speed_max = 0xFFFFU;  // fail-closed until a real WHL_SPD11 lands (above any raw wheel value)
++  safety.hyundai_fca11_long_esc_ack = false;          // 0036: fail-closed until a TCS13 frame reports them
++  safety.hyundai_fca11_long_esc_standstill = false;
++  safety.hyundai_fca11_long_ts_speed = 0U;
++  safety.hyundai_fca11_long_ts_gear = 0U;
++  safety.hyundai_fca11_long_ts_brake = 0U;
++  safety.hyundai_fca11_long_ts_gas = 0U;
++  safety.hyundai_fca11_long_cam_brake = false;
++  safety.hyundai_fca11_long_cam_quiet = HYUNDAI_FCA11_CAM_QUIET_FRAMES;
++  safety.hyundai_fca11_long_tx_seen = false;
++  safety.hyundai_fca11_long_ts_tx = 0U;
++  safety.hyundai_fca11_long_dec_last = -1;
+   // 0045 (PROPOSAL): the pedal-fault guard anchors. Every hyundai_init is the reference for the grace window (it is the
+   // only thing that clears the cut, so it is the exact edge the guards protect), and a fresh arm has no fault
+   // observation / run on record.
+-  hyundai_init_ts = microsecond_timer_get();
+-  hyundai_interceptor_pedal_fault_ts = 0U;
+-  hyundai_interceptor_pedal_fault_run = 0U;
++  safety.hyundai_init_ts = safety_ts;
++  safety.hyundai_interceptor_pedal_fault_ts = 0U;
++  safety.hyundai_interceptor_pedal_fault_run = 0U;
+ }
+ 
+ // 0053: one bus-2 camera 0x38D frame through the hand-back state machine (counted in CAMERA FRAMES).
+ static void hyundai_fca11_long_cam_step(const CANPacket_t *msg) {
+   if ((GET_BYTES_LE(msg, 0, 4) & HYUNDAI_FCA11_CAM_BRAKE_MASK) != 0U) {
+-    hyundai_fca11_long_cam_brake = true;
+-    hyundai_fca11_long_cam_quiet = 0U;
+-  } else if (hyundai_fca11_long_cam_quiet < HYUNDAI_FCA11_CAM_QUIET_FRAMES) {
+-    hyundai_fca11_long_cam_quiet += 1U;
+-    if (hyundai_fca11_long_cam_quiet >= HYUNDAI_FCA11_CAM_QUIET_FRAMES) {
+-      hyundai_fca11_long_cam_brake = false;
++    safety.hyundai_fca11_long_cam_brake = true;
++    safety.hyundai_fca11_long_cam_quiet = 0U;
++  } else if (safety.hyundai_fca11_long_cam_quiet < HYUNDAI_FCA11_CAM_QUIET_FRAMES) {
++    safety.hyundai_fca11_long_cam_quiet += 1U;
++    if (safety.hyundai_fca11_long_cam_quiet >= HYUNDAI_FCA11_CAM_QUIET_FRAMES) {
++      safety.hyundai_fca11_long_cam_brake = false;
+     }
+   } else {
+   }
+@@ -414,7 +407,7 @@ static void hyundai_fca11_long_cam_step(const CANPacket_t *msg) {
+ // 0053: the camera hand-back is NOT a latch any more (hyundai_fca11_long_cam_step: braking class only, released after
+ // HYUNDAI_FCA11_CAM_QUIET_FRAMES quiet camera frames; a WARNING-class frame changes nothing).
+ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+-  uint32_t ts = microsecond_timer_get();
++  uint32_t ts = safety_ts;
+   if ((msg->bus == 2U) && (msg->addr == 0x38DU)) {
+     hyundai_fca11_long_cam_step(msg);
+   }
+@@ -424,25 +417,24 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+       uint32_t fr = GET_BYTES_LE(msg, 2, 2) & 0x3FFFU;
+       uint32_t rl = GET_BYTES_LE(msg, 4, 2) & 0x3FFFU;
+       uint32_t rr = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
+-      hyundai_fca11_long_speed_min = SAFETY_MIN(SAFETY_MIN(fl, fr), SAFETY_MIN(rl, rr));
+-      hyundai_fca11_long_speed_max = SAFETY_MAX(SAFETY_MAX(fl, fr), SAFETY_MAX(rl, rr));
+-      hyundai_fca11_long_ts_speed = ts;
+-      hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_SPEED;
++      safety.hyundai_fca11_long_speed_max = hyundai_u32_max(hyundai_u32_max(fl, fr), hyundai_u32_max(rl, rr));
++      safety.hyundai_fca11_long_ts_speed = ts;
++      safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_SPEED;
+     }
+     if (msg->addr == 0x367U) {
+-      hyundai_fca11_long_gear_d = (msg->data[4] & 0xFU) == HYUNDAI_FCA11_LONG_GEAR_D;  // CF_Lvr_Gear 32|4
+-      hyundai_fca11_long_ts_gear = ts;
+-      hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_GEAR;
++      safety.hyundai_fca11_long_gear_d = (msg->data[4] & 0xFU) == HYUNDAI_FCA11_LONG_GEAR_D;  // CF_Lvr_Gear 32|4
++      safety.hyundai_fca11_long_ts_gear = ts;
++      safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_GEAR;
+     }
+     if (msg->addr == 0x394U) {
+-      hyundai_fca11_long_ts_brake = ts;
+-      hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_BRAKE;
+-      hyundai_fca11_long_esc_ack = GET_BIT(msg, 18U);         // 0036: TCS13 FCA_ACK
+-      hyundai_fca11_long_esc_standstill = GET_BIT(msg, 47U);  // 0036: TCS13 StandStill
++      safety.hyundai_fca11_long_ts_brake = ts;
++      safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_BRAKE;
++      safety.hyundai_fca11_long_esc_ack = GET_BIT(msg, 18U);         // 0036: TCS13 FCA_ACK
++      safety.hyundai_fca11_long_esc_standstill = GET_BIT(msg, 47U);  // 0036: TCS13 StandStill
+     }
+     if (msg->addr == 0x260U) {
+-      hyundai_fca11_long_ts_gas = ts;
+-      hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_GAS;
++      safety.hyundai_fca11_long_ts_gas = ts;
++      safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_GAS;
+     }
+   }
+ 
+@@ -450,11 +442,11 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+   // (interceptor 0x201/0x701). On every RX sample, if gas was pressed last sample and is now released, stamp the
+   // release time; the actuating gate (hyundai_fca11_long_window_ok) refuses for GAS_HOLDOFF_US after it. This is a
+   // plain elapsed-time hold-off, NOT a latch: nothing needs an edge to clear it, it just expires.
+-  if (hyundai_fca11_long_gas_prev && !gas_pressed) {
+-    hyundai_fca11_long_gas_released_ts = ts;
+-    hyundai_fca11_long_gas_release_seen = true;
++  if (safety.hyundai_fca11_long_gas_prev && !safety.gas_pressed) {
++    safety.hyundai_fca11_long_gas_released_ts = ts;
++    safety.hyundai_fca11_long_gas_release_seen = true;
+   }
+-  hyundai_fca11_long_gas_prev = gas_pressed;
++  safety.hyundai_fca11_long_gas_prev = safety.gas_pressed;
+ 
+   // G9b (drive-14): the DRIVER-INPUT latch re-arms on the openpilot RESUME edge (controls_allowed rising, mirroring
+   // the car layer's blocked_until_resume) - but only CLEARS on the first CLEAN frame after that grant. G9 cleared the
+@@ -467,36 +459,36 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+   // that a gas press never lock out future braking): it is enforced per-frame by the window (`!gas_pressed`) plus the
+   // elapsed-time hold-off above. Brake and gear != D keep the G9/G9b semantics unchanged - both are deliberate "I
+   // own this" assertions, and a brake press also drops controls_allowed via generic_rx_checks.
+-  bool controls_rising = controls_allowed && !hyundai_fca11_long_controls_prev;
++  bool controls_rising = safety.controls_allowed && !safety.hyundai_fca11_long_controls_prev;
+   if (controls_rising) {
+-    hyundai_fca11_long_driver_cut_pending = true;
++    safety.hyundai_fca11_long_driver_cut_pending = true;
+   }
+ 
+-  bool driver_cut = brake_pressed;
+-  if ((hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_GEAR) != 0U) {
+-    driver_cut |= !hyundai_fca11_long_gear_d;
++  bool driver_cut = safety.brake_pressed;
++  if ((safety.hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_GEAR) != 0U) {
++    driver_cut |= !safety.hyundai_fca11_long_gear_d;
+   }
+   if (driver_cut) {
+-    hyundai_fca11_long_driver_cut = true;
+-  } else if (hyundai_fca11_long_driver_cut_pending && controls_allowed) {
++    safety.hyundai_fca11_long_driver_cut = true;
++  } else if (safety.hyundai_fca11_long_driver_cut_pending && safety.controls_allowed) {
+     // first CLEAN frame of the episode: the driver input that set the latch is gone, so the new engagement starts
+     // fresh. Gated on controls_allowed ("after engaging"): a clean frame while disengaged does not re-arm, so a cut
+     // held across a mid-drive re-init still refuses until a genuine resume edge (G9 item 2).
+-    hyundai_fca11_long_driver_cut = false;
+-    hyundai_fca11_long_driver_cut_pending = false;
++    safety.hyundai_fca11_long_driver_cut = false;
++    safety.hyundai_fca11_long_driver_cut_pending = false;
+   } else {
+   }
+   // a disengage abandons any armed-but-unused re-arm: it must be consumed by a clean frame of the SAME engagement.
+-  if (!controls_allowed) {
+-    hyundai_fca11_long_driver_cut_pending = false;
++  if (!safety.controls_allowed) {
++    safety.hyundai_fca11_long_driver_cut_pending = false;
+   }
+   // Pedal FAULT stays hard-latched for the whole arm in hyundai_fca11_long_cut (see hyundai_rx_hook): the pedal is
+   // passing through with no throttle authority, which a resume press must not paper over. 0045 (PROPOSAL): the two
+   // opt-in guards are vetoes on this same rule; with their safetyParam bits clear it is exactly the deployed rule.
+   if (hyundai_fca11_pedal_fault_cut_ok()) {
+-    hyundai_fca11_long_cut = true;
++    safety.hyundai_fca11_long_cut = true;
+   }
+-  hyundai_fca11_long_controls_prev = controls_allowed;
++  safety.hyundai_fca11_long_controls_prev = safety.controls_allowed;
+ }
+ 
+ static bool hyundai_fca11_long_fresh(uint32_t ts, uint32_t ts_last) {
+@@ -507,8 +499,8 @@ static bool hyundai_fca11_long_fresh(uint32_t ts, uint32_t ts_last) {
+ // released (a plain elapsed-time check on the last release sample; no edge, no latch, self-clearing). 0 = no release
+ // seen yet this arm -> allowed (the FIRST brake of an engagement is never held off).
+ static bool hyundai_fca11_long_gas_holdoff_ok(uint32_t ts) {
+-  return !hyundai_fca11_long_gas_release_seen ||
+-         (safety_get_ts_elapsed(ts, hyundai_fca11_long_gas_released_ts) >= HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US);
++  return !safety.hyundai_fca11_long_gas_release_seen ||
++         (safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_gas_released_ts) >= HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US);
+ }
+ 
+ // The window, evaluated for every actuating FCA11 frame in the long mode. The cut inputs are re-checked here (not
+@@ -518,11 +510,11 @@ static bool hyundai_fca11_long_gas_holdoff_ok(uint32_t ts) {
+ // `!gas_pressed` (per-frame, the driver's live pedal) plus the short elapsed-time hold-off are the ONLY gas barriers;
+ // there is no gas latch.
+ static bool hyundai_fca11_long_window_ok(void) {
+-  uint32_t ts = microsecond_timer_get();
+-  bool ok = (hyundai_fca11_long_seen == (uint32_t)HYUNDAI_LONG_SEEN_ALL);
+-  ok = ok && hyundai_fca11_long_fresh(ts, hyundai_fca11_long_ts_speed) && hyundai_fca11_long_fresh(ts, hyundai_fca11_long_ts_gear) &&
+-       hyundai_fca11_long_fresh(ts, hyundai_fca11_long_ts_brake) && hyundai_fca11_long_fresh(ts, hyundai_fca11_long_ts_gas);
+-  ok = ok && !hyundai_fca11_long_cut && !hyundai_fca11_long_driver_cut && hyundai_fca11_long_gear_d && !brake_pressed && !gas_pressed;
++  uint32_t ts = safety_ts;
++  bool ok = (safety.hyundai_fca11_long_seen == (uint32_t)HYUNDAI_LONG_SEEN_ALL);
++  ok = ok && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_speed) && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_gear) &&
++       hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_brake) && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_gas);
++  ok = ok && !safety.hyundai_fca11_long_cut && !safety.hyundai_fca11_long_driver_cut && safety.hyundai_fca11_long_gear_d && !safety.brake_pressed && !safety.gas_pressed;
+   ok = ok && hyundai_fca11_long_gas_holdoff_ok(ts);
+   return ok;
+ }
+@@ -535,51 +527,38 @@ enum {
+   HYUNDAI_ROLL_SEEN_GAS = 8,
+   HYUNDAI_ROLL_SEEN_ALL = 15,
+ };
+-static bool hyundai_fca11_roll_cut;        // LATCHED: no further actuation until the next init
+-static uint32_t hyundai_fca11_roll_seen;   // HYUNDAI_ROLL_SEEN_* bits
+-static bool hyundai_fca11_roll_gear_d;
+-static uint32_t hyundai_fca11_roll_speed_min;  // raw, slowest wheel
+-static uint32_t hyundai_fca11_roll_speed_max;  // raw, fastest wheel
+-static uint32_t hyundai_fca11_roll_ts_speed;
+-static uint32_t hyundai_fca11_roll_ts_gear;
+-static uint32_t hyundai_fca11_roll_ts_brake;
+-static uint32_t hyundai_fca11_roll_ts_gas;
+-static bool hyundai_fca11_roll_camera_owns;  // LATCHED: camera requested actuation -> camera FCA11 forwarded, our TX blocked
+-static bool hyundai_fca11_roll_tx_seen;      // panda has transmitted an accepted 0x38D since this arm
+-static uint32_t hyundai_fca11_roll_ts_tx;    // ... last one at
+-static bool hyundai_fca11_roll_act_active;   // inside a continuous actuation
+-static uint32_t hyundai_fca11_roll_ts_act;   // ... which started at
++// SafetyState.hyundai_fca11_roll_* (14 fields, declarations.h): one per copy of the dual computation
+ 
+ static void hyundai_fca11_rolling_reset(void) {
+-  hyundai_fca11_roll_cut = false;
+-  hyundai_fca11_roll_seen = 0U;
+-  hyundai_fca11_roll_gear_d = false;
+-  hyundai_fca11_roll_speed_min = 0U;
+-  hyundai_fca11_roll_speed_max = 0U;
+-  hyundai_fca11_roll_ts_speed = 0U;
+-  hyundai_fca11_roll_ts_gear = 0U;
+-  hyundai_fca11_roll_ts_brake = 0U;
+-  hyundai_fca11_roll_ts_gas = 0U;
+-  hyundai_fca11_roll_camera_owns = false;
+-  hyundai_fca11_roll_tx_seen = false;
+-  hyundai_fca11_roll_ts_tx = 0U;
+-  hyundai_fca11_roll_act_active = false;
+-  hyundai_fca11_roll_ts_act = 0U;
++  safety.hyundai_fca11_roll_cut = false;
++  safety.hyundai_fca11_roll_seen = 0U;
++  safety.hyundai_fca11_roll_gear_d = false;
++  safety.hyundai_fca11_roll_speed_min = 0U;
++  safety.hyundai_fca11_roll_speed_max = 0U;
++  safety.hyundai_fca11_roll_ts_speed = 0U;
++  safety.hyundai_fca11_roll_ts_gear = 0U;
++  safety.hyundai_fca11_roll_ts_brake = 0U;
++  safety.hyundai_fca11_roll_ts_gas = 0U;
++  safety.hyundai_fca11_roll_camera_owns = false;
++  safety.hyundai_fca11_roll_tx_seen = false;
++  safety.hyundai_fca11_roll_ts_tx = 0U;
++  safety.hyundai_fca11_roll_act_active = false;
++  safety.hyundai_fca11_roll_ts_act = 0U;
+ }
+ 
+ // Called at the END of hyundai_rx_hook (after brake_pressed / gas_pressed were updated from this frame) for valid,
+ // RX-checked bus-0 frames. Records the window inputs and LATCHES the cut on: driver brake, driver gas, gear != D,
+ // any wheel above the ceiling, or the slowest wheel at/below the floor. A cut never clears inside the armed session.
+ static void hyundai_fca11_rolling_rx(const CANPacket_t *msg) {
+-  uint32_t ts = microsecond_timer_get();
++  uint32_t ts = safety_ts;
+   if ((msg->bus == 2U) && (msg->addr == 0x38DU)) {
+     // the camera's OWN request: any actuation or warning field -> it is a real event, the camera gets FCA11 back for
+     // the rest of this arm (latched; fwd hook stops blocking, tx hook rejects every 0x38D)
+     bool cam_act = (msg->data[1] != 0U) || ((msg->data[0] & 0x1FU) != 0U) || GET_BIT(msg, 20U) || GET_BIT(msg, 21U) ||
+                    GET_BIT(msg, 31U);
+     if (cam_act) {
+-      hyundai_fca11_roll_camera_owns = true;
+-      hyundai_fca11_roll_cut = true;
++      safety.hyundai_fca11_roll_camera_owns = true;
++      safety.hyundai_fca11_roll_cut = true;
+     }
+   }
+   if (msg->bus == 0U) {
+@@ -588,36 +567,36 @@ static void hyundai_fca11_rolling_rx(const CANPacket_t *msg) {
+       uint32_t fr = GET_BYTES_LE(msg, 2, 2) & 0x3FFFU;
+       uint32_t rl = GET_BYTES_LE(msg, 4, 2) & 0x3FFFU;
+       uint32_t rr = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
+-      hyundai_fca11_roll_speed_min = SAFETY_MIN(SAFETY_MIN(fl, fr), SAFETY_MIN(rl, rr));
+-      hyundai_fca11_roll_speed_max = SAFETY_MAX(SAFETY_MAX(fl, fr), SAFETY_MAX(rl, rr));
+-      hyundai_fca11_roll_ts_speed = ts;
+-      hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_SPEED;
++      safety.hyundai_fca11_roll_speed_min = hyundai_u32_min(hyundai_u32_min(fl, fr), hyundai_u32_min(rl, rr));
++      safety.hyundai_fca11_roll_speed_max = hyundai_u32_max(hyundai_u32_max(fl, fr), hyundai_u32_max(rl, rr));
++      safety.hyundai_fca11_roll_ts_speed = ts;
++      safety.hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_SPEED;
+     }
+     if (msg->addr == 0x367U) {
+-      hyundai_fca11_roll_gear_d = (msg->data[4] & 0xFU) == HYUNDAI_FCA11_ROLL_GEAR_D;  // CF_Lvr_Gear 32|4
+-      hyundai_fca11_roll_ts_gear = ts;
+-      hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_GEAR;
++      safety.hyundai_fca11_roll_gear_d = (msg->data[4] & 0xFU) == HYUNDAI_FCA11_ROLL_GEAR_D;  // CF_Lvr_Gear 32|4
++      safety.hyundai_fca11_roll_ts_gear = ts;
++      safety.hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_GEAR;
+     }
+     if (msg->addr == 0x394U) {
+-      hyundai_fca11_roll_ts_brake = ts;
+-      hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_BRAKE;
++      safety.hyundai_fca11_roll_ts_brake = ts;
++      safety.hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_BRAKE;
+     }
+     if (msg->addr == 0x260U) {
+-      hyundai_fca11_roll_ts_gas = ts;
+-      hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_GAS;
++      safety.hyundai_fca11_roll_ts_gas = ts;
++      safety.hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_GAS;
+     }
+   }
+ 
+-  bool cut = brake_pressed || gas_pressed;
+-  if ((hyundai_fca11_roll_seen & HYUNDAI_ROLL_SEEN_GEAR) != 0U) {
+-    cut |= !hyundai_fca11_roll_gear_d;
++  bool cut = safety.brake_pressed || safety.gas_pressed;
++  if ((safety.hyundai_fca11_roll_seen & HYUNDAI_ROLL_SEEN_GEAR) != 0U) {
++    cut |= !safety.hyundai_fca11_roll_gear_d;
+   }
+-  if ((hyundai_fca11_roll_seen & HYUNDAI_ROLL_SEEN_SPEED) != 0U) {
+-    cut |= hyundai_fca11_roll_speed_max > HYUNDAI_FCA11_ROLL_MAX_SPEED;
+-    cut |= hyundai_fca11_roll_speed_min <= HYUNDAI_FCA11_ROLL_MIN_SPEED;
++  if ((safety.hyundai_fca11_roll_seen & HYUNDAI_ROLL_SEEN_SPEED) != 0U) {
++    cut |= safety.hyundai_fca11_roll_speed_max > HYUNDAI_FCA11_ROLL_MAX_SPEED;
++    cut |= safety.hyundai_fca11_roll_speed_min <= HYUNDAI_FCA11_ROLL_MIN_SPEED;
+   }
+   if (cut) {
+-    hyundai_fca11_roll_cut = true;
++    safety.hyundai_fca11_roll_cut = true;
+   }
+ }
+ 
+@@ -659,44 +638,29 @@ enum {
+   HYUNDAI_PARK_SEEN_GAS = 16,
+   HYUNDAI_PARK_SEEN_ALL = 31,
+ };
+-static bool hyundai_lkas_park_cut;             // LATCHED: only passive frames until the next init (re-arm)
+-static uint32_t hyundai_lkas_park_seen;        // HYUNDAI_PARK_SEEN_* since this arm
+-static uint32_t hyundai_lkas_park_ts_arm;      // init time (the 60 s cap runs from here)
+-static uint32_t hyundai_lkas_park_ts_mdps;
+-static uint32_t hyundai_lkas_park_ts_speed;
+-static uint32_t hyundai_lkas_park_ts_gear;
+-static uint32_t hyundai_lkas_park_ts_angle;
+-static uint32_t hyundai_lkas_park_ts_gas;
+-static uint32_t hyundai_lkas_park_gear_ref;    // gear at the first LVR12 of this arm (must be P or N, must not change)
+-static uint32_t hyundai_lkas_park_gear;        // latest LVR12 gear
+-static uint32_t hyundai_lkas_park_wheel_max;   // latest WHL_SPD11, fastest wheel (raw)
+-static bool hyundai_lkas_park_tx_seen;         // an accepted 0x340 since this arm ...
+-static uint32_t hyundai_lkas_park_ts_tx;       // ... last one at
+-static int hyundai_lkas_park_torque_last;      // last ACCEPTED torque (rate reference)
+-static int hyundai_lkas_park_rt_last;          // real-time reference torque
+-static uint32_t hyundai_lkas_park_ts_rt;       // ... set at
++// SafetyState.hyundai_lkas_park_* (16 fields, declarations.h): one per copy of the dual computation
+ 
+ static void hyundai_lkas_park_reset(void) {
+-  hyundai_lkas_park_cut = false;
+-  hyundai_lkas_park_seen = 0U;
+-  hyundai_lkas_park_ts_arm = microsecond_timer_get();
+-  hyundai_lkas_park_ts_mdps = 0U;
+-  hyundai_lkas_park_ts_speed = 0U;
+-  hyundai_lkas_park_ts_gear = 0U;
+-  hyundai_lkas_park_ts_angle = 0U;
+-  hyundai_lkas_park_ts_gas = 0U;
+-  hyundai_lkas_park_gear_ref = 0xFFU;
+-  hyundai_lkas_park_gear = 0xFFU;
+-  hyundai_lkas_park_wheel_max = 0xFFFFU;
+-  hyundai_lkas_park_tx_seen = false;
+-  hyundai_lkas_park_ts_tx = 0U;
+-  hyundai_lkas_park_torque_last = 0;
+-  hyundai_lkas_park_rt_last = 0;
+-  hyundai_lkas_park_ts_rt = hyundai_lkas_park_ts_arm;
++  safety.hyundai_lkas_park_cut = false;
++  safety.hyundai_lkas_park_seen = 0U;
++  safety.hyundai_lkas_park_ts_arm = safety_ts;
++  safety.hyundai_lkas_park_ts_mdps = 0U;
++  safety.hyundai_lkas_park_ts_speed = 0U;
++  safety.hyundai_lkas_park_ts_gear = 0U;
++  safety.hyundai_lkas_park_ts_angle = 0U;
++  safety.hyundai_lkas_park_ts_gas = 0U;
++  safety.hyundai_lkas_park_gear_ref = 0xFFU;
++  safety.hyundai_lkas_park_gear = 0xFFU;
++  safety.hyundai_lkas_park_wheel_max = 0xFFFFU;
++  safety.hyundai_lkas_park_tx_seen = false;
++  safety.hyundai_lkas_park_ts_tx = 0U;
++  safety.hyundai_lkas_park_torque_last = 0;
++  safety.hyundai_lkas_park_rt_last = 0;
++  safety.hyundai_lkas_park_ts_rt = safety.hyundai_lkas_park_ts_arm;
+ }
+ 
+ static bool hyundai_lkas_park_capped(uint32_t ts) {
+-  return safety_get_ts_elapsed(ts, hyundai_lkas_park_ts_arm) > HYUNDAI_LKAS_PARK_MAX_ARM_US;
++  return safety_get_ts_elapsed(ts, safety.hyundai_lkas_park_ts_arm) > HYUNDAI_LKAS_PARK_MAX_ARM_US;
+ }
+ 
+ // Called at the END of hyundai_rx_hook for valid, RX-checked bus-0 frames while armed. Records the window inputs and
+@@ -704,50 +668,50 @@ static bool hyundai_lkas_park_capped(uint32_t ts) {
+ // the limit, any wheel above standstill, a gear that is not P/N or differs from the arm's first gear, |angle| over the
+ // limit, or the driver's gas. A cut never clears inside the armed session (re-arm = the next init).
+ static void hyundai_lkas_park_rx(const CANPacket_t *msg) {
+-  uint32_t ts = microsecond_timer_get();
++  uint32_t ts = safety_ts;
+   bool cut = false;
+   if (msg->bus == 0U) {
+     if (msg->addr == 0x251U) {
+       bool fault = GET_BIT(msg, 11U) || GET_BIT(msg, 12U) || GET_BIT(msg, 14U) || GET_BIT(msg, 15U) || GET_BIT(msg, 37U);
+       uint32_t str_tq_raw = GET_BYTES_LE(msg, 5, 2) & 0xFFFU;  // CR_Mdps_StrTq 40|12, 0.01 Nm, offset -20.48
+       int str_tq = (int)str_tq_raw - 2048;
+-      cut = fault || (SAFETY_ABS(str_tq) > HYUNDAI_LKAS_PARK_MAX_DRIVER_TQ);
+-      hyundai_lkas_park_ts_mdps = ts;
+-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_MDPS;
++      cut = fault || (hyundai_abs_int(str_tq) > HYUNDAI_LKAS_PARK_MAX_DRIVER_TQ);
++      safety.hyundai_lkas_park_ts_mdps = ts;
++      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_MDPS;
+     }
+     if (msg->addr == 0x386U) {
+       uint32_t fl = GET_BYTES_LE(msg, 0, 2) & 0x3FFFU;
+       uint32_t fr = GET_BYTES_LE(msg, 2, 2) & 0x3FFFU;
+       uint32_t rl = GET_BYTES_LE(msg, 4, 2) & 0x3FFFU;
+       uint32_t rr = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
+-      hyundai_lkas_park_wheel_max = SAFETY_MAX(SAFETY_MAX(fl, fr), SAFETY_MAX(rl, rr));
+-      cut = cut || (hyundai_lkas_park_wheel_max > HYUNDAI_LKAS_PARK_WHEEL_MAX);
+-      hyundai_lkas_park_ts_speed = ts;
+-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_SPEED;
++      safety.hyundai_lkas_park_wheel_max = hyundai_u32_max(hyundai_u32_max(fl, fr), hyundai_u32_max(rl, rr));
++      cut = cut || (safety.hyundai_lkas_park_wheel_max > HYUNDAI_LKAS_PARK_WHEEL_MAX);
++      safety.hyundai_lkas_park_ts_speed = ts;
++      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_SPEED;
+     }
+     if (msg->addr == 0x367U) {
+       uint32_t gear = msg->data[4] & 0xFU;  // CF_Lvr_Gear 32|4
+-      if (hyundai_lkas_park_gear_ref == 0xFFU) {
+-        hyundai_lkas_park_gear_ref = gear;
++      if (safety.hyundai_lkas_park_gear_ref == 0xFFU) {
++        safety.hyundai_lkas_park_gear_ref = gear;
+       }
+-      hyundai_lkas_park_gear = gear;
+-      cut = cut || ((gear != HYUNDAI_LKAS_PARK_GEAR_P) && (gear != HYUNDAI_LKAS_PARK_GEAR_N)) || (gear != hyundai_lkas_park_gear_ref);
+-      hyundai_lkas_park_ts_gear = ts;
+-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_GEAR;
++      safety.hyundai_lkas_park_gear = gear;
++      cut = cut || ((gear != HYUNDAI_LKAS_PARK_GEAR_P) && (gear != HYUNDAI_LKAS_PARK_GEAR_N)) || (gear != safety.hyundai_lkas_park_gear_ref);
++      safety.hyundai_lkas_park_ts_gear = ts;
++      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_GEAR;
+     }
+     if (msg->addr == 0x2B0U) {
+       int angle = (int)(int16_t)(uint16_t)GET_BYTES_LE(msg, 0, 2);  // SAS_Angle 0|16 signed, 0.1 deg
+-      cut = cut || (SAFETY_ABS(angle) > HYUNDAI_LKAS_PARK_MAX_ANGLE);
+-      hyundai_lkas_park_ts_angle = ts;
+-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_ANGLE;
++      cut = cut || (hyundai_abs_int(angle) > HYUNDAI_LKAS_PARK_MAX_ANGLE);
++      safety.hyundai_lkas_park_ts_angle = ts;
++      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_ANGLE;
+     }
+     if (msg->addr == 0x260U) {
+-      hyundai_lkas_park_ts_gas = ts;
+-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_GAS;
++      safety.hyundai_lkas_park_ts_gas = ts;
++      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_GAS;
+     }
+   }
+-  if (cut || gas_pressed) {
+-    hyundai_lkas_park_cut = true;
++  if (cut || safety.gas_pressed) {
++    safety.hyundai_lkas_park_cut = true;
+   }
+ }
+ 
+@@ -758,33 +722,33 @@ static bool hyundai_lkas_park_fresh(uint32_t ts, uint32_t ts_last) {
+ // The parked window for every actuating frame: every input seen this arm and fresh, not cut. The cut conditions
+ // themselves are latched at RX time (a frame can never race them: rx and tx hooks run in the same context).
+ static bool hyundai_lkas_park_window_ok(uint32_t ts) {
+-  bool ok = (hyundai_lkas_park_seen == (uint32_t)HYUNDAI_PARK_SEEN_ALL) && !hyundai_lkas_park_cut;
+-  ok = ok && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_mdps) && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_speed);
+-  ok = ok && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_gear) && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_angle);
+-  ok = ok && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_gas) && !gas_pressed;
++  bool ok = (safety.hyundai_lkas_park_seen == (uint32_t)HYUNDAI_PARK_SEEN_ALL) && !safety.hyundai_lkas_park_cut;
++  ok = ok && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_mdps) && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_speed);
++  ok = ok && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_gear) && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_angle);
++  ok = ok && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_gas) && !safety.gas_pressed;
+   return ok;
+ }
+ 
+ // Rate law of opendbc apply_driver_steer_torque_limits (no driver term): growth <= +3, decay <= 7 per accepted frame,
+ // zero crossing in at most 3 per frame; plus the normal real-time bound.
+ static bool hyundai_lkas_park_rate_ok(int torque, uint32_t ts) {
+-  int last = hyundai_lkas_park_torque_last;
++  int last = safety.hyundai_lkas_park_torque_last;
+   int hi;
+   int lo;
+   if (last > 0) {
+     hi = last + HYUNDAI_LKAS_PARK_RATE_UP;
+-    lo = SAFETY_MAX(last - HYUNDAI_LKAS_PARK_RATE_DOWN, -HYUNDAI_LKAS_PARK_RATE_UP);
++    lo = safety_max_int(last - HYUNDAI_LKAS_PARK_RATE_DOWN, -HYUNDAI_LKAS_PARK_RATE_UP);
+   } else {
+-    hi = SAFETY_MIN(last + HYUNDAI_LKAS_PARK_RATE_DOWN, HYUNDAI_LKAS_PARK_RATE_UP);
++    hi = safety_min_int(last + HYUNDAI_LKAS_PARK_RATE_DOWN, HYUNDAI_LKAS_PARK_RATE_UP);
+     lo = last - HYUNDAI_LKAS_PARK_RATE_UP;
+   }
+   bool ok = (torque <= hi) && (torque >= lo);
+-  if (safety_get_ts_elapsed(ts, hyundai_lkas_park_ts_rt) > HYUNDAI_LKAS_PARK_RT_INTERVAL_US) {
+-    hyundai_lkas_park_rt_last = last;
+-    hyundai_lkas_park_ts_rt = ts;
++  if (safety_get_ts_elapsed(ts, safety.hyundai_lkas_park_ts_rt) > HYUNDAI_LKAS_PARK_RT_INTERVAL_US) {
++    safety.hyundai_lkas_park_rt_last = last;
++    safety.hyundai_lkas_park_ts_rt = ts;
+   }
+-  int rt_hi = SAFETY_MAX(hyundai_lkas_park_rt_last, 0) + HYUNDAI_LKAS_PARK_RT_DELTA;
+-  int rt_lo = SAFETY_MIN(hyundai_lkas_park_rt_last, 0) - HYUNDAI_LKAS_PARK_RT_DELTA;
++  int rt_hi = safety_max_int(safety.hyundai_lkas_park_rt_last, 0) + HYUNDAI_LKAS_PARK_RT_DELTA;
++  int rt_lo = safety_min_int(safety.hyundai_lkas_park_rt_last, 0) - HYUNDAI_LKAS_PARK_RT_DELTA;
+   ok = ok && (torque <= rt_hi) && (torque >= rt_lo);
+   return ok;
+ }
+@@ -794,11 +758,11 @@ static bool hyundai_lkas_park_rate_ok(int torque, uint32_t ts) {
+ // so after a firmware cut the runner can keep the idle stream going until it disarms - no LKAS11 gap.
+ static bool hyundai_lkas_park_parked(uint32_t ts) {
+   const uint32_t need = (uint32_t)HYUNDAI_PARK_SEEN_SPEED | (uint32_t)HYUNDAI_PARK_SEEN_GEAR;
+-  bool ok = ((hyundai_lkas_park_seen & need) == need);
+-  ok = ok && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_speed) && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_gear);
+-  ok = ok && (hyundai_lkas_park_wheel_max <= HYUNDAI_LKAS_PARK_WHEEL_MAX);
+-  ok = ok && ((hyundai_lkas_park_gear == HYUNDAI_LKAS_PARK_GEAR_P) || (hyundai_lkas_park_gear == HYUNDAI_LKAS_PARK_GEAR_N));
+-  ok = ok && (hyundai_lkas_park_gear == hyundai_lkas_park_gear_ref);
++  bool ok = ((safety.hyundai_lkas_park_seen & need) == need);
++  ok = ok && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_speed) && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_gear);
++  ok = ok && (safety.hyundai_lkas_park_wheel_max <= HYUNDAI_LKAS_PARK_WHEEL_MAX);
++  ok = ok && ((safety.hyundai_lkas_park_gear == HYUNDAI_LKAS_PARK_GEAR_P) || (safety.hyundai_lkas_park_gear == HYUNDAI_LKAS_PARK_GEAR_N));
++  ok = ok && (safety.hyundai_lkas_park_gear == safety.hyundai_lkas_park_gear_ref);
+   return ok;
+ }
+ 
+@@ -808,7 +772,7 @@ static bool hyundai_lkas_park_parked(uint32_t ts) {
+ // frame (torque != 0 or ActToi = 1): additionally the full window (no latched cut, every input seen and fresh, no gas),
+ // |torque| <= 384, ActToi set whenever torque != 0, and the +3/-7 rate law plus the real-time bound.
+ static bool hyundai_lkas_park_tx(const CANPacket_t *msg) {
+-  uint32_t ts = microsecond_timer_get();
++  uint32_t ts = safety_ts;
+   uint32_t torque_raw = (GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7FFU;  // CR_Lkas_StrToqReq 16|11, offset -1024
+   int torque = (int)torque_raw - 1024;
+   bool steer_req = GET_BIT(msg, 27U);                                 // CF_Lkas_ActToi
+@@ -816,22 +780,22 @@ static bool hyundai_lkas_park_tx(const CANPacket_t *msg) {
+ 
+   bool violation = hyundai_lkas_park_capped(ts) || !hyundai_lkas_park_parked(ts);
+   if (actuation && !violation) {
+-    violation = (SAFETY_ABS(torque) > HYUNDAI_LKAS_PARK_MAX_TORQUE) || ((torque != 0) && !steer_req);
++    violation = (hyundai_abs_int(torque) > HYUNDAI_LKAS_PARK_MAX_TORQUE) || ((torque != 0) && !steer_req);
+     violation = violation || !hyundai_lkas_park_window_ok(ts);
+     violation = violation || !hyundai_lkas_park_rate_ok(torque, ts);
+   }
+   if (!violation && actuation) {
+-    hyundai_lkas_park_torque_last = torque;
++    safety.hyundai_lkas_park_torque_last = torque;
+   } else {
+     // passive frame, or ANY rejected frame: the rate reference drops to zero (as steer_torque_cmd_checks does on a
+     // violation), so after a refusal the runner must ramp up from zero again - never resume from the old level
+-    hyundai_lkas_park_torque_last = 0;
+-    hyundai_lkas_park_rt_last = 0;
+-    hyundai_lkas_park_ts_rt = ts;
++    safety.hyundai_lkas_park_torque_last = 0;
++    safety.hyundai_lkas_park_rt_last = 0;
++    safety.hyundai_lkas_park_ts_rt = ts;
+   }
+   if (!violation) {
+-    hyundai_lkas_park_tx_seen = true;
+-    hyundai_lkas_park_ts_tx = ts;
++    safety.hyundai_lkas_park_tx_seen = true;
++    safety.hyundai_lkas_park_ts_tx = ts;
+   }
+   return !violation;
+ }
+@@ -841,20 +805,20 @@ static bool hyundai_lkas_park_tx(const CANPacket_t *msg) {
+ // we stop, or after a real camera request, the camera's own FCA11 reaches the ESC again within one camera period.
+ static bool hyundai_fwd_hook(int bus_num, int addr) {
+   bool block = false;
+-  if (hyundai_fca11_rolling_test && (bus_num == 2) && (addr == 0x38D)) {
+-    block = hyundai_fca11_roll_tx_seen && !hyundai_fca11_roll_camera_owns &&
+-            (safety_get_ts_elapsed(microsecond_timer_get(), hyundai_fca11_roll_ts_tx) <= HYUNDAI_FCA11_ROLL_TX_STALE_US);
++  if (safety_setup.hyundai_fca11_rolling_test && (bus_num == 2) && (addr == 0x38D)) {
++    block = safety.hyundai_fca11_roll_tx_seen && !safety.hyundai_fca11_roll_camera_owns &&
++            (safety_get_ts_elapsed(safety_ts, safety.hyundai_fca11_roll_ts_tx) <= HYUNDAI_FCA11_ROLL_TX_STALE_US);
+   }
+-  if (hyundai_fca11_long && (bus_num == 2) && (addr == 0x38D)) {
++  if (safety_setup.hyundai_fca11_long && (bus_num == 2) && (addr == 0x38D)) {
+     // same dynamic-blocking model as the rolling test: while openpilot is braking it MIRRORS the camera's 0x38D on bus 0
+     // (only the brake fields overridden), so the camera's own copy must not also reach the ESC (two FCA11 sources); the
+     // block exists ONLY while panda transmitted an accepted 0x38D recently (<= TX_STALE) and the camera is not braking.
+     // Host death / stale stream / a braking-class camera frame -> the camera's FCA11 forwards again within one camera
+     // period (~20 ms), the same fail-open the test mode proved on the car. 0053: forwarded for as long as cam_brake holds.
+-    block = hyundai_fca11_long_tx_seen && !hyundai_fca11_long_cam_brake &&
+-            (safety_get_ts_elapsed(microsecond_timer_get(), hyundai_fca11_long_ts_tx) <= HYUNDAI_FCA11_LONG_TX_STALE_US);
++    block = safety.hyundai_fca11_long_tx_seen && !safety.hyundai_fca11_long_cam_brake &&
++            (safety_get_ts_elapsed(safety_ts, safety.hyundai_fca11_long_ts_tx) <= HYUNDAI_FCA11_LONG_TX_STALE_US);
+   }
+-  if (hyundai_lkas_park_test && (bus_num == 2) && (addr == 0x340)) {
++  if (safety_setup.hyundai_lkas_park_test && (bus_num == 2) && (addr == 0x340)) {
+     // parked steering test: the camera's LKAS11 is blocked ONLY while panda transmitted an accepted 0x340 within
+     // TX_STALE (never two LKAS11 sources at the MDPS) AND panda would still accept our next frame (parked, inside the
+     // cap). Before our first frame and after runner death / disarm the camera is back within ~100 ms; the moment the
+@@ -874,9 +838,9 @@ static bool hyundai_fwd_hook(int bus_num, int addr) {
+     // the harness's 50 ms gap allowance. Camera resume stays guaranteed by !parked, !capped and TX_STALE, so the block
+     // can never wedge. Keep I4 in mind: it holds only while the runner's max inter-frame gap stays < TX_STALE (100 ms);
+     // if the fallback latency ever drifts past that, I4 breaks even with this predicate.
+-    uint32_t now = microsecond_timer_get();
+-    block = hyundai_lkas_park_tx_seen &&
+-            (safety_get_ts_elapsed(now, hyundai_lkas_park_ts_tx) <= HYUNDAI_LKAS_PARK_TX_STALE_US) &&
++    uint32_t now = safety_ts;
++    block = safety.hyundai_lkas_park_tx_seen &&
++            (safety_get_ts_elapsed(now, safety.hyundai_lkas_park_ts_tx) <= HYUNDAI_LKAS_PARK_TX_STALE_US) &&
+             !hyundai_lkas_park_capped(now) && hyundai_lkas_park_parked(now);
+   }
+   return block;
+@@ -889,12 +853,12 @@ static bool hyundai_fca11_roll_fresh(uint32_t ts, uint32_t ts_last) {
+ // The rolling window, evaluated for every actuating FCA11 frame. Everything must hold; the cut inputs are also
+ // re-checked here (not only via the latch) so a frame can never race the latch.
+ static bool hyundai_fca11_rolling_window_ok(void) {
+-  uint32_t ts = microsecond_timer_get();
+-  bool ok = (hyundai_fca11_roll_seen == (uint32_t)HYUNDAI_ROLL_SEEN_ALL);
+-  ok = ok && hyundai_fca11_roll_fresh(ts, hyundai_fca11_roll_ts_speed) && hyundai_fca11_roll_fresh(ts, hyundai_fca11_roll_ts_gear) &&
+-       hyundai_fca11_roll_fresh(ts, hyundai_fca11_roll_ts_brake) && hyundai_fca11_roll_fresh(ts, hyundai_fca11_roll_ts_gas);
+-  ok = ok && !hyundai_fca11_roll_cut && hyundai_fca11_roll_gear_d && !brake_pressed && !gas_pressed;
+-  ok = ok && (hyundai_fca11_roll_speed_min > HYUNDAI_FCA11_ROLL_MIN_SPEED) && (hyundai_fca11_roll_speed_max <= HYUNDAI_FCA11_ROLL_MAX_SPEED);
++  uint32_t ts = safety_ts;
++  bool ok = (safety.hyundai_fca11_roll_seen == (uint32_t)HYUNDAI_ROLL_SEEN_ALL);
++  ok = ok && hyundai_fca11_roll_fresh(ts, safety.hyundai_fca11_roll_ts_speed) && hyundai_fca11_roll_fresh(ts, safety.hyundai_fca11_roll_ts_gear) &&
++       hyundai_fca11_roll_fresh(ts, safety.hyundai_fca11_roll_ts_brake) && hyundai_fca11_roll_fresh(ts, safety.hyundai_fca11_roll_ts_gas);
++  ok = ok && !safety.hyundai_fca11_roll_cut && safety.hyundai_fca11_roll_gear_d && !safety.brake_pressed && !safety.gas_pressed;
++  ok = ok && (safety.hyundai_fca11_roll_speed_min > HYUNDAI_FCA11_ROLL_MIN_SPEED) && (safety.hyundai_fca11_roll_speed_max <= HYUNDAI_FCA11_ROLL_MAX_SPEED);
+   return ok;
+ }
+ 
+@@ -932,11 +896,11 @@ static uint8_t hyundai_interceptor_crc8(const CANPacket_t *msg) {
+ 
+ // active pedal dialect (see hyundai_gas_interceptor_remapped in hyundai_common.h)
+ static uint32_t hyundai_interceptor_sensor_addr(void) {
+-  return hyundai_gas_interceptor_remapped ? 0x701U : 0x201U;
++  return safety_setup.hyundai_gas_interceptor_remapped ? 0x701U : 0x201U;
+ }
+ 
+ static uint32_t hyundai_interceptor_command_addr(void) {
+-  return hyundai_gas_interceptor_remapped ? 0x700U : 0x200U;
++  return safety_setup.hyundai_gas_interceptor_remapped ? 0x700U : 0x200U;
+ }
+ 
+ // checksum/counter hooks only run for addresses in the active RX checks, of which at most one pedal sensor is present
+@@ -1046,7 +1010,7 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
+ 
+     // ACC steering wheel buttons
+     if (msg->addr == 0x4F1U) {
+-      if (hyundai_gas_interceptor) {
++      if (safety_setup.hyundai_gas_interceptor) {
+         // timed factory-cruise cancel: the bus is idle right after this cluster frame (hyundai_common.h)
+         hyundai_fc_cancel_cluster_frame(msg);
+       }
+@@ -1063,16 +1027,16 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
+       safety.gas_pressed = msg->data[7] != 0U;
+     } else if (safety_setup.hyundai_fcev_gas_signal && (msg->addr == 0x91U)) {
+       safety.gas_pressed = msg->data[6] != 0U;
+-    } else if ((msg->addr == 0x260U) && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal && !hyundai_gas_interceptor) {
++    } else if ((msg->addr == 0x260U) && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal && !safety_setup.hyundai_gas_interceptor) {
+       safety.gas_pressed = (msg->data[7] >> 6) != 0U;
+-    } else if (hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_sensor_addr())) {
++    } else if (safety_setup.hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_sensor_addr())) {
+       // gas interceptor replaces EMS16 CF_Ems_AclAct as the gas source: the pedal sits between the driver's pedal and the
+       // ECU, so the ECU's view of the pedal (EMS16) includes openpilot's command, while 0x201 is the driver's input only.
+       // Byte 4 upper nibble = pedal STATE (0 NO_FAULT, 1 BAD_CHECKSUM, 2 SEND, 3 SCE, 4 STARTUP, 5 TIMEOUT, 6 INVALID);
+       // in any fault state the pedal passes the driver's pedal straight through and ignores 0x200 (open item: disengage on fault).
+       int gas_interceptor = hyundai_get_interceptor_gas(msg);
+-      gas_pressed = gas_interceptor > HYUNDAI_GAS_INTERCEPTOR_THRESHOLD;
+-      gas_interceptor_prev = gas_interceptor;
++      safety.gas_pressed = gas_interceptor > HYUNDAI_GAS_INTERCEPTOR_THRESHOLD;
++      safety.gas_interceptor_prev = gas_interceptor;
+       // FCA11 long (bit 256): a pedal FAULT means openpilot throttle authority is gone (passthrough), so the ESC brake
+       // must not mix with a throttle we do not control. LIVE from the pedal's STATE nibble; any observed fault then
+       // LATCHES the long cut (hyundai_fca11_long_rx) until the next init - a pedal fault event is rare and serious,
+@@ -1083,16 +1047,16 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
+       // passes the driver's pedal straight through and 0x701 still reports the driver's raw ADC, so gas_pressed
+       // stays truthful - this cut is belt-and-braces on top of the gas_pressed window check.
+       uint8_t pedal_state = (uint8_t)((msg->data[4] >> 4) & 0xFU);
+-      hyundai_interceptor_pedal_fault = (pedal_state != 0U) && (pedal_state != 4U) && (pedal_state != 5U);
++      safety.hyundai_interceptor_pedal_fault = (pedal_state != 0U) && (pedal_state != 4U) && (pedal_state != 5U);
+       // 0045 (PROPOSAL): the guard inputs, recorded on the OBSERVATION (this frame's stamp), so a grace-suppressed
+       // fault can never latch later on a stale flag. Any accepted frame ends the run.
+-      if (hyundai_interceptor_pedal_fault) {
+-        hyundai_interceptor_pedal_fault_ts = microsecond_timer_get();
+-        if (hyundai_interceptor_pedal_fault_run < 0xFFFFU) {
+-          hyundai_interceptor_pedal_fault_run += 1U;
++      if (safety.hyundai_interceptor_pedal_fault) {
++        safety.hyundai_interceptor_pedal_fault_ts = safety_ts;
++        if (safety.hyundai_interceptor_pedal_fault_run < 0xFFFFU) {
++          safety.hyundai_interceptor_pedal_fault_run += 1U;
+         }
+       } else {
+-        hyundai_interceptor_pedal_fault_run = 0U;
++        safety.hyundai_interceptor_pedal_fault_run = 0U;
+       }
+     } else {
+       // not a gas message for this platform
+@@ -1122,20 +1086,20 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
+     }
+ 
+     if ((msg->addr == 0x260U) && safety_setup.hyundai_non_scc && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
+-      if (hyundai_gas_interceptor) {
++      if (safety_setup.hyundai_gas_interceptor) {
+         // CRUISE_LAMP_M = factory cruise MAIN armed. Pedal-long does not use it as its main switch. Instead it is a
+         // lockout: the factory cruise can only engage while armed. openpilot itself never sends CLU11 in this mode.
+         // Safety net: factory cruise ACTIVE while openpilot long is engaged -> panda's own timed CANCEL (hyundai_common.h).
+         // Evaluated BEFORE the lockout below clears controls_allowed on this same frame.
+         hyundai_fc_cancel_ems16(GET_BIT(msg, 26U));
+-        hyundai_factory_main_on = GET_BIT(msg, 25U);
++        safety.hyundai_factory_main_on = GET_BIT(msg, 25U);
+         // factory cruise active (CRUISE_LAMP_S, implies MAIN armed): also a lockout, belt and braces
+-        if (hyundai_factory_main_on || GET_BIT(msg, 26U)) {
+-          controls_allowed = false;
++        if (safety.hyundai_factory_main_on || GET_BIT(msg, 26U)) {
++          exit_controls();
+         }
+         // openpilot reports cruiseState.available = True in this mode (carstate_ext.py); mirror it so the MADS acc_main
+         // edges (lateral request / exit) agree between panda and openpilot. Arming MAIN never affects lateral.
+-        acc_main_on = true;
++        safety.acc_main_on = true;
+       } else {
+         safety.acc_main_on = GET_BIT(msg, 25U);
+       }
+@@ -1144,19 +1108,19 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
+     }
+   }
+ 
+-  if (hyundai_gas_interceptor) {
++  if (safety_setup.hyundai_gas_interceptor) {
+     hyundai_gas_interceptor_pedal_check();
+   }
+ 
+-  if (hyundai_fca11_rolling_test) {
++  if (safety_setup.hyundai_fca11_rolling_test) {
+     hyundai_fca11_rolling_rx(msg);
+   }
+ 
+-  if (hyundai_fca11_long) {
++  if (safety_setup.hyundai_fca11_long) {
+     hyundai_fca11_long_rx(msg);
+   }
+ 
+-  if (hyundai_lkas_park_test) {
++  if (safety_setup.hyundai_lkas_park_test) {
+     hyundai_lkas_park_rx(msg);
+   }
+ 
+@@ -1179,10 +1143,10 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+   // actuating FCA11 frame is refused; the host's own passive close frame and every non-brake frame still pass, and
+   // the very next host frame (a few ms later) is fresh again. This is the LIVENESS bound the owner asked for - it is
+   // NOT a duration cap on any hold; while the host keeps streaming, a brake may run unbounded.
+-  uint32_t host_hb_now = microsecond_timer_get();
+-  bool host_hb_fresh = (hyundai_fca11_long_host_hb_ts == 0U) ||
+-                       (safety_get_ts_elapsed(host_hb_now, hyundai_fca11_long_host_hb_ts) <= HYUNDAI_FCA11_LONG_HOST_HB_TIMEOUT_US);
+-  hyundai_fca11_long_host_hb_ts = host_hb_now;
++  uint32_t host_hb_now = safety_ts;
++  bool host_hb_fresh = (safety.hyundai_fca11_long_host_hb_ts == 0U) ||
++                       (safety_get_ts_elapsed(host_hb_now, safety.hyundai_fca11_long_host_hb_ts) <= HYUNDAI_FCA11_LONG_HOST_HB_TIMEOUT_US);
++  safety.hyundai_fca11_long_host_hb_ts = host_hb_now;
+ 
+   // FCA11: Block any potential actuation
+   if (msg->addr == 0x38DU) {
+@@ -1190,7 +1154,7 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+     bool FCA_CmdAct = GET_BIT(msg, 20U);
+     bool CF_VSM_DecCmdAct = GET_BIT(msg, 31U);
+ 
+-    if (hyundai_fca11_long) {
++    if (safety_setup.hyundai_fca11_long) {
+       // PRODUCTION FCA11 long braking (bit 256, on top of the gas interceptor). Openpilot is ENGAGED: every frame
+       // (actuating or passive) requires controls_allowed AND the openpilot heartbeat engaged, on top of the
+       // window/cap/rate rules. Allowed shapes:
+@@ -1208,15 +1172,15 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+       bool CF_VSM_Prefill = GET_BIT(msg, 0U);
+       int CF_VSM_Warn = (msg->data[0] >> 3) & 0x3U;
+       bool FCA_StopReq = GET_BIT(msg, 21U);
+-      bool actuation = (CR_VSM_DecCmd != 0) || FCA_CmdAct || CF_VSM_DecCmdAct || CF_VSM_Prefill;
++      bool actuation = (CR_VSM_DecCmd != 0U) || FCA_CmdAct || CF_VSM_DecCmdAct || CF_VSM_Prefill;
+ 
+       // 0038 throttle exclusivity: record that the host is commanding brake fields (this frame, accepted or not) so
+       // the GAS_COMMAND branch below strips its throttle for the next BRAKE_THROTTLE_EXCL window.
+       if (actuation) {
+-        hyundai_fca11_long_host_brake_active_ts = microsecond_timer_get();
++        safety.hyundai_fca11_long_host_brake_active_ts = safety_ts;
+       }
+ 
+-      bool violation = (CR_VSM_DecCmd > HYUNDAI_FCA11_LONG_MAX_DEC);
++      bool violation = ((int)CR_VSM_DecCmd > HYUNDAI_FCA11_LONG_MAX_DEC);
+       // 0033: the stop-hold pair is legal ONLY in the narrow standstill window (block comment at
+       // HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC). This only decides whether the two bits are acceptable; the frame must
+       // STILL pass every rule below (cap, DecCmdAct, Warn shape, camera-owns, controls/heartbeat, window, liveness, rise
+@@ -1224,26 +1188,26 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+       if ((CF_VSM_HBACmd != 0) || FCA_StopReq) {
+         bool stop_hold_ok = (CF_VSM_HBACmd == HYUNDAI_FCA11_LONG_STOP_HOLD_HBA) && FCA_StopReq;
+         stop_hold_ok = stop_hold_ok && FCA_CmdAct && !CF_VSM_DecCmdAct && (CF_VSM_Warn == 3);
+-        stop_hold_ok = stop_hold_ok && (CR_VSM_DecCmd >= HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC);
+-        stop_hold_ok = stop_hold_ok && ((hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_SPEED) != 0U) &&
+-                       hyundai_fca11_long_fresh(microsecond_timer_get(), hyundai_fca11_long_ts_speed) &&
+-                       (hyundai_fca11_long_speed_max <= HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED);
++        stop_hold_ok = stop_hold_ok && ((int)CR_VSM_DecCmd >= HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC);
++        stop_hold_ok = stop_hold_ok && ((safety.hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_SPEED) != 0U) &&
++                       hyundai_fca11_long_fresh(safety_ts, safety.hyundai_fca11_long_ts_speed) &&
++                       (safety.hyundai_fca11_long_speed_max <= HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED);
+         // 0036: the ESC reports the hold itself - executing our brake AND at its own standstill (TCS13, fresh via the
+         // window's ts_brake; repeated here so this predicate alone states the whole stop-hold window)
+-        stop_hold_ok = stop_hold_ok && ((hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_BRAKE) != 0U) &&
+-                       hyundai_fca11_long_fresh(microsecond_timer_get(), hyundai_fca11_long_ts_brake) &&
+-                       hyundai_fca11_long_esc_ack && hyundai_fca11_long_esc_standstill;
++        stop_hold_ok = stop_hold_ok && ((safety.hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_BRAKE) != 0U) &&
++                       hyundai_fca11_long_fresh(safety_ts, safety.hyundai_fca11_long_ts_brake) &&
++                       safety.hyundai_fca11_long_esc_ack && safety.hyundai_fca11_long_esc_standstill;
+         // defence in depth: cam_brake, the Warn shape and speed freshness are ALSO enforced by the outer rules below
+         // (cam_brake on every frame, Warn 3 on actuation, the window's 100 ms freshness); repeated here so this
+         // predicate alone is a complete statement of the stop-hold window.
+-        stop_hold_ok = stop_hold_ok && !hyundai_fca11_long_cam_brake;
++        stop_hold_ok = stop_hold_ok && !safety.hyundai_fca11_long_cam_brake;
+         violation |= !stop_hold_ok;
+       }
+       violation |= CF_VSM_DecCmdAct;           // variant B: FCA_CmdAct carries the command, not DecCmdAct
+       violation |= actuation ? (CF_VSM_Warn != 3) : (CF_VSM_Warn != 0);
+       // 0053: while the camera is BRAKING (braking-class frame within the last HYUNDAI_FCA11_CAM_QUIET_FRAMES camera
+       // frames) EVERY host 0x38D is refused, actuating and passive: the camera owns the ESC's FCA11 input outright.
+-      violation |= hyundai_fca11_long_cam_brake;
++      violation |= safety.hyundai_fca11_long_cam_brake;
+       // 0030 (D2-i): the controls_allowed / heartbeat gate applies to ACTUATING frames only. A PASSIVE frame is the
+       // camera's own idle shape (all brake fields 0, Warn 0, DecCmd 0); accepting it can only ever CLOSE an episode
+       // (the rate-limit reference drops to 0, so the next episode restarts its onset ramp) and can never command the
+@@ -1252,17 +1216,17 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+       // episode never closed (the 860-frame stale act_active defect, 14f). The camera hand-back (0053: cam_brake) still
+       // blocks EVERY host frame (a passive host frame injected while the camera is braking could cancel its AEB), and
+       // it is checked before any state change.
+-      violation |= actuation && (!controls_allowed || !heartbeat_engaged);
++      violation |= actuation && (!safety.controls_allowed || !safety.heartbeat_engaged);
+       violation |= actuation && !hyundai_fca11_long_window_ok();
+-      // 0040: the speed floor clause is DELETED. `hyundai_fca11_long_speed_min` is still tracked (the slowest-wheel
+-      // observable, kept for parity with the SEEN_SPEED evidence the window requires) but it NO LONGER refuses
+-      // actuation - the ESC is allowed to be asked to brake at any speed, down to and through zero.
++      // 0040: the speed floor clause is DELETED (0064 also deleted the then write-only slowest-wheel field; the
++      // SEEN_SPEED evidence the window requires is unchanged): nothing refuses actuation by speed - the ESC is
++      // allowed to be asked to brake at any speed, down to and through zero.
+       // 0038: host-liveness watchdog. `host_hb_fresh` was sampled at the top of this hook (gap since the PREVIOUS
+       // host frame); a stale host may not command actuation. It self-clears on the next host frame (a few ms later),
+       // and it never gates a passive frame (the release path).
+       violation |= actuation && !host_hb_fresh;
+ 
+-      uint32_t ts = microsecond_timer_get();
++      uint32_t ts = safety_ts;
+       if (actuation && !violation) {
+         // rate limit on decel growth: at most +0.04 g above the last ACCEPTED frame (release is immediate, and an
+         // accepted smaller value RESETS the reference down, so the next ramp starts from the released level).
+@@ -1272,20 +1236,20 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+         // camera's own FCA11 again, so the ESC has been back on the camera's idle frame). Without the stale term a
+         // host could brake at 30, go silent past TX_STALE (camera re-owns, ESC sees 0) and reopen at 30: a 0 -> 30
+         // step at the ESC, repeatable without bound now that no cooldown spaces episodes apart.
+-        bool stream_stale = !hyundai_fca11_long_tx_seen ||
+-                            (safety_get_ts_elapsed(ts, hyundai_fca11_long_ts_tx) > HYUNDAI_FCA11_LONG_TX_STALE_US);
+-        int dec_ref = ((hyundai_fca11_long_dec_last < 0) || stream_stale) ? 0 : hyundai_fca11_long_dec_last;
+-        violation |= (CR_VSM_DecCmd > (dec_ref + HYUNDAI_FCA11_LONG_RATE_STEP));
++        bool stream_stale = !safety.hyundai_fca11_long_tx_seen ||
++                            (safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_ts_tx) > HYUNDAI_FCA11_LONG_TX_STALE_US);
++        int dec_ref = ((safety.hyundai_fca11_long_dec_last < 0) || stream_stale) ? 0 : safety.hyundai_fca11_long_dec_last;
++        violation |= ((int)CR_VSM_DecCmd > (dec_ref + HYUNDAI_FCA11_LONG_RATE_STEP));
+       }
+       if (!violation) {
+-        hyundai_fca11_long_tx_seen = true;
+-        hyundai_fca11_long_ts_tx = ts;
+-        hyundai_fca11_long_dec_last = CR_VSM_DecCmd;
++        safety.hyundai_fca11_long_tx_seen = true;
++        safety.hyundai_fca11_long_ts_tx = ts;
++        safety.hyundai_fca11_long_dec_last = CR_VSM_DecCmd;
+       }
+       if (violation) {
+         tx = false;
+       }
+-    } else if (!hyundai_fca11_brake_test) {
++    } else if (!safety_setup.hyundai_fca11_brake_test) {
+       if ((CR_VSM_DecCmd != 0U) || FCA_CmdAct || CF_VSM_DecCmdAct) {
+         tx = false;
+       }
+@@ -1300,39 +1264,39 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+       int CF_VSM_HBACmd = (msg->data[0] >> 1) & 0x3U;
+       bool CF_VSM_Prefill = GET_BIT(msg, 0U);
+       bool FCA_StopReq = GET_BIT(msg, 21U);
+-      bool actuation = (CR_VSM_DecCmd != 0) || FCA_CmdAct || CF_VSM_DecCmdAct || CF_VSM_Prefill;
++      bool actuation = (CR_VSM_DecCmd != 0U) || FCA_CmdAct || CF_VSM_DecCmdAct || CF_VSM_Prefill;
+ 
+       int dec_cap = HYUNDAI_FCA11_TEST_MAX_DEC;
+-      if (hyundai_fca11_rolling_test) {
++      if (safety_setup.hyundai_fca11_rolling_test) {
+         dec_cap = HYUNDAI_FCA11_ROLL_MAX_DEC;
+       }
+-      bool violation = (CR_VSM_DecCmd > dec_cap);
++      bool violation = ((int)CR_VSM_DecCmd > dec_cap);
+       violation |= (CF_VSM_HBACmd != 0);
+       violation |= FCA_StopReq;
+-      if (hyundai_fca11_rolling_test) {
+-        uint32_t ts = microsecond_timer_get();
++      if (safety_setup.hyundai_fca11_rolling_test) {
++        uint32_t ts = safety_ts;
+         // CF_VSM_Warn (bits 3-4) raises the dash FCW: in the rolling mode a Warn-only frame (no actuation bits) is
+         // policed exactly like actuation: same rolling window, same latched cut, and it runs the same 1.2 s clock
+         // (a Warn lead-in followed by actuation counts as ONE continuous episode)
+         bool CF_VSM_Warn = ((msg->data[0] >> 3) & 0x3U) != 0U;
+         bool gated = actuation || CF_VSM_Warn;
+-        violation |= hyundai_fca11_roll_camera_owns;  // real camera request: never a second FCA11 source
++        violation |= safety.hyundai_fca11_roll_camera_owns;  // real camera request: never a second FCA11 source
+         violation |= gated && !hyundai_fca11_rolling_window_ok();
+-        violation |= gated && hyundai_fca11_roll_act_active &&
+-                     (safety_get_ts_elapsed(ts, hyundai_fca11_roll_ts_act) > HYUNDAI_FCA11_ROLL_MAX_ACT_US);
++        violation |= gated && safety.hyundai_fca11_roll_act_active &&
++                     (safety_get_ts_elapsed(ts, safety.hyundai_fca11_roll_ts_act) > HYUNDAI_FCA11_ROLL_MAX_ACT_US);
+         if (!violation) {
+-          hyundai_fca11_roll_tx_seen = true;
+-          hyundai_fca11_roll_ts_tx = ts;
+-          if (gated && !hyundai_fca11_roll_act_active) {
+-            hyundai_fca11_roll_act_active = true;
+-            hyundai_fca11_roll_ts_act = ts;
++          safety.hyundai_fca11_roll_tx_seen = true;
++          safety.hyundai_fca11_roll_ts_tx = ts;
++          if (gated && !safety.hyundai_fca11_roll_act_active) {
++            safety.hyundai_fca11_roll_act_active = true;
++            safety.hyundai_fca11_roll_ts_act = ts;
+           } else if (!gated) {
+-            hyundai_fca11_roll_act_active = false;
++            safety.hyundai_fca11_roll_act_active = false;
+           } else {
+           }
+         }
+       } else {
+-        violation |= actuation && vehicle_moving;
++        violation |= actuation && safety.vehicle_moving;
+       }
+       if (violation) {
+         tx = false;
+@@ -1371,12 +1335,12 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+     int desired_torque = from_offset((GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7ffU, 1024);
+     bool steer_req = GET_BIT(msg, 27U);
+ 
+-    const bool cn7_ramp = hyundai_cn7_steer_ramp && hyundai_non_scc;
++    const bool cn7_ramp = safety_setup.hyundai_cn7_steer_ramp && safety_setup.hyundai_non_scc;
+     const TorqueSteeringLimits limits = safety_setup.hyundai_alt_limits_2 ? HYUNDAI_STEERING_LIMITS_ALT_2 :
+                                         safety_setup.hyundai_alt_limits ? HYUNDAI_STEERING_LIMITS_ALT :
+                                         cn7_ramp ? HYUNDAI_STEERING_LIMITS_CN7_RAMP : HYUNDAI_STEERING_LIMITS;
+ 
+-    if (hyundai_lkas_park_test) {
++    if (safety_setup.hyundai_lkas_park_test) {
+       // TEST-ONLY parked sweep (bit 512): openpilot is stopped and controls_allowed plays no part; panda's own parked
+       // rules (hyundai_lkas_park_tx) are the only enforcer. The normal path below is untouched when the bit is unset.
+       tx = hyundai_lkas_park_tx(msg);
+@@ -1395,7 +1359,7 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+ 
+   // GAS: safety check (interceptor). Any non-zero GAS_COMMAND requires longitudinal to be allowed. Only the active
+   // dialect's command id is in the TX allowlist; the other one is already rejected before this hook.
+-  if (hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_command_addr())) {
++  if (safety_setup.hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_command_addr())) {
+     if (longitudinal_interceptor_checks(msg)) {
+       tx = false;
+     }
+@@ -1409,15 +1373,15 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+     // throttle pass-through for this frame. A non-zero GAS_COMMAND within the brake window is refused; a zero
+     // (clear) frame is always accepted, and this clause never touches 0x38D - so braking authority is UNCHANGED, it
+     // only ever removes throttle while braking. A wedged host can therefore never brake AND throttle at once.
+-    if (hyundai_fca11_long && hyundai_fca11_long_host_brake_active_ts != 0U &&
+-        (safety_get_ts_elapsed(microsecond_timer_get(), hyundai_fca11_long_host_brake_active_ts) <= HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US)) {
++    if (safety_setup.hyundai_fca11_long && (safety.hyundai_fca11_long_host_brake_active_ts != 0U) &&
++        (safety_get_ts_elapsed(safety_ts, safety.hyundai_fca11_long_host_brake_active_ts) <= HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US)) {
+       if ((gas_a != 0U) || (gas_b != 0U)) {
+         tx = false;
+       }
+     }
+     // 0053: while the CAMERA is braking, openpilot may not throttle against it: a non-zero GAS_COMMAND is refused (a
+     // zero / clear frame is always accepted, so the pedal stream and its fault-clear path keep flowing).
+-    if (hyundai_fca11_long && hyundai_fca11_long_cam_brake && ((gas_a != 0U) || (gas_b != 0U))) {
++    if (safety_setup.hyundai_fca11_long && safety.hyundai_fca11_long_cam_brake && ((gas_a != 0U) || (gas_b != 0U))) {
+       tx = false;
+     }
+   }
+@@ -1658,67 +1622,77 @@ static safety_config hyundai_init(uint16_t param) {
+       HYUNDAI_LDA_BUTTON_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_fca11_rolling_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_fca11_rolling_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_fca11_rolling_lda_button_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_fca11_rolling_lda_button_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
+       HYUNDAI_LDA_BUTTON_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_interceptor_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_interceptor_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_interceptor_lda_button_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_interceptor_lda_button_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK
+       HYUNDAI_LDA_BUTTON_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_interceptor_remapped_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_interceptor_remapped_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_GAS_INTERCEPTOR_REMAPPED_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_interceptor_remapped_lda_button_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_interceptor_remapped_lda_button_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_GAS_INTERCEPTOR_REMAPPED_ADDR_CHECK
+       HYUNDAI_LDA_BUTTON_ADDR_CHECK
+     };
+ 
+     // PRODUCTION FCA11 long (bit 256): the pedal's RX check + gear (LVR12, the D gate) + the camera's own FCA11
+     // (bus 2; lag-policed and the source of the camera-request hand-back latch). Both pedal dialects.
+-    static RxCheck hyundai_non_scc_fca11_long_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_fca11_long_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_fca11_long_lda_button_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_fca11_long_lda_button_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
+       HYUNDAI_LDA_BUTTON_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_fca11_long_remapped_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_fca11_long_remapped_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_GAS_INTERCEPTOR_REMAPPED_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_fca11_long_remapped_lda_button_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_fca11_long_remapped_lda_button_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_GAS_INTERCEPTOR_REMAPPED_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
+       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
+@@ -1726,76 +1700,78 @@ static safety_config hyundai_init(uint16_t param) {
+     };
+ 
+     // parked LKAS11 sweep: gear (LVR12) + steering angle (SAS11) join the RX checks so their lag/validity is policed
+-    static RxCheck hyundai_non_scc_lkas_park_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_lkas_park_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
+       HYUNDAI_LKAS_PARK_SAS_ADDR_CHECK
+     };
+ 
+-    static RxCheck hyundai_non_scc_lkas_park_lda_button_addr_checks[] = {
+-      HYUNDAI_COMMON_RX_CHECKS(false)
++    static const RxCheck hyundai_non_scc_lkas_park_lda_button_addr_checks[] = {
++      HYUNDAI_COMMON_RX_CHECKS
++      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
+       HYUNDAI_LKAS_PARK_SAS_ADDR_CHECK
+       HYUNDAI_LDA_BUTTON_ADDR_CHECK
+     };
+ 
+     SET_TX_MSGS(HYUNDAI_TX_MSGS, ret);
+-    if (hyundai_lkas_park_test) {  // hyundai_common_init: non-SCC ICE only, no longitudinal, no pedal, no FCA11 bits
++    if (safety_setup.hyundai_lkas_park_test) {  // hyundai_common_init: non-SCC ICE only, no longitudinal, no pedal, no FCA11 bits
+       SET_TX_MSGS(HYUNDAI_LKAS_PARK_TX_MSGS, ret);
+-      if (hyundai_has_lda_button) {
++      if (safety_setup.hyundai_has_lda_button) {
+         SET_RX_CHECKS(hyundai_non_scc_lkas_park_lda_button_addr_checks, ret);
+       } else {
+         SET_RX_CHECKS(hyundai_non_scc_lkas_park_addr_checks, ret);
+       }
+-    } else if (hyundai_fca11_brake_test) {  // hyundai_common_init: non-SCC ICE only, never with any openpilot longitudinal
++    } else if (safety_setup.hyundai_fca11_brake_test) {  // hyundai_common_init: non-SCC ICE only, never with any openpilot longitudinal
+       SET_TX_MSGS(HYUNDAI_FCA11_TEST_TX_MSGS, ret);
+-      if (hyundai_fca11_rolling_test) {
++      if (safety_setup.hyundai_fca11_rolling_test) {
+         SET_TX_MSGS(HYUNDAI_FCA11_ROLL_TX_MSGS, ret);
+         // same TX list; RX adds the gear (LVR12) so its lag/validity is policed like every other window input
+-        if (hyundai_has_lda_button) {
++        if (safety_setup.hyundai_has_lda_button) {
+           SET_RX_CHECKS(hyundai_non_scc_fca11_rolling_lda_button_addr_checks, ret);
+         } else {
+           SET_RX_CHECKS(hyundai_non_scc_fca11_rolling_addr_checks, ret);
+         }
+-      } else if (hyundai_has_lda_button) {
++      } else if (safety_setup.hyundai_has_lda_button) {
+         SET_RX_CHECKS(hyundai_non_scc_lda_button_addr_checks, ret);
+       } else {
+         SET_RX_CHECKS(hyundai_non_scc_addr_checks, ret);
+       }
+-    } else if (hyundai_fca11_long) {  // implies hyundai_gas_interceptor (hyundai_common_init); never with the test bits
++    } else if (safety_setup.hyundai_fca11_long) {  // implies hyundai_gas_interceptor (hyundai_common_init); never with the test bits
+       // PRODUCTION FCA11 long: the pedal TX list + FCA11 (dynamic camera blocking); RX adds gear (LVR12) and the
+       // camera's own FCA11 (bus 2) so the window inputs are policed for lag/validity and a camera request latches
+       // the hand-back, exactly like the rolling test. The pedal sensor check stays (whichever dialect is active).
+-      if (hyundai_gas_interceptor_remapped) {
++      if (safety_setup.hyundai_gas_interceptor_remapped) {
+         SET_TX_MSGS(HYUNDAI_FCA11_LONG_REMAPPED_TX_MSGS, ret);
+       } else {
+         SET_TX_MSGS(HYUNDAI_FCA11_LONG_TX_MSGS, ret);
+       }
+-      if (hyundai_has_lda_button) {
+-        if (hyundai_gas_interceptor_remapped) {
++      if (safety_setup.hyundai_has_lda_button) {
++        if (safety_setup.hyundai_gas_interceptor_remapped) {
+           SET_RX_CHECKS(hyundai_non_scc_fca11_long_remapped_lda_button_addr_checks, ret);
+         } else {
+           SET_RX_CHECKS(hyundai_non_scc_fca11_long_lda_button_addr_checks, ret);
+         }
+       } else {
+-        if (hyundai_gas_interceptor_remapped) {
++        if (safety_setup.hyundai_gas_interceptor_remapped) {
+           SET_RX_CHECKS(hyundai_non_scc_fca11_long_remapped_addr_checks, ret);
+         } else {
+           SET_RX_CHECKS(hyundai_non_scc_fca11_long_addr_checks, ret);
+         }
+       }
+-    } else if (hyundai_gas_interceptor_remapped) {  // implies hyundai_gas_interceptor (hyundai_common_init)
++    } else if (safety_setup.hyundai_gas_interceptor_remapped) {  // implies hyundai_gas_interceptor (hyundai_common_init)
+       // remapped pedal IDs: TX 0x700 / RX 0x701, mutually exclusive with the standard set below
+       SET_TX_MSGS(HYUNDAI_GAS_INTERCEPTOR_REMAPPED_TX_MSGS, ret);
+-      if (hyundai_has_lda_button) {
++      if (safety_setup.hyundai_has_lda_button) {
+         SET_RX_CHECKS(hyundai_non_scc_interceptor_remapped_lda_button_addr_checks, ret);
+       } else {
+         SET_RX_CHECKS(hyundai_non_scc_interceptor_remapped_addr_checks, ret);
+       }
+-    } else if (hyundai_gas_interceptor) {
++    } else if (safety_setup.hyundai_gas_interceptor) {
+       // hyundai_common_init only allows this for non-SCC ICE (EMS16) cars; RX is the non-SCC set + the pedal
+       SET_TX_MSGS(HYUNDAI_GAS_INTERCEPTOR_TX_MSGS, ret);
+-      if (hyundai_has_lda_button) {
++      if (safety_setup.hyundai_has_lda_button) {
+         SET_RX_CHECKS(hyundai_non_scc_interceptor_lda_button_addr_checks, ret);
+       } else {
+         SET_RX_CHECKS(hyundai_non_scc_interceptor_addr_checks, ret);
+@@ -1849,12 +1825,12 @@ static safety_config hyundai_legacy_init(uint16_t param) {
+   hyundai_common_init(param);
+   safety_setup.hyundai_legacy = true;
+   safety_setup.hyundai_longitudinal = false;
+-  hyundai_gas_interceptor = false;
+-  hyundai_gas_interceptor_remapped = false;
+-  hyundai_fca11_brake_test = false;
+-  hyundai_fca11_rolling_test = false;
+-  hyundai_fca11_long = false;
+-  hyundai_lkas_park_test = false;
++  safety_setup.hyundai_gas_interceptor = false;
++  safety_setup.hyundai_gas_interceptor_remapped = false;
++  safety_setup.hyundai_fca11_brake_test = false;
++  safety_setup.hyundai_fca11_rolling_test = false;
++  safety_setup.hyundai_fca11_long = false;
++  safety_setup.hyundai_lkas_park_test = false;
+   safety_setup.hyundai_camera_scc = false;
+   return BUILD_SAFETY_CFG(hyundai_legacy_rx_checks, HYUNDAI_TX_MSGS);
+ }
+diff --git a/opendbc/safety/modes/hyundai_canfd.h b/opendbc/safety/modes/hyundai_canfd.h
+index e630562a070a0b9e65ed74df1f95c4033378f9b1..e3b27ff6dd45dfcd55a1ee58bdb80f0b0ac21921 100644
+--- a/opendbc/safety/modes/hyundai_canfd.h
++++ b/opendbc/safety/modes/hyundai_canfd.h
+@@ -280,12 +280,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
+     {0x160, 0, 16, .check_relay = (longitudinal)}, /* ADRV_0x160 */ \
+ 
+   hyundai_common_init(param);
+-  hyundai_gas_interceptor = false;  // gas interceptor is only supported on CAN (non-SCC ICE) cars
+-  hyundai_gas_interceptor_remapped = false;
+-  hyundai_fca11_brake_test = false;  // FCA11 brake test is CAN (non-SCC) only
+-  hyundai_fca11_rolling_test = false;
+-  hyundai_fca11_long = false;  // FCA11 long braking is CAN (non-SCC ICE + pedal) only
+-  hyundai_lkas_park_test = false;  // parked LKAS11 sweep is CAN (non-SCC ICE) only
++  safety_setup.hyundai_gas_interceptor = false;  // gas interceptor is only supported on CAN (non-SCC ICE) cars
++  safety_setup.hyundai_gas_interceptor_remapped = false;
++  safety_setup.hyundai_fca11_brake_test = false;  // FCA11 brake test is CAN (non-SCC) only
++  safety_setup.hyundai_fca11_rolling_test = false;
++  safety_setup.hyundai_fca11_long = false;  // FCA11 long braking is CAN (non-SCC ICE + pedal) only
++  safety_setup.hyundai_lkas_park_test = false;  // parked LKAS11 sweep is CAN (non-SCC ICE) only
+ 
+   safety_setup.hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
+   safety_setup.hyundai_canfd_lka_steer_msg_alt = GET_FLAG(param, HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT);
+diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
+index a46a38f6f5593acc3e03b3943d210bbe598f4473..206256b8fbddb2e6487eb11fd20cb964954b9246 100644
+--- a/opendbc/safety/modes/hyundai_common.h
++++ b/opendbc/safety/modes/hyundai_common.h
+@@ -37,49 +37,40 @@ enum {
+ // CN7 (Elantra N, non-SCC) faster steering-torque ramp: max_rate_up 4 (default HKG 3). Same 384 max, same rate-down 7,
+ // same max_rt_delta 112 / 250 ms (4 x 25 frames = 100 < 112, so 4 is the largest rate the real-time check permits).
+ // Honored only together with NON_SCC and never with ALT_LIMITS / ALT_LIMITS_2 (see hyundai.h).
+-extern bool hyundai_cn7_steer_ramp;
+-bool hyundai_cn7_steer_ramp = false;
++// SafetySetup.hyundai_cn7_steer_ramp (declarations.h): one per copy of the dual computation
+ 
+ // Gas interceptor (comma pedal) longitudinal. Deliberately a separate mode from hyundai_longitudinal:
+ // hyundai_longitudinal selects the SCC11/SCC12/SCC14/FCA11/radar-UDS TX allowlist, which pedal-long must NOT get.
+ // Pedal-long only adds 0x200 (GAS_COMMAND) TX + 0x201 (GAS_SENSOR) RX, and uses button-based controls_allowed.
+-extern bool hyundai_gas_interceptor;
+-bool hyundai_gas_interceptor = false;
++// SafetySetup.hyundai_gas_interceptor (declarations.h): one per copy of the dual computation
+ 
+ // Pedal CAN ID dialect, only meaningful while hyundai_gas_interceptor. Standard comma pedal: GAS_COMMAND 0x200 TX /
+ // GAS_SENSOR 0x201 RX. Remapped (custom pedal firmware, +0x500 to dodge the 0x200 EMS20 address): 0x700 TX / 0x701 RX.
+ // Exactly one dialect is active: the other dialect's command is not in the TX allowlist and its sensor is not parsed.
+-extern bool hyundai_gas_interceptor_remapped;
+-bool hyundai_gas_interceptor_remapped = false;
++// SafetySetup.hyundai_gas_interceptor_remapped (declarations.h): one per copy of the dual computation
+ 
+ // TEST-ONLY, NOT FOR ROAD USE. Parked/standstill research mode for FCA11 (0x38D) brake-message injection on non-SCC
+ // cars (forward camera -> ESC). When armed, panda owns FCA11 on bus 0 (the stock camera's FCA11 is no longer forwarded)
+ // and openpilot may request a small, capped CR_VSM_DecCmd at standstill only. Mutually exclusive with every
+ // openpilot longitudinal mode (SCC-replacement and the gas interceptor). Limits/rules: hyundai_tx_hook.
+-extern bool hyundai_fca11_brake_test;
+-bool hyundai_fca11_brake_test = false;
++// SafetySetup.hyundai_fca11_brake_test (declarations.h): one per copy of the dual computation
+ 
+ // TEST-ONLY extension of hyundai_fca11_brake_test (never on its own): instead of standstill-only, the SAME capped decel
+ // is allowed ONLY inside a low-speed rolling window (D, no pedals, fresh inputs), with a latching cut. Rules and per-arm
+ // state: hyundai.h (hyundai_fca11_rolling_*). Never set on CAN-FD / legacy.
+-extern bool hyundai_fca11_rolling_test;
+-bool hyundai_fca11_rolling_test = false;
++// SafetySetup.hyundai_fca11_rolling_test (declarations.h): one per copy of the dual computation
+ 
+ // PRODUCTION FCA11 longitudinal braking (HYUNDAI_PARAM_SP_FCA11_LONG, bit 256), a fork feature armed by CarParamsSP
+ // from the HyundaiFca11Brake param (default OFF). Unlike the TEST bits (64/128), this rides ON TOP of the gas
+ // interceptor (pedal-long): the pedal TX/RX path stays fully active and openpilot is ENGAGED (controls_allowed +
+ // heartbeat_engaged) while it sends FCA11 decel. All rules and per-arm state: hyundai.h (hyundai_fca11_long_*).
+ // Never set on CAN-FD / legacy; never together with the test bits (64/128) or SCC-replacement longitudinal.
+-extern bool hyundai_fca11_long;
+-bool hyundai_fca11_long = false;
++// SafetySetup.hyundai_fca11_long (declarations.h): one per copy of the dual computation
+ 
+ // PROPOSAL (0045, OWNER DECISION): the two pedal-fault guards on the FCA11-long cut (safetyParam bits 4096/8192, set
+ // from the car layer's HyundaiFca11PedalGuard param). Both false = the deployed fail-closed rule: ANY pedal fault frame
+ // latches hyundai_fca11_long_cut for the arm. Rules and state: hyundai.h (hyundai_fca11_pedal_fault_cut_ok).
+-extern bool hyundai_fca11_pedal_grace;
+-bool hyundai_fca11_pedal_grace = false;
+-extern bool hyundai_fca11_pedal_frames_guard;
+-bool hyundai_fca11_pedal_frames_guard = false;
++// SafetySetup.{hyundai_fca11_pedal_grace, hyundai_fca11_pedal_frames_guard} (declarations.h): one per copy of the dual computation
+ 
+ // TEST-ONLY, NOT FOR ROAD USE (HYUNDAI_PARAM_SP_LKAS_PARK_TEST, bit 512). Parked steering-torque sweep: armed ONLY by the
+ // steer-test runner (raw 0xdf/0xdc, openpilot stopped). While armed the ONLY transmittable message is LKAS11 (0x340),
+@@ -87,14 +78,12 @@ bool hyundai_fca11_pedal_frames_guard = false;
+ // with |torque| <= 384 and the +3/-7 per-frame rate law enforced by panda itself; any MDPS12 fault bit, driver torque,
+ // gas, wheel motion, gear change or the cap LATCHES a cut until the next init. Non-SCC ICE only, never with any
+ // openpilot longitudinal mode or the FCA11 test/long bits. Rules and per-arm state: hyundai.h (hyundai_lkas_park_*).
+-extern bool hyundai_lkas_park_test;
+-bool hyundai_lkas_park_test = false;
++// SafetySetup.hyundai_lkas_park_test (declarations.h): one per copy of the dual computation
+ 
+ // Gas interceptor only: factory (conventional) cruise MAIN armed, EMS16 CRUISE_LAMP_M. The factory cruise can only engage
+ // while MAIN is armed, and openpilot never sends CLU11 in this mode (no CANCEL to fight it), so pedal-long is locked out
+ // while it is armed: controls_allowed is cleared and no button may grant it (fail closed, never two speed controllers).
+-extern bool hyundai_factory_main_on;
+-bool hyundai_factory_main_on = false;
++// SafetyState.hyundai_factory_main_on (declarations.h): one per copy of the dual computation
+ 
+ // Gas interceptor only: the steering-wheel pause/resume button (CLU11 CF_Clu_CruiseSwState 4, "CANCEL" in the DBC) is
+ // the ONLY way controls_allowed is granted in pedal mode. The up/down arrows (CruiseSwState 1 RES/ACCEL and 2 SET/DECEL)
+@@ -111,8 +100,7 @@ bool hyundai_factory_main_on = false;
+ // release, speed recovery or up/down press.
+ // MUST equal PAUSE_RELEASE_SAMPLES in opendbc/sunnypilot/car/hyundai/pause_resume.py (a unit test enforces this).
+ #define HYUNDAI_PAUSE_RELEASE_SAMPLES 3U  // CLU11 is 50 Hz: 60 ms
+-static bool hyundai_pause_armed;             // the current/last press will resume on its debounced release
+-static uint8_t hyundai_pause_released_cnt;   // consecutive NONE samples since the button was last 4
++// SafetyState.{hyundai_pause_armed, hyundai_pause_released_cnt} (declarations.h): one per copy of the dual computation
+ 
+ // ********** Gas interceptor: timed factory-cruise CANCEL (the ONLY CLU11 this panda ever transmits in pedal mode) **********
+ // Safety net for the MAIN lockout: if the factory (non-adaptive) cruise reports ACTIVE (EMS16 CRUISE_LAMP_S) while
+@@ -158,30 +146,20 @@ static uint8_t hyundai_pause_released_cnt;   // consecutive NONE samples since t
+ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook);
+ void can_set_checksum(CANPacket_t *packet);
+ 
+-static bool hyundai_fc_active;                // EMS16 CRUISE_LAMP_S, latest bus-0 sample
+-static bool hyundai_fc_cancel_armed;          // a cancel episode is running
+-static bool hyundai_fc_cancel_done;           // episode over (gave up / aborted): no new one until CRUISE_LAMP_S falls
+-static uint32_t hyundai_fc_cancel_start_ts;   // trigger time
+-static uint32_t hyundai_fc_cancel_next_us;    // earliest TX, microseconds after the trigger (attempt gap)
+-static uint32_t hyundai_fc_cancel_last_tx_ts;
+-static uint8_t hyundai_fc_cancel_attempt;
+-static uint8_t hyundai_fc_cancel_attempt_frames;
+-static uint8_t hyundai_fc_cancel_frames;      // frames transmitted this episode
+-static uint32_t hyundai_fc_ems16_ts;          // time of the latest bus-0 EMS16 (lamp freshness)
+-static uint8_t hyundai_fc_cancel_confirm;     // CRUISE_LAMP_S = 1 samples >= LAMP_LAG after the last attempt
++// SafetyState.hyundai_fc_* (11 fields, declarations.h): one per copy of the dual computation
+ 
+ static void hyundai_fc_cancel_reset(void) {
+-  hyundai_fc_active = false;
+-  hyundai_fc_cancel_armed = false;
+-  hyundai_fc_cancel_done = false;
+-  hyundai_fc_cancel_start_ts = 0U;
+-  hyundai_fc_cancel_next_us = 0U;
+-  hyundai_fc_cancel_last_tx_ts = 0U;
+-  hyundai_fc_cancel_attempt = 0U;
+-  hyundai_fc_cancel_attempt_frames = 0U;
+-  hyundai_fc_cancel_frames = 0U;
+-  hyundai_fc_ems16_ts = 0U;
+-  hyundai_fc_cancel_confirm = 0U;
++  safety.hyundai_fc_active = false;
++  safety.hyundai_fc_cancel_armed = false;
++  safety.hyundai_fc_cancel_done = false;
++  safety.hyundai_fc_cancel_start_ts = 0U;
++  safety.hyundai_fc_cancel_next_us = 0U;
++  safety.hyundai_fc_cancel_last_tx_ts = 0U;
++  safety.hyundai_fc_cancel_attempt = 0U;
++  safety.hyundai_fc_cancel_attempt_frames = 0U;
++  safety.hyundai_fc_cancel_frames = 0U;
++  safety.hyundai_fc_ems16_ts = 0U;
++  safety.hyundai_fc_cancel_confirm = 0U;
+ }
+ 
+ // CF_Clu_ParityBit1 (bit 5) = parity over CF_Clu_CruiseSwState (bits 0-2) + CF_Clu_CruiseSwMain (bit 3) +
+@@ -199,7 +177,7 @@ static uint8_t hyundai_clu11_parity(uint8_t byte0, uint8_t byte3) {
+ // TX policy for the firmware-built frame (the only CLU11 source in pedal mode). Every condition is re-checked on the
+ // final packet, independent of how it was built.
+ static bool hyundai_fc_cancel_tx_allowed(const CANPacket_t *pkt, const CANPacket_t *cluster) {
+-  bool ok = hyundai_gas_interceptor && hyundai_fc_cancel_armed && hyundai_fc_active && !relay_malfunction;
++  bool ok = safety_setup.hyundai_gas_interceptor && safety.hyundai_fc_cancel_armed && safety.hyundai_fc_active && !safety.relay_malfunction;
+   ok = ok && (pkt->addr == 0x4F1U) && (pkt->bus == 0U) && (pkt->extended == 0U) && (pkt->fd == 0U) && (GET_LEN(pkt) == 4U);
+   ok = ok && ((pkt->data[0] & 0x1FU) == HYUNDAI_FC_CANCEL_BUTTON);  // CANCEL, MAIN 0, SldMainSW 0
+   ok = ok && (((pkt->data[0] >> 5) & 1U) == hyundai_clu11_parity(pkt->data[0], pkt->data[3]));
+@@ -211,31 +189,31 @@ static bool hyundai_fc_cancel_tx_allowed(const CANPacket_t *pkt, const CANPacket
+ 
+ // EMS16 (bus 0), gas interceptor only. Must run BEFORE the MAIN/active lockout clears controls_allowed.
+ static void hyundai_fc_cancel_ems16(bool factory_active) {
+-  uint32_t ts = microsecond_timer_get();
++  uint32_t ts = safety_ts;
+   if (!factory_active) {
+     // factory cruise off: success (or never needed). Re-arm.
+-    hyundai_fc_cancel_armed = false;
+-    hyundai_fc_cancel_done = false;
+-  } else if (!hyundai_fc_cancel_armed && !hyundai_fc_cancel_done && controls_allowed && heartbeat_engaged) {
+-    hyundai_fc_cancel_armed = true;
+-    hyundai_fc_cancel_start_ts = ts;
+-    hyundai_fc_cancel_next_us = 0U;
+-    hyundai_fc_cancel_attempt = 0U;
+-    hyundai_fc_cancel_attempt_frames = 0U;
+-    hyundai_fc_cancel_frames = 0U;
+-    hyundai_fc_cancel_confirm = 0U;
+-  } else if (hyundai_fc_cancel_armed && (safety_get_ts_elapsed(ts, hyundai_fc_cancel_start_ts) >= HYUNDAI_FC_CANCEL_WINDOW_US)) {
+-    hyundai_fc_cancel_armed = false;  // give up (openpilot alerts on its own: CRUISE_LAMP_S still on)
+-    hyundai_fc_cancel_done = true;
+-  } else if (hyundai_fc_cancel_armed && (hyundai_fc_cancel_attempt > 0U) && (hyundai_fc_cancel_attempt_frames == 0U) &&
+-             (safety_get_ts_elapsed(ts, hyundai_fc_cancel_last_tx_ts) >= HYUNDAI_FC_CANCEL_LAMP_LAG_US) &&
+-             (hyundai_fc_cancel_confirm < HYUNDAI_FC_CANCEL_LAMP_CONFIRM)) {
++    safety.hyundai_fc_cancel_armed = false;
++    safety.hyundai_fc_cancel_done = false;
++  } else if (!safety.hyundai_fc_cancel_armed && !safety.hyundai_fc_cancel_done && safety.controls_allowed && safety.heartbeat_engaged) {
++    safety.hyundai_fc_cancel_armed = true;
++    safety.hyundai_fc_cancel_start_ts = ts;
++    safety.hyundai_fc_cancel_next_us = 0U;
++    safety.hyundai_fc_cancel_attempt = 0U;
++    safety.hyundai_fc_cancel_attempt_frames = 0U;
++    safety.hyundai_fc_cancel_frames = 0U;
++    safety.hyundai_fc_cancel_confirm = 0U;
++  } else if (safety.hyundai_fc_cancel_armed && (safety_get_ts_elapsed(ts, safety.hyundai_fc_cancel_start_ts) >= HYUNDAI_FC_CANCEL_WINDOW_US)) {
++    safety.hyundai_fc_cancel_armed = false;  // give up (openpilot alerts on its own: CRUISE_LAMP_S still on)
++    safety.hyundai_fc_cancel_done = true;
++  } else if (safety.hyundai_fc_cancel_armed && (safety.hyundai_fc_cancel_attempt > 0U) && (safety.hyundai_fc_cancel_attempt_frames == 0U) &&
++             (safety_get_ts_elapsed(ts, safety.hyundai_fc_cancel_last_tx_ts) >= HYUNDAI_FC_CANCEL_LAMP_LAG_US) &&
++             (safety.hyundai_fc_cancel_confirm < HYUNDAI_FC_CANCEL_LAMP_CONFIRM)) {
+     // still on well after the last attempt could have shown on the lamp: confirmation sample for the next attempt
+-    hyundai_fc_cancel_confirm += 1U;
++    safety.hyundai_fc_cancel_confirm += 1U;
+   } else {
+   }
+-  hyundai_fc_ems16_ts = ts;
+-  hyundai_fc_active = factory_active;
++  safety.hyundai_fc_ems16_ts = ts;
++  safety.hyundai_fc_active = factory_active;
+ }
+ 
+ // cluster CLU11 just received on bus 0 (gas interceptor only): the only place a CLU11 is ever transmitted.
+@@ -254,34 +232,34 @@ static void hyundai_fc_cancel_ems16(bool factory_active) {
+ // that waits longer than one cluster period (19.8 ms) loses the collision-free slot; the 15 ms rate cap is measured
+ // from queue time, not wire time. Road checklist: integration-3b-report.md (TX latency under USB load).
+ static void hyundai_fc_cancel_cluster_frame(const CANPacket_t *msg) {
+-  if (hyundai_fc_cancel_armed && (msg->returned == 0U)) {
+-    uint32_t ts = microsecond_timer_get();
+-    uint32_t elapsed = safety_get_ts_elapsed(ts, hyundai_fc_cancel_start_ts);
++  if (safety.hyundai_fc_cancel_armed && (msg->returned == 0U)) {
++    uint32_t ts = safety_ts;
++    uint32_t elapsed = safety_get_ts_elapsed(ts, safety.hyundai_fc_cancel_start_ts);
+     bool driver_cruise_button = ((msg->data[0] & 0x07U) != 0U);  // CruiseSwState: SET / RES / pause-resume
+     bool driver_main_button = ((msg->data[0] & 0x18U) != 0U);    // CruiseSwMain / SldMainSW
+-    if (!hyundai_fc_active) {
+-      hyundai_fc_cancel_armed = false;
++    if (!safety.hyundai_fc_active) {
++      safety.hyundai_fc_cancel_armed = false;
+     } else if ((elapsed >= HYUNDAI_FC_CANCEL_WINDOW_US) || driver_cruise_button) {
+       // window over, or the driver is operating the factory cruise himself (his own pause/resume press is a toggle
+       // too: never interleave ours with it). Done until CRUISE_LAMP_S falls.
+-      hyundai_fc_cancel_armed = false;
+-      hyundai_fc_cancel_done = true;
++      safety.hyundai_fc_cancel_armed = false;
++      safety.hyundai_fc_cancel_done = true;
+     } else {
+       // MAIN held (e.g. the MAIN press that made the lamp come on): never copy it, wait for a released frame
+       // only a bus-0 CLU11 from the cluster (the RX whitelist already guarantees this; checked again here)
+       bool send = (msg->addr == 0x4F1U) && (msg->bus == 0U) && (GET_LEN(msg) == 4U) && !driver_main_button &&
+-                  !brake_pressed && (elapsed >= hyundai_fc_cancel_next_us) &&
+-                  (hyundai_fc_cancel_attempt < HYUNDAI_FC_CANCEL_ATTEMPTS) &&
+-                  (hyundai_fc_cancel_frames < HYUNDAI_FC_CANCEL_MAX_FRAMES) &&
++                  !safety.brake_pressed && (elapsed >= safety.hyundai_fc_cancel_next_us) &&
++                  (safety.hyundai_fc_cancel_attempt < HYUNDAI_FC_CANCEL_ATTEMPTS) &&
++                  (safety.hyundai_fc_cancel_frames < HYUNDAI_FC_CANCEL_MAX_FRAMES) &&
+                   (((msg->data[0] >> 5) & 1U) == hyundai_clu11_parity(msg->data[0], msg->data[3]));
+       // fresh lamp: CRUISE_LAMP_S = 1 (checked above) from an EMS16 at most LAMP_FRESH old; a stale lamp skips this
+       // cluster frame (no abort), so a lost EMS16 can never let a frame through on old information
+-      send = send && (safety_get_ts_elapsed(ts, hyundai_fc_ems16_ts) <= HYUNDAI_FC_CANCEL_LAMP_FRESH_US);
++      send = send && (safety_get_ts_elapsed(ts, safety.hyundai_fc_ems16_ts) <= HYUNDAI_FC_CANCEL_LAMP_FRESH_US);
+       // a new attempt only after the lamp confirmed (twice, after LAMP_LAG) that the previous one did not cancel
+-      send = send && ((hyundai_fc_cancel_attempt == 0U) || (hyundai_fc_cancel_attempt_frames > 0U) ||
+-                      (hyundai_fc_cancel_confirm >= HYUNDAI_FC_CANCEL_LAMP_CONFIRM));
+-      if (send && (hyundai_fc_cancel_frames > 0U)) {
+-        send = safety_get_ts_elapsed(ts, hyundai_fc_cancel_last_tx_ts) >= HYUNDAI_FC_CANCEL_MIN_GAP_US;
++      send = send && ((safety.hyundai_fc_cancel_attempt == 0U) || (safety.hyundai_fc_cancel_attempt_frames > 0U) ||
++                      (safety.hyundai_fc_cancel_confirm >= HYUNDAI_FC_CANCEL_LAMP_CONFIRM));
++      if (send && (safety.hyundai_fc_cancel_frames > 0U)) {
++        send = safety_get_ts_elapsed(ts, safety.hyundai_fc_cancel_last_tx_ts) >= HYUNDAI_FC_CANCEL_MIN_GAP_US;
+       }
+       if (send) {
+         CANPacket_t pkt;
+@@ -300,15 +278,17 @@ static void hyundai_fc_cancel_cluster_frame(const CANPacket_t *msg) {
+         pkt.data[0] |= (uint8_t)(hyundai_clu11_parity(pkt.data[0], pkt.data[3]) << 5);
+         if (hyundai_fc_cancel_tx_allowed(&pkt, msg)) {
+           can_set_checksum(&pkt);
+-          can_send(&pkt, 0U, true);  // policy enforced right above; CLU11 is deliberately not in the TX allowlist
+-          hyundai_fc_cancel_frames += 1U;
+-          hyundai_fc_cancel_attempt_frames += 1U;
+-          hyundai_fc_cancel_last_tx_ts = ts;
+-          if (hyundai_fc_cancel_attempt_frames >= HYUNDAI_FC_CANCEL_FRAMES_PER_ATTEMPT) {
+-            hyundai_fc_cancel_attempt += 1U;
+-            hyundai_fc_cancel_attempt_frames = 0U;
+-            hyundai_fc_cancel_confirm = 0U;
+-            hyundai_fc_cancel_next_us = elapsed + HYUNDAI_FC_CANCEL_ATTEMPT_GAP_US;
++          // D-TX (phase 2, owner's D-G4): under the dual computation this rx rule runs once per copy, so this call
++          // queues the frame TWICE per decision (copy B run, then copy A run). Not car-eligible until D-TX lands.
++          can_send(&pkt, 0U, true);  /* D-TX site */  // policy enforced right above; CLU11 is deliberately not in the TX allowlist
++          safety.hyundai_fc_cancel_frames += 1U;
++          safety.hyundai_fc_cancel_attempt_frames += 1U;
++          safety.hyundai_fc_cancel_last_tx_ts = ts;
++          if (safety.hyundai_fc_cancel_attempt_frames >= HYUNDAI_FC_CANCEL_FRAMES_PER_ATTEMPT) {
++            safety.hyundai_fc_cancel_attempt += 1U;
++            safety.hyundai_fc_cancel_attempt_frames = 0U;
++            safety.hyundai_fc_cancel_confirm = 0U;
++            safety.hyundai_fc_cancel_next_us = elapsed + HYUNDAI_FC_CANCEL_ATTEMPT_GAP_US;
+           }
+         }
+       }
+@@ -322,8 +302,7 @@ static void hyundai_fc_cancel_cluster_frame(const CANPacket_t *msg) {
+ // to the ECU) and openpilot throttle authority is gone, so panda latches the FCA11 long cut (hyundai.h) - mixing
+ // an ESC brake with a throttle we no longer control is the two-controllers case. Defined BEFORE hyundai_common_init
+ // (which clears it) and before hyundai_rx_hook reads it.
+-extern bool hyundai_interceptor_pedal_fault;
+-bool hyundai_interceptor_pedal_fault = false;
++// SafetyState.hyundai_interceptor_pedal_fault (declarations.h): one per copy of the dual computation
+ 
+ static void hyundai_common_init(uint16_t param) {
+   const uint16_t HYUNDAI_PARAM_EV_GAS = 1;
+@@ -346,21 +325,21 @@ static void hyundai_common_init(uint16_t param) {
+   safety_setup.hyundai_longitudinal_main_cruise_toggleable = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_LONGITUDINAL_MAIN_CRUISE_TOGGLEABLE);
+   safety_setup.hyundai_has_lda_button = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_HAS_LDA_BUTTON);
+   safety_setup.hyundai_non_scc = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_NON_SCC);
+-  hyundai_cn7_steer_ramp = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_CN7_STEER_RAMP);
++  safety_setup.hyundai_cn7_steer_ramp = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_CN7_STEER_RAMP);
+   safety_setup.hyundai_ccnc = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_CCNC);
+   // PROPOSAL (0045): the two pedal-fault guards, only meaningful on the FCA11-long path (hyundai.h); both clear = the
+   // deployed fail-closed rule.
+-  hyundai_fca11_pedal_grace = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_PEDAL_FAULT_GRACE);
+-  hyundai_fca11_pedal_frames_guard = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_PEDAL_FAULT_FRAMES);
++  safety_setup.hyundai_fca11_pedal_grace = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_PEDAL_FAULT_GRACE);
++  safety_setup.hyundai_fca11_pedal_frames_guard = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_PEDAL_FAULT_FRAMES);
+ 
+   safety.hyundai_last_button_interaction = HYUNDAI_PREV_BUTTON_SAMPLES;
+ 
+   safety.hyundai_main_button_prev = false;
+-  hyundai_factory_main_on = false;
+-  hyundai_pause_armed = false;
+-  hyundai_pause_released_cnt = HYUNDAI_PAUSE_RELEASE_SAMPLES;
++  safety.hyundai_factory_main_on = false;
++  safety.hyundai_pause_armed = false;
++  safety.hyundai_pause_released_cnt = HYUNDAI_PAUSE_RELEASE_SAMPLES;
+   hyundai_fc_cancel_reset();
+-  hyundai_interceptor_pedal_fault = false;
++  safety.hyundai_interceptor_pedal_fault = false;
+   safety.hyundai_acc_main_on_prev = false;
+   safety.hyundai_acc_main_on_tx = false;
+   safety.hyundai_acc_main_on_mismatches = 0U;
+@@ -375,30 +354,30 @@ static void hyundai_common_init(uint16_t param) {
+   // Pedal-long and the FCA11 brake test are only defined for non-SCC ICE cars (EMS16 gas/cruise signals, no SCC ECU to
+   // fight with) and never coexist with SCC-replacement longitudinal. Safety modes that don't support them reset them after init.
+   // cppcheck-suppress knownConditionTrueFalse ; hyundai_longitudinal is always false in non-ALLOW_DEBUG builds
+-  const bool non_scc_ice_no_long = hyundai_non_scc && !hyundai_longitudinal && !hyundai_camera_scc &&
+-                                   !hyundai_ev_gas_signal && !hyundai_hybrid_gas_signal && !hyundai_fcev_gas_signal;
+-  hyundai_gas_interceptor = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_GAS_INTERCEPTOR) && non_scc_ice_no_long;
+-  hyundai_gas_interceptor_remapped = hyundai_gas_interceptor &&
+-                                     GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED);
++  const bool non_scc_ice_no_long = safety_setup.hyundai_non_scc && !safety_setup.hyundai_longitudinal && !safety_setup.hyundai_camera_scc &&
++                                   !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal && !safety_setup.hyundai_fcev_gas_signal;
++  safety_setup.hyundai_gas_interceptor = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_GAS_INTERCEPTOR) && non_scc_ice_no_long;
++  safety_setup.hyundai_gas_interceptor_remapped = safety_setup.hyundai_gas_interceptor &&
++                                     GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED);
+ 
+   // FCA11 brake test (TEST-ONLY) takes precedence over the pedal: while armed there is no openpilot accel path at all
+   // (no 0x200/0x700 TX).
+-  hyundai_fca11_brake_test = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_BRAKE_TEST) && non_scc_ice_no_long;
+-  if (hyundai_fca11_brake_test) {
+-    hyundai_gas_interceptor = false;
+-    hyundai_gas_interceptor_remapped = false;
++  safety_setup.hyundai_fca11_brake_test = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_BRAKE_TEST) && non_scc_ice_no_long;
++  if (safety_setup.hyundai_fca11_brake_test) {
++    safety_setup.hyundai_gas_interceptor = false;
++    safety_setup.hyundai_gas_interceptor_remapped = false;
+   }
+   // rolling extension: only on top of an armed bit 64 (so non-SCC ICE, no openpilot longitudinal, no pedal)
+-  hyundai_fca11_rolling_test = hyundai_fca11_brake_test && GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_ROLLING_TEST);
++  safety_setup.hyundai_fca11_rolling_test = safety_setup.hyundai_fca11_brake_test && GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_ROLLING_TEST);
+ 
+   // parked LKAS11 sweep (TEST-ONLY, bit 512): non-SCC ICE, no openpilot longitudinal, never together with the FCA11
+   // test bits (64/128 win: one test mode at a time). Like the FCA11 test it removes the pedal (no 0x200/0x700 TX) and
+   // therefore FCA11 long (bit 256, which needs the pedal) as well.
+-  hyundai_lkas_park_test = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_LKAS_PARK_TEST) && non_scc_ice_no_long &&
+-                           !hyundai_fca11_brake_test;
+-  if (hyundai_lkas_park_test) {
+-    hyundai_gas_interceptor = false;
+-    hyundai_gas_interceptor_remapped = false;
++  safety_setup.hyundai_lkas_park_test = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_LKAS_PARK_TEST) && non_scc_ice_no_long &&
++                           !safety_setup.hyundai_fca11_brake_test;
++  if (safety_setup.hyundai_lkas_park_test) {
++    safety_setup.hyundai_gas_interceptor = false;
++    safety_setup.hyundai_gas_interceptor_remapped = false;
+   }
+ 
+   // PRODUCTION FCA11 long braking (bit 256) rides ON TOP of the gas interceptor: it needs the pedal active
+@@ -406,8 +385,8 @@ static void hyundai_common_init(uint16_t param) {
+   // take over FCA11 for runner-driven research with openpilot disengaged. While armed, panda polices FCA11 decel
+   // with its own window/cap/rate/budget rules (hyundai.h) IN ADDITION to the pedal checks; nothing about the pedal
+   // path changes.
+-  hyundai_fca11_long = hyundai_gas_interceptor && !hyundai_fca11_brake_test &&
+-                       GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_LONG);
++  safety_setup.hyundai_fca11_long = safety_setup.hyundai_gas_interceptor && !safety_setup.hyundai_fca11_brake_test &&
++                       GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_LONG);
+ }
+ 
+ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
+@@ -416,7 +395,7 @@ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
+ 
+   // enter controls on rising edge of ACC and recent user button press, exit controls when ACC off
+   // (openpilot-managed longitudinal, incl. gas interceptor, uses the buttons instead: see hyundai_common_cruise_buttons_check)
+-  if (!(safety_setup.hyundai_longitudinal || hyundai_gas_interceptor)) {
++  if (!(safety_setup.hyundai_longitudinal || safety_setup.hyundai_gas_interceptor)) {
+     if (cruise_engaged && !safety.cruise_engaged_prev && (safety.hyundai_last_button_interaction < HYUNDAI_PREV_BUTTON_SAMPLES)) {
+       enter_controls();
+     }
+@@ -425,7 +404,7 @@ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
+       exit_controls();
+     }
+     safety.cruise_engaged_prev = cruise_engaged;
+-  } else if (hyundai_gas_interceptor) {
++  } else if (safety_setup.hyundai_gas_interceptor) {
+     // The factory (non-adaptive) cruise never grants controls here; it is locked out via its MAIN lamp instead
+     // (hyundai_factory_main_on, hyundai.h). Tracked for visibility only: openpilot sends no CLU11 in this mode.
+     safety.cruise_engaged_prev = cruise_engaged;
+@@ -437,36 +416,36 @@ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
+ // between two CLU11 samples. Brake during a pause/resume press (or its release debounce) cancels that resume.
+ // FCA11 long (bit 256) also reads hyundai_interceptor_pedal_fault (defined above, before hyundai_common_init).
+ static void hyundai_gas_interceptor_pedal_check(void) {
+-  if (brake_pressed) {
+-    hyundai_pause_armed = false;
++  if (safety.brake_pressed) {
++    safety.hyundai_pause_armed = false;
+   }
+ }
+ 
+ // pause/resume button state machine, gas interceptor only. Must run BEFORE the CANCEL-held clear below: a new press
+ // samples whether longitudinal was engaged at the moment the press began.
+-static void hyundai_gas_interceptor_pause_button_check(const int cruise_button) {
++static void hyundai_gas_interceptor_pause_button_check(const uint8_t cruise_button) {
+   if (cruise_button == HYUNDAI_BTN_CANCEL) {
+-    if (hyundai_pause_released_cnt >= HYUNDAI_PAUSE_RELEASE_SAMPLES) {
++    if (safety.hyundai_pause_released_cnt >= HYUNDAI_PAUSE_RELEASE_SAMPLES) {
+       // new press (not a bounce of the previous one): may grant on its release if the brake is up and MAIN is off
+-      hyundai_pause_armed = !brake_pressed && !hyundai_factory_main_on;
++      safety.hyundai_pause_armed = !safety.brake_pressed && !safety.hyundai_factory_main_on;
+     }
+-    hyundai_pause_released_cnt = 0U;
+-  } else if (cruise_button != HYUNDAI_BTN_NONE) {
++    safety.hyundai_pause_released_cnt = 0U;
++  } else if (cruise_button != 0U) {
+     // rolled onto another cruise button: the pause press is abandoned (that button follows its own rules)
+-    hyundai_pause_armed = false;
+-    hyundai_pause_released_cnt = HYUNDAI_PAUSE_RELEASE_SAMPLES;
+-  } else if (hyundai_pause_released_cnt < HYUNDAI_PAUSE_RELEASE_SAMPLES) {
+-    hyundai_pause_released_cnt += 1U;
+-    if (hyundai_pause_armed && !brake_pressed && !hyundai_factory_main_on &&
+-        (hyundai_pause_released_cnt == HYUNDAI_PAUSE_RELEASE_SAMPLES)) {
+-      controls_allowed = true;
+-      hyundai_pause_armed = false;
++    safety.hyundai_pause_armed = false;
++    safety.hyundai_pause_released_cnt = HYUNDAI_PAUSE_RELEASE_SAMPLES;
++  } else if (safety.hyundai_pause_released_cnt < HYUNDAI_PAUSE_RELEASE_SAMPLES) {
++    safety.hyundai_pause_released_cnt += 1U;
++    if (safety.hyundai_pause_armed && !safety.brake_pressed && !safety.hyundai_factory_main_on &&
++        (safety.hyundai_pause_released_cnt == HYUNDAI_PAUSE_RELEASE_SAMPLES)) {
++      enter_controls();
++      safety.hyundai_pause_armed = false;
+     }
+   } else {
+   }
+   // brake at any time during the press or its release debounce cancels the resume
+-  if (brake_pressed) {
+-    hyundai_pause_armed = false;
++  if (safety.brake_pressed) {
++    safety.hyundai_pause_armed = false;
+   }
+ }
+ 
+@@ -477,21 +456,20 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
+     safety.hyundai_last_button_interaction = safety_min_uint8(safety.hyundai_last_button_interaction + 1U, HYUNDAI_PREV_BUTTON_SAMPLES);
+   }
+ 
+-  if (safety_setup.hyundai_longitudinal || hyundai_gas_interceptor) {
+-    if (hyundai_gas_interceptor) {
++  if (safety_setup.hyundai_longitudinal || safety_setup.hyundai_gas_interceptor) {
++    if (safety_setup.hyundai_gas_interceptor) {
+       // pedal mode: the pause/resume release is the only grant; up/down (RES/SET) edges never grant (buttons-v3)
+       hyundai_gas_interceptor_pause_button_check(cruise_button);
+     } else {
+       // enter controls on falling edge of resume or set
+       bool set = (cruise_button != HYUNDAI_BTN_SET) && (safety.cruise_button_prev == HYUNDAI_BTN_SET);
+       bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (safety.cruise_button_prev == HYUNDAI_BTN_RESUME);
++      // (upstream #4102 reset, moved into the SCC-replacement branch because the fork scopes set/res here (J2); 0064:
++      // merged into the grant, two consecutive identical conditions trip cppcheck's duplicateCondition. enter_controls()
++      // zeroes the mismatches too, so this is behaviour-identical. In pedal mode the grant is the pause/resume release,
++      // see hyundai_gas_interceptor_pause_button_check)
+       if (set || res) {
+         enter_controls();
+-      }
+-
+-      // (upstream #4102, moved into the SCC-replacement branch because the fork scopes set/res here: in pedal mode
+-      // the grant is the pause/resume release, see hyundai_gas_interceptor_pause_button_check)
+-      if (set || res) {
+         safety.heartbeat_engaged_mismatches = 0U;
+       }
+     }
+@@ -504,7 +482,7 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
+     // toggle main cruise state on rising edge of main cruise button
+     // not for the gas interceptor: on non-SCC cars acc_main_on stays sourced from the factory cruise main lamp
+     // (EMS16 CRUISE_LAMP_M), matching what sunnypilot reports as cruiseState.available, so there is a single writer
+-    if (main_button && !safety.hyundai_main_button_prev && safety_setup.hyundai_longitudinal_main_cruise_toggleable && !hyundai_gas_interceptor) {
++    if (main_button && !safety.hyundai_main_button_prev && safety_setup.hyundai_longitudinal_main_cruise_toggleable && !safety_setup.hyundai_gas_interceptor) {
+       safety.acc_main_on = !safety.acc_main_on;
+     }
+ 
+diff --git a/opendbc/safety/safety.h b/opendbc/safety/safety.h
+index 5cbe484ff8dc24c464b5c4ee457f8a7ca5c7fc78..e723e9bfe65ed22a013d04e514bbff08ba010d25 100644
+--- a/opendbc/safety/safety.h
++++ b/opendbc/safety/safety.h
+@@ -441,6 +441,8 @@ bool safety_tx_hook(CANPacket_t *msg) {
+ }
+ 
+ int safety_fwd_hook(int bus_num, int addr) {
++  // sunnypilot fork (0064, D-TS): one clock sample per hook, read by both copies (fork fwd rules use safety_ts)
++  safety_ts = microsecond_timer_get();
+   current_copy = &safety_b;
+   int destination_bus_b = fwd_hook_copy(bus_num, addr);
+   current_copy = &safety_a;
+@@ -496,6 +498,8 @@ void safety_heartbeat_check(void) {
+ }
+ 
+ int set_safety_hooks(uint16_t mode, uint16_t param) {
++  // sunnypilot fork (0064, D-TS): one clock sample for both copies' mode init (fork arm timestamps)
++  safety_ts = microsecond_timer_get();
+   current_copy = &safety_b;
+   (void)set_hooks_copy(mode, param);
+   current_copy = &safety_a;
+diff --git a/opendbc/safety/tests/libsafety/safety.c b/opendbc/safety/tests/libsafety/safety.c
+index 3c8dcf25fb28773f7df22308c7211e2e3dda357a..e3fb1c3fd9386b97a45a975e51e1305f18448da8 100644
+--- a/opendbc/safety/tests/libsafety/safety.c
++++ b/opendbc/safety/tests/libsafety/safety.c
+@@ -74,10 +74,6 @@ uint32_t get_self_tx(int i, CANPacket_t *out, int *bus, bool *skip_tx_hook) {
+   return ret;
+ }
+ 
+-void set_heartbeat_engaged(bool c) {
+-  heartbeat_engaged = c;
+-}
+-
+ void safety_tick_current_safety_config() {
+   safety_tick();
+ }
+@@ -459,11 +455,11 @@ int set_safety_hooks_dirty_stack(uint16_t mode, uint16_t param){
+ 
+ // 0053: the FCA11-long camera hand-back state (hyundai.h), observable by the safety tests and the lockstep test
+ bool get_hyundai_fca11_cam_brake(void){
+-  return hyundai_fca11_long_cam_brake;
++  return safety.hyundai_fca11_long_cam_brake;
+ }
+ 
+ uint32_t get_hyundai_fca11_cam_quiet(void){
+-  return hyundai_fca11_long_cam_quiet;
++  return safety.hyundai_fca11_long_cam_quiet;
+ }
+ 
+ void init_tests(void){
+@@ -489,6 +485,6 @@ void init_tests(void){
+   safety_heartbeat_mads(false);
+   SAFETY_SET(heartbeat_engaged_mads_mismatches, 0U);
+ 
+-  heartbeat_engaged = false;
++  safety_heartbeat(false);
+   test_tx_log_len = 0;
+ }
+diff --git a/opendbc/safety/tests/test_globals.py b/opendbc/safety/tests/test_globals.py
+index ea69d086732a436ad5385323718b891702785703..1ea28856bc0199bb910d2f35a4e9f8524bdbb4c1 100755
+--- a/opendbc/safety/tests/test_globals.py
++++ b/opendbc/safety/tests/test_globals.py
+@@ -30,7 +30,9 @@ class TestGlobals(unittest.TestCase):
+         # ELF and Mach-O writable sections, ltmp are Mach-O section labels
+         names = re.findall(r" O (?:\.data|\.bss|__DATA,__data|__DATA,__bss|__DATA,__common)\s.*?(\S+)$", symbols, re.MULTILINE)
+         writable = {n.removeprefix("_") for n in names if not n.startswith("ltmp")}
+-        self.assertTrue(upstream_expected.issubset(writable), f"missing upstream symbols: {upstream_expected - writable}")
++        # sunnypilot fork (0064): EXACTLY upstream's set. Any other writable object (a fork file-scope or function-local
++        # static) would be stepped once per copy and missed by the copy comparison: it belongs in SafetyState/SafetySetup.
++        self.assertEqual(upstream_expected, writable, f"extra: {writable - upstream_expected}, missing: {upstream_expected - writable}")
+ 
+   # only enter_controls() and exit_controls() write controls_allowed, so every engagement resets the heartbeat mismatches
+   def test_controls_allowed_writes(self):
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index 7845ec31c2a2fd74b1f0fa52093230662193a7d7..9ffdd5e429f320d19b046de85bca3ceae407aa05 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -60,7 +60,7 @@ def fc_cancel_episode(safety, rx, ems16, clu_raw, brake_msg, period_us=19800, n=
+   safety.set_timer(1_000_000)
+   rx(brake_msg(False))
+   safety.set_controls_allowed(True)
+-  safety.set_heartbeat_engaged(True)
++  safety.safety_heartbeat(True)
+   safety.clear_self_tx()
+   for k in range(n):
+     t = 2_000_000 + k * period_us
+@@ -140,7 +140,7 @@ class TestHyundaiSafety(hyundai_common.HyundaiButtonBase, common.CarSafetyTest,
+     def ems16(main, active):
+       values = {"CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active, "AliveCounter": self.cnt_gas % 4}
+       self.__class__.cnt_gas += 1
+-      return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
++      return self.packer.make_can_msg_safety("EMS16", 0, values)
+ 
+     def clu_raw(counter):
+       par = bin(counter).count("1") & 1
+@@ -607,14 +607,15 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+   @classmethod
+   def setUpClass(cls):
+     if cls.__name__ == "TestHyundaiNonSCCGasInterceptorSafety":
+-      cls.safety = None
+       raise unittest.SkipTest
+ 
+   def setUp(self):
+     self.packer = CANPackerSafety("hyundai_can_generated")
+     self.pedal_packer = CANPackerSafety(GAS_INTERCEPTOR_DBC)
+     self.safety = libsafety_py.libsafety
+-    self.safety.set_current_safety_param_sp(self._pedal_sp())
++    # upstream's _reset_safety_hooks() re-applies self._safety_param_sp (c9f9841e); at B6 the fork bits survived it
++    self._safety_param_sp = self._pedal_sp()
++    self.safety.set_current_safety_param_sp(self._safety_param_sp)
+     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
+     self.safety.init_tests()
+ 
+@@ -680,14 +681,16 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+       dat = bytearray(dat)
+       dat[5] = crc8_pedal(dat[:5]) ^ (0xFF if bad_checksum else 0)
+       return addr, dat, bus
+-    return self.pedal_packer.make_can_msg_safety(ids.sensor_msg, 0, values, fix_checksum=fix_checksum)
++    # upstream removed make_can_msg_safety(fix_checksum=) (#3828): pack, set the pedal CRC8 byte, wrap
++    addr, dat, bus = fix_checksum(self.pedal_packer.make_can_msg(ids.sensor_msg, 0, values))
++    return libsafety_py.make_CANPacket(addr, bus, dat)
+ 
+   # *** EMS16 in pedal mode: factory cruise MAIN (CRUISE_LAMP_M) is a lockout, not openpilot's main switch ***
+ 
+   def _ems16(self, main=False, active=False, gas=0):
+     values = {"CF_Ems_AclAct": gas, "CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active, "AliveCounter": self.cnt_gas % 4}
+     self.__class__.cnt_gas += 1
+-    return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
++    return self.packer.make_can_msg_safety("EMS16", 0, values)
+ 
+   def _user_gas_msg(self, gas: float, controls_allowed: bool = True):
+     # factory cruise MAIN off (the normal pedal-long state); EMS16 gas is ignored in this mode anyway
+@@ -1171,8 +1174,9 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+     """A CLUSTER CLU11 with the real byte layout (route 128: e.g. 00 00 7a 01): CruiseSwState bits 0-2, CruiseSwMain bit 3,
+     ParityBit1 bit 5 (parity over bits 0-3 + AliveCnt1), VanzDecimal bits 6-7, Vanz bytes 1-2, AliveCnt1 byte 3 hi."""
+     if counter is None:
+-      counter = self.__class__.cnt_button & 0xF
+-      self.__class__.cnt_button += 1
++      # the packer's CLU11 counter sequence, shared with _button_msg (upstream #3828 dropped cnt_button)
++      counter = self.packer.counters.get(0x4F1, 0)
++      self.packer.counters[0x4F1] = (counter + 1) % 16
+     b0 = (b0_hi & 0xC0) | (button & 7) | ((main & 1) << 3)
+     par = (bin(b0 & 0xF).count("1") + bin(counter).count("1")) & 1
+     b0 |= (par ^ (0 if good_parity else 1)) << 5
+@@ -1221,7 +1225,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+     self._rx(self._user_brake_msg(False))
+     self._rx(self._ems16())
+     self.safety.set_controls_allowed(True)
+-    self.safety.set_heartbeat_engaged(True)
++    self.safety.safety_heartbeat(True)
+     self.safety.clear_self_tx()
+ 
+   def test_fc_cancel_parity_matches_real_cluster_frames(self):
+@@ -1278,7 +1282,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+       self.setUp()
+       self._fc_engage()
+       self.safety.set_controls_allowed(controls_allowed)
+-      self.safety.set_heartbeat_engaged(heartbeat)
++      self.safety.safety_heartbeat(heartbeat)
+       self._fc_drive(150, 2_000_000)
+       self.assertEqual(0, self.safety.get_self_tx_count(), (controls_allowed, heartbeat))
+ 
+@@ -1336,7 +1340,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+       self.assertGreaterEqual(b[0] - a[-1], 400_000)
+     # re-engaging openpilot while the same factory episode is still on does not restart it (bounded per episode)
+     self.safety.set_controls_allowed(True)
+-    self.safety.set_heartbeat_engaged(True)
++    self.safety.safety_heartbeat(True)
+     self._fc_drive(100, 9_000_000)
+     self.assertEqual(12, self.safety.get_self_tx_count())
+ 
+@@ -1374,7 +1378,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+     self.safety.set_timer(2_100_000)
+     self._rx(self._ems16(main=True, active=False))
+     self.safety.set_controls_allowed(True)
+-    self.safety.set_heartbeat_engaged(True)
++    self.safety.safety_heartbeat(True)
+     self._fc_drive(3, 3_000_000, active=True, main=True)
+     self.assertEqual(n1 + 3, self.safety.get_self_tx_count())
+ 
+@@ -1594,13 +1598,14 @@ class TestHyundaiNonSCCFCA11BrakeTestSafety(TestHyundaiNonSCCSafety):
+   @classmethod
+   def setUpClass(cls):
+     if cls.__name__ == "TestHyundaiNonSCCFCA11BrakeTestSafety":
+-      cls.safety = None
+       raise unittest.SkipTest
+ 
+   def setUp(self):
+     self.packer = CANPackerSafety("hyundai_can_generated")
+     self.safety = libsafety_py.libsafety
+-    self.safety.set_current_safety_param_sp(self._test_sp())
++    # upstream's _reset_safety_hooks() re-applies self._safety_param_sp (c9f9841e); at B6 the fork bits survived it
++    self._safety_param_sp = self._test_sp()
++    self.safety.set_current_safety_param_sp(self._safety_param_sp)
+     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
+     self.safety.init_tests()
+ 
+@@ -1791,7 +1796,7 @@ class TestHyundaiNonSCCFCA11BrakeTestSafety(TestHyundaiNonSCCSafety):
+     def ems16(main, active):
+       values = {"CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active, "AliveCounter": self.cnt_gas % 4}
+       self.__class__.cnt_gas += 1
+-      return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
++      return self.packer.make_can_msg_safety("EMS16", 0, values)
+ 
+     def clu_raw(counter):
+       par = bin(counter).count("1") & 1
+@@ -1880,7 +1885,6 @@ class TestHyundaiNonSCCFCA11RollingTestSafety(TestHyundaiNonSCCFCA11BrakeTestSaf
+   @classmethod
+   def setUpClass(cls):
+     if cls.__name__ == "TestHyundaiNonSCCFCA11RollingTestSafety":
+-      cls.safety = None
+       raise unittest.SkipTest
+ 
+   def setUp(self):
+@@ -1897,10 +1901,7 @@ class TestHyundaiNonSCCFCA11RollingTestSafety(TestHyundaiNonSCCFCA11BrakeTestSaf
+   def _wheel_msg(self, fl, fr=None, rl=None, rr=None):
+     vals = {"FL": fl, "FR": fl if fr is None else fr, "RL": fl if rl is None else rl, "RR": fl if rr is None else rr}
+     values = {"WHL_SPD_%s" % k: v * 0.03125 for k, v in vals.items()}
+-    values["WHL_SPD_AliveCounter_LSB"] = (self.cnt_speed % 16) & 0x3
+-    values["WHL_SPD_AliveCounter_MSB"] = (self.cnt_speed % 16) >> 2
+-    self.__class__.cnt_speed += 1
+-    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values, fix_checksum=checksum)
++    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values)
+ 
+   def _open_window(self, speed_raw=None):
+     self.assertTrue(self._rx(self._user_brake_msg(False)))
+@@ -2499,7 +2500,6 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+   @classmethod
+   def setUpClass(cls):
+     if cls.__name__ == "TestHyundaiFca11LongSafety":
+-      cls.safety = None
+       raise unittest.SkipTest
+ 
+   def setUp(self):
+@@ -2510,17 +2510,16 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+ 
+   def _engage(self, controls=True, heartbeat=True):
+     self.safety.set_controls_allowed(controls)
+-    self.safety.set_heartbeat_engaged(heartbeat)
++    self.safety.safety_heartbeat(heartbeat)
+ 
+   # 0036: TCS13 FCA_ACK (18) / StandStill (47) on every TCS13 this class sends. (0, 0) by default, so every pre-0036 test
+   # sends exactly the frame it always did; the stop-hold tests set (1, 1) = the ESC executing our brake at its standstill.
+   esc_hold = (0, 0)
+ 
+   def _user_brake_msg(self, brake):
+-    values = {"DriverOverride": 2 if brake else random.choice((0, 1, 3)), "AliveCounterTCS": self.cnt_brake % 8,
++    values = {"DriverOverride": 2 if brake else random.choice((0, 1, 3)),
+               "FCA_ACK": self.esc_hold[0], "StandStill": self.esc_hold[1]}
+-    self.__class__.cnt_brake += 1
+-    return self.packer.make_can_msg_safety("TCS13", 0, values, fix_checksum=checksum)
++    return self.packer.make_can_msg_safety("TCS13", 0, values)
+ 
+   def _gear_msg(self, gear):
+     return self.packer.make_can_msg_safety("LVR12", 0, {"CF_Lvr_Gear": gear})
+@@ -2528,10 +2527,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+   def _wheel_msg(self, fl, fr=None, rl=None, rr=None):
+     vals = {"FL": fl, "FR": fl if fr is None else fr, "RL": fl if rl is None else rl, "RR": fl if rr is None else rr}
+     values = {"WHL_SPD_%s" % k: v * 0.03125 for k, v in vals.items()}
+-    values["WHL_SPD_AliveCounter_LSB"] = (self.cnt_speed % 16) & 0x3
+-    values["WHL_SPD_AliveCounter_MSB"] = (self.cnt_speed % 16) >> 2
+-    self.__class__.cnt_speed += 1
+-    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values, fix_checksum=checksum)
++    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values)
+ 
+   def _open_window(self, speed_raw=None):
+     # a complete window implies the production gate: openpilot engaged (controls_allowed + heartbeat)
+@@ -3150,6 +3146,8 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     _, _, refusals = self._stream(t, 4000)
+     self.assertEqual([], refusals)
+ 
++  # 0064 (test drift since 0023 raised HYUNDAI_FCA11_LONG_MAX_DEC 30 -> 46; failed identically on B6): F3-F6 assert
++  # the cap by name. 30 stays where it is only a level (a release from the cap, or any level a gate must refuse).
+   def test_f3_churn_reopen_after_passive_restarts_the_onset(self):
+     """F3 (the companion rule): actuate at 30 -> accepted passive -> a reopen requesting 30 is REFUSED, and so is
+     anything above RATE_STEP; a reopen at RATE_STEP (4) is accepted, then the legal +4/20 ms slew climbs back to 30.
+@@ -3159,7 +3157,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self._rearm()
+     self._open_window()
+     t, last, refusals = self._stream(1000000, 500)
+-    self.assertEqual((30, []), (last, refusals))
++    self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
+     t += self.PERIOD_MS * 1000
+     self.safety.set_timer(t)
+     self.assertTrue(self._tx(self._fca11()))                       # accepted passive
+@@ -3170,7 +3168,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+       self.assertFalse(self._tx(self._brake_cmd(dec)), f"reopen at {dec} after a passive frame must be refused")
+     self.assertTrue(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP)))
+     _, last, refusals = self._stream(t + self.PERIOD_MS * 1000, 200, start_dec=HYUNDAI_FCA11_LONG_RATE_STEP)
+-    self.assertEqual((30, []), (last, refusals))
++    self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
+ 
+   def test_f3_churn_alternating_passive_never_exceeds_onset(self):
+     """F3: alternating passive / actuating frames can never climb: each reopen is capped at RATE_STEP again."""
+@@ -3196,11 +3194,11 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+         self._rearm()
+         self._open_window()
+         t, last, refusals = self._stream(1000000, 500)
+-        self.assertEqual((30, []), (last, refusals))
++        self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
+         self.safety.set_timer(t + gap_us)
+         self._feed_inputs()
+         self.assertEqual(not held_ok, self.safety.safety_fwd_hook(2, 0x38D) == 0)   # camera forwarded iff stale
+-        self.assertEqual(held_ok, self._tx(self._brake_cmd(30)))
++        self.assertEqual(held_ok, self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_MAX_DEC)))
+         if not held_ok:
+           self.assertFalse(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP + 1)))
+           self.assertTrue(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP)))
+@@ -3213,7 +3211,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     faults = {
+       "brake_press": lambda: self._rx(self._user_brake_msg(True)),
+       "cruise_cancel": lambda: self._rx(self._button_msg(Buttons.CANCEL)),
+-      "heartbeat_loss": lambda: self.safety.set_heartbeat_engaged(False),
++      "heartbeat_loss": lambda: self.safety.safety_heartbeat(False),
+       "controls_lost": lambda: self.safety.set_controls_allowed(False),
+       "gear_n": lambda: self._rx(self._gear_msg(6)),
+       "gear_r": lambda: self._rx(self._gear_msg(7)),
+@@ -3224,7 +3222,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+         self._rearm()
+         self._open_window()
+         t, last, refusals = self._stream(1000000, 10000)
+-        self.assertEqual((30, []), (last, refusals), "the stream must be live and accepted at 10 s")
++        self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals), "the stream must be live and accepted at 10 s")
+         t += self.PERIOD_MS * 1000
+         self.safety.set_timer(t)
+         self._feed_inputs()
+@@ -3239,7 +3237,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+         self._rearm()
+         self._open_window()
+         t, last, refusals = self._stream(1000000, 10000)
+-        self.assertEqual((30, []), (last, refusals))
++        self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
+         for k in range(1, 7):                                   # 6 more host frames (120 ms) with `stale` withheld
+           self.safety.set_timer(t + k * self.PERIOD_MS * 1000)
+           for name, f in feeds.items():
+@@ -3285,13 +3283,13 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self._rearm()
+     self._open_window()
+     t, last, _ = self._stream(1000000, 300)
+-    self.assertEqual(30, last)
+-    self.assertFalse(self._tx(self._brake_cmd(31)))
++    self.assertEqual(HYUNDAI_FCA11_LONG_MAX_DEC, last)
++    self.assertFalse(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_MAX_DEC + 1)))
+     self.assertTrue(self._tx(self._brake_cmd(2)))                 # immediate release
+     self.assertFalse(self._tx(self._brake_cmd(2 + HYUNDAI_FCA11_LONG_RATE_STEP + 1)))
+     self.assertTrue(self._tx(self._brake_cmd(2 + HYUNDAI_FCA11_LONG_RATE_STEP)))
+     self.assertTrue(self._tx(self._fca11()))                       # passive mid-stream
+-    self.assertFalse(self._tx(self._brake_cmd(31)))
++    self.assertFalse(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_MAX_DEC + 1)))
+     self.assertTrue(self._tx(self._fca11()))                       # passive after a refusal
+     self._engage(False, False)
+     self.assertTrue(self._tx(self._fca11()))                       # passive while disengaged
+@@ -3310,7 +3308,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+         self._open_window()
+         self._rx(self._cam_fca11())
+         t, last, refusals = self._stream(1000000, 10000)
+-        self.assertEqual((30, []), (last, refusals))
++        self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
+         self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x38D))   # our stream owns the ESC
+         self._rx(self._cam_fca11(**{field: val}))                    # the camera's own request
+         self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x38D))
+@@ -4195,14 +4193,14 @@ class TestHyundaiNonSCCCN7SteerRampSafety(TestHyundaiNonSCCSafety):
+   @classmethod
+   def setUpClass(cls):
+     if cls.__name__ == "TestHyundaiNonSCCCN7SteerRampSafety":
+-      cls.safety = None
+       raise unittest.SkipTest
+ 
+   def setUp(self):
+     self.packer = CANPackerSafety("hyundai_can_generated")
+     self.safety = libsafety_py.libsafety
+-    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.CN7_STEER_RAMP |
+-                                            self.SAFETY_PARAM_SP)
++    # upstream's _reset_safety_hooks() re-applies self._safety_param_sp (c9f9841e); at B6 the fork bits survived it
++    self._safety_param_sp = HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.CN7_STEER_RAMP | self.SAFETY_PARAM_SP
++    self.safety.set_current_safety_param_sp(self._safety_param_sp)
+     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
+     self.safety.init_tests()
+ 
+@@ -4346,7 +4344,6 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
+   @classmethod
+   def setUpClass(cls):
+     if cls.__name__ == "TestHyundaiNonSCCLkasParkTestSafety":
+-      cls.safety = None
+       raise unittest.SkipTest
+ 
+   def setUp(self):
+@@ -4355,7 +4352,9 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
+     # arm at T0 WITHOUT a second set_safety_hooks after init_tests (that would reset safety_mode_cnt and mute the relay
+     # check, see test_relay_check_kept); init_tests zeroes the timer, so put it back to the arm time
+     self.safety.set_timer(self.T0)
+-    self.safety.set_current_safety_param_sp(self._test_sp())
++    # upstream's _reset_safety_hooks() re-applies self._safety_param_sp (c9f9841e); at B6 the fork bits survived it
++    self._safety_param_sp = self._test_sp()
++    self.safety.set_current_safety_param_sp(self._safety_param_sp)
+     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
+     self.safety.init_tests()
+     self.safety.set_timer(self.T0)
+@@ -4393,10 +4392,7 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
+   def _wheel_msg(self, fl, fr=None, rl=None, rr=None):
+     vals = {"FL": fl, "FR": fl if fr is None else fr, "RL": fl if rl is None else rl, "RR": fl if rr is None else rr}
+     values = {"WHL_SPD_%s" % k: v * 0.03125 for k, v in vals.items()}
+-    values["WHL_SPD_AliveCounter_LSB"] = (self.cnt_speed % 16) & 0x3
+-    values["WHL_SPD_AliveCounter_MSB"] = (self.cnt_speed % 16) >> 2
+-    self.__class__.cnt_speed += 1
+-    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values, fix_checksum=checksum)
++    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values)
+ 
+   def _sas_msg(self, angle_deg):
+     # SAS11 is 6 bytes on the car (the DBC says 5): pad, exactly as the real frame arrives
+diff --git a/opendbc/safety/tests/test_hyundai_dual.py b/opendbc/safety/tests/test_hyundai_dual.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..294bf3d97813ca2d90c4e5a051550f1e9695c947
+--- /dev/null
++++ b/opendbc/safety/tests/test_hyundai_dual.py
+@@ -0,0 +1,575 @@
++#!/usr/bin/env python3
++"""Gate G3 of fork patch 0064: the fork's Hyundai safety state under upstream's dual computation.
++
++Every rx/tx/fwd hook, the 1 Hz tick and set_safety_hooks run on copy B, then copy A (safety.h). The fork's 80 state and
++config fields live in SafetyState/SafetySetup, so each copy must advance every counter, timer and latch EXACTLY ONCE per
++message, and the copies must be byte-identical afterwards. After EVERY hook call these tests assert: no redundancy
++fault, safety_a == safety_b (whole SafetyCopy, padding included), and - with a non-zero timer_step - exactly ONE clock
++read in the hook (D-TS: one safety_ts sample shared by both copies; a leftover direct read would show as a second read
++and as a timestamp one step late). Per family, the exact single-step values are asserted in BOTH copies.
++Run twice: timer_step 0 (as the suite runs) and timer_step 7 (diagnostic: with 0, a leftover clock read is invisible).
++D-TX (the fake-cruise CLU11, phase 2): its counters advance once per copy; the frame is still queued once per copy,
++pinned by test_dtx_* below.
++"""
++import unittest
++
++from opendbc.car.structs import CarParams
++from opendbc.safety.tests.common import CANPackerSafety, SafetyTestBase, state_buffer
++from opendbc.safety.tests.libsafety import libsafety_py
++from opendbc.sunnypilot.car import crc8_pedal
++from opendbc.sunnypilot.car.hyundai.gas_interceptor import GAS_INTERCEPTOR_DBC, REMAPPED_IDS
++from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP as SP, HYUNDAI_FCA11_CAM_QUIET_FRAMES, \
++  HYUNDAI_FCA11_LONG_RATE_STEP
++
++ffi = libsafety_py.ffi
++HYUNDAI = CarParams.SafetyModel.hyundai
++HYUNDAI_LEGACY = CarParams.SafetyModel.hyundaiLegacy
++SILENT = CarParams.SafetyModel.silent
++
++
++def fork_fields(struct, last_upstream):
++  """the fields 0064 appended after upstream's last member, in declaration order"""
++  off = ffi.offsetof(struct, last_upstream)
++  return [name for name, f in ffi.typeof(struct).fields if f.offset > off]
++
++
++FORK_STATE = fork_fields("SafetyState", "heartbeat_engaged_mads_mismatches")
++FORK_SETUP = fork_fields("SafetySetup", "tesla_mads_screen_button_fingers")
++
++PEDAL_LONG = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED | SP.FCA11_LONG
++PEDAL = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED
++ROLLING = SP.NON_SCC | SP.FCA11_BRAKE_TEST | SP.FCA11_ROLLING_TEST
++PARK = SP.NON_SCC | SP.LKAS_PARK_TEST
++WINDOW_RAW = 640  # 20 km/h raw WHL_SPD11
++
++
++class HyundaiDualBase(SafetyTestBase):
++  DBC = "hyundai_can_generated"
++  SAFETY_MODEL = None
++  TIMER_STEP = 0
++  EXERCISED: set[str] = set()
++
++  def setUp(self):
++    super().setUp()
++    self.pedal_packer = CANPackerSafety(GAS_INTERCEPTOR_DBC)
++    self._pedal_cnt = 0
++    self._prev = None
++
++  # ---- the dual check --------------------------------------------------------------------------------------------
++  def _copy(self, which):
++    c = getattr(self.safety, which)
++    d = {n: getattr(c.state, n) for n in FORK_STATE}
++    d.update({"setup." + n: getattr(c.setup, n) for n in FORK_SETUP})
++    return d
++
++  def _check_dual(self, what=""):
++    self.assertFalse(self.safety.safety_redundancy_fault, what)
++    self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:], what)
++    a = self._copy("safety_a")
++    if self._prev is not None:
++      HyundaiDualBase.EXERCISED |= {k for k in a if a[k] != self._prev[k]}
++    self._prev = a
++    return a
++
++  def _now(self):
++    # the harness clock, unmoved: microsecond_timer_get() itself advances it by timer_step
++    t = self.safety.microsecond_timer_get() - self.TIMER_STEP
++    self.safety.set_timer(t)
++    return t
++
++  def _ts(self, t):
++    """the time a hook called at timer t stamps: its single safety_ts sample"""
++    return t + self.TIMER_STEP
++
++  def _at(self, t, fn, *args, reads=1):
++    self.safety.set_timer(t)
++    r = fn(*args)
++    if self.TIMER_STEP:
++      self.assertEqual(t + reads * self.TIMER_STEP, self._now(), f"{fn.__name__}: clock reads per call != {reads}")
++    self._check_dual(f"{fn.__name__} at {t}")
++    return r
++
++  def rx(self, t, msg):
++    return self._at(t, self.safety.safety_rx_hook, msg)
++
++  def tx(self, t, msg):
++    return self._at(t, self.safety.safety_tx_hook, msg)
++
++  def fwd(self, t, bus, addr):
++    return self._at(t, self.safety.safety_fwd_hook, bus, addr)
++
++  def tick(self, t):
++    return self._at(t, self.safety.safety_tick)
++
++  def both(self, name, value=None):
++    """value of a fork field, asserted equal in both copies (and to `value` when given)"""
++    setup = name.startswith("setup.")
++    n = name[6:] if setup else name
++    a = getattr(self.safety.safety_a.setup if setup else self.safety.safety_a.state, n)
++    b = getattr(self.safety.safety_b.setup if setup else self.safety.safety_b.state, n)
++    self.assertEqual(a, b, name)
++    if value is not None:
++      self.assertEqual(value, a, name)
++    return a
++
++  def arm(self, sp, t=1_000_000, mode=HYUNDAI):
++    """an ignition / 0xdc-style (re-)init: set_safety_hooks re-runs the mode init on copy B, then copy A"""
++    self.safety.init_tests()
++    self.safety.set_timer_step(self.TIMER_STEP)
++    self.safety.set_current_safety_param_sp(int(sp))
++    self.assertEqual(0, self._at(t, self.safety.set_safety_hooks, mode, 0))
++    return self._ts(t)
++
++  def engage(self):
++    self.safety.set_controls_allowed(True)
++    self.safety.safety_heartbeat(True)
++    self._check_dual("engage")
++
++  # ---- messages ---------------------------------------------------------------------------------------------------
++  def ems16(self, main=0, active=0, gas=0):
++    return self.packer.make_can_msg_safety("EMS16", 0, {"CF_Ems_AclAct": gas, "CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active})
++
++  def tcs13(self, brake=False, ack=0, standstill=0):
++    return self.packer.make_can_msg_safety("TCS13", 0, {"DriverOverride": 2 if brake else 0, "FCA_ACK": ack, "StandStill": standstill})
++
++  def wheels(self, raw):
++    return self.packer.make_can_msg_safety("WHL_SPD11", 0, {f"WHL_SPD_{k}": raw * 0.03125 for k in ("FL", "FR", "RL", "RR")})
++
++  def gear(self, g):
++    return self.packer.make_can_msg_safety("LVR12", 0, {"CF_Lvr_Gear": g})
++
++  def clu11(self, btn=0, main=0):
++    return self.packer.make_can_msg_safety("CLU11", 0, {"CF_Clu_CruiseSwState": btn, "CF_Clu_CruiseSwMain": main})
++
++  def clu11_cluster(self):
++    # a cluster CLU11 with the real byte layout (see test_hyundai.py _clu_raw), counter from the packer's CLU11 sequence
++    c = self.packer.counters.get(0x4F1, 0)
++    self.packer.counters[0x4F1] = (c + 1) % 16
++    par = (bin(c).count("1")) & 1
++    return libsafety_py.make_CANPacket(0x4F1, 0, bytes([par << 5, 0x7A, 0x00, (c << 4) | 1]))
++
++  def pedal(self, gas=0, state=0):
++    values = {"INTERCEPTOR_GAS": gas, "INTERCEPTOR_GAS2": gas, "STATE": state, "PEDAL_COUNTER": self._pedal_cnt}
++    self._pedal_cnt = (self._pedal_cnt + 1) & 0xF
++    addr, dat, bus = self.pedal_packer.make_can_msg(REMAPPED_IDS.sensor_msg, 0, values)
++    dat = bytearray(dat)
++    dat[5] = crc8_pedal(dat[:5])
++    return libsafety_py.make_CANPacket(addr, bus, bytes(dat))
++
++  def fca11(self, dec=0, bus=0, **kw):
++    values: dict[str, float] = {"FCA_Status": 2}
++    if dec:
++      # variant B (the car layer's mirror): Prefill + Warn 3 + CmdAct, DecCmdAct 0; +0.25 LSB against float truncation
++      values.update({"CR_VSM_DecCmd": (dec + 0.25) * 0.01, "CF_VSM_Prefill": 1, "FCA_CmdAct": 1, "CF_VSM_Warn": 3})
++    values.update(kw)
++    return self.packer.make_can_msg_safety("FCA11", bus, values)
++
++  def lkas11(self, torque):
++    return self.packer.make_can_msg_safety("LKAS11", 0, {"CR_Lkas_StrToqReq": torque, "CF_Lkas_ActToi": 1 if torque else 0})
++
++  def mdps12(self, **kw):
++    values = {"CR_Mdps_StrColTq": 0, "CR_Mdps_StrTq": 0.0, "CR_Mdps_OutTq": 0.0}
++    values.update(kw)
++    return self.packer.make_can_msg_safety("MDPS12", 0, values)
++
++  def sas11(self, angle):
++    dat = bytearray(self.packer.make_can_msg("SAS11", 0, {"SAS_Angle": angle})[1]) + b"\x00"
++    return libsafety_py.make_CANPacket(0x2B0, 0, bytes(dat[:6]))
++
++  def feed_window(self, t, raw=WINDOW_RAW, gear=5):
++    """the FCA11 window inputs, one frame each, starting at t (1 ms apart)"""
++    for i, m in enumerate((self.tcs13(), self.ems16(), self.pedal(), self.gear(gear), self.wheels(raw))):
++      self.assertTrue(self.rx(t + i * 1000, m))
++    return t + 5000
++
++  # ---- scenarios (shared by the family tests and the coverage test) ----------------------------------------------
++  def scenario_init_and_reinit(self):
++    t_init = self.arm(PEDAL_LONG)
++    for n, v in (("hyundai_init_ts", t_init), ("hyundai_lkas_park_ts_arm", t_init), ("hyundai_lkas_park_ts_rt", t_init),
++                 ("hyundai_pause_released_cnt", 3), ("hyundai_fca11_long_speed_max", 0xFFFF),
++                 ("hyundai_fca11_long_cam_quiet", HYUNDAI_FCA11_CAM_QUIET_FRAMES), ("hyundai_fca11_long_dec_last", -1),
++                 ("hyundai_fca11_long_driver_cut", True), ("hyundai_lkas_park_gear_ref", 0xFF),
++                 ("hyundai_lkas_park_gear", 0xFF), ("hyundai_lkas_park_wheel_max", 0xFFFF)):
++      self.both(n, v)
++    for flag, v in (("hyundai_gas_interceptor", True), ("hyundai_gas_interceptor_remapped", True), ("hyundai_fca11_long", True),
++                    ("hyundai_fca11_brake_test", False), ("hyundai_lkas_park_test", False)):
++      self.both("setup." + flag, v)
++    self.tick(1_500_000)
++    # re-inits: Hyundai -> SILENT -> legacy -> park test -> CN7 + both pedal guards -> rolling test -> FCA11 long
++    self.arm(PEDAL_LONG, t=2_000_000, mode=SILENT)
++    self.both("setup.hyundai_fca11_long", True)        # a non-Hyundai mode keeps the stale flags, identical in both copies
++    self.arm(PEDAL_LONG, t=3_000_000, mode=HYUNDAI_LEGACY)
++    for flag in ("hyundai_gas_interceptor", "hyundai_gas_interceptor_remapped", "hyundai_fca11_brake_test",
++                 "hyundai_fca11_rolling_test", "hyundai_fca11_long", "hyundai_lkas_park_test"):
++      self.both("setup." + flag, False)                # legacy forces 6 of the 9 flags false
++    t = self.arm(PARK, t=4_000_000)
++    self.both("setup.hyundai_lkas_park_test", True)
++    self.both("hyundai_lkas_park_ts_arm", t)
++    self.arm(SP.NON_SCC | SP.CN7_STEER_RAMP | SP.GAS_INTERCEPTOR | SP.FCA11_LONG | SP.PEDAL_FAULT_GRACE | SP.PEDAL_FAULT_FRAMES,
++             t=5_000_000)
++    for flag in ("hyundai_cn7_steer_ramp", "hyundai_fca11_pedal_grace", "hyundai_fca11_pedal_frames_guard"):
++      self.both("setup." + flag, True)
++    self.arm(ROLLING, t=6_000_000)
++    self.both("setup.hyundai_fca11_rolling_test", True)
++    self.tick(6_500_000)
++
++  def scenario_fca11_long(self):
++    self.arm(PEDAL_LONG)
++    self.engage()
++    t = 1_100_000
++    self.assertTrue(self.rx(t, self.tcs13(ack=1, standstill=1)))
++    self.both("hyundai_fca11_long_ts_brake", self._ts(t))
++    self.both("hyundai_fca11_long_esc_ack", True)
++    self.both("hyundai_fca11_long_esc_standstill", True)
++    # first clean frame after the controls_allowed rising edge clears the seeded driver cut, in both copies, once
++    self.both("hyundai_fca11_long_driver_cut", False)
++    self.both("hyundai_fca11_long_controls_prev", True)
++    t = self.feed_window(1_200_000)
++    self.both("hyundai_fca11_long_seen", 15)
++    self.both("hyundai_fca11_long_speed_max", WINDOW_RAW)
++    self.both("hyundai_fca11_long_ts_speed", self._ts(1_204_000))
++    self.both("hyundai_fca11_long_ts_gear", self._ts(1_203_000))
++    self.both("hyundai_fca11_long_ts_gas", self._ts(1_201_000))
++    self.both("hyundai_fca11_long_gear_d", True)
++    # accepted ramp: +RATE_STEP per frame, the rate reference and the stamps advance once per accepted frame
++    for k in range(1, 6):
++      t = 1_300_000 + k * 20_000
++      self.feed_window(t - 10_000)
++      self.assertTrue(self.tx(t, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP * k)))
++      self.both("hyundai_fca11_long_dec_last", HYUNDAI_FCA11_LONG_RATE_STEP * k)
++      self.both("hyundai_fca11_long_ts_tx", self._ts(t))
++      self.both("hyundai_fca11_long_host_hb_ts", self._ts(t))
++      self.both("hyundai_fca11_long_host_brake_active_ts", self._ts(t))
++      self.both("hyundai_fca11_long_tx_seen", True)
++    # fwd is read-only: the camera's own FCA11 is blocked while our stream is live
++    before = self._copy("safety_a")
++    self.assertEqual(-1, self.fwd(t + 5000, 2, 0x38D))
++    self.assertEqual(before, self._copy("safety_a"))
++    # any whitelisted host frame stamps the liveness watchdog once
++    self.tx(t + 6000, self.lkas11(0))
++    self.both("hyundai_fca11_long_host_hb_ts", self._ts(t + 6000))
++    # camera hand-back: a braking-class camera frame, then exactly +1 per non-braking camera frame, release at 75
++    self.rx(t + 10_000, self.fca11(bus=2, CR_VSM_DecCmd=0.10))
++    self.both("hyundai_fca11_long_cam_brake", True)
++    self.both("hyundai_fca11_long_cam_quiet", 0)
++    for k in range(1, HYUNDAI_FCA11_CAM_QUIET_FRAMES + 1):
++      self.rx(t + 10_000 + k * 20_000, self.fca11(bus=2))
++      self.both("hyundai_fca11_long_cam_quiet", k)
++      self.both("hyundai_fca11_long_cam_brake", k < HYUNDAI_FCA11_CAM_QUIET_FRAMES)
++    # gas press then release: the release edge is stamped once
++    t = 4_000_000
++    self.rx(t, self.pedal(gas=2000))
++    self.both("hyundai_fca11_long_gas_prev", True)
++    self.rx(t + 10_000, self.pedal(gas=0))
++    self.both("hyundai_fca11_long_gas_released_ts", self._ts(t + 10_000))
++    self.both("hyundai_fca11_long_gas_release_seen", True)
++    self.both("hyundai_fca11_long_gas_prev", False)
++    # driver brake: the driver cut latches; a resume edge only arms it, the first clean frame clears it
++    self.rx(t + 20_000, self.tcs13(brake=True))
++    self.both("hyundai_fca11_long_driver_cut", True)
++    self.rx(t + 30_000, self.tcs13(brake=False))
++    self.both("hyundai_fca11_long_driver_cut", True)      # still latched: no resume edge (the brake dropped controls)
++    # resume with the brake still held: the edge arms the re-arm, the held brake keeps the cut
++    self.safety.set_controls_allowed(True)
++    self.rx(t + 40_000, self.tcs13(brake=True))
++    self.both("hyundai_fca11_long_driver_cut_pending", True)
++    self.both("hyundai_fca11_long_driver_cut", True)
++    # that brake frame dropped controls (generic_rx_checks runs after the mode rule): the armed re-arm is abandoned
++    self.rx(t + 50_000, self.tcs13(brake=False))
++    self.both("hyundai_fca11_long_driver_cut_pending", False)
++    # a resume with nothing held: the first clean frame after the edge clears the cut
++    self.safety.set_controls_allowed(True)
++    self.rx(t + 60_000, self.gear(5))
++    self.both("hyundai_fca11_long_driver_cut", False)
++
++  def scenario_pedal_fault(self):
++    # no guards: the first fault frame latches the cut; the run counts +1 per fault frame, 0 on a clean one
++    self.arm(PEDAL_LONG)
++    t = 1_100_000
++    for k in range(1, 4):
++      self.rx(t + k * 10_000, self.pedal(state=3))
++      self.both("hyundai_interceptor_pedal_fault", True)
++      self.both("hyundai_interceptor_pedal_fault_run", k)
++      self.both("hyundai_interceptor_pedal_fault_ts", self._ts(t + k * 10_000))
++      self.both("hyundai_fca11_long_cut", True)
++    self.rx(t + 50_000, self.pedal(state=0))
++    self.both("hyundai_interceptor_pedal_fault_run", 0)
++    for k in range(100):                                  # the cut stays latched until the next init
++      self.rx(t + 60_000 + k * 10_000, self.pedal())
++    self.both("hyundai_fca11_long_cut", True)
++    self.arm(PEDAL_LONG, t=3_000_000)
++    self.both("hyundai_fca11_long_cut", False)
++    # guard (b): the cut latches on the 3rd consecutive fault frame, not the 2nd; a clean frame resets the run
++    self.arm(PEDAL_LONG | SP.PEDAL_FAULT_FRAMES, t=4_000_000)
++    t = 4_100_000
++    for k, cut in ((1, False), (2, False)):
++      self.rx(t + k * 10_000, self.pedal(state=3))
++      self.both("hyundai_fca11_long_cut", cut)
++    self.rx(t + 30_000, self.pedal(state=0))
++    self.both("hyundai_interceptor_pedal_fault_run", 0)
++    for k, cut in ((1, False), (2, False), (3, True)):
++      self.rx(t + 40_000 + k * 10_000, self.pedal(state=3))
++      self.both("hyundai_interceptor_pedal_fault_run", k)
++      self.both("hyundai_fca11_long_cut", cut)
++    # guard (a): inside the 0.5 s grace after the init stamp no latch, after it the first fault latches
++    t_init = self.arm(PEDAL_LONG | SP.PEDAL_FAULT_GRACE, t=6_000_000)
++    self.rx(t_init + 100_000, self.pedal(state=3))
++    self.both("hyundai_fca11_long_cut", False)
++    self.rx(t_init + 600_000, self.pedal(state=3))
++    self.both("hyundai_fca11_long_cut", True)
++
++  def scenario_rolling(self):
++    self.arm(ROLLING)
++    t = 1_100_000
++    for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(5), self.wheels(WINDOW_RAW))):
++      self.assertTrue(self.rx(t + i * 1000, m))
++    self.both("hyundai_fca11_roll_seen", 15)
++    self.both("hyundai_fca11_roll_speed_min", WINDOW_RAW)
++    self.both("hyundai_fca11_roll_speed_max", WINDOW_RAW)
++    self.both("hyundai_fca11_roll_gear_d", True)
++    self.both("hyundai_fca11_roll_ts_brake", self._ts(t))
++    self.both("hyundai_fca11_roll_ts_gas", self._ts(t + 1000))
++    self.both("hyundai_fca11_roll_ts_gear", self._ts(t + 2000))
++    self.both("hyundai_fca11_roll_ts_speed", self._ts(t + 3000))
++    # actuation start is stamped once; later gated frames keep the start time
++    t_start = 1_120_000
++    self.assertTrue(self.tx(t_start, self.fca11(dec=4)))
++    self.both("hyundai_fca11_roll_act_active", True)
++    self.both("hyundai_fca11_roll_ts_act", self._ts(t_start))
++    tk = t_start
++    for k in range(1, 4):
++      tk = t_start + k * 20_000
++      for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(5), self.wheels(WINDOW_RAW))):
++        self.rx(tk - 10_000 + i * 1000, m)
++      self.assertTrue(self.tx(tk, self.fca11(dec=4)))
++      self.both("hyundai_fca11_roll_ts_act", self._ts(t_start))
++      self.both("hyundai_fca11_roll_ts_tx", self._ts(tk))
++      self.both("hyundai_fca11_roll_tx_seen", True)
++    self.assertEqual(-1, self.fwd(tk + 1000, 2, 0x38D))
++    # the camera's own request: camera owns + cut, latched across 100 messages until the next init
++    self.rx(tk + 5000, self.fca11(bus=2, CF_VSM_Warn=1))
++    self.both("hyundai_fca11_roll_camera_owns", True)
++    self.both("hyundai_fca11_roll_cut", True)
++    for k in range(100):
++      self.rx(tk + 10_000 + k * 10_000, self.wheels(WINDOW_RAW))
++    self.both("hyundai_fca11_roll_cut", True)
++    self.both("hyundai_fca11_roll_camera_owns", True)
++    self.arm(ROLLING, t=5_000_000)
++    self.both("hyundai_fca11_roll_cut", False)
++    self.both("hyundai_fca11_roll_camera_owns", False)
++    # a driver brake latches the cut too
++    self.rx(5_100_000, self.tcs13(brake=True))
++    self.both("hyundai_fca11_roll_cut", True)
++
++  def scenario_park(self):
++    t_arm = self.arm(PARK)
++    self.both("hyundai_lkas_park_ts_arm", t_arm)
++    self.both("hyundai_lkas_park_ts_rt", t_arm)
++    t = 1_100_000
++    for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(0), self.wheels(0), self.sas11(0.0), self.mdps12())):
++      self.assertTrue(self.rx(t + i * 1000, m))
++    self.both("hyundai_lkas_park_seen", 31)
++    self.both("hyundai_lkas_park_gear_ref", 0)
++    self.both("hyundai_lkas_park_gear", 0)
++    self.both("hyundai_lkas_park_wheel_max", 0)
++    self.both("hyundai_lkas_park_ts_gas", self._ts(t + 1000))
++    self.both("hyundai_lkas_park_ts_gear", self._ts(t + 2000))
++    self.both("hyundai_lkas_park_ts_speed", self._ts(t + 3000))
++    self.both("hyundai_lkas_park_ts_angle", self._ts(t + 4000))
++    self.both("hyundai_lkas_park_ts_mdps", self._ts(t + 5000))
++    # accepted torque: the rate reference follows each accepted frame; the rt reference rolls after 250 ms
++    for k in range(1, 4):
++      tk = t + 10_000 + k * 10_000
++      self.assertTrue(self.tx(tk, self.lkas11(3 * k)))
++      self.both("hyundai_lkas_park_torque_last", 3 * k)
++      self.both("hyundai_lkas_park_ts_tx", self._ts(tk))
++      self.both("hyundai_lkas_park_tx_seen", True)
++    for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(0), self.wheels(0), self.sas11(0.0), self.mdps12())):
++      self.rx(t_arm + 300_000 + i * 1000, m)
++    t_rt = t_arm + 310_000
++    self.assertTrue(self.tx(t_rt, self.lkas11(12)))
++    self.both("hyundai_lkas_park_rt_last", 9)            # rolled to the last accepted torque at the window edge
++    self.both("hyundai_lkas_park_ts_rt", self._ts(t_rt))
++    self.assertEqual(-1, self.fwd(t_rt + 1000, 2, 0x340))
++    # a refused frame drops both references to zero and restamps the rt window
++    t_bad = t_rt + 2000
++    self.assertFalse(self.tx(t_bad, self.lkas11(100)))
++    self.both("hyundai_lkas_park_torque_last", 0)
++    self.both("hyundai_lkas_park_rt_last", 0)
++    self.both("hyundai_lkas_park_ts_rt", self._ts(t_bad))
++    # a second LVR12 keeps the arm's first gear; a different gear latches the cut
++    self.rx(t_bad + 1000, self.gear(6))
++    self.both("hyundai_lkas_park_gear_ref", 0)
++    self.both("hyundai_lkas_park_gear", 6)
++    self.both("hyundai_lkas_park_cut", True)
++    # the 60 s cap runs from the init sample
++    self.assertFalse(self.tx(t_arm + 60_000_001 - self.TIMER_STEP, self.lkas11(0)))
++
++  def scenario_pause_resume(self):
++    self.arm(PEDAL)
++    t = 1_100_000
++    self.rx(t, self.tcs13())
++    self.rx(t + 1000, self.ems16())
++    self.safety.set_heartbeat_engaged_mismatches(2)
++    self._check_dual("mismatches")
++    self.rx(t + 10_000, self.clu11(btn=4))
++    self.both("hyundai_pause_released_cnt", 0)
++    self.both("hyundai_pause_armed", True)
++    for k in range(1, 4):
++      self.assertFalse(self.safety.get_controls_allowed())
++      self.rx(t + 10_000 + k * 20_000, self.clu11(btn=0))
++      self.both("hyundai_pause_released_cnt", k)
++    self.assertTrue(self.safety.get_controls_allowed())                 # granted exactly at the 3rd NONE sample
++    self.assertEqual(0, self.safety.get_heartbeat_engaged_mismatches())  # E2: enter_controls() resets it (#4102)
++    self.both("hyundai_pause_armed", False)
++    # factory MAIN armed: the lockout clears controls, in both copies
++    self.rx(t + 200_000, self.ems16(main=1))
++    self.both("hyundai_factory_main_on", True)
++    self.assertFalse(self.safety.get_controls_allowed())
++
++  def fc_episode_start(self):
++    self.arm(PEDAL)
++    self.engage()
++    t = 2_000_000
++    self.rx(t, self.tcs13())
++    self.rx(t + 1000, self.ems16(main=1, active=1))
++    self.both("hyundai_fc_cancel_armed", True)
++    self.both("hyundai_fc_active", True)
++    self.both("hyundai_fc_cancel_start_ts", self._ts(t + 1000))
++    self.both("hyundai_fc_ems16_ts", self._ts(t + 1000))
++    self.safety.clear_self_tx()
++    return t + 1000
++
++  def scenario_fc_cancel(self):
++    t0 = self.fc_episode_start()
++    # one decision per cluster frame (>= 15 ms apart, fresh lamp): every episode counter +1 in each copy
++    t = t0
++    for k in range(1, 4):
++      t += 19_800
++      self.rx(t - 9_000, self.ems16(main=1, active=1))
++      self.rx(t, self.clu11_cluster())
++      self.both("hyundai_fc_cancel_frames", k)
++      self.both("hyundai_fc_cancel_attempt_frames", k % 3)
++      self.both("hyundai_fc_cancel_last_tx_ts", self._ts(t))
++    self.both("hyundai_fc_cancel_attempt", 1)
++    self.both("hyundai_fc_cancel_confirm", 0)
++    self.both("hyundai_fc_cancel_next_us", (t - t0) + 400_000)
++    # lamp confirmations after the 250 ms lamp lag: +1 per qualifying EMS16, capped at 2
++    for k, conf in ((1, 1), (2, 2), (3, 2)):
++      self.rx(t + 250_000 + k * 10_000, self.ems16(main=1, active=1))
++      self.both("hyundai_fc_cancel_confirm", conf)
++    # the driver's own button ends the episode: done latches until the lamp falls
++    self.rx(t + 300_000, self.clu11(btn=1))
++    self.both("hyundai_fc_cancel_done", True)
++    self.both("hyundai_fc_cancel_armed", False)
++    self.rx(t + 310_000, self.ems16(main=1, active=1))
++    self.both("hyundai_fc_cancel_done", True)
++    self.rx(t + 320_000, self.ems16(main=1, active=0))
++    self.both("hyundai_fc_cancel_done", False)
++
++  def scenario_real_cadence(self, seconds=5):
++    """FCA11 long at real rates: 100 Hz car frames, 50 Hz camera FCA11 + fwd + host FCA11/pedal TX, 1 Hz tick and
++    heartbeat; every hook call is checked by _at (no fault, A == B, one clock read)"""
++    self.arm(PEDAL_LONG, t=1_000_000)
++    self.engage()
++    dec = 0
++    for ms in range(0, seconds * 1000, 10):
++      t = 1_010_000 + ms * 1000
++      self.rx(t, self.tcs13())
++      self.rx(t + 100, self.ems16())
++      self.rx(t + 200, self.pedal())
++      self.rx(t + 300, self.gear(5))
++      self.rx(t + 400, self.wheels(WINDOW_RAW))
++      self.rx(t + 450, self.mdps12())
++      if ms % 20 == 0:
++        self.rx(t + 500, self.fca11(bus=2))
++        self.fwd(t + 600, 2, 0x38D)
++        self.rx(t + 700, self.clu11())
++        dec = min(20, dec + HYUNDAI_FCA11_LONG_RATE_STEP)
++        self.tx(t + 800, self.fca11(dec=dec))
++        self.tx(t + 900, self.lkas11(0))
++      if ms % 1000 == 990:
++        self.safety.safety_heartbeat(True)
++        self._at(t + 950, self.safety.safety_heartbeat_check, reads=0)
++        self.tick(t + 960)
++    self.both("hyundai_fca11_long_dec_last", 20)
++
++
++class TestHyundaiDualStepBase(HyundaiDualBase):
++  def test_layout_pinned(self):
++    # 72 state fields minus the D-DEAD field, 9 config flags; the 4-byte block before the 1-byte block (no padding)
++    self.assertEqual(71, len(FORK_STATE))
++    self.assertEqual(9, len(FORK_SETUP))
++    self.assertNotIn("hyundai_fca11_long_speed_min", FORK_STATE)
++    fields = dict(ffi.typeof("SafetyState").fields)
++    sizes = [ffi.sizeof(fields[n].type) for n in FORK_STATE]
++    self.assertEqual(sorted(sizes, reverse=True), sizes)
++    self.assertEqual({1, 4}, set(sizes))
++
++  def test_init_and_reinit_both_copies(self):
++    self.scenario_init_and_reinit()
++
++  def test_fca11_long_arm_and_cut_latches(self):
++    self.scenario_fca11_long()
++
++  def test_pedal_fault_run_counter_and_guards(self):
++    self.scenario_pedal_fault()
++
++  def test_roll_cut_latch(self):
++    self.scenario_rolling()
++
++  def test_lkas_park_test(self):
++    self.scenario_park()
++
++  def test_pause_resume_debounce(self):
++    self.scenario_pause_resume()
++
++  def test_fc_cancel_episode_counters_and_timestamps(self):
++    self.scenario_fc_cancel()
++
++  def test_tick_and_traffic_at_real_cadence(self):
++    self.scenario_real_cadence()
++
++  def test_every_fork_field_exercised(self):
++    """not vacuous: across the family scenarios every fork state field changes at least once and every flag is set"""
++    HyundaiDualBase.EXERCISED = set()
++    for s in (self.scenario_init_and_reinit, self.scenario_fca11_long, self.scenario_pedal_fault, self.scenario_rolling,
++              self.scenario_park, self.scenario_pause_resume, self.scenario_fc_cancel):
++      self._prev = None
++      s()
++    missing = [n for n in FORK_STATE if n not in HyundaiDualBase.EXERCISED]
++    self.assertEqual([], missing)
++
++  def test_dtx_today_two_identical_frames_per_decision(self):
++    """D-TX is phase 2: the cancel decision runs once per copy and each run queues the frame. Pinned so phase 2 sees
++    the change: 2 frames, byte-identical, while every episode counter advanced once per copy"""
++    t0 = self.fc_episode_start()
++    self.rx(t0 + 19_800, self.clu11_cluster())
++    self.both("hyundai_fc_cancel_frames", 1)
++    self.assertEqual(2, self.safety.get_self_tx_count())
++    pkts = []
++    for i in range(2):
++      pkt, bus, skip = ffi.new("CANPacket_t *"), ffi.new("int *"), ffi.new("bool *")
++      self.safety.get_self_tx(i, pkt, bus, skip)
++      pkts.append((bytes(ffi.buffer(pkt)), bus[0], skip[0]))
++    self.assertEqual(pkts[0], pkts[1])
++
++  @unittest.expectedFailure
++  def test_dtx_one_frame_per_decision(self):
++    """the phase-2 target (D-TX): exactly one CLU11 per cancel decision. Expected to fail until D-TX lands"""
++    t0 = self.fc_episode_start()
++    self.rx(t0 + 19_800, self.clu11_cluster())
++    self.assertEqual(1, self.safety.get_self_tx_count())
++
++
++class TestHyundaiDualStep0(TestHyundaiDualStepBase):
++  TIMER_STEP = 0
++
++
++class TestHyundaiDualStep7(TestHyundaiDualStepBase):
++  """diagnostic pass: every clock read moves the harness clock by 7 us, so a second read in any hook shows"""
++  TIMER_STEP = 7
++
++
++if __name__ == "__main__":
++  unittest.main()
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
+index ceddc53e95a2719a935d9a3584d2e0a9a477299e..05b24060466676e9184db49c523915bde9474c09 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
+@@ -1207,7 +1207,11 @@ class TestPandaLockstep:
+     ppk = CANPackerSafety(gi.GAS_INTERCEPTOR_DBC)
+ 
+     def prx(name, vals, packer=spk, fix=None):
+-      assert safety.safety_rx_hook(packer.make_can_msg_safety(name, 0, vals, fix_checksum=fix))
++      # upstream removed make_can_msg_safety(fix_checksum=) (#3828): pack, apply the same fix, wrap
++      addr, dat, bus = packer.make_can_msg(name, 0, vals)
++      if fix is not None:
++        addr, dat, bus = fix((addr, dat, bus))
++      assert safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+ 
+     car = _Car()
+     btn, brake, gas, main = 0, False, False, False
+@@ -1271,8 +1275,9 @@ class TestPandaLockstep:
+ 
+ 
+ def _hyundai_checksum(msg):
+-  from opendbc.safety.tests.test_hyundai import checksum
+-  return checksum(msg)
++  # 0064: upstream c9f9841e deleted test_hyundai.checksum (#3828): its CANPacker now fills the WHL_SPD11 / TCS13 /
++  # EMS16 checksums itself (upstream's own Hyundai safety tests rely on it), after any explicit counter value
++  return msg
+ 
+ 
+ def _pedal_crc(msg):
