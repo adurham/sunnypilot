@@ -15,8 +15,7 @@ The model
   2  Pedal + FCA11     comma pedal + FCA11 braking        (pedal=1, brake=1)
 
 Everything else is a modifier on the path the mode selects (pedal delivery, gas rise lag, brake
-shaping, dynamic brakes, drive-mode personality) or an experimental/diagnostic row hidden behind the
-page's "Show experimental" reveal (stop-hold clutch, shadow logging).  ``HyundaiGasInterceptorIDSet``
+shaping, dynamic brakes, drive-mode personality).  ``HyundaiGasInterceptorIDSet``
 stays a safety selector with no row: it is what refuses to command a pedal the car cannot hear.
 
 Migration (nothing changes a default)

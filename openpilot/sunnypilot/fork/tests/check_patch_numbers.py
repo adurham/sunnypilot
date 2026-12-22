@@ -36,7 +36,7 @@ import re
 import sys
 from pathlib import Path
 
-PREFIX_RE = re.compile(r"^(\d{4})-")
+PREFIX_RE = re.compile(r"^(\d{4}[a-z]?)-")
 
 
 def _patches(directory: Path) -> list[Path]:

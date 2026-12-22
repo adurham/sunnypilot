@@ -50,7 +50,7 @@ def auto_dataclass(cls=None, /, **kwargs):
 
 class StrEnum(_StrEnum):
   @staticmethod
-  def _generate_next_value_(name, *args):
+  def _generate_next_value_(name, start, count, last_values):
     # auto() defaults to name.lower()
     return name
 
@@ -67,10 +67,6 @@ class CarParamsSP:
   # affine plant (extra = BITE + K*cmd_g, K~9.9 BITE~0.40) instead of the through-origin 0.67 gain, and the
   # release-band floor drops from 8 to 4 LSB. OFF = byte-identical to 0040. Read once in Fca11LongBrake.__init__.
   fca11AffineGain: bool = auto_field()
-  # 0045: SHADOW mode (HyundaiFca11Shadow, default OFF). Written ONLY by setup_interfaces; when set the wire stays OLD-LAW
-  # (the deployed law: fca11Brake as today, fca11AffineGain forced False) and V3 is computed + logged alongside, NEVER
-  # sent. Coupled with custom.capnp CarParamsSP.fca11Shadow @8.
-  fca11Shadow: bool = auto_field()
   # 18x: DYNAMIC-RELEASE build (HyundaiFca11DynamicBrakes, default OFF). Written ONLY by setup_interfaces from that param;
   # read ONCE by the car layer (getattr, so every un-wired CP_SP - old builds, test doubles - is OFF). ON = gentle 1 LSB
   # onset, a decrease limit, a soft release ramp and the k="b" level trace, all on the FEEL path only. OFF = the deployed

@@ -1,7 +1,7 @@
 # panda patch series (firmware `board/` sources)
 
 Patches here apply to the **panda** submodule, not opendbc_repo. Run them from inside `panda/` at the pinned commit
-(`git rev-parse HEAD:panda`, currently `8a16e089`) with plain `git apply` (no `--3way`, no whitespace fuzz):
+(`git rev-parse HEAD:panda`, currently `bb6cef0d`) with plain `git apply` (no `--3way`, no whitespace fuzz):
 
     cd panda && for p in ../openpilot/sunnypilot/fork/patches/panda/*.patch; do git apply "$p"; done
 
@@ -15,7 +15,10 @@ Patches here apply to the **panda** submodule, not opendbc_repo. Run them from i
 * If a panda pin bump touches a patched file, the apply step fails and the CI run goes red. That is intended. Re-cut the
   patch against the new pin, or drop it if upstream fixed the issue. `test_panda_rx_order.py` fails once the pinned
   upstream file no longer has the defect.
+* `0067` and the opendbc patches 0065 + 0065a belong together: the panda half calls `safety_take_pending_tx()`, which only
+  exists with 0065.
 
 | patch | FORK.md | what |
 |---|---|---|
-| `0004-panda-safety-rx-hook-before-fwd.patch` | row 83 | `can_rx()` now runs `safety_rx_hook` before `safety_fwd_hook`, so the first braking-class camera 0x38D is forwarded |
+| `0004-panda-safety-rx-hook-before-fwd.patch` | rows 83, 187 | `can_rx()` runs `safety_rx_hook` once, inside the MPU safety window, before `safety_fwd_hook`, so the first braking-class camera 0x38D is forwarded (re-cut for `bb6cef0d`) |
+| `0067-panda-safety-fault-silent-and-take-pending.patch` | row 187 | after the two safety copies disagree, the next 1 Hz tick switches the panda to SILENT (relay released: the stock car) until the panda is reset; `can_rx()` takes the queued cancel frame once per receive inside the window and sends it after `mpu_safety_close()` |

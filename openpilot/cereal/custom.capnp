@@ -365,9 +365,11 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     e2eFinal @22 :Float32;       # e2e candidate after AccelBoost + stop commitment -- what entered the min()
   }
 
-  gasTrim @9 :GasTrim;
+  gasTrim @9 :GasTrim;   # RETIRED 2026-12-21: the planner gas trim (fork/gas_trim.py) is gone and nothing writes this struct any
+                         # more. Kept because a capnp schema is append-only: logs from 2026-11-28 .. 2026-12-21 still decode, new logs
+                         # carry the defaults (enabled / keyKnown False, askPreTrim / askPostTrim 0 = NOT the ask). DO NOT REUSE @9.
 
-  struct GasTrim {
+  struct GasTrim {   # RETIRED with gasTrim @9; the field notes below describe the logs that carry it
     # fork (lane-zeroask 2026-11-27): the gas-side integral trim's own state, so an offline review can separate the
     # planner's ask from what the trim added. WITHOUT askPreTrim the published ask already contains the trim and the
     # delivered/asked ratio reads near baseline by construction, which would make the whole trial look like a no-op.
@@ -488,7 +490,9 @@ struct CarParamsSP @0x80ae746ee2596b11 {
   enableGasInterceptor @5 :Bool;
   fca11Brake @6 :Bool;  # fork: production FCA11 longitudinal braking toggle (HyundaiFca11Brake), default OFF
   fca11AffineGain @7 :Bool;  # fork (0041): affine-gain law opt-in (HyundaiFca11AffineGain, default OFF); mirrors opendbc CarParamsSP
-  fca11Shadow @8 :Bool;  # fork (0045): FCA11 SHADOW log-only mode (HyundaiFca11Shadow, default OFF); never sends; mirrors opendbc CarParamsSP
+  fca11Shadow @8 :Bool;  # RETIRED 2026-12-21 (patch 0077): the FCA11 SHADOW log-only mode is gone (no param, no reader, no writer, no field in
+                         # the opendbc CarParamsSP dataclass). The slot stays because a capnp schema is append-only: old logs still decode,
+                         # new logs carry False. DO NOT REUSE @8 or the name.
   fca11DynamicBrakes @10 :Bool;  # fork (18x): dynamic brakes - every episode ramps in from 1 LSB (jerk-limited rise), rate-limited decrease, soft release ramp, k="b" trace (HyundaiFca11DynamicBrakes, default OFF); mirrors opendbc CarParamsSP
   fca11StopHoldClutch @11 :Bool;  # RETIRED 2026-11-10 (patch 0044): the stop-hold PAIR lane is gone from the host (no param, no
                                   # reader, no writer, no field in the opendbc CarParamsSP dataclass). The slot is kept because a capnp
@@ -500,7 +504,7 @@ struct CarParamsSP @0x80ae746ee2596b11 {
   fca11StandstillClamp @14 :Bool;  # fork (0056, TEST SETTING): FCA11 standstill clamp - the stopped hold reaches its 30 steps at the panda's +4 per sent frame (param HyundaiFca11StandstillClamp, default OFF); mirrors opendbc CarParamsSP. Also the A/B arm marker in every rlog
   pedalHoldFit @15 :Bool;  # fork (0047): the pedal law's MEASURED low/mid-speed hold table (param HyundaiPedalHoldFit, default OFF); identical to the deployed hold at 0 m/s and at 20 m/s and up; mirrors opendbc CarParamsSP
   fca11StrongHold @16 :UInt8;  # fork (0057, TEST SETTING): "Stronger Hold At Stops" - 0 off / 1 on (a held stop may rise from 30 to 40 steps at a real standstill) / 2 the parked staircase test 32-46 (param HyundaiFca11StrongHold, INT, default 0); mirrors opendbc CarParamsSP. Also the arm marker in every rlog
-  cruiseDeliveryMap @17 :Bool;  # fork (0063): refitted 2-D cruise pedal map + gear term, GasTrim forced off, planner 0.35-cap accel ceiling (switch file /data/cruise_delivery_map, default OFF; set once at CarParams build, so the logged value says whether the lane was active); mirrors opendbc CarParamsSP
+  cruiseDeliveryMap @17 :Bool;  # fork (0063): refitted 2-D cruise pedal map + gear term, planner 0.35-cap accel ceiling (switch file /data/cruise_delivery_map, default OFF; set once at CarParams build, so the logged value says whether the lane was active); mirrors opendbc CarParamsSP
 
   neuralNetworkLateralControl @2 :NeuralNetworkLateralControl;
 
@@ -693,7 +697,16 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   }
 }
 
-struct CustomReserved10 @0xcb9fd56c7057593a {
+struct GpsLocationSP @0xcb9fd56c7057593a {
+  latitude @0 :Float64;
+  longitude @1 :Float64;
+  speed @2 :Float32;
+  bearingDeg @3 :Float32;
+  horizontalAccuracy @4 :Float32;  # m
+  bearingAccuracyDeg @5 :Float32;
+  hasFix @6 :Bool;
+  gpsOK @7 :Bool;  # a raw fix arrived in the last 2 s
+  fused @8 :Bool;  # false while passing the raw fix through
 }
 
 struct CustomReserved11 @0xc2243c65e0340384 {

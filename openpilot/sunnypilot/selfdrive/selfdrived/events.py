@@ -23,6 +23,11 @@ VisualAlert = car.CarControl.HUDControl.VisualAlert
 AudibleAlert = car.CarControl.HUDControl.AudibleAlert
 AudibleAlertSP = custom.SelfdriveStateSP.AudibleAlert
 EventNameSP = custom.OnroadEventSP.EventName
+# fork (B8 sync): upstream split selfdriveState.alertSound's warningImmediate @5 into warningImmediateSystem @5 (critical.wav)
+# and warningImmediateUser @11 (dm_critical.wav). The car-side enum above still has warningImmediate = 5, which soundd would
+# now play as critical.wav. The fork's urgent brake alerts (BRAKE NOW, the two hold alerts, FCA11 braking failed) keep
+# the sound they had on B6 (dm_critical.wav) through this constant. Open question Q-SND1 (s1/S1-open-questions.md).
+WARNING_IMMEDIATE_B6_SOUND = log.SelfdriveState.AudibleAlert.warningImmediateUser
 
 
 # get event name from enum
@@ -74,10 +79,10 @@ FCA11_REMEDY_TEXT = "To restore: stop in P, turn the car off and on"
 # with LKAS, MADS is not steering, so "steering stays on" would promise what is not there.
 FCA11_LONG_DROPPED_LATERAL_ALERT = Alert("TAKE CONTROL OF SPEED", "FCA11 braking failed: speed control is off",
                                          AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
-                                         AudibleAlert.warningImmediate, 4.)
+                                         WARNING_IMMEDIATE_B6_SOUND, 4.)
 FCA11_LONG_DROPPED_ALL_ALERT = Alert("TAKE CONTROL IMMEDIATELY", "FCA11 braking failed: openpilot is off",
                                      AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
-                                     AudibleAlert.warningImmediate, 4.)
+                                     WARNING_IMMEDIATE_B6_SOUND, 4.)
 
 
 def fca11_long_dropped_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -376,7 +381,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventNameSP.fca11BrakeNow: {
     ET.PERMANENT: Alert("BRAKE NOW", "FCA11 braking is not responding - press the brake",
                         AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
-                        AudibleAlert.warningImmediate, 3.),
+                        WARNING_IMMEDIATE_B6_SOUND, 3.),
   },
 
   # fork (0043): the standstill HOLD COUNTDOWN v2 (owner, 2026-11-06: "silent banner after 1 min / an audio alert after
@@ -428,13 +433,13 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.WARNING: Alert("Brakes release in 10 seconds",
                       "Press the brake now to stay stopped",
                       AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
-                      AudibleAlert.warningImmediate, 2.),
+                      WARNING_IMMEDIATE_B6_SOUND, 2.),
   },
 
   EventNameSP.fca11HoldExpired: {
     ET.PERMANENT: Alert("BRAKES RELEASED", "PRESS BRAKE PEDAL",
                         AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
-                        AudibleAlert.warningImmediate, 3.),
+                        WARNING_IMMEDIATE_B6_SOUND, 3.),
     ET.NO_ENTRY: NoEntryAlert("Press the brake pedal first"),
   },
 

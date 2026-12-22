@@ -204,7 +204,7 @@ class Ems16AclAct:
 
 def fca11_dt_gate(armed: bool, path: str | None = None) -> "DriverThrottleGate":
   """Fca11LongBrake's constructor hook: reads the mode file ONCE when `armed` (the actuating law instance), logs one
-  line, and returns the gate. Not armed (FCA11 braking off, a Shadow core) = OFF without touching the file."""
+  line, and returns the gate. Not armed (FCA11 braking off) = OFF without touching the file."""
   if not armed:
     return DriverThrottleGate(FCA11_DT_OFF)
   mode = fca11_dt_read_mode(path)

@@ -11,7 +11,7 @@ frame the host sends is offered to the panda's own TX hook and a refused frame i
 against a deliberately broken variant that must FAIL it.
 
   (a) the switch file: absent -> OFF (the default); the words; everything else -> off; read once per controller
-      build; a disabled law / a Shadow core never reads it; the build line is logged
+      build; a disabled law never reads it; the build line is logged
   (b) the EMS16 verdict on the production decode: the car's real frames round-trip decode -> pack byte for byte; the
       panda's RX hook accepts them and rejects every corrupted copy exactly where our checksum disagrees; on / off /
       missing / checksum / counter / value / first frame; end to end through the real CarInterface
@@ -94,9 +94,9 @@ def _cp_sp(brake=True):
                              fca11StandstillClamp=True, fca11StrongHold=1, fca11PedalGuard=1)
 
 
-def _brake(mode="1", brake=True, core=False):
+def _brake(mode="1", brake=True):
   with _mode_file(mode):
-    return fl.Fca11LongBrake(structs.CarParams(), _cp_sp(brake), core=core)
+    return fl.Fca11LongBrake(structs.CarParams(), _cp_sp(brake))
 
 
 def _cc(accel, long_active=True, enabled=None):
@@ -231,10 +231,9 @@ class TestSwitchFile(unittest.TestCase):
       d.run(120, -0.3, 0.66, acl=True)
       self.assertEqual(1, spy.call_count, "the file is read once, at the build, never per frame")
 
-  def test_a_disabled_law_or_a_shadow_core_never_reads_it(self):
+  def test_a_disabled_law_never_reads_it(self):
     with unittest.mock.patch.object(dt, "fca11_dt_read_mode", side_effect=AssertionError("read")), _mode_file("1"):
       self.assertEqual(dt.FCA11_DT_OFF, fl.Fca11LongBrake(structs.CarParams(), _cp_sp(brake=False)).dt.mode)
-      self.assertEqual(dt.FCA11_DT_OFF, fl.Fca11LongBrake(structs.CarParams(), _cp_sp(), core=True).dt.mode)
 
   def test_the_build_line_is_logged_once(self):
     with unittest.mock.patch.object(dt.carlog, "info") as info, _mode_file("2"):
@@ -378,11 +377,9 @@ class TestEms16Verdict(unittest.TestCase):
       setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, *[{k: v} for k, v in params.items()]])
       return CarInterface(CP, CP_SP)
     bad = set(range(30, 34))          # the ECU flag set, but the frame's checksum is wrong: not trusted
-    for name, params, want_reader in (("brake", {"HyundaiFca11Brake": "1"}, True), ("off", {"HyundaiFca11Brake": "0"}, False),
-                                      ("shadow", {"HyundaiFca11Brake": "0", "HyundaiFca11Shadow": "1"}, False)):
+    for name, params, want_reader in (("brake", {"HyundaiFca11Brake": "1"}, True), ("off", {"HyundaiFca11Brake": "0"}, False)):
       with self.subTest(case=name):
         CI = ci(params)
-        self.assertEqual(name == "shadow", bool(CI.CP_SP.fca11Shadow), "the configuration under test")
         seen = []
         t = 0
         for i in range(40):
@@ -395,7 +392,7 @@ class TestEms16Verdict(unittest.TestCase):
           self.assertIsNotNone(CI.CS._fca11_acl_reader)
         else:
           self.assertFalse(any(seen))
-          self.assertIsNone(CI.CS._fca11_acl_reader, "FCA11 braking off (or Shadow): no reader is built")
+          self.assertIsNone(CI.CS._fca11_acl_reader, "FCA11 braking off: no reader is built")
 
 
 # ---------------------------------------------------------------------------------------------------------------- (c)

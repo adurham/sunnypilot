@@ -46,10 +46,10 @@ def HOLD(v):
   return mg.hold_ask(v, COAST)
 
 
-def law_cp_sp(brake=True, pedal=True, affine=True, dynamic=True, shadow=False):
-  """The car's own configuration (2026-11-19 carParamsSP: all four True, Shadow False) unless told otherwise."""
+def law_cp_sp(brake=True, pedal=True, affine=True, dynamic=True):
+  """The car's own configuration (2026-11-19 carParamsSP: all four True) unless told otherwise."""
   return structs.CarParamsSP(fca11Brake=brake, enableGasInterceptor=pedal, fca11AffineGain=affine,
-                             fca11DynamicBrakes=dynamic, fca11Shadow=shadow)
+                             fca11DynamicBrakes=dynamic)
 
 
 def capnp_cp_sp(**kw):
@@ -57,10 +57,10 @@ def capnp_cp_sp(**kw):
   return messaging.log_from_bytes(capnp_cp_sp_bytes(**kw), custom.CarParamsSP)
 
 
-def capnp_cp_sp_bytes(brake=True, pedal=True, affine=True, dynamic=True, shadow=False):
+def capnp_cp_sp_bytes(brake=True, pedal=True, affine=True, dynamic=True):
   m = custom.CarParamsSP.new_message()
   m.fca11Brake, m.enableGasInterceptor, m.fca11AffineGain = brake, pedal, affine
-  m.fca11DynamicBrakes, m.fca11Shadow = dynamic, shadow
+  m.fca11DynamicBrakes = dynamic
   return m.to_bytes()
 
 
@@ -279,10 +279,10 @@ class TestHoldOnTheCarsOwnLaw(OpenpilotTestCase):
 
 
 class TestDependencyGate(OpenpilotTestCase):
-  FLAGS = ("brake", "pedal", "affine", "dynamic", "shadow")
+  FLAGS = ("brake", "pedal", "affine", "dynamic")
 
   def _combos(self):
-    for i in range(32):
+    for i in range(16):
       yield {k: bool(i >> j & 1) for j, k in enumerate(self.FLAGS)}
 
   def test_law_status_matches_the_real_fca11_class_for_every_flag_combination(self):
@@ -298,7 +298,7 @@ class TestDependencyGate(OpenpilotTestCase):
         self.assertEqual(mg.law_status(law_cp_sp(**kw), fl), want, msg=str(kw))
         self.assertEqual(mg.law_status(capnp_cp_sp(**kw), fl), want, msg=str(kw))
         n_ok += want == mg.DEP_OK
-      self.assertEqual(n_ok, 1)                    # only brake + pedal + affine + dynamic, shadow off
+      self.assertEqual(n_ok, 1)                    # only brake + pedal + affine + dynamic
     finally:
       if prev is None:
         os.environ.pop("FCA11_LOG_DIR", None)
@@ -306,7 +306,7 @@ class TestDependencyGate(OpenpilotTestCase):
         os.environ["FCA11_LOG_DIR"] = prev
 
   def test_law_off_never_arms(self):
-    for kw in ({"affine": False}, {"dynamic": False}, {"brake": False}, {"pedal": False}, {"shadow": True}):
+    for kw in ({"affine": False}, {"dynamic": False}, {"brake": False}, {"pedal": False}):
       f = make(cp_sp=law_cp_sp(**kw))
       c = Ctx(f)
       self.assertFalse(f.enabled, msg=str(kw))
@@ -321,7 +321,7 @@ class TestDependencyGate(OpenpilotTestCase):
     self.assertFalse(f.enabled)
 
     class OldSchema:           # a CarParamsSP that predates a field the law reads: a real pycapnp-style AttributeError
-      fca11Brake = enableGasInterceptor = fca11AffineGain = fca11DynamicBrakes = True
+      fca11Brake = enableGasInterceptor = fca11AffineGain = True   # (no fca11DynamicBrakes)
 
       def __getattr__(self, k):
         raise AttributeError(f"struct has no such member; name = {k}")

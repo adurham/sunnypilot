@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/hyundai/carstate.py b/opendbc/car/hyundai/carstate.py
-index f131840f..add8f6d9 100644
+index 4198925799f82b62510766bc7b417be114284f80..95de9e64982c69386e035c39b97df1372cb11908 100644
 --- a/opendbc/car/hyundai/carstate.py
 +++ b/opendbc/car/hyundai/carstate.py
 @@ -121,6 +121,13 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
@@ -17,10 +17,10 @@ index f131840f..add8f6d9 100644
      self.cluster_speed_counter += 1
      if self.cluster_speed_counter > CLUSTER_SAMPLE_RATE:
 diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
-index 10872e4b..e0fcb1a0 100644
+index d7655dfbf4785ce6e0c6cfb6418dbfadd268e845..fb199243dd96b91e9949636c91ad3907af363b91 100644
 --- a/opendbc/safety/modes/hyundai.h
 +++ b/opendbc/safety/modes/hyundai.h
-@@ -186,6 +186,18 @@ static bool hyundai_legacy = false;
+@@ -192,6 +192,18 @@ static const CanMsg HYUNDAI_TX_MSGS[] = {
  // camera's own idle FCA11 forwarded within TX_STALE).
  #define HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC 7
  #define HYUNDAI_FCA11_LONG_STOP_HOLD_HBA 1
@@ -39,7 +39,7 @@ index 10872e4b..e0fcb1a0 100644
  
  // *** 0053: NON-LATCHING camera hand-back (owner policy 2026-10-21) ***
  // "A camera WARNING must not stop openpilot braking. If the camera starts sending actual BRAKE messages, hand back -
-@@ -218,6 +230,8 @@ static uint32_t hyundai_fca11_long_seen;    // HYUNDAI_LONG_SEEN_* bits
+@@ -224,6 +236,8 @@ static uint32_t hyundai_fca11_long_seen;    // HYUNDAI_LONG_SEEN_* bits
  static bool hyundai_fca11_long_gear_d;
  static uint32_t hyundai_fca11_long_speed_min;  // raw, slowest wheel
  static uint32_t hyundai_fca11_long_speed_max;  // 0033: raw, FASTEST wheel (the stop-hold lane's walking-pace bound)
@@ -48,7 +48,7 @@ index 10872e4b..e0fcb1a0 100644
  static uint32_t hyundai_fca11_long_ts_speed;
  static uint32_t hyundai_fca11_long_ts_gear;
  static uint32_t hyundai_fca11_long_ts_brake;
-@@ -315,6 +329,8 @@ static void hyundai_fca11_long_reset(void) {
+@@ -321,6 +335,8 @@ static void hyundai_fca11_long_reset(void) {
    hyundai_fca11_long_gear_d = false;
    hyundai_fca11_long_speed_min = 0U;
    hyundai_fca11_long_speed_max = 0xFFFFU;  // fail-closed until a real WHL_SPD11 lands (above any raw wheel value)
@@ -57,7 +57,7 @@ index 10872e4b..e0fcb1a0 100644
    hyundai_fca11_long_ts_speed = 0U;
    hyundai_fca11_long_ts_gear = 0U;
    hyundai_fca11_long_ts_brake = 0U;
-@@ -370,6 +386,8 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+@@ -376,6 +392,8 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
      if (msg->addr == 0x394U) {
        hyundai_fca11_long_ts_brake = ts;
        hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_BRAKE;
@@ -66,7 +66,7 @@ index 10872e4b..e0fcb1a0 100644
      }
      if (msg->addr == 0x260U) {
        hyundai_fca11_long_ts_gas = ts;
-@@ -1150,7 +1168,12 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+@@ -1153,7 +1171,12 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
          stop_hold_ok = stop_hold_ok && (CR_VSM_DecCmd >= HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC);
          stop_hold_ok = stop_hold_ok && ((hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_SPEED) != 0U) &&
                         hyundai_fca11_long_fresh(microsecond_timer_get(), hyundai_fca11_long_ts_speed) &&
@@ -81,10 +81,10 @@ index 10872e4b..e0fcb1a0 100644
          // (cam_brake on every frame, Warn 3 on actuation, the window's 100 ms freshness); repeated here so this
          // predicate alone is a complete statement of the stop-hold window.
 diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
-index 0133a459..2683d31d 100755
+index 2fe1175ad56fa751375dc507291e8d2aa764af88..156bee0fa8967371b11a91ec0a816798df17db02 100755
 --- a/opendbc/safety/tests/test_hyundai.py
 +++ b/opendbc/safety/tests/test_hyundai.py
-@@ -2533,6 +2533,16 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -2512,6 +2512,16 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
      self.safety.set_controls_allowed(controls)
      self.safety.set_heartbeat_engaged(heartbeat)
  
@@ -101,7 +101,7 @@ index 0133a459..2683d31d 100755
    def _gear_msg(self, gear):
      return self.packer.make_can_msg_safety("LVR12", 0, {"CF_Lvr_Gear": gear})
  
-@@ -2809,14 +2819,17 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -2788,14 +2798,17 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
    # *** 0033: the narrow ESC stop-hold window (FCA_StopReq + CF_VSM_HBACmd == 1) ***
  
    STOP_HOLD_MIN_DEC = 7     # == HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC (the law's FCA11_CRAWL_MIN_LSB)
@@ -122,7 +122,7 @@ index 0133a459..2683d31d 100755
      self._rearm()
      self._open_window(speed_raw)
      self.assertTrue(self._tx_brake(dec), "precondition: the plain ramp is accepted")
-@@ -2830,11 +2843,15 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -2809,11 +2822,15 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
        src = f.read()
      self.assertRegex(src, r"#define HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC %d\b" % self.STOP_HOLD_MIN_DEC)
      self.assertRegex(src, r"#define HYUNDAI_FCA11_ROLL_MIN_SPEED %dU\b" % self.WALK_RAW)
@@ -139,7 +139,7 @@ index 0133a459..2683d31d 100755
        with self.subTest(raw=raw):
          self._hold_ready(raw, dec=8)
          self.assertTrue(self._tx(self._hold_cmd(8)), f"raw {raw}: stop-hold frame must be accepted")
-@@ -2872,8 +2889,9 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -2851,8 +2868,9 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
    def test_stop_hold_refused_above_walking_pace(self):
      """(b) the same bits are refused above walking pace, judged on the FASTEST wheel (one slow/stuck wheel can never
      make a moving car look stopped). The plain frame at the same speed and level stays accepted."""
@@ -151,7 +151,7 @@ index 0133a459..2683d31d 100755
        with self.subTest(wheels=wheels):
          self._hold_ready(0, dec=8)
          self._rx(self._wheel_msg(*wheels))
-@@ -2946,6 +2964,58 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -2925,6 +2943,58 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
          fault_fn()
          self.assertFalse(self._tx(self._hold_cmd(8)), name)
  
@@ -211,10 +211,10 @@ index 0133a459..2683d31d 100755
      self._open_window()
      # actuating frames must carry Warn 3; passive frames must carry Warn 0
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 9f86c27e..85026c2c 100644
+index eede8000b8fef902348fc362143b0f1dfb89747f..00ae2357ee0b1354d77717852cc3a36c9246fa05 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-@@ -80,6 +80,10 @@ class CarStateExt:
+@@ -82,6 +82,10 @@ class CarStateExt:
      # feature is armed. The FCA11 episode logger (fca11_log.py) stores it so the post-drive log answers "what did the
      # ESC do below 12 km/h / at standstill". None = not published this frame.
      self.fca11_wheel_min_kph: float | None = None
@@ -226,7 +226,7 @@ index 9f86c27e..85026c2c 100644
      # every frame (this CarState instance is the CS it receives), so it is the engagement state BEFORE a new press.
      self.pause_resume = PauseResumeTracker()
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 083ed718..d21562e5 100644
+index 083ed71811806564df745edbaefbd0209f087dd1..d21562e57365546324e088e0cf7a74541d42c86d 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -971,8 +971,10 @@ FCA11_CRAWL_MIN_LSB = 7                   # LSB: first level with an unambiguous
@@ -288,7 +288,7 @@ index 083ed718..d21562e5 100644
          out = build_fca11_frame(dat, (cam_alive + 1) & 0xF, m)
          sends.append(CanData(FCA11_ADDR, out, 0))
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_clutch.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_clutch.py
-index 0d4c0d4d..388959eb 100644
+index 0d4c0d4d037aae454ef823f24554de822e875f2c..388959eb55470b1292808c0b5f8e7054356e1295 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_clutch.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_clutch.py
 @@ -40,15 +40,17 @@ def _pair(d):
@@ -476,7 +476,7 @@ index 0d4c0d4d..388959eb 100644
  
  if __name__ == "__main__":
 diff --git a/opendbc/sunnypilot/car/hyundai/values.py b/opendbc/sunnypilot/car/hyundai/values.py
-index 755429fd..bd974247 100644
+index 755429fd565181efcddca0d848c15f1c9b43ea14..bd974247f302bce255b4f8aa464532e72f0bef5c 100644
 --- a/opendbc/sunnypilot/car/hyundai/values.py
 +++ b/opendbc/sunnypilot/car/hyundai/values.py
 @@ -69,6 +69,9 @@ HYUNDAI_FCA11_LONG_MAX_DEC = 46

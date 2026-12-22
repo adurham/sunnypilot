@@ -2,12 +2,13 @@
 import argparse
 from collections import Counter
 from concurrent.futures import as_completed, ProcessPoolExecutor
-from itertools import batched
-import math
+from concurrent.futures.process import BrokenProcessPool
+import faulthandler
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import unittest
@@ -19,6 +20,11 @@ IGNORED = (
   ROOT / "openpilot/tools/sim",
 )
 FAILURES = {"failed", "error", "xpassed"}
+CLASS_FIXTURES = ("setUpClass", "tearDownClass", "setup_class", "teardown_class")
+BASE_MODULES = ("unittest.case", "openpilot.common.test")
+# A single batch that blocks (a msgq wait, a subprocess that never comes up) used to hang the whole
+# job until the 25-minute mark; with this it fails loudly, with the stuck test and its stack.
+BATCH_TIMEOUT = float(os.environ.get("OPENPILOT_TEST_BATCH_TIMEOUT", "420"))
 STATUS_MARKS = {
   "passed": (".", 32),
   "skipped": ("s", 33),
@@ -177,34 +183,62 @@ def collect(targets, keyword):
   return list({test.id(): test for test in tests}.values()), errors
 
 
-def make_batches(tests, workers):
-  fixture_groups = {}
-  parallel = []
+def has_class_fixture(cls):
+  return any(name in vars(base) for base in cls.__mro__ if base.__module__ not in BASE_MODULES for name in CLASS_FIXTURES)
+
+
+def make_batches(tests):
+  # tests sharing module/class fixtures stay together, everything else is dispatched one at a time
+  groups = {}
   for test in tests:
     cls = type(test)
     module = sys.modules[cls.__module__]
     if hasattr(module, "setUpModule") or hasattr(module, "tearDownModule"):
       key = cls.__module__
-    elif "setUpClass" in cls.__dict__ or "tearDownClass" in cls.__dict__:
+    elif has_class_fixture(cls):
       key = f"{cls.__module__}.{cls.__qualname__}"
     else:
-      parallel.append(test.id())
-      continue
-    fixture_groups.setdefault(key, []).append(test.id())
-  size = max(1, math.ceil(len(tests) / (workers * 4)))
-  batches = list(fixture_groups.values())
-  batches.extend(list(batch) for batch in batched(parallel, size))
-  return sorted(batches, key=len, reverse=True)
+      key = test.id()
+    groups.setdefault(key, []).append(test.id())
+  return sorted(groups.values(), key=len, reverse=True)
 
 
-def run_batch(test_ids, capture_output):
+def _arm_watchdog(timeout_s, result):
+  """A batch that never returns must not turn a ~3-minute suite into a 25-minute CI hang.
+
+  On timeout: write the test it is stuck in plus every thread's stack to the job log (the worker's
+  own stderr, not the per-test capture, which is lost when the process dies), then kill this worker
+  so the pool reports the batch as failed instead of waiting forever.
+  """
+  if timeout_s <= 0:
+    return None
+  log_fd = os.dup(2)
+
+  def fire():
+    current = (result.current or {}).get("id") or "<no test running: stuck in setUpClass/setUpModule>"
+    out = os.fdopen(os.dup(log_fd), "w", buffering=1)
+    out.write(f"\n{'=' * 8} HUNG BATCH: no progress for {timeout_s:.0f}s, stuck in {current} {'=' * 8}\n")
+    faulthandler.dump_traceback(file=out, all_threads=True)
+    out.flush()
+    os._exit(70)
+
+  timer = threading.Timer(timeout_s, fire)
+  timer.daemon = True
+  timer.start()
+  return timer
+
+
+def run_batch(test_ids, capture_output, batch_timeout=BATCH_TIMEOUT):
   result = Result(capture_output)
   outside = Capture(capture_output)
   os.chdir(ROOT)
+  watchdog = _arm_watchdog(batch_timeout, result)
   outside.start()
   try:
     unittest.TestLoader().loadTestsFromNames(test_ids).run(result)
   finally:
+    if watchdog is not None:
+      watchdog.cancel()
     stdout, stderr = outside.stop()
   failures = [item for item in result.records if item["status"] in FAILURES]
   if failures:  # attach class/module fixture output to the first related failure
@@ -219,6 +253,10 @@ def run_parallel(batches, workers, warning_action, capture_output):
     for future in as_completed(futures):
       try:
         yield future.result()
+      except BrokenProcessPool:
+        yield [make_record(futures[future][0], "error",
+                           "worker died -- killed by the batch watchdog after a hang, or it crashed; "
+                           "the HUNG BATCH dump above names the test it was stuck in")]
       except Exception:
         yield [make_record(futures[future][0], "error", traceback.format_exc())]
 
@@ -273,10 +311,12 @@ def main():
   warnings.simplefilter(args.warnings)
   started = time.monotonic()
   tests, errors = collect(args.targets, args.k)
-  batches = make_batches(tests, args.jobs)
+  batches = make_batches(tests)
   workers = min(args.jobs, len(batches))
   summary = f"collected {len(tests)} test{'s' if len(tests) != 1 else ''} in {time.monotonic() - started:.2f}s "
   summary += f"• {workers} worker{'s' if workers != 1 else ''}"
+  if BATCH_TIMEOUT > 0:
+    summary += f" • {BATCH_TIMEOUT:.0f}s batch watchdog"
   print(summary)
   records = []
   column = 0

@@ -29,7 +29,8 @@ def _run(seq, fast_release=False, ci=None):
   """Feed seq through create_gas_command; return per-frame records."""
   CI = ci or _ci()
   rec = []
-  with mock.patch.object(fl, "FCA11_FAST_LAUNCH_RELEASE_ENABLED", True) if fast_release else _nullctx():
+  # both arms set the switch: it ships ON, so leaving it alone would make the OFF arm a second ON arm
+  with mock.patch.object(fl, "FCA11_FAST_LAUNCH_RELEASE_ENABLED", bool(fast_release)):
     for f, s in enumerate(seq):
       cam = (0, _fca11_cam_frame(alive=f % 16)) if s.get("cam", "ok") == "ok" else None
       cs = _Fca11CS(v_ego=s["v"], cam=cam, gear=s["gear"], brake=s["brake"], gas=s["gas"])
@@ -50,13 +51,6 @@ def _run(seq, fast_release=False, ci=None):
                       actuating=b38 is not None and (b38[1] != 0 or (b38[0] & 1) or ((b38[2] >> 4) & 1) or ((b38[3] >> 7) & 1)),
                       level=int(b38[1]) if b38 is not None else 0))
   return rec
-
-
-class _nullctx:
-  def __enter__(self):
-    return self
-  def __exit__(self, *a):
-    return False
 
 
 def _word(d):

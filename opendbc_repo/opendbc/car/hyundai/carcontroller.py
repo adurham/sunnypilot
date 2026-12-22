@@ -81,11 +81,11 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     self.cancel_counter = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
-    EsccCarController.update(self, CS)
-    LeadDataCarController.update(self, CC_SP)
-    MadsCarController.update(self, self.CP, CC, CC_SP, self.frame)
+    EsccCarController.update_escc(self, CS)
+    LeadDataCarController.update_lead_data(self, CC_SP)
+    MadsCarController.update_mads(self, self.CP, CC, CC_SP, self.frame)
     if self.frame % 5 == 0:
-      LongitudinalController.update(self, CC, CS)
+      LongitudinalController.update_longitudinal(self, CC, CS)
 
     actuators = CC.actuators
     hud_control = CC.hudControl
@@ -115,8 +115,9 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     # 0029 CAL: the lead's distance, for the cal sequencer's "no lead within min_lead_m" condition.
     # None when there is no lead (the sequencer treats None as safe). Inert when cal is off.
     CS.fca11_lead_drel_m = float(CC_SP.leadOne.dRel) if CC_SP.leadOne.status else None
-    # 0045 (FCA11 Shadow lead fields): the lead's closing speed vRel = vLead - vEgo (m/s, < 0 = closing), and the lead
-    # itself (dRel / status / modelProb / radar / vLead / aLeadK) for the shadow log. None without a lead. Log-only reads.
+    # 0045: the lead's closing speed vRel = vLead - vEgo (m/s, < 0 = closing), and the lead itself (dRel / status / modelProb /
+    # radar / vLead / aLeadK). None without a lead. CONTROL INPUTS, not a log: the FCA11 closing-lead demand, the lead-loss hold
+    # (0051) and the driver-throttle gate (0074) read them. They outlive the Shadow mode that added them (0077).
     CS.fca11_lead_vrel_mps = float(CC_SP.leadOne.vRel) if CC_SP.leadOne.status else None
     CS.fca11_lead_one = CC_SP.leadOne if CC_SP.leadOne.status else None
 
@@ -145,7 +146,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     if self.CP.flags & HyundaiFlags.CANFD:
       can_sends.extend(self.create_canfd_msgs(apply_steer_req, apply_torque, set_speed_in_units, accel,
                                               stopping, hud_control, CS, CC))
-      can_sends.extend(CcncCarController.update(self, CS, CC))
+      can_sends.extend(CcncCarController.update_ccnc(self, CS, CC))
     else:
       # Hold torque with induced temporary fault when cutting the actuation bit
       # FIXME: we don't use this with CAN FD?
@@ -164,7 +165,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
       CS.pedal_long_engaged = CC.enabled
 
     # Intelligent Cruise Button Management
-    can_sends.extend(IntelligentCruiseButtonManagementInterface.update(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame, self.CAN))
+    can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame, self.CAN))
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX

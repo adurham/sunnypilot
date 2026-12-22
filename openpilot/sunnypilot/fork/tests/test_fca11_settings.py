@@ -2,8 +2,8 @@
 
 The old suite pinned the pre-0046 page (eleven peer switches, the four-law prose, the old key
 names).  That page is gone by design; this suite pins the replacement: one mode, grouped rows,
-one plain-English sentence, experimental behind a reveal, and nothing that can act on the car while
-its path is not selected or while the car is onroad.
+one plain-English sentence, and nothing that can act on the car while its path is not selected or
+while the car is onroad.
 """
 import ast
 import re
@@ -37,30 +37,9 @@ class TestRowRules(unittest.TestCase):
     self.assertEqual(fs.ToggleState(True, False), fs.tuning_toggle_state(hs.MODE_STOCK, True, False, True))
     self.assertEqual(fs.ToggleState(False, False), fs.tuning_toggle_state(hs.MODE_STOCK, False, True, True))
 
-  def test_experimental_section_needs_the_pedal(self):
-    self.assertEqual(fs.ToggleState(False, False), fs.experimental_header_state(False))
-    self.assertEqual(fs.ToggleState(True, True), fs.experimental_header_state(True))
-    self.assertEqual(fs.ToggleState(False, False), fs.show_experimental_toggle_state(False))
-    self.assertEqual(fs.ToggleState(True, True), fs.show_experimental_toggle_state(True))
-
-  def test_experimental_row_reveal_and_stored_on(self):
-    # Hidden at its default with the reveal closed.
-    self.assertEqual(fs.ToggleState(False, False), fs.experimental_row_state(True, True, False, "0", True))
-    # The reveal shows it.
-    self.assertEqual(fs.ToggleState(True, True), fs.experimental_row_state(True, True, True, "0", True))
-    # A stored ON is always shown, even with the reveal closed (backup restore case).
-    self.assertEqual(fs.ToggleState(True, True), fs.experimental_row_state(True, True, False, "1", True))
-    # Prerequisite (brake for stop-hold) still applies.
-    self.assertEqual(fs.ToggleState(False, False), fs.experimental_row_state(True, False, True, "1", True))
-    # Offroad only.
-    self.assertEqual(fs.ToggleState(True, False), fs.experimental_row_state(True, True, True, "0", False))
-    # No pedal, no section.
-    self.assertEqual(fs.ToggleState(False, False), fs.experimental_row_state(False, True, True, "1", True))
-
   def test_no_row_is_enabled_onroad(self):
     for state in (fs.mode_toggle_state(False), fs.path_toggle_state(True, False),
-                  fs.tuning_toggle_state(hs.MODE_STOCK, True, True, False),
-                  fs.experimental_row_state(True, True, True, "0", False)):
+                  fs.tuning_toggle_state(hs.MODE_STOCK, True, True, False)):
       self.assertFalse(state.enabled)
 
 
@@ -86,13 +65,13 @@ class TestPanel(unittest.TestCase):
     self.assertNotIn('param="HyundaiFca11AffineGain"', self.src)
 
   def test_groups_are_present(self):
-    for title in ("Longitudinal", "Following and stopping", "FCA11 braking", "Pedal", "Experimental"):
+    for title in ("Longitudinal", "Following and stopping", "FCA11 braking", "Pedal"):
       self.assertIn(f'tr("{title}")', self.src)
 
-  def test_experimental_rows_are_behind_the_reveal(self):
-    self.assertIn('tr("Show experimental")', self.src)
-    self.assertIn("experimental_row_state(pedal, brake, self.show_experimental", self.src)
-    self.assertIn("experimental_row_state(pedal, True, self.show_experimental", self.src)
+  def test_the_retired_shadow_row_and_its_empty_section_are_gone(self):
+    """Shadow was the only row left behind "Show experimental": a reveal with nothing under it must not stay."""
+    self.assertNotIn("HyundaiFca11Shadow", self.src + self.keys_src)
+    self.assertNotIn("xperimental", self.src)
 
   def test_panel_uses_the_pure_rules(self):
     self.assertIn("mode_toggle_state(offroad).enabled", self.src)

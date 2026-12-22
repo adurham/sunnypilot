@@ -133,7 +133,7 @@ def _brake_guard(guard):
 
 # the car's own logged CarParamsSP (route 000001d9, build 015fdab0c3, window header): the law path the car runs
 CAR_1D9_CP_SP = {"fca11Brake": True, "enableGasInterceptor": True, "fca11AffineGain": True, "fca11DynamicBrakes": True,
-                 "fca11StandstillClamp": True, "fca11StrongHold": 1, "fca11PedalGuard": 1, "fca11Shadow": False,
+                 "fca11StandstillClamp": True, "fca11StrongHold": 1, "fca11PedalGuard": 1,
                  "gasRiseLag": True, "pedalDeliveryLaw": True, "pedalHoldFit": True}
 
 

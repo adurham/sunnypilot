@@ -4,7 +4,7 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import pyray as rl
+import raylib_nb as rl  # B8 sync: upstream moved the UI from pyray to raylib_nb (no pyray importer left upstream)
 
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.base import BrandSettings
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -12,9 +12,7 @@ from openpilot.system.ui.lib.application import FontWeight, TextAlignment
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.widgets.list_view import multiple_button_item_sp, toggle_item_sp
 from openpilot.system.ui.widgets.label import Label
-from openpilot.sunnypilot.fork.fca11_settings import (experimental_header_state, experimental_row_state,
-                                                     mode_toggle_state, path_toggle_state,
-                                                     show_experimental_toggle_state, tuning_toggle_state)
+from openpilot.sunnypilot.fork.fca11_settings import mode_toggle_state, path_toggle_state, tuning_toggle_state
 from openpilot.sunnypilot.fork.hyundai_settings import (MODE_KEY, MODE_LABELS, SHAPING_KEY,
                                                        migrate_hyundai_settings, resolve_state)
 from opendbc.car.hyundai.values import CAR, UNSUPPORTED_LONGITUDINAL_CAR
@@ -26,12 +24,6 @@ def _section(title: str) -> Label:
   label = Label(title, font_size=40, font_weight=FontWeight.MEDIUM, text_alignment=TextAlignment.LEFT, text_padding=20)
   label.set_rect(rl.Rectangle(0, 0, 600, 64))
   return label
-
-
-def _on(raw) -> bool:
-  if isinstance(raw, bytes):
-    raw = raw.decode(errors="ignore")
-  return bool(raw is True or str(raw if raw is not None else "0").strip() == "1")
 
 
 # 0057: "Stronger Hold At Stops" (HyundaiFca11StrongHold, INT 0 Off / 1 On / 2 Parked test). The button index IS the
@@ -63,7 +55,6 @@ class HyundaiSettings(BrandSettings):
   def __init__(self):
     super().__init__()
     self.alpha_long_available = False
-    self.show_experimental = False
 
     # ---- Longitudinal -------------------------------------------------------------------------
     self.longitudinal_header = _section(tr("Longitudinal"))
@@ -127,15 +118,6 @@ class HyundaiSettings(BrandSettings):
     self.gas_rise_lag_toggle = toggle_item_sp(tr("Smooth Gas Application"), self._rise_desc,
                                               param="HyundaiGasRiseLag", callback=self._on_toggle_changed)
 
-    # ---- Experimental -------------------------------------------------------------------------
-    self.experimental_header = _section(tr("Experimental"))
-    self._shadow_desc = tr("Records what the newer brake shaping would have done, without sending it to the car.")
-    self.show_experimental_toggle = toggle_item_sp(
-      tr("Show experimental"), tr("Show the experimental and diagnostic rows below."),
-      initial_state=False, callback=self._on_show_experimental_changed)
-    self.fca11_shadow_toggle = toggle_item_sp(tr("Log What Shaping Would Do"), self._shadow_desc,
-                                              param="HyundaiFca11Shadow", callback=self._on_toggle_changed)
-
     self.items = [
       self.longitudinal_header, self.mode_item, self.drive_mode_personality_toggle, self.longitudinal_tuning_item,
       self.follow_header, self.elastic_follow_toggle, self.no_close_toggle, self.stop_approach_toggle,
@@ -175,10 +157,6 @@ class HyundaiSettings(BrandSettings):
     self.update_settings()
 
   def _on_toggle_changed(self, _state):
-    self.update_settings()
-
-  def _on_show_experimental_changed(self, state):
-    self.show_experimental = bool(state)
     self.update_settings()
 
   @staticmethod
@@ -264,18 +242,3 @@ class HyundaiSettings(BrandSettings):
       item.set_description(pedal_hint + self._offroad_hint(desc, offroad))
       item.show_description(True)
       item.set_visible(True)
-
-    # ---- Experimental -----------------------------------------------------------------------
-    shadow_on = _on(ui_state.params.get("HyundaiFca11Shadow"))
-    header_state = experimental_header_state(pedal)
-    reveal_state = show_experimental_toggle_state(pedal)
-    shadow_state = experimental_row_state(pedal, True, self.show_experimental, shadow_on, offroad)
-    self.experimental_header.set_visible(header_state.visible)
-    self.show_experimental_toggle.set_visible(reveal_state.visible)
-    self.show_experimental_toggle.action_item.set_enabled(reveal_state.enabled)
-    self.show_experimental_toggle.show_description(True)
-
-    self.fca11_shadow_toggle.action_item.set_enabled(shadow_state.enabled)
-    self.fca11_shadow_toggle.set_description(self._offroad_hint(self._shadow_desc, offroad))
-    self.fca11_shadow_toggle.show_description(True)
-    self.fca11_shadow_toggle.set_visible(shadow_state.visible)

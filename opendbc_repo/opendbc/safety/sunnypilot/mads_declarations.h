@@ -83,19 +83,6 @@ typedef struct {
 } MADSState;
 
 // ===============================
-// Global Variables
-// ===============================
-
-extern ButtonState mads_button_press;
-extern MADSState m_mads_state;
-
-extern bool controls_allowed_lateral;
-
-// state for mads controls_allowed_lateral timeout logic
-extern bool heartbeat_engaged_mads;
-extern uint32_t heartbeat_engaged_mads_mismatches;
-
-// ===============================
 // External Function Declarations (kept as needed)
 // ===============================
 
@@ -104,6 +91,7 @@ extern void mads_set_alternative_experience(const int *mode);
 extern void mads_state_update(bool op_vehicle_moving, bool op_acc_main, bool op_allowed, bool is_braking, bool steering_disengage);
 extern void mads_exit_controls(DisengageReason reason);
 extern void mads_heartbeat_engaged_check(void);
+extern void mads_keep_state(const MADSState *kept);
 
 // ===============================
 // Inline Function Implementations, must be included in the header file to comply with MISRA-C:2012 Rule 8.10
@@ -113,4 +101,5 @@ extern EdgeTransition m_get_edge_transition(bool current, bool last);
 extern void m_mads_state_init(void);
 extern void m_update_button_state(ButtonStateTracking *button_state);
 extern void m_update_binary_state(BinaryStateTracking *state);
+extern void m_keep_binary_state(BinaryStateTracking *state, const BinaryStateTracking *kept);
 extern void m_update_control_state(void);

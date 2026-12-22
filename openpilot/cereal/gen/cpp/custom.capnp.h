@@ -188,6 +188,8 @@ enum class Candidate_994b7a960da75da3: uint16_t {
   E2E,
 };
 CAPNP_DECLARE_ENUM(Candidate, 994b7a960da75da3);
+CAPNP_DECLARE_SCHEMA(973ed61278323c9c);
+CAPNP_DECLARE_SCHEMA(9da9895fd51171cd);
 CAPNP_DECLARE_SCHEMA(c5a54619396de4c7);
 CAPNP_DECLARE_SCHEMA(da96579883444c35);
 CAPNP_DECLARE_SCHEMA(f6e831752fcdf793);
@@ -235,6 +237,10 @@ enum class EventName_b8007ed8a646b5e6: uint16_t {
   FCA11_HOLD_NAG_LOUD,
   FCA11_HOLD_EXPIRED,
   FCA11_HOLD_NAG_FINAL,
+  FCA11_LONG_DROPPED,
+  FCA11_ENGAGE_REFUSED,
+  FCA11_UNAVAILABLE_REMINDER,
+  CURVE_SPEED_TOO_FAST,
 };
 CAPNP_DECLARE_ENUM(EventName, b8007ed8a646b5e6);
 CAPNP_DECLARE_SCHEMA(80ae746ee2596b11);
@@ -513,10 +519,12 @@ struct LongitudinalPlanSP {
 
   struct E2eAlerts;
   struct NoClose;
+  struct GasTrim;
+  struct LaunchStyle;
   struct Deprecated;
 
   struct _capnpPrivate {
-    CAPNP_DECLARE_STRUCT_HEADER(f35cc4560bbf6ec2, 2, 6)
+    CAPNP_DECLARE_STRUCT_HEADER(f35cc4560bbf6ec2, 2, 8)
     #if !CAPNP_LITE
     static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
     #endif  // !CAPNP_LITE
@@ -674,6 +682,36 @@ struct LongitudinalPlanSP::NoClose {
   };
 };
 
+struct LongitudinalPlanSP::GasTrim {
+  GasTrim() = delete;
+
+  class Reader;
+  class Builder;
+  class Pipeline;
+
+  struct _capnpPrivate {
+    CAPNP_DECLARE_STRUCT_HEADER(973ed61278323c9c, 3, 0)
+    #if !CAPNP_LITE
+    static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
+    #endif  // !CAPNP_LITE
+  };
+};
+
+struct LongitudinalPlanSP::LaunchStyle {
+  LaunchStyle() = delete;
+
+  class Reader;
+  class Builder;
+  class Pipeline;
+
+  struct _capnpPrivate {
+    CAPNP_DECLARE_STRUCT_HEADER(9da9895fd51171cd, 6, 0)
+    #if !CAPNP_LITE
+    static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
+    #endif  // !CAPNP_LITE
+  };
+};
+
 struct LongitudinalPlanSP::Deprecated {
   Deprecated() = delete;
 
@@ -682,7 +720,7 @@ struct LongitudinalPlanSP::Deprecated {
   class Pipeline;
 
   struct _capnpPrivate {
-    CAPNP_DECLARE_STRUCT_HEADER(c5a54619396de4c7, 2, 6)
+    CAPNP_DECLARE_STRUCT_HEADER(c5a54619396de4c7, 2, 8)
     #if !CAPNP_LITE
     static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
     #endif  // !CAPNP_LITE
@@ -916,15 +954,15 @@ struct ModelDataV2SP {
   };
 };
 
-struct CustomReserved10 {
-  CustomReserved10() = delete;
+struct GpsLocationSP {
+  GpsLocationSP() = delete;
 
   class Reader;
   class Builder;
   class Pipeline;
 
   struct _capnpPrivate {
-    CAPNP_DECLARE_STRUCT_HEADER(cb9fd56c7057593a, 0, 0)
+    CAPNP_DECLARE_STRUCT_HEADER(cb9fd56c7057593a, 5, 0)
     #if !CAPNP_LITE
     static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
     #endif  // !CAPNP_LITE
@@ -2388,6 +2426,12 @@ public:
   inline bool hasNoClose() const;
   inline  ::cereal::LongitudinalPlanSP::NoClose::Reader getNoClose() const;
 
+  inline bool hasGasTrim() const;
+  inline  ::cereal::LongitudinalPlanSP::GasTrim::Reader getGasTrim() const;
+
+  inline bool hasLaunchStyle() const;
+  inline  ::cereal::LongitudinalPlanSP::LaunchStyle::Reader getLaunchStyle() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -2463,6 +2507,20 @@ public:
   inline void adoptNoClose(::capnp::Orphan< ::cereal::LongitudinalPlanSP::NoClose>&& value);
   inline ::capnp::Orphan< ::cereal::LongitudinalPlanSP::NoClose> disownNoClose();
 
+  inline bool hasGasTrim();
+  inline  ::cereal::LongitudinalPlanSP::GasTrim::Builder getGasTrim();
+  inline void setGasTrim( ::cereal::LongitudinalPlanSP::GasTrim::Reader value);
+  inline  ::cereal::LongitudinalPlanSP::GasTrim::Builder initGasTrim();
+  inline void adoptGasTrim(::capnp::Orphan< ::cereal::LongitudinalPlanSP::GasTrim>&& value);
+  inline ::capnp::Orphan< ::cereal::LongitudinalPlanSP::GasTrim> disownGasTrim();
+
+  inline bool hasLaunchStyle();
+  inline  ::cereal::LongitudinalPlanSP::LaunchStyle::Builder getLaunchStyle();
+  inline void setLaunchStyle( ::cereal::LongitudinalPlanSP::LaunchStyle::Reader value);
+  inline  ::cereal::LongitudinalPlanSP::LaunchStyle::Builder initLaunchStyle();
+  inline void adoptLaunchStyle(::capnp::Orphan< ::cereal::LongitudinalPlanSP::LaunchStyle>&& value);
+  inline ::capnp::Orphan< ::cereal::LongitudinalPlanSP::LaunchStyle> disownLaunchStyle();
+
 private:
   ::capnp::_::StructBuilder _builder;
   template <typename, ::capnp::Kind>
@@ -2486,6 +2544,8 @@ public:
   inline  ::cereal::LongitudinalPlanSP::SpeedLimit::Pipeline getSpeedLimit();
   inline  ::cereal::LongitudinalPlanSP::E2eAlerts::Pipeline getE2eAlerts();
   inline  ::cereal::LongitudinalPlanSP::NoClose::Pipeline getNoClose();
+  inline  ::cereal::LongitudinalPlanSP::GasTrim::Pipeline getGasTrim();
+  inline  ::cereal::LongitudinalPlanSP::LaunchStyle::Pipeline getLaunchStyle();
 private:
   ::capnp::AnyPointer::Pipeline _typeless;
   friend class ::capnp::PipelineHook;
@@ -3447,6 +3507,278 @@ private:
 };
 #endif  // !CAPNP_LITE
 
+class LongitudinalPlanSP::GasTrim::Reader {
+public:
+  typedef GasTrim Reads;
+
+  Reader() = default;
+  inline explicit Reader(::capnp::_::StructReader base): _reader(base) {}
+
+  inline ::capnp::MessageSize totalSize() const {
+    return _reader.totalSize().asPublic();
+  }
+
+#if !CAPNP_LITE
+  inline ::kj::StringTree toString() const {
+    return ::capnp::_::structString(_reader, *_capnpPrivate::brand());
+  }
+#endif  // !CAPNP_LITE
+
+  inline bool getEnabled() const;
+
+  inline bool getKeyKnown() const;
+
+  inline bool getAbEnabled() const;
+
+  inline  ::uint8_t getArmWanted() const;
+
+  inline  ::uint8_t getArmEffective() const;
+
+  inline float getAskPreTrim() const;
+
+  inline float getAskPostTrim() const;
+
+  inline float getTrimState() const;
+
+  inline float getTrimApplied() const;
+
+  inline float getCapFactor() const;
+
+private:
+  ::capnp::_::StructReader _reader;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::ToDynamic_;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::_::PointerHelpers;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::List;
+  friend class ::capnp::MessageBuilder;
+  friend class ::capnp::Orphanage;
+};
+
+class LongitudinalPlanSP::GasTrim::Builder {
+public:
+  typedef GasTrim Builds;
+
+  Builder() = delete;  // Deleted to discourage incorrect usage.
+                       // You can explicitly initialize to nullptr instead.
+  inline Builder(decltype(nullptr)) {}
+  inline explicit Builder(::capnp::_::StructBuilder base): _builder(base) {}
+  inline operator Reader() const { return Reader(_builder.asReader()); }
+  inline Reader asReader() const { return *this; }
+
+  inline ::capnp::MessageSize totalSize() const { return asReader().totalSize(); }
+#if !CAPNP_LITE
+  inline ::kj::StringTree toString() const { return asReader().toString(); }
+#endif  // !CAPNP_LITE
+
+  inline bool getEnabled();
+  inline void setEnabled(bool value);
+
+  inline bool getKeyKnown();
+  inline void setKeyKnown(bool value);
+
+  inline bool getAbEnabled();
+  inline void setAbEnabled(bool value);
+
+  inline  ::uint8_t getArmWanted();
+  inline void setArmWanted( ::uint8_t value);
+
+  inline  ::uint8_t getArmEffective();
+  inline void setArmEffective( ::uint8_t value);
+
+  inline float getAskPreTrim();
+  inline void setAskPreTrim(float value);
+
+  inline float getAskPostTrim();
+  inline void setAskPostTrim(float value);
+
+  inline float getTrimState();
+  inline void setTrimState(float value);
+
+  inline float getTrimApplied();
+  inline void setTrimApplied(float value);
+
+  inline float getCapFactor();
+  inline void setCapFactor(float value);
+
+private:
+  ::capnp::_::StructBuilder _builder;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::ToDynamic_;
+  friend class ::capnp::Orphanage;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::_::PointerHelpers;
+};
+
+#if !CAPNP_LITE
+class LongitudinalPlanSP::GasTrim::Pipeline {
+public:
+  typedef GasTrim Pipelines;
+
+  inline Pipeline(decltype(nullptr)): _typeless(nullptr) {}
+  inline explicit Pipeline(::capnp::AnyPointer::Pipeline&& typeless)
+      : _typeless(kj::mv(typeless)) {}
+
+private:
+  ::capnp::AnyPointer::Pipeline _typeless;
+  friend class ::capnp::PipelineHook;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::ToDynamic_;
+};
+#endif  // !CAPNP_LITE
+
+class LongitudinalPlanSP::LaunchStyle::Reader {
+public:
+  typedef LaunchStyle Reads;
+
+  Reader() = default;
+  inline explicit Reader(::capnp::_::StructReader base): _reader(base) {}
+
+  inline ::capnp::MessageSize totalSize() const {
+    return _reader.totalSize().asPublic();
+  }
+
+#if !CAPNP_LITE
+  inline ::kj::StringTree toString() const {
+    return ::capnp::_::structString(_reader, *_capnpPrivate::brand());
+  }
+#endif  // !CAPNP_LITE
+
+  inline bool getEnabled() const;
+
+  inline  ::uint8_t getState() const;
+
+  inline bool getLatched() const;
+
+  inline float getTau() const;
+
+  inline float getRawAccel() const;
+
+  inline float getRawPeak() const;
+
+  inline float getE2ePreFloor() const;
+
+  inline float getFloor() const;
+
+  inline float getE2eOut() const;
+
+  inline float getMpcAccel() const;
+
+  inline float getCruiseAccel() const;
+
+  inline float getPlanV4() const;
+
+  inline float getPlanVEnd() const;
+
+  inline  ::uint8_t getExitReason() const;
+
+  inline  ::uint16_t getArms() const;
+
+  inline bool getFailed() const;
+
+private:
+  ::capnp::_::StructReader _reader;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::ToDynamic_;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::_::PointerHelpers;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::List;
+  friend class ::capnp::MessageBuilder;
+  friend class ::capnp::Orphanage;
+};
+
+class LongitudinalPlanSP::LaunchStyle::Builder {
+public:
+  typedef LaunchStyle Builds;
+
+  Builder() = delete;  // Deleted to discourage incorrect usage.
+                       // You can explicitly initialize to nullptr instead.
+  inline Builder(decltype(nullptr)) {}
+  inline explicit Builder(::capnp::_::StructBuilder base): _builder(base) {}
+  inline operator Reader() const { return Reader(_builder.asReader()); }
+  inline Reader asReader() const { return *this; }
+
+  inline ::capnp::MessageSize totalSize() const { return asReader().totalSize(); }
+#if !CAPNP_LITE
+  inline ::kj::StringTree toString() const { return asReader().toString(); }
+#endif  // !CAPNP_LITE
+
+  inline bool getEnabled();
+  inline void setEnabled(bool value);
+
+  inline  ::uint8_t getState();
+  inline void setState( ::uint8_t value);
+
+  inline bool getLatched();
+  inline void setLatched(bool value);
+
+  inline float getTau();
+  inline void setTau(float value);
+
+  inline float getRawAccel();
+  inline void setRawAccel(float value);
+
+  inline float getRawPeak();
+  inline void setRawPeak(float value);
+
+  inline float getE2ePreFloor();
+  inline void setE2ePreFloor(float value);
+
+  inline float getFloor();
+  inline void setFloor(float value);
+
+  inline float getE2eOut();
+  inline void setE2eOut(float value);
+
+  inline float getMpcAccel();
+  inline void setMpcAccel(float value);
+
+  inline float getCruiseAccel();
+  inline void setCruiseAccel(float value);
+
+  inline float getPlanV4();
+  inline void setPlanV4(float value);
+
+  inline float getPlanVEnd();
+  inline void setPlanVEnd(float value);
+
+  inline  ::uint8_t getExitReason();
+  inline void setExitReason( ::uint8_t value);
+
+  inline  ::uint16_t getArms();
+  inline void setArms( ::uint16_t value);
+
+  inline bool getFailed();
+  inline void setFailed(bool value);
+
+private:
+  ::capnp::_::StructBuilder _builder;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::ToDynamic_;
+  friend class ::capnp::Orphanage;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::_::PointerHelpers;
+};
+
+#if !CAPNP_LITE
+class LongitudinalPlanSP::LaunchStyle::Pipeline {
+public:
+  typedef LaunchStyle Pipelines;
+
+  inline Pipeline(decltype(nullptr)): _typeless(nullptr) {}
+  inline explicit Pipeline(::capnp::AnyPointer::Pipeline&& typeless)
+      : _typeless(kj::mv(typeless)) {}
+
+private:
+  ::capnp::AnyPointer::Pipeline _typeless;
+  friend class ::capnp::PipelineHook;
+  template <typename, ::capnp::Kind>
+  friend struct ::capnp::ToDynamic_;
+};
+#endif  // !CAPNP_LITE
+
 class LongitudinalPlanSP::Deprecated::Reader {
 public:
   typedef Deprecated Reads;
@@ -3788,6 +4120,8 @@ public:
 
   inline  ::uint8_t getFca11StrongHold() const;
 
+  inline bool getCruiseDeliveryMap() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -3870,6 +4204,9 @@ public:
 
   inline  ::uint8_t getFca11StrongHold();
   inline void setFca11StrongHold( ::uint8_t value);
+
+  inline bool getCruiseDeliveryMap();
+  inline void setCruiseDeliveryMap(bool value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -4112,6 +4449,8 @@ public:
 
   inline  ::uint8_t getDriveMode() const;
 
+  inline bool getLaunchStyle() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -4180,6 +4519,9 @@ public:
 
   inline  ::uint8_t getDriveMode();
   inline void setDriveMode( ::uint8_t value);
+
+  inline bool getLaunchStyle();
+  inline void setLaunchStyle(bool value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -4847,6 +5189,12 @@ public:
 
   inline  ::uint8_t getFca11CutSource() const;
 
+  inline  ::uint8_t getFca11LatchReason() const;
+
+  inline  ::uint16_t getFca11LatchDetail() const;
+
+  inline bool getFca11DriverThrottle() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -4943,6 +5291,15 @@ public:
 
   inline  ::uint8_t getFca11CutSource();
   inline void setFca11CutSource( ::uint8_t value);
+
+  inline  ::uint8_t getFca11LatchReason();
+  inline void setFca11LatchReason( ::uint8_t value);
+
+  inline  ::uint16_t getFca11LatchDetail();
+  inline void setFca11LatchDetail( ::uint16_t value);
+
+  inline bool getFca11DriverThrottle();
+  inline void setFca11DriverThrottle(bool value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -5202,9 +5559,9 @@ private:
 };
 #endif  // !CAPNP_LITE
 
-class CustomReserved10::Reader {
+class GpsLocationSP::Reader {
 public:
-  typedef CustomReserved10 Reads;
+  typedef GpsLocationSP Reads;
 
   Reader() = default;
   inline explicit Reader(::capnp::_::StructReader base): _reader(base) {}
@@ -5219,6 +5576,24 @@ public:
   }
 #endif  // !CAPNP_LITE
 
+  inline double getLatitude() const;
+
+  inline double getLongitude() const;
+
+  inline float getSpeed() const;
+
+  inline float getBearingDeg() const;
+
+  inline float getHorizontalAccuracy() const;
+
+  inline float getBearingAccuracyDeg() const;
+
+  inline bool getHasFix() const;
+
+  inline bool getGpsOK() const;
+
+  inline bool getFused() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -5231,9 +5606,9 @@ private:
   friend class ::capnp::Orphanage;
 };
 
-class CustomReserved10::Builder {
+class GpsLocationSP::Builder {
 public:
-  typedef CustomReserved10 Builds;
+  typedef GpsLocationSP Builds;
 
   Builder() = delete;  // Deleted to discourage incorrect usage.
                        // You can explicitly initialize to nullptr instead.
@@ -5247,6 +5622,33 @@ public:
   inline ::kj::StringTree toString() const { return asReader().toString(); }
 #endif  // !CAPNP_LITE
 
+  inline double getLatitude();
+  inline void setLatitude(double value);
+
+  inline double getLongitude();
+  inline void setLongitude(double value);
+
+  inline float getSpeed();
+  inline void setSpeed(float value);
+
+  inline float getBearingDeg();
+  inline void setBearingDeg(float value);
+
+  inline float getHorizontalAccuracy();
+  inline void setHorizontalAccuracy(float value);
+
+  inline float getBearingAccuracyDeg();
+  inline void setBearingAccuracyDeg(float value);
+
+  inline bool getHasFix();
+  inline void setHasFix(bool value);
+
+  inline bool getGpsOK();
+  inline void setGpsOK(bool value);
+
+  inline bool getFused();
+  inline void setFused(bool value);
+
 private:
   ::capnp::_::StructBuilder _builder;
   template <typename, ::capnp::Kind>
@@ -5257,9 +5659,9 @@ private:
 };
 
 #if !CAPNP_LITE
-class CustomReserved10::Pipeline {
+class GpsLocationSP::Pipeline {
 public:
-  typedef CustomReserved10 Pipelines;
+  typedef GpsLocationSP Pipelines;
 
   inline Pipeline(decltype(nullptr)): _typeless(nullptr) {}
   inline explicit Pipeline(::capnp::AnyPointer::Pipeline&& typeless)
@@ -7515,6 +7917,84 @@ inline ::capnp::Orphan< ::cereal::LongitudinalPlanSP::NoClose> LongitudinalPlanS
       ::capnp::bounded<5>() * ::capnp::POINTERS));
 }
 
+inline bool LongitudinalPlanSP::Reader::hasGasTrim() const {
+  return !_reader.getPointerField(
+      ::capnp::bounded<6>() * ::capnp::POINTERS).isNull();
+}
+inline bool LongitudinalPlanSP::Builder::hasGasTrim() {
+  return !_builder.getPointerField(
+      ::capnp::bounded<6>() * ::capnp::POINTERS).isNull();
+}
+inline  ::cereal::LongitudinalPlanSP::GasTrim::Reader LongitudinalPlanSP::Reader::getGasTrim() const {
+  return ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::GasTrim>::get(_reader.getPointerField(
+      ::capnp::bounded<6>() * ::capnp::POINTERS));
+}
+inline  ::cereal::LongitudinalPlanSP::GasTrim::Builder LongitudinalPlanSP::Builder::getGasTrim() {
+  return ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::GasTrim>::get(_builder.getPointerField(
+      ::capnp::bounded<6>() * ::capnp::POINTERS));
+}
+#if !CAPNP_LITE
+inline  ::cereal::LongitudinalPlanSP::GasTrim::Pipeline LongitudinalPlanSP::Pipeline::getGasTrim() {
+  return  ::cereal::LongitudinalPlanSP::GasTrim::Pipeline(_typeless.getPointerField(6));
+}
+#endif  // !CAPNP_LITE
+inline void LongitudinalPlanSP::Builder::setGasTrim( ::cereal::LongitudinalPlanSP::GasTrim::Reader value) {
+  ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::GasTrim>::set(_builder.getPointerField(
+      ::capnp::bounded<6>() * ::capnp::POINTERS), value);
+}
+inline  ::cereal::LongitudinalPlanSP::GasTrim::Builder LongitudinalPlanSP::Builder::initGasTrim() {
+  return ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::GasTrim>::init(_builder.getPointerField(
+      ::capnp::bounded<6>() * ::capnp::POINTERS));
+}
+inline void LongitudinalPlanSP::Builder::adoptGasTrim(
+    ::capnp::Orphan< ::cereal::LongitudinalPlanSP::GasTrim>&& value) {
+  ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::GasTrim>::adopt(_builder.getPointerField(
+      ::capnp::bounded<6>() * ::capnp::POINTERS), kj::mv(value));
+}
+inline ::capnp::Orphan< ::cereal::LongitudinalPlanSP::GasTrim> LongitudinalPlanSP::Builder::disownGasTrim() {
+  return ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::GasTrim>::disown(_builder.getPointerField(
+      ::capnp::bounded<6>() * ::capnp::POINTERS));
+}
+
+inline bool LongitudinalPlanSP::Reader::hasLaunchStyle() const {
+  return !_reader.getPointerField(
+      ::capnp::bounded<7>() * ::capnp::POINTERS).isNull();
+}
+inline bool LongitudinalPlanSP::Builder::hasLaunchStyle() {
+  return !_builder.getPointerField(
+      ::capnp::bounded<7>() * ::capnp::POINTERS).isNull();
+}
+inline  ::cereal::LongitudinalPlanSP::LaunchStyle::Reader LongitudinalPlanSP::Reader::getLaunchStyle() const {
+  return ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::LaunchStyle>::get(_reader.getPointerField(
+      ::capnp::bounded<7>() * ::capnp::POINTERS));
+}
+inline  ::cereal::LongitudinalPlanSP::LaunchStyle::Builder LongitudinalPlanSP::Builder::getLaunchStyle() {
+  return ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::LaunchStyle>::get(_builder.getPointerField(
+      ::capnp::bounded<7>() * ::capnp::POINTERS));
+}
+#if !CAPNP_LITE
+inline  ::cereal::LongitudinalPlanSP::LaunchStyle::Pipeline LongitudinalPlanSP::Pipeline::getLaunchStyle() {
+  return  ::cereal::LongitudinalPlanSP::LaunchStyle::Pipeline(_typeless.getPointerField(7));
+}
+#endif  // !CAPNP_LITE
+inline void LongitudinalPlanSP::Builder::setLaunchStyle( ::cereal::LongitudinalPlanSP::LaunchStyle::Reader value) {
+  ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::LaunchStyle>::set(_builder.getPointerField(
+      ::capnp::bounded<7>() * ::capnp::POINTERS), value);
+}
+inline  ::cereal::LongitudinalPlanSP::LaunchStyle::Builder LongitudinalPlanSP::Builder::initLaunchStyle() {
+  return ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::LaunchStyle>::init(_builder.getPointerField(
+      ::capnp::bounded<7>() * ::capnp::POINTERS));
+}
+inline void LongitudinalPlanSP::Builder::adoptLaunchStyle(
+    ::capnp::Orphan< ::cereal::LongitudinalPlanSP::LaunchStyle>&& value) {
+  ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::LaunchStyle>::adopt(_builder.getPointerField(
+      ::capnp::bounded<7>() * ::capnp::POINTERS), kj::mv(value));
+}
+inline ::capnp::Orphan< ::cereal::LongitudinalPlanSP::LaunchStyle> LongitudinalPlanSP::Builder::disownLaunchStyle() {
+  return ::capnp::_::PointerHelpers< ::cereal::LongitudinalPlanSP::LaunchStyle>::disown(_builder.getPointerField(
+      ::capnp::bounded<7>() * ::capnp::POINTERS));
+}
+
 inline  ::cereal::LongitudinalPlanSP::DynamicExperimentalControlDEPRECATED::DynamicExperimentalControlState LongitudinalPlanSP::DynamicExperimentalControlDEPRECATED::Reader::getState() const {
   return _reader.getDataField< ::cereal::LongitudinalPlanSP::DynamicExperimentalControlDEPRECATED::DynamicExperimentalControlState>(
       ::capnp::bounded<0>() * ::capnp::ELEMENTS);
@@ -8427,6 +8907,370 @@ inline void LongitudinalPlanSP::NoClose::Builder::setE2eFinal(float value) {
       ::capnp::bounded<11>() * ::capnp::ELEMENTS, value);
 }
 
+inline bool LongitudinalPlanSP::GasTrim::Reader::getEnabled() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+
+inline bool LongitudinalPlanSP::GasTrim::Builder::getEnabled() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setEnabled(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool LongitudinalPlanSP::GasTrim::Reader::getKeyKnown() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+
+inline bool LongitudinalPlanSP::GasTrim::Builder::getKeyKnown() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setKeyKnown(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool LongitudinalPlanSP::GasTrim::Reader::getAbEnabled() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+
+inline bool LongitudinalPlanSP::GasTrim::Builder::getAbEnabled() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setAbEnabled(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS, value);
+}
+
+inline  ::uint8_t LongitudinalPlanSP::GasTrim::Reader::getArmWanted() const {
+  return _reader.getDataField< ::uint8_t>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+
+inline  ::uint8_t LongitudinalPlanSP::GasTrim::Builder::getArmWanted() {
+  return _builder.getDataField< ::uint8_t>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setArmWanted( ::uint8_t value) {
+  _builder.setDataField< ::uint8_t>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
+}
+
+inline  ::uint8_t LongitudinalPlanSP::GasTrim::Reader::getArmEffective() const {
+  return _reader.getDataField< ::uint8_t>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+
+inline  ::uint8_t LongitudinalPlanSP::GasTrim::Builder::getArmEffective() {
+  return _builder.getDataField< ::uint8_t>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setArmEffective( ::uint8_t value) {
+  _builder.setDataField< ::uint8_t>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Reader::getAskPreTrim() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Builder::getAskPreTrim() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setAskPreTrim(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Reader::getAskPostTrim() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Builder::getAskPostTrim() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setAskPostTrim(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Reader::getTrimState() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<3>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Builder::getTrimState() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<3>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setTrimState(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<3>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Reader::getTrimApplied() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<4>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Builder::getTrimApplied() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<4>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setTrimApplied(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<4>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Reader::getCapFactor() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<5>() * ::capnp::ELEMENTS, 1065353216u);
+}
+
+inline float LongitudinalPlanSP::GasTrim::Builder::getCapFactor() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<5>() * ::capnp::ELEMENTS, 1065353216u);
+}
+inline void LongitudinalPlanSP::GasTrim::Builder::setCapFactor(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<5>() * ::capnp::ELEMENTS, value, 1065353216u);
+}
+
+inline bool LongitudinalPlanSP::LaunchStyle::Reader::getEnabled() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+
+inline bool LongitudinalPlanSP::LaunchStyle::Builder::getEnabled() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setEnabled(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS, value);
+}
+
+inline  ::uint8_t LongitudinalPlanSP::LaunchStyle::Reader::getState() const {
+  return _reader.getDataField< ::uint8_t>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+
+inline  ::uint8_t LongitudinalPlanSP::LaunchStyle::Builder::getState() {
+  return _builder.getDataField< ::uint8_t>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setState( ::uint8_t value) {
+  _builder.setDataField< ::uint8_t>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool LongitudinalPlanSP::LaunchStyle::Reader::getLatched() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+
+inline bool LongitudinalPlanSP::LaunchStyle::Builder::getLatched() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setLatched(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getTau() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getTau() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setTau(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getRawAccel() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getRawAccel() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setRawAccel(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getRawPeak() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<3>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getRawPeak() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<3>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setRawPeak(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<3>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getE2ePreFloor() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<4>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getE2ePreFloor() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<4>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setE2ePreFloor(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<4>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getFloor() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<5>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getFloor() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<5>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setFloor(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<5>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getE2eOut() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<6>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getE2eOut() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<6>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setE2eOut(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<6>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getMpcAccel() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<7>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getMpcAccel() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<7>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setMpcAccel(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<7>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getCruiseAccel() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<8>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getCruiseAccel() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<8>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setCruiseAccel(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<8>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getPlanV4() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<9>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getPlanV4() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<9>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setPlanV4(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<9>() * ::capnp::ELEMENTS, value);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Reader::getPlanVEnd() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<10>() * ::capnp::ELEMENTS);
+}
+
+inline float LongitudinalPlanSP::LaunchStyle::Builder::getPlanVEnd() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<10>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setPlanVEnd(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<10>() * ::capnp::ELEMENTS, value);
+}
+
+inline  ::uint8_t LongitudinalPlanSP::LaunchStyle::Reader::getExitReason() const {
+  return _reader.getDataField< ::uint8_t>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+
+inline  ::uint8_t LongitudinalPlanSP::LaunchStyle::Builder::getExitReason() {
+  return _builder.getDataField< ::uint8_t>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setExitReason( ::uint8_t value) {
+  _builder.setDataField< ::uint8_t>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS, value);
+}
+
+inline  ::uint16_t LongitudinalPlanSP::LaunchStyle::Reader::getArms() const {
+  return _reader.getDataField< ::uint16_t>(
+      ::capnp::bounded<22>() * ::capnp::ELEMENTS);
+}
+
+inline  ::uint16_t LongitudinalPlanSP::LaunchStyle::Builder::getArms() {
+  return _builder.getDataField< ::uint16_t>(
+      ::capnp::bounded<22>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setArms( ::uint16_t value) {
+  _builder.setDataField< ::uint16_t>(
+      ::capnp::bounded<22>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool LongitudinalPlanSP::LaunchStyle::Reader::getFailed() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+
+inline bool LongitudinalPlanSP::LaunchStyle::Builder::getFailed() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS);
+}
+inline void LongitudinalPlanSP::LaunchStyle::Builder::setFailed(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<2>() * ::capnp::ELEMENTS, value);
+}
+
 inline bool LongitudinalPlanSP::Deprecated::Reader::hasDec() const {
   return !_reader.getPointerField(
       ::capnp::bounded<0>() * ::capnp::POINTERS).isNull();
@@ -8917,6 +9761,20 @@ inline void CarParamsSP::Builder::setFca11StrongHold( ::uint8_t value) {
       ::capnp::bounded<9>() * ::capnp::ELEMENTS, value);
 }
 
+inline bool CarParamsSP::Reader::getCruiseDeliveryMap() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<60>() * ::capnp::ELEMENTS);
+}
+
+inline bool CarParamsSP::Builder::getCruiseDeliveryMap() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<60>() * ::capnp::ELEMENTS);
+}
+inline void CarParamsSP::Builder::setCruiseDeliveryMap(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<60>() * ::capnp::ELEMENTS, value);
+}
+
 inline bool CarParamsSP::NeuralNetworkLateralControl::Reader::hasModel() const {
   return !_reader.getPointerField(
       ::capnp::bounded<0>() * ::capnp::POINTERS).isNull();
@@ -9254,6 +10112,20 @@ inline  ::uint8_t CarControlSP::Builder::getDriveMode() {
 inline void CarControlSP::Builder::setDriveMode( ::uint8_t value) {
   _builder.setDataField< ::uint8_t>(
       ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool CarControlSP::Reader::getLaunchStyle() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<16>() * ::capnp::ELEMENTS);
+}
+
+inline bool CarControlSP::Builder::getLaunchStyle() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<16>() * ::capnp::ELEMENTS);
+}
+inline void CarControlSP::Builder::setLaunchStyle(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<16>() * ::capnp::ELEMENTS, value);
 }
 
 inline bool CarControlSP::Param::Reader::hasKey() const {
@@ -10290,6 +11162,48 @@ inline void CarStateSP::Builder::setFca11CutSource( ::uint8_t value) {
       ::capnp::bounded<35>() * ::capnp::ELEMENTS, value);
 }
 
+inline  ::uint8_t CarStateSP::Reader::getFca11LatchReason() const {
+  return _reader.getDataField< ::uint8_t>(
+      ::capnp::bounded<36>() * ::capnp::ELEMENTS);
+}
+
+inline  ::uint8_t CarStateSP::Builder::getFca11LatchReason() {
+  return _builder.getDataField< ::uint8_t>(
+      ::capnp::bounded<36>() * ::capnp::ELEMENTS);
+}
+inline void CarStateSP::Builder::setFca11LatchReason( ::uint8_t value) {
+  _builder.setDataField< ::uint8_t>(
+      ::capnp::bounded<36>() * ::capnp::ELEMENTS, value);
+}
+
+inline  ::uint16_t CarStateSP::Reader::getFca11LatchDetail() const {
+  return _reader.getDataField< ::uint16_t>(
+      ::capnp::bounded<19>() * ::capnp::ELEMENTS);
+}
+
+inline  ::uint16_t CarStateSP::Builder::getFca11LatchDetail() {
+  return _builder.getDataField< ::uint16_t>(
+      ::capnp::bounded<19>() * ::capnp::ELEMENTS);
+}
+inline void CarStateSP::Builder::setFca11LatchDetail( ::uint16_t value) {
+  _builder.setDataField< ::uint16_t>(
+      ::capnp::bounded<19>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool CarStateSP::Reader::getFca11DriverThrottle() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<46>() * ::capnp::ELEMENTS);
+}
+
+inline bool CarStateSP::Builder::getFca11DriverThrottle() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<46>() * ::capnp::ELEMENTS);
+}
+inline void CarStateSP::Builder::setFca11DriverThrottle(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<46>() * ::capnp::ELEMENTS, value);
+}
+
 inline bool LiveMapDataSP::Reader::getSpeedLimitValid() const {
   return _reader.getDataField<bool>(
       ::capnp::bounded<0>() * ::capnp::ELEMENTS);
@@ -10546,6 +11460,132 @@ inline float ModelDataV2SP::Builder::getBlendfulLaneWidth() {
 inline void ModelDataV2SP::Builder::setBlendfulLaneWidth(float value) {
   _builder.setDataField<float>(
       ::capnp::bounded<6>() * ::capnp::ELEMENTS, value);
+}
+
+inline double GpsLocationSP::Reader::getLatitude() const {
+  return _reader.getDataField<double>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+
+inline double GpsLocationSP::Builder::getLatitude() {
+  return _builder.getDataField<double>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+inline void GpsLocationSP::Builder::setLatitude(double value) {
+  _builder.setDataField<double>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS, value);
+}
+
+inline double GpsLocationSP::Reader::getLongitude() const {
+  return _reader.getDataField<double>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+
+inline double GpsLocationSP::Builder::getLongitude() {
+  return _builder.getDataField<double>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS);
+}
+inline void GpsLocationSP::Builder::setLongitude(double value) {
+  _builder.setDataField<double>(
+      ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
+}
+
+inline float GpsLocationSP::Reader::getSpeed() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<4>() * ::capnp::ELEMENTS);
+}
+
+inline float GpsLocationSP::Builder::getSpeed() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<4>() * ::capnp::ELEMENTS);
+}
+inline void GpsLocationSP::Builder::setSpeed(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<4>() * ::capnp::ELEMENTS, value);
+}
+
+inline float GpsLocationSP::Reader::getBearingDeg() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<5>() * ::capnp::ELEMENTS);
+}
+
+inline float GpsLocationSP::Builder::getBearingDeg() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<5>() * ::capnp::ELEMENTS);
+}
+inline void GpsLocationSP::Builder::setBearingDeg(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<5>() * ::capnp::ELEMENTS, value);
+}
+
+inline float GpsLocationSP::Reader::getHorizontalAccuracy() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<6>() * ::capnp::ELEMENTS);
+}
+
+inline float GpsLocationSP::Builder::getHorizontalAccuracy() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<6>() * ::capnp::ELEMENTS);
+}
+inline void GpsLocationSP::Builder::setHorizontalAccuracy(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<6>() * ::capnp::ELEMENTS, value);
+}
+
+inline float GpsLocationSP::Reader::getBearingAccuracyDeg() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<7>() * ::capnp::ELEMENTS);
+}
+
+inline float GpsLocationSP::Builder::getBearingAccuracyDeg() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<7>() * ::capnp::ELEMENTS);
+}
+inline void GpsLocationSP::Builder::setBearingAccuracyDeg(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<7>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool GpsLocationSP::Reader::getHasFix() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<256>() * ::capnp::ELEMENTS);
+}
+
+inline bool GpsLocationSP::Builder::getHasFix() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<256>() * ::capnp::ELEMENTS);
+}
+inline void GpsLocationSP::Builder::setHasFix(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<256>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool GpsLocationSP::Reader::getGpsOK() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<257>() * ::capnp::ELEMENTS);
+}
+
+inline bool GpsLocationSP::Builder::getGpsOK() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<257>() * ::capnp::ELEMENTS);
+}
+inline void GpsLocationSP::Builder::setGpsOK(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<257>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool GpsLocationSP::Reader::getFused() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<258>() * ::capnp::ELEMENTS);
+}
+
+inline bool GpsLocationSP::Builder::getFused() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<258>() * ::capnp::ELEMENTS);
+}
+inline void GpsLocationSP::Builder::setFused(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<258>() * ::capnp::ELEMENTS, value);
 }
 
 }  // namespace

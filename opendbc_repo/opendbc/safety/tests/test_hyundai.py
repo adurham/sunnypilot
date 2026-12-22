@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 from opendbc.testing import parameterized_class
+import functools
 import os
 import random
 import re
 import unittest
+from unittest import mock
 
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from opendbc.car.structs import CarParams
 import opendbc.safety.tests.common as common
+import opendbc.safety.tests.hyundai_common as hyundai_common
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.safety.tests.common import CANPackerSafety
 from opendbc.safety.tests.gas_interceptor_common import GasInterceptorSafetyTest
@@ -16,6 +19,7 @@ from opendbc.safety.tests.hyundai_common import Buttons, HyundaiButtonBase, Hyun
 import numpy as np
 
 from opendbc.can import CANPacker
+from opendbc.can.packer import set_value
 from opendbc.sunnypilot.car import crc8_pedal, create_gas_interceptor_command
 from opendbc.sunnypilot.car.hyundai.gas_interceptor import GAS_INTERCEPTOR_DBC, HYUNDAI_GAS_INTERCEPTOR_THRESHOLD, \
                                                          MAX_INTERCEPTOR_GAS, REMAPPED_IDS, STANDARD_IDS
@@ -59,7 +63,7 @@ def fc_cancel_episode(safety, rx, ems16, clu_raw, brake_msg, period_us=19800, n=
   safety.set_timer(1_000_000)
   rx(brake_msg(False))
   safety.set_controls_allowed(True)
-  safety.set_heartbeat_engaged(True)
+  safety.safety_heartbeat(True)
   safety.clear_self_tx()
   for k in range(n):
     t = 2_000_000 + k * period_us
@@ -89,41 +93,9 @@ _ALL_NON_SCC_HEV_EV_COMBOS = [
    "SAFETY_PARAM": HyundaiSafetyFlags.EV_GAS},
 ]
 ALL_NON_SCC_HEV_EV_COMBOS = [{**p, **lda} for lda in LDA_BUTTON for p in _ALL_NON_SCC_HEV_EV_COMBOS]
-# 4 bit checkusm used in some hyundai messages
-# lives outside the can packer because we never send this msg
-def checksum(msg):
-  addr, dat, bus = msg
 
-  chksum = 0
-  if addr == 0x386:
-    for i, b in enumerate(dat):
-      for j in range(8):
-        # exclude checksum and counter bits
-        if (i != 1 or j < 6) and (i != 3 or j < 6) and (i != 5 or j < 6) and (i != 7 or j < 6):
-          bit = (b >> j) & 1
-        else:
-          bit = 0
-        chksum += bit
-    chksum = (chksum ^ 9) & 0xF
-    ret = bytearray(dat)
-    ret[5] |= (chksum & 0x3) << 6
-    ret[7] |= (chksum & 0xc) << 4
-  else:
-    for i, b in enumerate(dat):
-      if addr in [0x260, 0x421] and i == 7:
-        b &= 0x0F if addr == 0x421 else 0xF0
-      elif addr == 0x394 and i == 6:
-        b &= 0xF0
-      elif addr == 0x394 and i == 7:
-        continue
-      chksum += sum(divmod(b, 16))
-    chksum = (16 - chksum) % 16
-    ret = bytearray(dat)
-    ret[6 if addr == 0x394 else 7] |= chksum << (4 if addr == 0x421 else 0)
-
-  return addr, ret, bus
 @parameterized_class(LDA_BUTTON)
-class TestHyundaiSafety(HyundaiButtonBase, common.CarSafetyTest, common.DriverTorqueSteeringSafetyTest, common.SteerRequestCutSafetyTest):
+class TestHyundaiSafety(hyundai_common.HyundaiButtonBase, common.CarSafetyTest, common.DriverTorqueSteeringSafetyTest, common.SteerRequestCutSafetyTest):
   DBC = "hyundai_can_generated"
   SAFETY_MODEL = CarParams.SafetyModel.hyundai
 
@@ -144,26 +116,21 @@ class TestHyundaiSafety(HyundaiButtonBase, common.CarSafetyTest, common.DriverTo
   MAX_INVALID_STEERING_FRAMES = 2
 
   cnt_gas = 0
-  cnt_speed = 0
-  cnt_brake = 0
-  cnt_cruise = 0
-  cnt_button = 0
 
   SAFETY_PARAM_SP: int = 0
 
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
+    self._safety_param_sp = self.SAFETY_PARAM_SP
     super().setUp()
     self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
 
   def _button_msg(self, buttons, main_button=0, bus=0):
-    values = {"CF_Clu_CruiseSwState": buttons, "CF_Clu_CruiseSwMain": main_button, "CF_Clu_AliveCnt1": self.cnt_button}
-    self.__class__.cnt_button += 1
+    values = {"CF_Clu_CruiseSwState": buttons, "CF_Clu_CruiseSwMain": main_button}
     return self.packer.make_can_msg_safety("CLU11", bus, values)
 
   def test_fc_cancel_never_outside_pedal_mode(self):
@@ -176,7 +143,7 @@ class TestHyundaiSafety(HyundaiButtonBase, common.CarSafetyTest, common.DriverTo
     def ems16(main, active):
       values = {"CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active, "AliveCounter": self.cnt_gas % 4}
       self.__class__.cnt_gas += 1
-      return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
+      return self.packer.make_can_msg_safety("EMS16", 0, values)
 
     def clu_raw(counter):
       par = bin(counter).count("1") & 1
@@ -185,28 +152,21 @@ class TestHyundaiSafety(HyundaiButtonBase, common.CarSafetyTest, common.DriverTo
     self.assertEqual(0, fc_cancel_episode(self.safety, self._rx, ems16, clu_raw, self._user_brake_msg))
 
   def _user_gas_msg(self, gas):
-    values = {"CF_Ems_AclAct": gas, "AliveCounter": self.cnt_gas % 4}
-    self.__class__.cnt_gas += 1
-    return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
+    values = {"CF_Ems_AclAct": gas}
+    return self.packer.make_can_msg_safety("EMS16", 0, values)
 
   def _user_brake_msg(self, brake):
-    values = {"DriverOverride": 2 if brake else random.choice((0, 1, 3)),
-              "AliveCounterTCS": self.cnt_brake % 8}
-    self.__class__.cnt_brake += 1
-    return self.packer.make_can_msg_safety("TCS13", 0, values, fix_checksum=checksum)
+    values = {"DriverOverride": 2 if brake else random.choice((0, 1, 3))}
+    return self.packer.make_can_msg_safety("TCS13", 0, values)
 
   def _speed_msg(self, speed):
-    # safety doesn't scale, so undo the scaling
-    values = {"WHL_SPD_%s" % s: speed * 0.03125 for s in ["FL", "FR", "RL", "RR"]}
-    values["WHL_SPD_AliveCounter_LSB"] = (self.cnt_speed % 16) & 0x3
-    values["WHL_SPD_AliveCounter_MSB"] = (self.cnt_speed % 16) >> 2
-    self.__class__.cnt_speed += 1
-    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values, fix_checksum=checksum)
+    # safety doesn't scale, so undo the scaling. It only reads two wheels
+    values = {"WHL_SPD_%s" % s: speed * 0.03125 for s in ("FL", "RR")}
+    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values)
 
   def _pcm_status_msg(self, enable):
-    values = {"ACCMode": enable, "CR_VSM_Alive": self.cnt_cruise % 16}
-    self.__class__.cnt_cruise += 1
-    return self.packer.make_can_msg_safety("SCC12", self.SCC_BUS, values, fix_checksum=checksum)
+    values = {"ACCMode": enable}
+    return self.packer.make_can_msg_safety("SCC12", self.SCC_BUS, values)
 
   def _torque_driver_msg(self, torque):
     values = {"CR_Mdps_StrColTq": torque}
@@ -219,6 +179,19 @@ class TestHyundaiSafety(HyundaiButtonBase, common.CarSafetyTest, common.DriverTo
   def _acc_state_msg(self, enable):
     values = {"MainMode_ACC": enable}
     return self.packer.make_can_msg_safety("SCC11", self.SCC_BUS, values)
+
+  def test_scc11_acc_main_on(self):
+    longitudinal = bool(self.safety.get_current_safety_param() & HyundaiSafetyFlags.LONG)
+    non_scc = bool(self._safety_param_sp & HyundaiSafetyFlagsSP.NON_SCC)
+    self._rx(self.packer.make_can_msg_safety("SCC11", self.SCC_BUS, {"MainMode_ACC": 1}))
+    self.assertEqual(not (longitudinal or non_scc), self.safety.get_acc_main_on())
+
+  def test_other_gas_msgs_ignored(self):
+    # E_EMS11 shares the gas RX slot, but is only parsed with the EV or hybrid gas flags
+    if self.SAFETY_PARAM & (HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.HYBRID_GAS):
+      raise unittest.SkipTest
+    self.assertTrue(self._rx(self.packer.make_can_msg_safety("E_EMS11", 0, {"Accel_Pedal_Pos": 1, "CR_Vcu_AccPedDep_Pos": 1})))
+    self.assertFalse(self.safety.get_gas_pressed_prev())
 
   def _lkas_button_msg(self, enabled):
     if self.SAFETY_PARAM_SP & HyundaiSafetyFlagsSP.HAS_LDA_BUTTON:
@@ -306,7 +279,6 @@ class TestHyundaiSafetyAltLimits(TestHyundaiSafety):
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiSafetyAltLimits":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
@@ -323,7 +295,6 @@ class TestHyundaiSafetyAltLimits2(TestHyundaiSafety):
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiSafetyAltLimits2":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
@@ -339,7 +310,6 @@ class TestHyundaiSafetyCameraSCC(TestHyundaiSafety):
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiSafetyCameraSCC":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
@@ -363,7 +333,6 @@ class TestHyundaiSafetyFCEV(TestHyundaiSafety):
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiSafetyFCEV":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
@@ -375,22 +344,27 @@ class TestHyundaiSafetyFCEV(TestHyundaiSafety):
     return self.packer.make_can_msg_safety("FCEV_ACCELERATOR", 0, values)
 class TestHyundaiLegacySafety(TestHyundaiSafety):
   SAFETY_MODEL = CarParams.SafetyModel.hyundaiLegacy
+
 class TestHyundaiLegacySafetyEV(TestHyundaiSafety):
   SAFETY_MODEL = CarParams.SafetyModel.hyundaiLegacy
   SAFETY_PARAM = HyundaiSafetyFlags.EV_GAS
 
   def _user_gas_msg(self, gas):
     values = {"Accel_Pedal_Pos": gas}
-    return self.packer.make_can_msg_safety("E_EMS11", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("E_EMS11", 0, values)
+
+
 class TestHyundaiLegacySafetyHEV(TestHyundaiSafety):
   SAFETY_MODEL = CarParams.SafetyModel.hyundaiLegacy
   SAFETY_PARAM = HyundaiSafetyFlags.HYBRID_GAS
 
   def _user_gas_msg(self, gas):
     values = {"CR_Vcu_AccPedDep_Pos": gas}
-    return self.packer.make_can_msg_safety("E_EMS11", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("E_EMS11", 0, values)
+
+
 @parameterized_class(LDA_BUTTON)
-class TestHyundaiLongitudinalSafety(HyundaiLongitudinalBase, TestHyundaiSafety):
+class TestHyundaiLongitudinalSafety(hyundai_common.HyundaiLongitudinalBase, TestHyundaiSafety):
   SAFETY_PARAM = HyundaiSafetyFlags.LONG
 
   TX_MSGS = [[0x340, 0], [0x4F1, 0], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0], [0x4A2, 0], [0x38D, 0], [0x483, 0], [0x7D0, 0]]
@@ -400,22 +374,25 @@ class TestHyundaiLongitudinalSafety(HyundaiLongitudinalBase, TestHyundaiSafety):
   RELAY_MALFUNCTION_ADDRS = {0: (0x340, 0x485, 0x421, 0x420, 0x50A, 0x389)}  # LKAS11, LFAHDA_MFC, SCC12, SCC11, SCC13, SCC14
 
   DISABLED_ECU_UDS_MSG = (0x7D0, 0)
-  DISABLED_ECU_ACTUATION_MSG = (0x421, 0)
 
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiLongitudinalSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
     super().setUp()
     self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
 
-  def _accel_msg(self, accel, aeb_req=False, aeb_decel=0, aeb_stop_req=False):
+  def test_button_sends(self):
+    # buttons aren't restricted with openpilot longitudinal
+    for btn in range(8):
+      self.assertTrue(self._tx(self._button_msg(btn)))
+
+  def _accel_msg(self, accel, aeb_req=False, aeb_decel=0, aeb_stop_req=False, accel_value=None):
     values = {
       "aReqRaw": accel,
-      "aReqValue": accel,
+      "aReqValue": accel if accel_value is None else accel_value,
       "AEB_CmdAct": int(aeb_req),
       "AEB_StopReq": int(aeb_stop_req),
       "CR_VSM_DecCmd": aeb_decel,
@@ -448,6 +425,12 @@ class TestHyundaiLongitudinalSafety(HyundaiLongitudinalBase, TestHyundaiSafety):
     self.assertFalse(self._tx(self._accel_msg(0, aeb_decel=1.0)))
     self.assertFalse(self._tx(self._accel_msg(0, aeb_stop_req=True)))
 
+  def test_accel_signals_checked_independently(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._accel_msg(0, accel_value=0)))
+    self.assertFalse(self._tx(self._accel_msg(0, accel_value=5.0)))
+    self.assertFalse(self._tx(self._accel_msg(5.0, accel_value=0)))
+
   def test_fca11_rule_pinned(self):
     # Pins TODAY's FCA11 rule (outside the FCA11 brake test): only CR_VSM_DecCmd / FCA_CmdAct / CF_VSM_DecCmdAct are
     # blocked; prefill, HBA and StopReq alone pass. FCA11_BRAKE_TEST must not change any of it here: it is ignored
@@ -464,7 +447,7 @@ class TestHyundaiLongitudinalSafety(HyundaiLongitudinalBase, TestHyundaiSafety):
         self.assertFalse(self._tx(self._fca11_msg(fca_aeb_req=True)))
 
 
-class TestHyundaiLongitudinalSafetyCameraSCC(HyundaiLongitudinalBase, TestHyundaiSafety):
+class TestHyundaiLongitudinalSafetyCameraSCC(hyundai_common.HyundaiLongitudinalBase, TestHyundaiSafety):
   SAFETY_PARAM = HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.CAMERA_SCC
 
   TX_MSGS = [[0x340, 0], [0x4F1, 2], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0], [0x4A2, 0]]
@@ -473,13 +456,13 @@ class TestHyundaiLongitudinalSafetyCameraSCC(HyundaiLongitudinalBase, TestHyunda
   RELAY_MALFUNCTION_ADDRS = {0: (0x340, 0x485, 0x421, 0x420, 0x50A, 0x389)}  # LKAS11, LFAHDA_MFC, SCC12, SCC11, SCC13, SCC14
 
   def setUp(self):
+    self._safety_param_sp = HyundaiSafetyFlagsSP.HAS_LDA_BUTTON
     super().setUp()
-    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.HAS_LDA_BUTTON)
 
-  def _accel_msg(self, accel, aeb_req=False, aeb_decel=0, aeb_stop_req=False):
+  def _accel_msg(self, accel, aeb_req=False, aeb_decel=0, aeb_stop_req=False, accel_value=None):
     values = {
       "aReqRaw": accel,
-      "aReqValue": accel,
+      "aReqValue": accel if accel_value is None else accel_value,
       "AEB_CmdAct": int(aeb_req),
       "AEB_StopReq": int(aeb_stop_req),
       "CR_VSM_DecCmd": aeb_decel,
@@ -496,10 +479,13 @@ class TestHyundaiLongitudinalSafetyCameraSCC(HyundaiLongitudinalBase, TestHyunda
     self.assertFalse(self._tx(self._accel_msg(0, aeb_decel=1.0)))
     self.assertFalse(self._tx(self._accel_msg(0, aeb_stop_req=True)))
 
-  def test_tester_present_allowed(self):
-    pass
+  def test_accel_signals_checked_independently(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._accel_msg(0, accel_value=0)))
+    self.assertFalse(self._tx(self._accel_msg(0, accel_value=5.0)))
+    self.assertFalse(self._tx(self._accel_msg(5.0, accel_value=0)))
 
-  def test_disabled_ecu_alive(self):
+  def test_tester_present_allowed(self):
     pass
 @parameterized_class(LDA_BUTTON)
 class TestHyundaiSafetyFCEVLong(TestHyundaiLongitudinalSafety, TestHyundaiSafetyFCEV):
@@ -508,14 +494,13 @@ class TestHyundaiSafetyFCEVLong(TestHyundaiLongitudinalSafety, TestHyundaiSafety
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiSafetyFCEVLong":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
     super().setUp()
     self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
 @parameterized_class(LDA_BUTTON)
-class TestHyundaiLongitudinalESCCSafety(HyundaiLongitudinalBase, TestHyundaiSafety):
+class TestHyundaiLongitudinalESCCSafety(hyundai_common.HyundaiLongitudinalBase, TestHyundaiSafety):
   TX_MSGS = [[0x340, 0], [0x4F1, 0], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0]]
 
   FWD_BLACKLISTED_ADDRS = {2: [0x340, 0x485, 0x420, 0x421, 0x50A, 0x389]}
@@ -524,13 +509,13 @@ class TestHyundaiLongitudinalESCCSafety(HyundaiLongitudinalBase, TestHyundaiSafe
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiLongitudinalESCCSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
     self.packer = CANPackerSafety("hyundai_can_generated")
     self.safety = libsafety_py.libsafety
-    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.ESCC | self.SAFETY_PARAM_SP)
+    self._safety_param_sp = HyundaiSafetyFlagsSP.ESCC | self.SAFETY_PARAM_SP
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, HyundaiSafetyFlags.LONG)
     self.safety.init_tests()
 
@@ -547,39 +532,36 @@ class TestHyundaiLongitudinalESCCSafety(HyundaiLongitudinalBase, TestHyundaiSafe
 
   def test_tester_present_allowed(self):
     pass
-
-  def test_disabled_ecu_alive(self):
-    pass
 @parameterized_class(LDA_BUTTON)
 class TestHyundaiNonSCCSafety(TestHyundaiSafety):
 
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiNonSCCSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
     self.packer = CANPackerSafety("hyundai_can_generated")
     self.safety = libsafety_py.libsafety
-    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | self.SAFETY_PARAM_SP)
+    self._safety_param_sp = HyundaiSafetyFlagsSP.NON_SCC | self.SAFETY_PARAM_SP
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
     self.safety.init_tests()
 
   def _pcm_status_msg(self, enable):
     values = {"CRUISE_LAMP_S": enable, "AliveCounter": self.cnt_gas % 4}
     self.__class__.cnt_gas += 1
-    return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("EMS16", 0, values)
 
   def _acc_state_msg(self, enable):
     values = {"CRUISE_LAMP_M": enable, "AliveCounter": self.cnt_gas % 4}
     self.__class__.cnt_gas += 1
-    return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("EMS16", 0, values)
 
   def _user_gas_msg(self, gas: float, controls_allowed: bool = True):
     values = {"CF_Ems_AclAct": gas, "CRUISE_LAMP_M": 1, "CRUISE_LAMP_S": controls_allowed, "AliveCounter": self.cnt_gas % 4}
     self.__class__.cnt_gas += 1
-    return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("EMS16", 0, values)
 
   def test_allow_engage_with_gas_pressed(self):
     self._rx(self._user_gas_msg(1, self.safety.get_controls_allowed()))
@@ -628,14 +610,15 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiNonSCCGasInterceptorSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
     self.packer = CANPackerSafety("hyundai_can_generated")
     self.pedal_packer = CANPackerSafety(GAS_INTERCEPTOR_DBC)
     self.safety = libsafety_py.libsafety
-    self.safety.set_current_safety_param_sp(self._pedal_sp())
+    # upstream's _reset_safety_hooks() re-applies self._safety_param_sp (c9f9841e); at B6 the fork bits survived it
+    self._safety_param_sp = self._pedal_sp()
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
     self.safety.init_tests()
 
@@ -701,14 +684,16 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
       dat = bytearray(dat)
       dat[5] = crc8_pedal(dat[:5]) ^ (0xFF if bad_checksum else 0)
       return addr, dat, bus
-    return self.pedal_packer.make_can_msg_safety(ids.sensor_msg, 0, values, fix_checksum=fix_checksum)
+    # upstream removed make_can_msg_safety(fix_checksum=) (#3828): pack, set the pedal CRC8 byte, wrap
+    addr, dat, bus = fix_checksum(self.pedal_packer.make_can_msg(ids.sensor_msg, 0, values))
+    return libsafety_py.make_CANPacket(addr, bus, dat)
 
   # *** EMS16 in pedal mode: factory cruise MAIN (CRUISE_LAMP_M) is a lockout, not openpilot's main switch ***
 
   def _ems16(self, main=False, active=False, gas=0):
     values = {"CF_Ems_AclAct": gas, "CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active, "AliveCounter": self.cnt_gas % 4}
     self.__class__.cnt_gas += 1
-    return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("EMS16", 0, values)
 
   def _user_gas_msg(self, gas: float, controls_allowed: bool = True):
     # factory cruise MAIN off (the normal pedal-long state); EMS16 gas is ignored in this mode anyway
@@ -1141,6 +1126,129 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
     # a corrupt frame is not parsed
     self.assertEqual(0, self.safety.get_gas_interceptor_prev())
 
+  # *** upstream's generic RX-check tests (common.py test_rx_checksum / _counter / _quality_flag / _reads_only_signal_bits,
+  # new at c9f9841e) build every RX-checked msg from self.packer = hyundai_can_generated. The pedal GAS_SENSOR check
+  # (HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK in modes/hyundai.h) is a msg of the PEDAL DBC, and its checksum is the pedal CRC8
+  # (hyundai_interceptor_crc8 == crc8_pedal), which the packer does not compute. So the generic tests run over every
+  # other RX check of this mode (_rx_check_builders below), and the pedal check gets the same properties from the pedal
+  # DBC (test_pedal_rx_*). S2B-4 (R2 S-3): harness fix, test code only. ***
+
+  def _pedal_rx_check(self):
+    """(index, msg check) of the pedal sensor RX check: exactly one per mode, the active dialect's sensor, no alternative"""
+    cfg = self.safety.safety_a.setup.current_safety_config
+    pedal_addrs = (STANDARD_IDS.sensor_addr, REMAPPED_IDS.sensor_addr)
+    found = [(i, m) for i in range(cfg.rx_checks_len) for m in cfg.rx_checks[i].msg if m.addr in pedal_addrs]
+    self.assertEqual(1, len(found), [(i, hex(m.addr)) for i, m in found])
+    i, m = found[0]
+    self.assertEqual(self.PEDAL_IDS.sensor_addr, m.addr)
+    self.assertEqual([m.addr], [x.addr for x in cfg.rx_checks[i].msg if x.addr != 0])
+    return i, m
+
+  def _rx_check_builders(self):
+    # upstream's builder (common.py CarSafetyTest._rx_check_builders), minus the pedal check (pedal DBC, see above)
+    pedal_i, _ = self._pedal_rx_check()
+    cfg = self.safety.safety_a.setup.current_safety_config
+    builders = []
+    for i in range(cfg.rx_checks_len):
+      if i == pedal_i:
+        continue
+      msgs = [m for m in cfg.rx_checks[i].msg if m.addr in self.packer.dbc.addr_to_msg]
+      self.assertTrue(msgs, f"RX check {i}: none of its msgs are in {self.DBC}")
+      builders += [(i, m, functools.partial(self._rx_check_msg, m.addr, m.bus)) for m in msgs]
+    return builders
+
+  def test_rx_check_builders_cover_all_but_the_pedal(self):
+    # guards the override: every RX check of the mode is exercised by the generic tests except exactly the pedal one
+    pedal_i, _ = self._pedal_rx_check()
+    covered = {i for i, _, _ in self._rx_check_builders()}
+    self.assertEqual(set(range(self.safety.get_rx_checks_len())) - {pedal_i}, covered)
+
+  def _pedal_frame(self, dat) -> bytearray:
+    """dat with the pedal CRC8 in byte 5 (the pedal DBC's PEDAL_CHECKSUM)"""
+    out = bytearray(dat)
+    out[5] = crc8_pedal(out[:5])
+    return out
+
+  def test_pedal_rx_checksum(self):
+    # test_rx_checksum for the pedal check: the C CRC8 agrees with crc8_pedal on every bit flip of a random frame and of
+    # its complement, and a frame failing it fails RX (disengages, changes nothing but the RX status and the MADS edges)
+    i, m = self._pedal_rx_check()
+    self.assertFalse(m.ignore_checksum)
+    rand = random.Random(m.addr).randbytes(m.len)
+    for dat in (self._pedal_frame(rand), self._pedal_frame(bytes(b ^ 0xFF for b in rand))):
+      self._reset_safety_hooks()
+      self.assertTrue(self._rx(libsafety_py.make_CANPacket(m.addr, m.bus, bytes(dat))))
+      self.assertTrue(self.safety.safety_a.state.rx_status[i].valid_checksum)
+      for byte in range(m.len):
+        for bit in range(8):
+          err_msg = f"{m.addr=:#x} {m.bus=} {byte=} {bit=}"
+          flipped = bytearray(dat)
+          flipped[byte] ^= 1 << bit
+          valid = crc8_pedal(flipped[:5]) == flipped[5]
+          msg = libsafety_py.make_CANPacket(m.addr, m.bus, bytes(flipped))
+          self._reset_safety_hooks()
+          if valid:
+            self._rx(msg)
+          else:
+            self.assertTrue(self._rx_invalid(msg, err_msg), err_msg)
+          self.assertEqual(valid, self.safety.safety_a.state.rx_status[i].valid_checksum, err_msg)
+
+  def test_pedal_rx_counter(self):
+    # test_rx_counter for the pedal check: a PEDAL_COUNTER sequence with rollover is valid; replayed or skipped counters
+    # fail RX from the MAX_WRONG_COUNTERS'th on, and valid frames recover
+    i, m = self._pedal_rx_check()
+    self.assertFalse(m.ignore_counter)
+    self.assertEqual(15, m.max_counter)
+    build = functools.partial(self._interceptor_user_gas, 0)
+    self._reset_safety_hooks()
+    for n in range(m.max_counter + 2):
+      msg = build()
+      self.assertTrue(self._rx(msg), f"frame {n}")
+      if n > 0:  # the first frame's counter has nothing to follow
+        self.assertEqual(0, self.safety.safety_a.state.rx_status[i].wrong_counters, f"frame {n}")
+    for name in ("replay", "skip"):
+      for n in range(common.MAX_WRONG_COUNTERS + 1):
+        if name == "skip":
+          build()
+          msg = build()
+        err_msg = f"{name} {n}"
+        if n < common.MAX_WRONG_COUNTERS - 1:
+          self.assertTrue(self._rx(msg), err_msg)
+        else:
+          self.assertTrue(self._rx_invalid(msg, err_msg), err_msg)
+      for n in range(common.MAX_WRONG_COUNTERS):
+        self.assertTrue(self._rx(build()), f"{name} recovery {n}")
+
+  def test_pedal_rx_reads_only_signal_bits(self):
+    # test_rx_reads_only_signal_bits for the pedal check (pedal DBC): the bits outside its signals, in the frame and past
+    # its length, change nothing, whatever they hold
+    i, m = self._pedal_rx_check()
+    msg = self._interceptor_user_gas(0)  # keep the packet alive while reading its data
+    dat = bytes(msg[0].data)[:m.len]
+    sigs = self.pedal_packer.dbc.addr_to_msg[m.addr].sigs.values()
+    signal_bits = bytearray(m.len)
+    for sig in sigs:
+      set_value(signal_bits, sig, (1 << sig.size) - 1)
+    noisy_dat = self._pedal_frame(bytearray(byte | (~mask & 0xFF) for byte, mask in zip(dat, signal_bits, strict=True)))
+    # sunnypilot fork 0068 (B6 semantics): a mode set keeps the MADS state, so both frames start from ONE reset's state
+    # (as in common.py's test_rx_reads_only_signal_bits); the comparison is unchanged
+    self._reset_safety_hooks()
+    start = (common.state_buffer("safety_a")[:], common.state_buffer("safety_b")[:])
+    states = []
+    for frame, fill in ((dat, 0x00), (bytes(noisy_dat), 0xFF)):
+      common.state_buffer("safety_a")[:] = start[0]
+      common.state_buffer("safety_b")[:] = start[1]
+      self.assertTrue(self._rx(libsafety_py.make_CANPacket(m.addr, m.bus, frame, fill)), f"{fill=:#x}")
+      states.append(common.state_buffer("safety_a")[:])
+    self.assertEqual(states[0], states[1])
+
+  def test_pedal_rx_quality_flag(self):
+    # test_rx_quality_flag skips RX checks with ignore_quality_flag: the pedal check is one (GAS_SENSOR carries no
+    # quality-flag signal), so the generic test has nothing to vary for it
+    _, m = self._pedal_rx_check()
+    self.assertTrue(m.ignore_quality_flag)
+    self.assertNotIn(self.pedal_packer.dbc.addr_to_msg[m.addr].name, self.RX_QUALITY_FLAGS)
+
   # *** mode gating ***
 
   def test_pedal_blocked_without_sp_flag(self):
@@ -1192,8 +1300,9 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
     """A CLUSTER CLU11 with the real byte layout (route 128: e.g. 00 00 7a 01): CruiseSwState bits 0-2, CruiseSwMain bit 3,
     ParityBit1 bit 5 (parity over bits 0-3 + AliveCnt1), VanzDecimal bits 6-7, Vanz bytes 1-2, AliveCnt1 byte 3 hi."""
     if counter is None:
-      counter = self.__class__.cnt_button & 0xF
-      self.__class__.cnt_button += 1
+      # the packer's CLU11 counter sequence, shared with _button_msg (upstream #3828 dropped cnt_button)
+      counter = self.packer.counters.get(0x4F1, 0)
+      self.packer.counters[0x4F1] = (counter + 1) % 16
     b0 = (b0_hi & 0xC0) | (button & 7) | ((main & 1) << 3)
     par = (bin(b0 & 0xF).count("1") + bin(counter).count("1")) & 1
     b0 |= (par ^ (0 if good_parity else 1)) << 5
@@ -1242,7 +1351,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
     self._rx(self._user_brake_msg(False))
     self._rx(self._ems16())
     self.safety.set_controls_allowed(True)
-    self.safety.set_heartbeat_engaged(True)
+    self.safety.safety_heartbeat(True)
     self.safety.clear_self_tx()
 
   def test_fc_cancel_parity_matches_real_cluster_frames(self):
@@ -1299,7 +1408,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
       self.setUp()
       self._fc_engage()
       self.safety.set_controls_allowed(controls_allowed)
-      self.safety.set_heartbeat_engaged(heartbeat)
+      self.safety.safety_heartbeat(heartbeat)
       self._fc_drive(150, 2_000_000)
       self.assertEqual(0, self.safety.get_self_tx_count(), (controls_allowed, heartbeat))
 
@@ -1357,7 +1466,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
       self.assertGreaterEqual(b[0] - a[-1], 400_000)
     # re-engaging openpilot while the same factory episode is still on does not restart it (bounded per episode)
     self.safety.set_controls_allowed(True)
-    self.safety.set_heartbeat_engaged(True)
+    self.safety.safety_heartbeat(True)
     self._fc_drive(100, 9_000_000)
     self.assertEqual(12, self.safety.get_self_tx_count())
 
@@ -1395,7 +1504,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
     self.safety.set_timer(2_100_000)
     self._rx(self._ems16(main=True, active=False))
     self.safety.set_controls_allowed(True)
-    self.safety.set_heartbeat_engaged(True)
+    self.safety.safety_heartbeat(True)
     self._fc_drive(3, 3_000_000, active=True, main=True)
     self.assertEqual(n1 + 3, self.safety.get_self_tx_count())
 
@@ -1615,13 +1724,14 @@ class TestHyundaiNonSCCFCA11BrakeTestSafety(TestHyundaiNonSCCSafety):
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiNonSCCFCA11BrakeTestSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
     self.packer = CANPackerSafety("hyundai_can_generated")
     self.safety = libsafety_py.libsafety
-    self.safety.set_current_safety_param_sp(self._test_sp())
+    # upstream's _reset_safety_hooks() re-applies self._safety_param_sp (c9f9841e); at B6 the fork bits survived it
+    self._safety_param_sp = self._test_sp()
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
     self.safety.init_tests()
 
@@ -1766,6 +1876,25 @@ class TestHyundaiNonSCCFCA11BrakeTestSafety(TestHyundaiNonSCCSafety):
   def test_realtime_limits(self):
     pass
 
+  # sunnypilot's generic MADS test (mads_common.py, new at c9f9841e) expects LKAS11 accepted under controls_allowed and
+  # under the lateral-only MADS engagement: not applicable, LKAS11 is never transmittable in this mode (TX list = CLU11 +
+  # FCA11). test_lkas_tx_rejected_mads_lateral pins the mode's own contract for the MADS lateral flag. S2B-4 (R2 S-3).
+  @unittest.skip("LKAS11 not in the FCA11 test TX list (see test_lkas_tx_rejected, test_lkas_tx_rejected_mads_lateral)")
+  def test_controls_allowed_lateral_steering(self):
+    pass
+
+  def test_lkas_tx_rejected_mads_lateral(self):
+    # no engagement opens an LKAS11 / LFAHDA_MFC path in test mode, the MADS lateral-only engagement included
+    for controls_allowed, controls_allowed_lateral in ((True, False), (False, True), (True, True), (False, False)):
+      with self.subTest(controls_allowed=controls_allowed, controls_allowed_lateral=controls_allowed_lateral):
+        self.safety.set_mads_params(True, False, False)
+        self.safety.set_controls_allowed(controls_allowed)
+        self.safety.set_controls_allowed_lateral(controls_allowed_lateral)
+        self.assertEqual(controls_allowed_lateral, self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self._tx(self._torque_cmd_msg(0, steer_req=0)))
+        self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+        self.assertFalse(self._tx(common.make_msg(0, 0x485, 4)))
+
   def test_test_bit_overrides_gas_interceptor(self):
     for dialect in (0, HyundaiSafetyFlagsSP.GAS_INTERCEPTOR_REMAPPED):
       self.safety.set_current_safety_param_sp(self._test_sp() | HyundaiSafetyFlagsSP.GAS_INTERCEPTOR | dialect)
@@ -1812,7 +1941,7 @@ class TestHyundaiNonSCCFCA11BrakeTestSafety(TestHyundaiNonSCCSafety):
     def ems16(main, active):
       values = {"CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active, "AliveCounter": self.cnt_gas % 4}
       self.__class__.cnt_gas += 1
-      return self.packer.make_can_msg_safety("EMS16", 0, values, fix_checksum=checksum)
+      return self.packer.make_can_msg_safety("EMS16", 0, values)
 
     def clu_raw(counter):
       par = bin(counter).count("1") & 1
@@ -1901,7 +2030,6 @@ class TestHyundaiNonSCCFCA11RollingTestSafety(TestHyundaiNonSCCFCA11BrakeTestSaf
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiNonSCCFCA11RollingTestSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
@@ -1918,10 +2046,7 @@ class TestHyundaiNonSCCFCA11RollingTestSafety(TestHyundaiNonSCCFCA11BrakeTestSaf
   def _wheel_msg(self, fl, fr=None, rl=None, rr=None):
     vals = {"FL": fl, "FR": fl if fr is None else fr, "RL": fl if rl is None else rl, "RR": fl if rr is None else rr}
     values = {"WHL_SPD_%s" % k: v * 0.03125 for k, v in vals.items()}
-    values["WHL_SPD_AliveCounter_LSB"] = (self.cnt_speed % 16) & 0x3
-    values["WHL_SPD_AliveCounter_MSB"] = (self.cnt_speed % 16) >> 2
-    self.__class__.cnt_speed += 1
-    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values)
 
   def _open_window(self, speed_raw=None):
     self.assertTrue(self._rx(self._user_brake_msg(False)))
@@ -1948,6 +2073,21 @@ class TestHyundaiNonSCCFCA11RollingTestSafety(TestHyundaiNonSCCFCA11BrakeTestSaf
   def test_enable_control_allowed_with_manual_mads_button_state(self):
     self._rearm()
     super().test_enable_control_allowed_with_manual_mads_button_state()
+
+  # generic tests new at c9f9841e that also assume a silent setUp (this setUp opens the window: EMS16 with CRUISE_LAMP_M=1
+  # sets acc_main_on, and RX-checked frames set msg_seen): run them from a fresh arm. S2B-4 (R2 S-3).
+  def test_rx_checks_unused_msgs(self):
+    self._rearm()
+    super().test_rx_checks_unused_msgs()
+
+  def test_scc11_acc_main_on(self):
+    self._rearm()
+    super().test_scc11_acc_main_on()
+
+  def test_mads_inputs_ignored_on_other_bus(self):
+    # the generic test calls self.setUp() before every subtest: make that a fresh arm, for this test only
+    with mock.patch.object(self, "setUp", self._rearm):
+      super().test_mads_inputs_ignored_on_other_bus()
 
   # *** the window ***
 
@@ -2520,7 +2660,6 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiFca11LongSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
@@ -2531,17 +2670,16 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
 
   def _engage(self, controls=True, heartbeat=True):
     self.safety.set_controls_allowed(controls)
-    self.safety.set_heartbeat_engaged(heartbeat)
+    self.safety.safety_heartbeat(heartbeat)
 
   # 0036: TCS13 FCA_ACK (18) / StandStill (47) on every TCS13 this class sends. (0, 0) by default, so every pre-0036 test
   # sends exactly the frame it always did; the stop-hold tests set (1, 1) = the ESC executing our brake at its standstill.
   esc_hold = (0, 0)
 
   def _user_brake_msg(self, brake):
-    values = {"DriverOverride": 2 if brake else random.choice((0, 1, 3)), "AliveCounterTCS": self.cnt_brake % 8,
+    values = {"DriverOverride": 2 if brake else random.choice((0, 1, 3)),
               "FCA_ACK": self.esc_hold[0], "StandStill": self.esc_hold[1]}
-    self.__class__.cnt_brake += 1
-    return self.packer.make_can_msg_safety("TCS13", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("TCS13", 0, values)
 
   def _gear_msg(self, gear):
     return self.packer.make_can_msg_safety("LVR12", 0, {"CF_Lvr_Gear": gear})
@@ -2549,10 +2687,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
   def _wheel_msg(self, fl, fr=None, rl=None, rr=None):
     vals = {"FL": fl, "FR": fl if fr is None else fr, "RL": fl if rl is None else rl, "RR": fl if rr is None else rr}
     values = {"WHL_SPD_%s" % k: v * 0.03125 for k, v in vals.items()}
-    values["WHL_SPD_AliveCounter_LSB"] = (self.cnt_speed % 16) & 0x3
-    values["WHL_SPD_AliveCounter_MSB"] = (self.cnt_speed % 16) >> 2
-    self.__class__.cnt_speed += 1
-    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values)
 
   def _open_window(self, speed_raw=None):
     # a complete window implies the production gate: openpilot engaged (controls_allowed + heartbeat)
@@ -3171,6 +3306,8 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
     _, _, refusals = self._stream(t, 4000)
     self.assertEqual([], refusals)
 
+  # 0064 (test drift since 0023 raised HYUNDAI_FCA11_LONG_MAX_DEC 30 -> 46; failed identically on B6): F3-F6 assert
+  # the cap by name. 30 stays where it is only a level (a release from the cap, or any level a gate must refuse).
   def test_f3_churn_reopen_after_passive_restarts_the_onset(self):
     """F3 (the companion rule): actuate at 30 -> accepted passive -> a reopen requesting 30 is REFUSED, and so is
     anything above RATE_STEP; a reopen at RATE_STEP (4) is accepted, then the legal +4/20 ms slew climbs back to 30.
@@ -3180,7 +3317,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
     self._rearm()
     self._open_window()
     t, last, refusals = self._stream(1000000, 500)
-    self.assertEqual((30, []), (last, refusals))
+    self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
     t += self.PERIOD_MS * 1000
     self.safety.set_timer(t)
     self.assertTrue(self._tx(self._fca11()))                       # accepted passive
@@ -3191,7 +3328,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
       self.assertFalse(self._tx(self._brake_cmd(dec)), f"reopen at {dec} after a passive frame must be refused")
     self.assertTrue(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP)))
     _, last, refusals = self._stream(t + self.PERIOD_MS * 1000, 200, start_dec=HYUNDAI_FCA11_LONG_RATE_STEP)
-    self.assertEqual((30, []), (last, refusals))
+    self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
 
   def test_f3_churn_alternating_passive_never_exceeds_onset(self):
     """F3: alternating passive / actuating frames can never climb: each reopen is capped at RATE_STEP again."""
@@ -3217,11 +3354,11 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
         self._rearm()
         self._open_window()
         t, last, refusals = self._stream(1000000, 500)
-        self.assertEqual((30, []), (last, refusals))
+        self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
         self.safety.set_timer(t + gap_us)
         self._feed_inputs()
         self.assertEqual(not held_ok, self.safety.safety_fwd_hook(2, 0x38D) == 0)   # camera forwarded iff stale
-        self.assertEqual(held_ok, self._tx(self._brake_cmd(30)))
+        self.assertEqual(held_ok, self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_MAX_DEC)))
         if not held_ok:
           self.assertFalse(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP + 1)))
           self.assertTrue(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP)))
@@ -3234,7 +3371,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
     faults = {
       "brake_press": lambda: self._rx(self._user_brake_msg(True)),
       "cruise_cancel": lambda: self._rx(self._button_msg(Buttons.CANCEL)),
-      "heartbeat_loss": lambda: self.safety.set_heartbeat_engaged(False),
+      "heartbeat_loss": lambda: self.safety.safety_heartbeat(False),
       "controls_lost": lambda: self.safety.set_controls_allowed(False),
       "gear_n": lambda: self._rx(self._gear_msg(6)),
       "gear_r": lambda: self._rx(self._gear_msg(7)),
@@ -3245,7 +3382,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
         self._rearm()
         self._open_window()
         t, last, refusals = self._stream(1000000, 10000)
-        self.assertEqual((30, []), (last, refusals), "the stream must be live and accepted at 10 s")
+        self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals), "the stream must be live and accepted at 10 s")
         t += self.PERIOD_MS * 1000
         self.safety.set_timer(t)
         self._feed_inputs()
@@ -3260,7 +3397,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
         self._rearm()
         self._open_window()
         t, last, refusals = self._stream(1000000, 10000)
-        self.assertEqual((30, []), (last, refusals))
+        self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
         for k in range(1, 7):                                   # 6 more host frames (120 ms) with `stale` withheld
           self.safety.set_timer(t + k * self.PERIOD_MS * 1000)
           for name, f in feeds.items():
@@ -3306,13 +3443,13 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
     self._rearm()
     self._open_window()
     t, last, _ = self._stream(1000000, 300)
-    self.assertEqual(30, last)
-    self.assertFalse(self._tx(self._brake_cmd(31)))
+    self.assertEqual(HYUNDAI_FCA11_LONG_MAX_DEC, last)
+    self.assertFalse(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_MAX_DEC + 1)))
     self.assertTrue(self._tx(self._brake_cmd(2)))                 # immediate release
     self.assertFalse(self._tx(self._brake_cmd(2 + HYUNDAI_FCA11_LONG_RATE_STEP + 1)))
     self.assertTrue(self._tx(self._brake_cmd(2 + HYUNDAI_FCA11_LONG_RATE_STEP)))
     self.assertTrue(self._tx(self._fca11()))                       # passive mid-stream
-    self.assertFalse(self._tx(self._brake_cmd(31)))
+    self.assertFalse(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_MAX_DEC + 1)))
     self.assertTrue(self._tx(self._fca11()))                       # passive after a refusal
     self._engage(False, False)
     self.assertTrue(self._tx(self._fca11()))                       # passive while disengaged
@@ -3331,7 +3468,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
         self._open_window()
         self._rx(self._cam_fca11())
         t, last, refusals = self._stream(1000000, 10000)
-        self.assertEqual((30, []), (last, refusals))
+        self.assertEqual((HYUNDAI_FCA11_LONG_MAX_DEC, []), (last, refusals))
         self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x38D))   # our stream owns the ESC
         self._rx(self._cam_fca11(**{field: val}))                    # the camera's own request
         self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x38D))
@@ -4216,14 +4353,14 @@ class TestHyundaiNonSCCCN7SteerRampSafety(TestHyundaiNonSCCSafety):
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiNonSCCCN7SteerRampSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
     self.packer = CANPackerSafety("hyundai_can_generated")
     self.safety = libsafety_py.libsafety
-    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.CN7_STEER_RAMP |
-                                            self.SAFETY_PARAM_SP)
+    # upstream's _reset_safety_hooks() re-applies self._safety_param_sp (c9f9841e); at B6 the fork bits survived it
+    self._safety_param_sp = HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.CN7_STEER_RAMP | self.SAFETY_PARAM_SP
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
     self.safety.init_tests()
 
@@ -4326,13 +4463,13 @@ class TestHyundaiNonSCCSafety_HEV_EV(TestHyundaiSafety):
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiNonSCCSafety_HEV_EV":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
     self.packer = CANPackerSafety("hyundai_can_generated")
     self.safety = libsafety_py.libsafety
-    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | self.SAFETY_PARAM_SP)
+    self._safety_param_sp = HyundaiSafetyFlagsSP.NON_SCC | self.SAFETY_PARAM_SP
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, self.SAFETY_PARAM)
     self.safety.init_tests()
 
@@ -4346,7 +4483,7 @@ class TestHyundaiNonSCCSafety_HEV_EV(TestHyundaiSafety):
 
   def _user_gas_msg(self, gas):
     values = {self.GAS_MSG[1]: gas}
-    return self.packer.make_can_msg_safety(self.GAS_MSG[0], 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety(self.GAS_MSG[0], 0, values)
 
 
 @parameterized_class(LDA_BUTTON)
@@ -4367,7 +4504,6 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestHyundaiNonSCCLkasParkTestSafety":
-      cls.safety = None
       raise unittest.SkipTest
 
   def setUp(self):
@@ -4376,7 +4512,9 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
     # arm at T0 WITHOUT a second set_safety_hooks after init_tests (that would reset safety_mode_cnt and mute the relay
     # check, see test_relay_check_kept); init_tests zeroes the timer, so put it back to the arm time
     self.safety.set_timer(self.T0)
-    self.safety.set_current_safety_param_sp(self._test_sp())
+    # upstream's _reset_safety_hooks() re-applies self._safety_param_sp (c9f9841e); at B6 the fork bits survived it
+    self._safety_param_sp = self._test_sp()
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
     self.safety.init_tests()
     self.safety.set_timer(self.T0)
@@ -4393,6 +4531,21 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
   def test_enable_control_allowed_with_manual_mads_button_state(self):
     self._rearm()
     super().test_enable_control_allowed_with_manual_mads_button_state()
+
+  # generic tests new at c9f9841e that also assume a silent setUp (this setUp parks the car: EMS16 with CRUISE_LAMP_M=1
+  # sets acc_main_on, and RX-checked frames set msg_seen): run them from a fresh arm. S2B-4 (R2 S-3).
+  def test_rx_checks_unused_msgs(self):
+    self._rearm()
+    super().test_rx_checks_unused_msgs()
+
+  def test_scc11_acc_main_on(self):
+    self._rearm()
+    super().test_scc11_acc_main_on()
+
+  def test_mads_inputs_ignored_on_other_bus(self):
+    # the generic test calls self.setUp() before every subtest: make that a fresh arm, for this test only
+    with mock.patch.object(self, "setUp", self._rearm):
+      super().test_mads_inputs_ignored_on_other_bus()
 
   def test_button_sends(self):
     # CLU11 is NOT in this mode's TX list: no button frame of any kind, whatever controls_allowed / cruise state
@@ -4414,10 +4567,7 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
   def _wheel_msg(self, fl, fr=None, rl=None, rr=None):
     vals = {"FL": fl, "FR": fl if fr is None else fr, "RL": fl if rl is None else rl, "RR": fl if rr is None else rr}
     values = {"WHL_SPD_%s" % k: v * 0.03125 for k, v in vals.items()}
-    values["WHL_SPD_AliveCounter_LSB"] = (self.cnt_speed % 16) & 0x3
-    values["WHL_SPD_AliveCounter_MSB"] = (self.cnt_speed % 16) >> 2
-    self.__class__.cnt_speed += 1
-    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values, fix_checksum=checksum)
+    return self.packer.make_can_msg_safety("WHL_SPD11", 0, values)
 
   def _sas_msg(self, angle_deg):
     # SAS11 is 6 bytes on the car (the DBC says 5): pad, exactly as the real frame arrives
@@ -4501,6 +4651,37 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
         self._park()
         self.safety.set_controls_allowed(ca)
         self.assertTrue(self._tx(self._lkas(3)))
+
+  def test_independent_of_mads_lateral(self):
+    # the same contract for the MADS lateral-only engagement: the parked rules alone decide (S2B-4, R2 S-3)
+    for ca, lateral in ((True, False), (False, True), (True, True), (False, False)):
+      with self.subTest(controls_allowed=ca, controls_allowed_lateral=lateral):
+        self._rearm()
+        self._park()
+        self.safety.set_mads_params(True, False, False)
+        self.safety.set_controls_allowed(ca)
+        self.safety.set_controls_allowed_lateral(lateral)
+        self.assertEqual(lateral, self.safety.get_controls_allowed_lateral())
+        self.assertTrue(self._tx(self._lkas(3)))
+
+  def test_refusals_independent_of_engagement(self):
+    # ... and no engagement re-opens a refused frame: a broken parked window refuses under every engagement (S2B-4)
+    cap_us = int(HYUNDAI_LKAS_PARK_MAX_ARM_S * 1e6)
+    breaks = {
+      "wheel moving": lambda: self._rx(self._wheel_msg(HYUNDAI_LKAS_PARK_WHEEL_MAX_RAW + 1)),
+      "driver-torque cut": lambda: self._rx(self._mdps12(CR_Mdps_StrTq=HYUNDAI_LKAS_PARK_MAX_DRIVER_TQ_NM + 0.02)),
+      "past the time cap": lambda: (self.safety.set_timer(self.T0 + cap_us + 1), self._park()),
+    }
+    for name, break_window in breaks.items():
+      for ca, lateral in ((True, False), (False, True), (True, True), (False, False)):
+        with self.subTest(window=name, controls_allowed=ca, controls_allowed_lateral=lateral):
+          self._rearm()
+          self._park()
+          self.safety.set_mads_params(True, False, False)
+          self.safety.set_controls_allowed(ca)
+          self.safety.set_controls_allowed_lateral(lateral)
+          break_window()
+          self.assertFalse(self._tx(self._lkas(3)))
 
   def test_full_ladder_to_384_accepted(self):
     # the runner's ladder cadence: +3 per 10 ms frame -> 0..384 in 128 frames (1.28 s), each step inside 112/250 ms
@@ -4934,6 +5115,15 @@ class TestHyundaiNonSCCLkasParkTestSafety(TestHyundaiNonSCCSafety):
 
   @unittest.skip("parked LKAS: no steer-req cut tolerance")
   def test_steer_req_bit_realtime(self):
+    pass
+
+  # sunnypilot's generic MADS test (mads_common.py, new at c9f9841e) expects LKAS11 accepted only under an engagement:
+  # not applicable, the parked rules are independent of controls_allowed and of the MADS lateral flag by design
+  # (hyundai_lkas_park_tx has no engagement term). Its own frames would not reach that question anyway: its MDPS12 helper
+  # packs CR_Mdps_StrTq raw 0 = -20.48 Nm, which latches this mode's driver-torque cut. S2B-4 (R2 S-3).
+  @unittest.skip("parked LKAS rules replace the controls_allowed steering suite (see test_independent_of_controls_allowed, "
+                 "test_independent_of_mads_lateral)")
+  def test_controls_allowed_lateral_steering(self):
     pass
 
 

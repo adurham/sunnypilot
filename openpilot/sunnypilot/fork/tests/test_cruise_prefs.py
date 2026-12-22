@@ -22,6 +22,7 @@ import types
 from opendbc.car import structs
 from openpilot.cereal import custom, messaging
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.fork import cruise_prefs as cp_mod
 
 KEYS = ("CustomAccIncrementsEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap")
@@ -305,6 +306,9 @@ def _planner_sm(long_active: bool, curve: bool = False):
   m.modelV2.orientationRate.z = rate
   m.modelV2.velocity.x = [V_EGO] * 33
   m.modelV2.position.x = [float(i) for i in range(33)]
+  # B8 sync (S5T): production modeld fills position.t with ModelConstants.T_IDXS (fill_xyzt) next to x; upstream's
+  # AccelBoost reads pos.x[-1] / pos.t[-1], and [-1] on an EMPTY capnp list raises (pycapnp ZeroDivisionError)
+  m.modelV2.position.t = [float(t) for t in ModelConstants.T_IDXS]
   m.modelV2.action.desiredAcceleration = 0.0
   s['modelV2'] = m.modelV2.as_reader()
   return s

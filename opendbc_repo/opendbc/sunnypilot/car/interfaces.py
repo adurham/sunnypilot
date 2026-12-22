@@ -18,9 +18,8 @@ from opendbc.car.gm.values import GMFlags
 from opendbc.car.honda.values import HondaFlags
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
-from opendbc.car.toyota.values import ToyotaFlags
+from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.car.volkswagen.values import VolkswagenFlags
-from opendbc.car.toyota.values import ToyotaSafetyFlags
 from opendbc.sunnypilot.car.hyundai.cruise_delivery import cruise_delivery_switch
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
@@ -29,7 +28,7 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyF
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
-from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
+from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 
 class LatControlInputs(NamedTuple):
@@ -103,6 +102,8 @@ def has_bsm(CP: structs.CarParams, CP_SP: structs.CarParamsSP | None) -> bool:
     return True
   if CP.brand == "rivian":
     return CP_SP is not None and bool(CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
+  if CP.brand == "toyota" and CP_SP is not None and bool(CP_SP.flags & ToyotaFlagsSP.ENHANCED_BSM):
+    return True
   return CP.brand in BSM_FLAGS and bool(CP.flags & BSM_FLAGS[CP.brand])
 
 
@@ -156,16 +157,6 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
   # pedal feature armed; leaves safetyParam bit 256 (FCA11_LONG) clear otherwise, so the panda TX path is byte-for-byte
   # today's. A NEW key can be unreadable on a stale libparams (missing key -> get() returns None): treat anything but a
   # clean "1" as OFF (never raise, never default ON).
-  # 0045 (v2, settlement Amendment 1): FCA11 SHADOW mode (HyundaiFca11Shadow, PERSISTENT BOOL, default "0" = OFF), same
-  # truthy parser. ON = the WIRE stays the OLD-LAW (the currently deployed law), always: HyundaiFca11Brake keeps its
-  # deployed meaning (ON -> OLD-LAW actuates + safetyParam bit 256, exactly as today; OFF -> no FCA11 frames, as today) and
-  # fca11AffineGain is FORCED False whatever HyundaiFca11AffineGain says, so V3 can never reach the wire; V3 is computed +
-  # logged alongside (fca11_long.py, post-send). Read at CarParams build time => takes effect at the NEXT ignition.
-  # (The FCA11-DISABLED configuration - braking forced off - is NOT produced here for any param combination; it exists only
-  # as the debug transform fca11_long.fca11_disabled_debug_params.)
-  shadow = _param_truthy(params_dict.get("HyundaiFca11Shadow"))
-  if shadow:
-    CP_SP.fca11Shadow = True
   fca11_raw = params_dict.get("HyundaiFca11Brake")
   # Params.get() returns a python bool for a BOOL key (openpilot/common/params.py CPP_2_PYTHON), while the raw libparams
   # value is the string "1"/"0" -- accept both. Anything else (key missing on a stale libparams -> None, or junk) is OFF.
@@ -180,7 +171,7 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
   # stale libparams, junk - is OFF, never raises). The DEPENDENCY is enforced in the car layer, not only in the UI: a
   # persisted ON with FCA11 Braking off is INERT (the shaping law shapes FCA11 braking; without it there is nothing to
   # shape). Read at CarParams build time => a toggle takes effect at the NEXT ignition.
-  if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11AffineGain")) and not shadow:   # 0045: Shadow wire = OLD-LAW
+  if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11AffineGain")):
     CP_SP.fca11AffineGain = True
 
   # 18x: the DYNAMIC-RELEASE build (HyundaiFca11DynamicBrakes, PERSISTENT BOOL, default "0" = OFF): gentle 1 LSB onset,
@@ -189,16 +180,16 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
   # (the 0043/0044 class the reachability guard exists for). Same truthy parser, same dependency: the dynamic release
   # shapes FCA11 braking, so it is inert without HyundaiFca11Brake. OFF (the default, and every CP_SP built by an older
   # libparams) = the deployed law plus only the three UNCONDITIONAL 18x rules. Next ignition to take effect.
-  if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11DynamicBrakes")) and not shadow:
+  if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11DynamicBrakes")):
     CP_SP.fca11DynamicBrakes = True
   # PROPOSAL (0045, OWNER DECISION): the pedal-fault guard mode (HyundaiFca11PedalGuard, INT, default "0"). A bitfield:
   # 1 = grace window after hyundai_init, 2 = N consecutive fault frames, 3 = both; 0 = the deployed fail-closed rule.
   # Written HERE because the car layer only READS CP_SP.fca11PedalGuard - without this writer the key would be a no-op
   # in every build (the 0043/0044 unreachable-key class the reachability guard exists for). Same dependency as the
-  # siblings: the guard only shapes FCA11-long, so it is inert without HyundaiFca11Brake (and in Shadow, whose wire is
-  # the OLD-LAW). Junk / missing key / any bit outside the mask -> 0, never raises. Each enabled bit also sets its panda
+  # siblings: the guard only shapes FCA11-long, so it is inert without HyundaiFca11Brake.
+  # Junk / missing key / any bit outside the mask -> 0, never raises. Each enabled bit also sets its panda
   # safetyParam mirror bit, so the two layers cannot disagree about whether a guard is in force. Next ignition to apply.
-  if CP_SP.fca11Brake and not shadow:
+  if CP_SP.fca11Brake:
     guard = _param_int(params_dict.get("HyundaiFca11PedalGuard")) & HYUNDAI_FCA11_PEDAL_GUARD_MASK
     CP_SP.fca11PedalGuard = guard
     if guard & HYUNDAI_FCA11_PEDAL_GUARD_GRACE:
@@ -246,20 +237,20 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
   # continuous law's standstill hold to its 30-step level at the panda's +4 per sent frame (7 -> 30 in ~0.12 s instead of
   # ~0.7 s). Written HERE because the car layer only READS getattr(CP_SP, "fca11StandstillClamp", False) - without this
   # writer the key would be a no-op (the 0043/0044 unreachable-key class). Same truthy parser and the same dependency as
-  # the sibling FCA11 keys: it shapes FCA11 braking, so it is inert without HyundaiFca11Brake, and in Shadow (whose wire is
-  # the OLD-LAW). The car layer additionally requires the continuous law (AffineGain + DynamicBrakes) - on any other law it
+  # the sibling FCA11 keys: it shapes FCA11 braking, so it is inert without HyundaiFca11Brake.
+  # The car layer additionally requires the continuous law (AffineGain + DynamicBrakes) - on any other law it
   # is inert. Read at CarParams build time => a toggle takes effect at the NEXT ignition. OFF = byte for byte deployed.
-  if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11StandstillClamp")) and not shadow:
+  if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11StandstillClamp")):
     CP_SP.fca11StandstillClamp = True
   # 0057 STRONG STANDSTILL HOLD (HyundaiFca11StrongHold, PERSISTENT INT, default "0" = OFF; 1 = On, 2 = Parked test): at
   # a real standstill, once the continuous law holds its own 30-step level, let the wire rise above it (to 40; the
   # parked test steps 32/36/40/44/46) at +2 per sent frame (half the panda's +4 gate). Written HERE because the car
   # layer only READS CP_SP.fca11StrongHold - without this writer the key would be a no-op (the 0043/0044 unreachable-key
-  # class). Same INT parser and the same dependency as the sibling FCA11 keys: inert without HyundaiFca11Brake and in
-  # Shadow. Any value but 1 or 2 (junk, a missing key on a stale libparams) is 0. The car layer additionally requires
+  # class). Same INT parser and the same dependency as the sibling FCA11 keys: inert without HyundaiFca11Brake.
+  # Any value but 1 or 2 (junk, a missing key on a stale libparams) is 0. The car layer additionally requires
   # the continuous law. Read at CarParams build time => a change takes effect at the NEXT ignition. OFF = byte for byte
   # deployed.
-  if CP_SP.fca11Brake and not shadow:
+  if CP_SP.fca11Brake:
     sh_mode = _param_int(params_dict.get("HyundaiFca11StrongHold"))
     CP_SP.fca11StrongHold = sh_mode if sh_mode in (1, 2) else 0
 
@@ -371,6 +362,7 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
   if CP.brand == 'toyota':
     toyota_stock_long = int(params_dict.get("ToyotaEnforceStockLongitudinal", 0)) == 1
     toyota_stop_and_go_hack = int(params_dict.get("ToyotaStopAndGoHack", 0)) == 1
+    toyota_enhanced_bsm = int(params_dict.get("ToyotaEnhancedBsm", 0)) == 1
     toyota_tss2_smooth = int(params_dict.get("ToyotaTSS2Smooth", 0)) == 1
 
     if toyota_stock_long:
@@ -381,6 +373,10 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
 
     if toyota_stop_and_go_hack and CP.openpilotLongitudinalControl:
       CP_SP.flags |= ToyotaFlagsSP.STOP_AND_GO_HACK.value
+
+    if toyota_enhanced_bsm and not CP.flags & ToyotaFlags.SECOC:
+      CP_SP.flags |= ToyotaFlagsSP.ENHANCED_BSM.value
+      CP_SP.safetyParam |= ToyotaSafetyFlagsSP.ENHANCED_BSM
 
     if toyota_tss2_smooth and CP.flags & ToyotaFlags.TSS2 and CP.openpilotLongitudinalControl:
       CP_SP.flags |= ToyotaFlagsSP.TSS2_SMOOTH.value

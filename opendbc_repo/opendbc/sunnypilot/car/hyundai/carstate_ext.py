@@ -31,6 +31,8 @@ FACTORY_CANCEL_GIVE_UP_FRAMES = 250
 
 
 class CarStateExt:
+  cruise_btns_msg_canfd: str
+
   def __init__(self, CP, CP_SP):
     self.CP = CP
     self.CP_SP = CP_SP
@@ -78,7 +80,7 @@ class CarStateExt:
     # plan.conditions.min_lead_m), and the cal-hold flag the controller publishes so the gas
     # neutralization below reads it. Both are inert (False / None) unless cal mode is running.
     self.fca11_lead_drel_m: float | None = None
-    # 0045 Shadow lead fields (written by the controller from CarControlSP.leadOne; log-only; None = no lead).
+    # 0045 lead fields (written by the controller from CarControlSP.leadOne; None = no lead).
     self.fca11_lead_vrel_mps: float | None = None
     self.fca11_lead_one = None
     self.fca11_cal_active = False
@@ -199,7 +201,7 @@ class CarStateExt:
 
     return speed_limit
 
-  def update(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser], speed_conv: float) -> None:
+  def update_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser], speed_conv: float) -> None:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
 
@@ -275,7 +277,7 @@ class CarStateExt:
 
       # fork: FCA11 long braking — keep the freshest raw bus-2 camera 0x38D frame for the byte-exact mirror. The bus-2
       # parser has capture_addrs={0x38D} when the toggle is on (get_can_parsers); empty set otherwise = no hot-loop cost.
-      if self.CP_SP.fca11Brake or self.CP_SP.fca11Shadow:   # 0045: the Shadow V3 core reads the same camera frame (RX only)
+      if self.CP_SP.fca11Brake:
         cap = can_parsers[Bus.cam].captured.get(FCA11_ADDR)
         if cap is not None:
           self.fca11_cam_frame = (cap[0], bytes(cap[1]))
@@ -431,7 +433,9 @@ class CarStateExt:
       self.msg_162 = copy.copy(cp_cam.vl["CCNC_0x162"])
       self.mdps = copy.copy(cp.vl["MDPS"])
       self.cruise_info = copy.copy(cp_cam.vl["SCC_CONTROL"])
-      self.cruise_buttons_msg = copy.copy(cp.vl["CRUISE_BUTTONS"])
+      # reading a message adds it to the parser, and one the car doesn't send is never valid
+      if not self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS:
+        self.cruise_buttons_msg = copy.copy(cp.vl["CRUISE_BUTTONS"])
 
     if self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS and self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG:
       self.cruise_buttons_msg = copy.copy(cp.vl[self.cruise_btns_msg_canfd])

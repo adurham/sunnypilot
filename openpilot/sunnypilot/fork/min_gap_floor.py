@@ -248,13 +248,11 @@ def law_status(cp_sp, fl) -> str:
     pedal = bool(cp_sp.enableGasInterceptor)
     bool(cp_sp.fca11AffineGain)
     dynamic = bool(cp_sp.fca11DynamicBrakes)
-    bool(cp_sp.fca11Shadow)
   except Exception:
     return DEP_CP_SP_UNREADABLE
   try:
     enabled = brake and pedal                                          # Fca11LongBrake.enabled
-    shadow = bool(fl.shadow_enabled(cp_sp))                            # .shadow (actuating instance: core=False)
-    affine = bool(fl.affine_gain_enabled(cp_sp)) and not shadow        # .affine_gain
+    affine = bool(fl.affine_gain_enabled(cp_sp))                       # .affine_gain
     shape_track = bool(fl.FCA11_TRACK_ENABLED) and affine and dynamic  # .shape_track
     cont = bool(fl.FCA11_CONT_ENABLED) and shape_track                 # .cont_law
   except Exception:

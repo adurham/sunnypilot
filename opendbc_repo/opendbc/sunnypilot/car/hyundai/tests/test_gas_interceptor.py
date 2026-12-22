@@ -1207,7 +1207,11 @@ class TestPandaLockstep:
     ppk = CANPackerSafety(gi.GAS_INTERCEPTOR_DBC)
 
     def prx(name, vals, packer=spk, fix=None):
-      assert safety.safety_rx_hook(packer.make_can_msg_safety(name, 0, vals, fix_checksum=fix))
+      # upstream removed make_can_msg_safety(fix_checksum=) (#3828): pack, apply the same fix, wrap
+      addr, dat, bus = packer.make_can_msg(name, 0, vals)
+      if fix is not None:
+        addr, dat, bus = fix((addr, dat, bus))
+      assert safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
 
     car = _Car()
     btn, brake, gas, main = 0, False, False, False
@@ -1271,8 +1275,9 @@ class TestPandaLockstep:
 
 
 def _hyundai_checksum(msg):
-  from opendbc.safety.tests.test_hyundai import checksum
-  return checksum(msg)
+  # 0064: upstream c9f9841e deleted test_hyundai.checksum (#3828): its CANPacker now fills the WHL_SPD11 / TCS13 /
+  # EMS16 checksums itself (upstream's own Hyundai safety tests rely on it), after any explicit counter value
+  return msg
 
 
 def _pedal_crc(msg):

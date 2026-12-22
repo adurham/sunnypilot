@@ -98,11 +98,9 @@ class TestRealChainToCapnp(unittest.TestCase):
         self.assertEqual(helpers.convert_to_capnp(cp).fca11StrongHold, 0)
         self.assertEqual(CarInterface(CP, cp).CC.fca11_brake.sh_mode, 0)
 
-  def test_inert_without_the_continuous_law_or_in_shadow(self):
+  def test_inert_without_the_continuous_law(self):
     CarInterface, CP, cp = _cp_sp(1, {"HyundaiFca11DynamicBrakes": "0"})
     self.assertEqual(CarInterface(CP, cp).CC.fca11_brake.sh_mode, 0)
-    _, _, cp = _cp_sp(1, {"HyundaiFca11Shadow": "1"})
-    self.assertEqual(cp.fca11StrongHold, 0)
 
 
 class TestPanel(unittest.TestCase):

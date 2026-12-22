@@ -1785,41 +1785,14 @@ def feel_anticipated_accel(accel: float, slope: float) -> float:
   return accel + min(slope * FCA11_FEEL_ANTICIPATE_S, FCA11_FEEL_ANTICIPATE_MAX)
 
 
-# *** 0045 (v2, settlement Amendment 1): SHADOW mode — param HyundaiFca11Shadow -> CP_SP.fca11Shadow (DEFAULT OFF) ***
-#
-# TERMS (fixed by the settlement; used everywhere in this module, the log and the UI):
-#   OLD-LAW        the currently DEPLOYED FCA11 law: the 0.67 through-origin inverse + the deployed state machine (what
-#                  the car does TODAY with HyundaiFca11Brake ON). In this module = Fca11LongBrake with affine_gain False.
-#   V3             the shaped candidate law (0043 v3, affine_gain True). In Shadow it is COMPUTED + LOGGED, NEVER sent.
-#   FCA11-DISABLED our FCA11 stack fully off (no host 0x38D at all). Exists ONLY as the explicitly named debug transform
-#                  fca11_disabled_debug_params() below - NEVER reachable through the Shadow flag or any param.
-#
-# WHAT SHADOW DOES: the wire stays EXACTLY today's. setup_interfaces (opendbc sunnypilot/car/interfaces.py) writes
-# CP_SP.fca11Shadow and FORCES CP_SP.fca11AffineGain False; HyundaiFca11Brake keeps its deployed meaning (B ON -> OLD-LAW
-# actuates, safetyParam bit 256 set, exactly as today; B OFF -> no FCA11 frames, exactly as today with B OFF). So in Shadow:
-#   * the actuating Fca11LongBrake IS the OLD-LAW instance (affine_gain additionally forced False here, so a hand-built
-#     CP_SP can never put V3 on the wire); its frames are returned by update() untouched -> the sent CAN is byte-identical
-#     to the deployed OLD-LAW build for the same HyundaiFca11Brake value;
-#   * ONE private V3 compute core (Fca11LongBrake(core=True) on a synthetic armed CP_SP with affine_gain True) runs the
-#     full production state machine on the car's CC/CS, open-loop (every V3 would-be frame assumed ACCEPTED: the core gets
-#     synthetic src-128 echoes of its own previous frame). Its frames live on `shadow_out.wouldbe_sends` (non_actuating)
-#     and in the shadow log; they are NEVER returned.
-# THE SEAM (update()): `sends = self._update_law(...)` is the deployed law path, unchanged; in Shadow update() only CAPTURES
-#   the V3 inputs (`self._v3_pending = ...`). One-line revert of the seam: delete the `if self.shadow: self._v3_pending = ...`
-#   statement in update().
-# V3-FAULT ISOLATION: V3 is computed in v3_post_send(), which the superproject card.py calls AFTER sendcan is published
-#   (GasInterceptorCarController.fca11_post_send -> here). So V3 work can never delay or alter the frame already on the
-#   wire. v3_post_send NEVER raises: any V3 exception is caught, written as a k="v3fail" record, and V3 is DISABLED for the
-#   rest of the ignition (its state is untrusted after a fault); a V3 step slower than FCA11_V3_BUDGET_S counts an overrun
-#   (k="v3fail" kind=overrun) and FCA11_V3_OVERRUN_TRIP CONSECUTIVE overruns disable V3 the same way. The OLD-LAW instance never reads
-#   V3 state. (An in-process Python step cannot be pre-empted; the breaker bounds the damage of a pathological V3 step to
-#   FCA11_V3_OVERRUN_TRIP post-send slots, never the current send.)
 # LEAD FIELDS (floor-validation primitives; carcontroller.py forwards them from CarControlSP.leadOne = radarState.leadOne):
 #   CS.fca11_lead_vrel_mps = leadOne.vRel  and  CS.fca11_lead_one = leadOne (dRel, status, modelProb, radar, aLeadK, vLead).
 #   *** 0051: CS.fca11_lead_one is a CONTROL INPUT, not a log-only read: the (c) lead-loss hold arms on a
 #   lead present -> absent edge and needs the PRESENCE (None = no lead). 0045 introduced the field as a log-only read
 #   ("Log-only reads" in carcontroller.py) - that comment is stale for this field and is flagged for the next fork commit;
 #   this patch does not touch carcontroller.py. Absent/None reads as NO lead, which is inert for a CS without the field. ***
+#   (0077: the FCA11 Shadow mode that logged these fields is retired; the closing-lead demand, the driver-throttle gate and the
+#   k="m" / k="b" records still read them, with the conventions below.)
 #   SIGN CONVENTION (pinned): vRel = vLead - vEgo in m/s (radard: radar track vRel / vision lead v[0] - model vEgo), so
 #   vRel < 0 means the gap is CLOSING (the existing fca11_lead_closing gate is `status and vRel < -0.5`). TTC, if wanted, is
 #   derived OFFLINE as dRel / -vRel for vRel < 0 - nothing derived is logged.
@@ -1828,91 +1801,6 @@ def feel_anticipated_accel(accel: float, slope: float) -> float:
 #   LOW-QUALITY LEAD: NOT filtered here. lead_model_prob (radarState modelProb, 0..1) and lead_radar (radar-fused bool) are
 #   logged raw with every lead record so the offline floor analysis applies its own gate (FLOOR-DESIGN §2 suggests
 #   modelProb >= 0.5 or radar); the log never drops or rewrites a lead for quality.
-# Read ONCE at construction (CarParams build time => next ignition). A SET env FCA11_SHADOW is refused (env-override ban).
-FCA11_SHADOW_ENV_REMOVED = "FCA11_SHADOW"
-FCA11_V3_BUDGET_S = 0.003          # a V3 post-send step slower than this is an overrun (the 100 Hz frame is 10 ms)
-FCA11_V3_OVERRUN_TRIP = 5          # CONSECUTIVE overruns before V3 is disabled for the ignition (each one is logged)
-# 0054: the shadow log's IDLE / availability trace. Route 16a: the per-frame trace only exists inside the shadow WINDOW
-# (V3/OLD-LAW braking, camera request, or a longActive release ask), so the whole 170 s "FCA11 Braking Unavailable"
-# window - raised 14:36:13, cleared 14:39:04 - fell between two file records and every flag a reader could see came
-# from the frames on either side of it. While the feature is ARMED but longitudinal is NOT active (and ALWAYS while
-# fca11_unavailable holds), the writer therefore emits one frame record every FCA11_SHADOW_IDLE_FRAMES controller frames
-# (50 = 0.5 s = 2 Hz) plus ONE immediately on every change of the diagnostic state tuple (see _shadow_diag_state), so an
-# availability loss is diagnosable from fca11-shadow.jsonl alone. Same record builder, same field names; the idle record
-# adds only `idle` + `diag` (see fca11_shadow_log.frame_idle). Pure logging: nothing here is read by a send decision or
-# an alert.
-FCA11_SHADOW_IDLE_FRAMES = 50     # 0.5 s at the 100 Hz controller rate (2 Hz idle record)
-
-
-def shadow_enabled(CP_SP) -> bool:
-  """0045: the resolved Shadow state: CP_SP.fca11Shadow AND the pedal armed (the V3 core reads the pedal state).
-  Independent of fca11Brake (which keeps deciding whether OLD-LAW actuates). Missing field (older struct) = False."""
-  return bool(getattr(CP_SP, "fca11Shadow", False)) and bool(getattr(CP_SP, "enableGasInterceptor", False))
-
-
-def _refuse_shadow_env() -> None:
-  """0045: raise if FCA11_SHADOW is SET (any value): Shadow is reachable ONLY through the HyundaiFca11Shadow param."""
-  if FCA11_SHADOW_ENV_REMOVED in os.environ:
-    val = os.environ[FCA11_SHADOW_ENV_REMOVED]
-    msg = f"{FCA11_SHADOW_ENV_REMOVED} is set ({val!r}) but there is no env override for FCA11 Shadow (patch 0045): "
-    msg += "Shadow is enabled ONLY through the HyundaiFca11Shadow param "
-    msg += "(Params -> initialize_params -> setup_interfaces -> CP_SP.fca11Shadow). Unset the variable."
-    raise RuntimeError(msg)
-
-
-def fca11_disabled_debug_params(CP_SP) -> structs.CarParamsSP:
-  """DEBUG ONLY - the FCA11-DISABLED mode (the first shadow build's semantics, kept for offline A/B isolation): a COPY of
-  CP_SP with our FCA11 stack fully off (fca11Brake / fca11AffineGain False, safetyParam bit 256 clear) and the V3 core still
-  computing + logging (fca11Shadow True). Called by NO production code and written by NO param: setup_interfaces never
-  produces this configuration (pinned by test_fca11_shadow.py::TestFca11DisabledDebugMode). Never use it on a car."""
-  from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP
-  d = {f: getattr(CP_SP, f) for f in structs.CarParamsSP.__dataclass_fields__}
-  d.update(fca11Brake=False, fca11AffineGain=False, fca11Shadow=True)
-  d["safetyParam"] = int(d["safetyParam"]) & ~int(HyundaiSafetyFlagsSP.FCA11_LONG)
-  return structs.CarParamsSP(**d)
-
-
-def _shadow_core_params() -> structs.CarParamsSP:
-  """The synthetic, ARMED CarParamsSP the private V3 core is built on. It never leaves this module: it is not the car's
-  CP_SP, never reaches card / the panda, and carries no safetyParam bit."""
-  return structs.CarParamsSP(fca11Brake=True, enableGasInterceptor=True, fca11AffineGain=True, fca11Shadow=False)
-
-
-class _ShadowCC:
-  """The CarControl fields the V3 core reads (enabled, longActive, actuators.accel), with the ask clipped to the PID bound
-  the actuating FCA11 arm has (-FCA11_A_MAX_MSS2; identity with Braking ON, a clip with Braking OFF = pedal-only -3.5)."""
-  class _Act:
-    def __init__(self, accel: float):
-      self.accel = accel
-
-  def __init__(self, enabled: bool, long_active: bool, accel_law: float):
-    self.enabled = bool(enabled)
-    self.longActive = bool(long_active)
-    self.actuators = _ShadowCC._Act(float(accel_law))
-
-
-class _ShadowCSView:
-  """Read-through view of the real CS for the V3 core: reads fall through to CS, WRITES stay on the view, so the core can
-  never publish anything (CS._fca11_braking_now, alert flags, ...) onto the car's CarState object."""
-  def __init__(self, cs):
-    object.__setattr__(self, "_cs", cs)
-
-  def __getattr__(self, name):
-    return getattr(object.__getattribute__(self, "_cs"), name)
-
-
-@dataclass
-class ShadowOutput:
-  """0045: one frame of Shadow output. ``non_actuating`` is ALWAYS True: the V3 values here are never sent."""
-  non_actuating: bool = True
-  frame: int = -1
-  v3_ok: bool = True                   # False once V3 is disabled by a fault (the v3_* values are then None)
-  v3_wouldbe_lsb: int | None = 0       # V3 would-be SENT CR_VSM_DecCmd on this frame (0 = none/passive)
-  v3_send_wouldbe: bool = False        # V3 would have put a 0x38D on the wire this frame
-  wouldbe_sends: tuple = ()            # the V3 would-be frames (CanData) - NEVER returned / sent
-  oldlaw_cmd_lsb: int = 0              # the OLD-LAW CR_VSM_DecCmd actually COMMANDED on the wire this frame (0 = none)
-  oldlaw_send: bool = False            # an OLD-LAW 0x38D actually went on the wire this frame
-  oldlaw_instant_lsb: int = 0          # the unshaped instant OLD-LAW mapping of the same ask (pure function)
 
 
 # camera-frame freshness for the mirror source (s): the camera sends ~50 Hz; anything older than
@@ -2103,22 +1991,16 @@ class Fca11LongBrake:
   planner (or a cal hold) asks and every gate holds.
   """
 
-  def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, dbc_names: dict | None = None,
-               core: bool = False):
+  def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, dbc_names: dict | None = None):
     self.CP = CP
     self.CP_SP = CP_SP
-    # 0045: `core` = a PRIVATE shadow compute core (built only by a Shadow instance below): no episode log, no cal
-    # sequencer, its CS writes go to a view. 0045 SHADOW: the actuating instance is NEVER enabled in Shadow (setup_interfaces
-    # already leaves fca11Brake False; re-applied here so a hand-built CP_SP can never actuate in Shadow).
-    _refuse_shadow_env()
-    self._core = bool(core)
     # 2026-11-03 (owner: guard 0.5 g): only the V3 shaping instance may spend the raised gate on a hard-stop ask.
-    # 2026-11-03 (Opus, route 191): this was `... if bool(core) else 0`, and the ACTUATING instance is built with
-    # core=False - so the car never had the raised gate at all: every hard-stop ask was clipped to the deployed 30 LSB
+    # 2026-11-03 (Opus, route 191): this was `... if bool(core) else 0` (`core`: the Shadow V3 core's constructor argument,
+    # gone with 0077), and the ACTUATING instance was built with core=False - so the car never had the raised gate at
+    # all: every hard-stop ask was clipped to the deployed 30 LSB
     # and the 0.5 g guard could not be spent. The tiers, the aggressive cap and the standstill hold are pinned to 30
     # separately, so giving the actuating instance the gate changes no normal level.
     self._urgent_ceiling_lsb = int(HYUNDAI_FCA11_LONG_MAX_DEC)
-    self.shadow = (not self._core) and shadow_enabled(CP_SP)
     self.enabled = bool(CP_SP.fca11Brake) and bool(CP_SP.enableGasInterceptor)
     # 0045 (PROPOSAL, OWNER DECISION): the pedal-fault guard mode (HyundaiFca11PedalGuard via setup_interfaces), read
     # ONCE here. Masked, so an unknown bit / a hand-built CP_SP / a test double is the deployed rule (0). Mirrors the
@@ -2129,10 +2011,9 @@ class Fca11LongBrake:
     self._pedal_arm_frame: int | None = None
     # 0041: the params-gated AFFINE command law (HyundaiFca11AffineGain, DEFAULT OFF). Read ONCE here, never per
     # frame. OFF -> the 0.67 through-origin law and the 8 LSB floor, byte-identical to 0040. 0044: CP_SP is the ONLY
-    # source (the env override is refused, the Params fallback is gone). 0045: in Shadow the WIRE is OLD-LAW, always:
-    # setup_interfaces already forces fca11AffineGain False; re-applied here so V3 can never actuate in Shadow.
+    # source (the env override is refused, the Params fallback is gone).
     _refuse_affine_env()
-    self.affine_gain = affine_gain_enabled(CP_SP) and not self.shadow
+    self.affine_gain = affine_gain_enabled(CP_SP)
     # 18x: `_actuating` is "an FCA11 actuating frame was sent THIS frame" - the flag the whole law reads. The public
     # `braking` (a property, see its docstring) additionally covers the panda's own 100 ms gas window, which is what
     # gas_interceptor.py consumes; splitting them is what lets the pedal be held at 0 exactly as long as the panda
@@ -2167,8 +2048,6 @@ class Fca11LongBrake:
     self._brake_now_clear_since: float | None = None
     # 0040: per-episode logger (/data/fca11-log/episodes.jsonl). See fca11_log.py for the schema and reasoning.
     self.log = fca11_log.EpisodeLogger()
-    if self._core:
-      self.log.enabled = False         # 0045: the V3 core never writes the ACTUATION episode log (episodes.jsonl)
     self._last_why = ""                # this frame's fca11_ok reason (the episode-end reason when !ok)
     # 0038: gas hold-off state. `_gas_release_frame` is the controller frame the pedal last read released (None =
     # none yet this controller); the hold-off refuses actuation for GAS_HOLDOFF_FRAMES after it. No edge is needed to
@@ -2177,8 +2056,8 @@ class Fca11LongBrake:
     self._gas_prev = False
     # 0074 (F3): the DRIVER's light throttle - the ECU's own accelerator flag below the 420 gasPressed line - counts as
     # gas for braking (driver_throttle.py). Its mode FILE is read here, once per controller build; OFF on a disabled
-    # law or a Shadow core.
-    self.dt = fca11_dt_gate(self.enabled and not self._core)
+    # law.
+    self.dt = fca11_dt_gate(self.enabled)
     # 0030 (D1-b) / 0042: surface the fail-closed loss. The panda's hyundai_fca11_long_cut is fail-closed for the
     # REST OF THE IGNITION and cannot be cleared, so while FCA11-long is armed it refuses EVERY actuating frame for
     # the whole drive - and that failure was otherwise SILENT (the driver just sees openpilot plan stops it cannot
@@ -2258,7 +2137,7 @@ class Fca11LongBrake:
     self._shape_sent_n = 0
     self._shape_in_hold_band = False
     # 0049: the FEEL layer (OLD-LAW instance only; see the FCA11_FEEL_* block). Read ONCE here. Never on the shaping/V3
-    # path (affine_gain) - so the Shadow V3 core and the shadow log are untouched.
+    # path (affine_gain).
     self.feel = bool(FCA11_FEEL_ENABLED) and self.enabled and not self.affine_gain
     self._feel_acc = 0.0               # float LSB accumulator of the onset ramp (episode-local)
     self._feel_slope = 0.0             # EMA of d(ask)/dt over SENT frames (m/s^3), episode-local
@@ -2274,28 +2153,28 @@ class Fca11LongBrake:
     self.feel_fix = self.feel and bool(FCA11_FEEL_FIX_0051)
     # 0054: the MEASURED ask -> LSB inverse + its release-below-the-floor arm. Read ONCE here, like every other law
     # switch. Scoped to the FEEL layer on purpose: that is the deployed request path, and `self.feel` already carries
-    # "enabled AND not the 0043 shaping law AND not Shadow", so this flag can never reach the shaped law, cal, the
-    # shadow core or a disabled instance. OFF -> the pre-0054 request map and release rule, byte-for-byte.
+    # "enabled AND not the 0043 shaping law", so this flag can never reach the shaped law, cal or a
+    # disabled instance. OFF -> the pre-0054 request map and release rule, byte-for-byte.
     self.meas_inverse = bool(FCA11_FEEL_ENABLED) and bool(FCA11_MEAS_INVERSE) and self.feel
     # 18x: the DYNAMIC-BRAKES build (FCA11_DYN_*). Read ONCE, from CP_SP only, DEFAULT OFF. `getattr` (not an attribute
     # access) is deliberate: the field is wired in the superproject (param HyundaiFca11DynamicRelease -> capnp
     # CarParamsSP.fca11DynamicBrakes -> structs.CarParamsSP), and this tree must stay OFF - byte-for-byte the deployed
     # law - for every CP_SP that does not carry it, including every existing test double and the car as it is today.
-    # Scoped to the FEEL path like meas_inverse: it can never reach the shaped law, cal, or the Shadow core.
+    # Scoped to the FEEL path like meas_inverse: it can never reach the shaped law or cal.
     self.dynamic_brakes = bool(FCA11_DYN_BRAKES_ENABLED) and self.feel and \
         bool(getattr(CP_SP, "fca11DynamicBrakes", False))
     # 0035 (routes 193/194): the TRACKING layer on the SHAPED law - the path the car actually runs with AffineGain AND
     # DynamicBrakes both ON (feel/dynamic_brakes are False there; see the FCA11_TRACK_* block). Read ONCE; never on the
-    # old-law/feel instance, never on the Shadow V3 core, never without the DynamicBrakes toggle.
-    self.shape_track = bool(FCA11_TRACK_ENABLED) and self.affine_gain and (not self._core) and \
+    # old-law/feel instance, never without the DynamicBrakes toggle.
+    self.shape_track = bool(FCA11_TRACK_ENABLED) and self.affine_gain and \
         bool(getattr(CP_SP, "fca11DynamicBrakes", False))
     # 0037: the CONTINUOUS brake law replaces the shaped/track layers on exactly the instance the car runs (shaped law,
-    # tracking, not the Shadow core). Read ONCE like every other law switch; False -> the pre-0037 law byte-for-byte.
+    # tracking). Read ONCE like every other law switch; False -> the pre-0037 law byte-for-byte.
     self.cont_law = bool(FCA11_CONT_ENABLED) and self.shape_track
     if self.cont_law:
       self._shape_acc = 0.0   # 0037: the level starts at TRUE zero (there is no 4 LSB floor to sit on)
     # 0056: the STANDSTILL CLAMP (FCA11_SS_CLAMP_* block). Read ONCE, from CP_SP only, DEFAULT OFF, and only ever on the
-    # continuous-law instance (never the feel/old law, never the Shadow V3 core: _shadow_core_params() has no such field).
+    # continuous-law instance (never the feel/old law).
     # `getattr` with False is the fail-CLOSED direction here: a CP_SP without the field is today's law.
     self.ss_clamp = bool(self.cont_law) and bool(getattr(CP_SP, "fca11StandstillClamp", False))
     self._ss_armed = False             # a stop may clamp (set once the car has moved >= FCA11_SS_CLAMP_REARM_V_MPS)
@@ -2311,7 +2190,7 @@ class Fca11LongBrake:
     self.ss_clamp_frames = 0
     self.ss_clamp_faults = 0
     # 0057: the STRONG STANDSTILL HOLD (FCA11_SH_* block). Read ONCE, from CP_SP only, DEFAULT 0 = OFF, and only ever on
-    # the continuous-law instance (never the feel/old law, never the Shadow V3 core). A CP_SP without the field, or any
+    # the continuous-law instance (never the feel/old law). A CP_SP without the field, or any
     # value but 1/2, is OFF (fca11_strong_hold_mode) - the fail-CLOSED direction: today's law.
     self.sh_mode = fca11_strong_hold_mode(getattr(CP_SP, "fca11StrongHold", 0)) if self.cont_law else FCA11_SH_MODE_OFF
     self._sh_armed = False             # mode 1: a stop may engage (set once the car has moved >= FCA11_SH_REARM_V_MPS)
@@ -2336,8 +2215,8 @@ class Fca11LongBrake:
     self.sh_max_lvl = 0
     self.sh_faults = 0
     # 0070: the ENGAGE-AT-STANDSTILL HOLD FLOOR (FCA11_EH_* block). Default ON, read ONCE here (the kill file is stat'ed once
-    # per controller, i.e. once per card start), and only ever on the continuous-law instance (never the feel/old law, never
-    # the Shadow V3 core: shape_track already excludes it). OFF / killed: none of the state below is ever touched.
+    # per controller, i.e. once per card start), and only ever on the continuous-law instance (never the feel/old law).
+    # OFF / killed: none of the state below is ever touched.
     eh_killed = bool(self.cont_law) and fca11_engage_hold_killed(FCA11_EH_KILL_FILE)
     self.eh_on = bool(self.cont_law) and bool(FCA11_EH_ENABLED) and not eh_killed
     self._eh_armed = self.eh_on        # a stop may latch: no motion >= FCA11_EH_REARM_V_MPS since the last reset (or build)
@@ -2366,7 +2245,7 @@ class Fca11LongBrake:
     self._eh_echo_seen = False         # D15: an echo of one of our frames has been observed (this controller)
     self._eh_starved = False           # D15: this engagement, the floor waited at the proof gate with no echo ever seen
     self._eh_noecho_logged = False     # D15: its line is written once per controller
-    if self.cont_law and not self._core:
+    if self.cont_law:
       try:
         mode = "ON" if self.eh_on else "OFF"
         kill = f"kill file {FCA11_EH_KILL_FILE} {'present' if eh_killed else 'absent'}"
@@ -2421,61 +2300,28 @@ class Fca11LongBrake:
     # byte-identical to the shipped behaviour) unless /data/fca11-cal/plan.json exists, parses, and is
     # fresh. See cal_mode.py for the full design.
     self.cal_seq = None
-    if self.enabled and not self._core and os.environ.get("FCA11_CAL_DIR") != "0":
+    if self.enabled and os.environ.get("FCA11_CAL_DIR") != "0":
       self.cal_seq = cal_mode.CalSequencer(os.environ.get("FCA11_CAL_DIR", cal_mode.CAL_DIR))
       self.cal_seq.mark_session(os.getpid())
     self._cal_active = False           # this frame is a CAL hold (drives the gas neutralization)
     self._cal_prev = False             # 0043 v2: previous frame's cal_on, for the cal-active EDGE reset of the shaped ramp
-    # ---- 0045 SHADOW: the private V3 compute core + the shadow log. None unless Shadow. ----
-    self.shadow_out = ShadowOutput()
-    self._shadow_v3 = None
-    self.shadow_log = None
-    self._v3_pending = None            # this frame's V3 inputs, captured in update(), consumed by v3_post_send()
-    self._v3_disabled = False          # a V3 fault (exception / FCA11_V3_OVERRUN_TRIP overruns) disabled V3 this ignition
-    self.v3_failures = 0               # exceptions + overruns seen (each one logged as k="v3fail")
-    self.v3_overruns = 0
-    self._v3_overrun_streak = 0        # CONSECUTIVE overruns (a lone GC pause is logged, never disables V3)
-    if self.shadow:
+    self._sh_episode_id = 0            # the `ep` field of the k="b" / k="m" records (0: Shadow's episode counter is retired, 0077)
+    # 18x: the k="b" LEVEL TRACE channel (dynamic release ON only): one JSONL stream of k=<kind> records
+    # (fca11-shadow.jsonl, written by fca11_shadow_log.ShadowLogger; one writer per path, never two). OFF -> no logger is
+    # created and no record is ever written.
+    if self.dynamic_brakes:
       from opendbc.sunnypilot.car.hyundai import fca11_shadow_log
-      self._shadow_v3 = Fca11LongBrake(CP, _shadow_core_params(), dbc_names, core=True)
-      assert self._shadow_v3.affine_gain and not self.affine_gain
-      self.shadow_log = fca11_shadow_log.ShadowLogger(header=dict(
-        note="FCA11 SHADOW (0045 v2): wire = OLD-LAW (deployed law, as today); V3 computed + logged post-send, NEVER sent; "
-             "V3 values are an open-loop counterfactual",
-        oldlaw_armed=bool(self.enabled),
-        consts=dict(K=FCA11_SHAPE_K, BITE=FCA11_SHAPE_BITE, CLIFF_LO_EXTRA=FCA11_SHAPE_CLIFF_LO_EXTRA,
-                    CLIFF_HI_EXTRA=FCA11_SHAPE_CLIFF_HI_EXTRA, ONSET_HOLD_SENT=FCA11_SHAPE_ONSET_HOLD_SENT,
-                    JERK_TARGET=FCA11_SHAPE_JERK_TARGET, BRAKE_GAIN=FCA11_BRAKE_GAIN, A_MAX_MSS2=FCA11_A_MAX_MSS2,
-                    ONSET_ACCEL=FCA11_BRAKE_ONSET_ACCEL, RELEASE_ACCEL=FCA11_BRAKE_RELEASE_ACCEL,
-                    V3_BUDGET_S=FCA11_V3_BUDGET_S, V3_OVERRUN_TRIP=FCA11_V3_OVERRUN_TRIP)))
-    self._sh_engaged_prev = False
-    self._sh_engage_frame: int | None = None
-    self._sh_episode_id = 0
-    self._sh_ep: dict | None = None
-    self._sh_prev_echo: list = []      # 0045 (V3 core only): synthetic ACCEPTED echoes of the previous frame's frames
-    # 0054: the IDLE availability trace (armed but longActive off, or fca11_unavailable): last frame an idle record went
-    # out, and the diagnostic state tuple it carried. Written by _shadow_record only; read by nothing else.
-    self._sh_idle_last_frame: int | None = None
-    self._sh_diag_prev: dict | None = None
-    # 18x: the k="b" LEVEL TRACE channel (dynamic release ON only). It reuses the shadow log's FILE and channel pattern
-    # (one JSONL stream of k=<kind> records, written by fca11_shadow_log.ShadowLogger - no new file format, no new
-    # module): when Shadow already opened the stream we share that writer (one writer per path, never two), otherwise we
-    # open the same stream with our own header. OFF -> no logger is created and no record is ever written.
-    if self.dynamic_brakes and not self._core:
-      from opendbc.sunnypilot.car.hyundai import fca11_shadow_log
-      self._dyn_log = self.shadow_log
-      if self._dyn_log is None:
-        self._dyn_log = fca11_shadow_log.ShadowLogger(header=dict(
-          note="FCA11 DYNAMIC-RELEASE trace (k=b): one record per SENT actuating 0x38D with the level actually on the "
-               "wire and the measured aEgo, so the low levels (1-3 LSB) can be read from ordinary drives",
-          dyn_gentle_first_lsb=FCA11_DYN_GENTLE_FIRST_LSB,
-          dyn_decrease_lsb_per_sent=FCA11_DYN_DECREASE_LSB_PER_SENT,
-          dyn_standstill_decrease_lsb_per_sent=FCA11_DYN_STANDSTILL_DECREASE_LSB_PER_SENT,
-          gas_window_hold_frames=FCA11_GAS_WINDOW_HOLD_FRAMES,
-          rolling_release_accel=FCA11_ROLLING_RELEASE_ACCEL, rolling_release_v_max=FCA11_ROLLING_RELEASE_V_MAX,
-          rolling_release_lead_m=FCA11_ROLLING_RELEASE_LEAD_M))
-    # 17c FEEDBACK (k="m"): the driver's verdict channel. Same writer discipline as the k="b" channel above - share the
-    # shadow writer when it exists, else the dynamic-release one, else open the same stream lazily on the FIRST mark
+      self._dyn_log = fca11_shadow_log.ShadowLogger(header=dict(
+        note="FCA11 DYNAMIC-RELEASE trace (k=b): one record per SENT actuating 0x38D with the level actually on the "
+             "wire and the measured aEgo, so the low levels (1-3 LSB) can be read from ordinary drives",
+        dyn_gentle_first_lsb=FCA11_DYN_GENTLE_FIRST_LSB,
+        dyn_decrease_lsb_per_sent=FCA11_DYN_DECREASE_LSB_PER_SENT,
+        dyn_standstill_decrease_lsb_per_sent=FCA11_DYN_STANDSTILL_DECREASE_LSB_PER_SENT,
+        gas_window_hold_frames=FCA11_GAS_WINDOW_HOLD_FRAMES,
+        rolling_release_accel=FCA11_ROLLING_RELEASE_ACCEL, rolling_release_v_max=FCA11_ROLLING_RELEASE_V_MAX,
+        rolling_release_lead_m=FCA11_ROLLING_RELEASE_LEAD_M))
+    # 17c FEEDBACK (k="m"): the driver's verdict channel. Same writer discipline as the k="b" channel above - share
+    # the dynamic-release writer when it exists, else open the same stream lazily on the FIRST mark
     # (so an idle drive opens no file and writes nothing). See driver_mark.py for the gesture and the typing rules.
     self._mark_log = None              # resolved by _mark_writer(); never a second writer on the same path
     self._mark_alert = driver_mark.MARK_CODE_NONE   # 0 none, 1 "marked GOOD", 2 "marked BAD" (CarStateSP.driverMark)
@@ -3769,12 +3615,11 @@ class Fca11LongBrake:
 
   def _sh_writer(self):
     """0057: the writer for the k="sh" channel - the SAME stream (fca11-shadow.jsonl) and the SAME one-writer-per-path
-    rule as the k="b" and k="m" channels: share the shadow writer, else the dynamic-release one, else the driver-mark
+    rule as the k="b" and k="m" channels: share the dynamic-release writer, else the driver-mark
     one, else open our own header. Opened LAZILY (the first strong-hold record), so a drive on which it never engages
     touches no file; inert when the log dir is disabled (FCA11_LOG_DIR=0). Never created with the setting OFF."""
     if self._sh_log_w is None:
-      w = self.shadow_log if self.shadow_log is not None else (self._dyn_log if self._dyn_log is not None
-                                                               else self._mark_log)
+      w = self._dyn_log if self._dyn_log is not None else self._mark_log
       if w is None:
         from opendbc.sunnypilot.car.hyundai import fca11_shadow_log
         w = fca11_shadow_log.ShadowLogger(header=dict(
@@ -4635,11 +4480,11 @@ class Fca11LongBrake:
 
   def _mark_writer(self):
     """The writer for the k="m" channel: the SAME stream (fca11-shadow.jsonl) and the SAME one-writer-per-path rule as
-    the k="b" channel - share the shadow writer, else the dynamic-release one, else open our own header. Opened LAZILY
+    the k="b" channel - share the dynamic-release writer, else open our own header. Opened LAZILY
     (first mark only) so an idle drive touches no file; None when the log dir is disabled."""
     if self._mark_log is None:
       from opendbc.sunnypilot.car.hyundai import fca11_shadow_log
-      self._mark_log = self.shadow_log if self.shadow_log is not None else self._dyn_log
+      self._mark_log = self._dyn_log
       if self._mark_log is None and getattr(self, "_sh_log_w", None):
         self._mark_log = self._sh_log_w   # 0057: the strong-hold writer already owns the stream (never a second one)
       if self._mark_log is None:
@@ -4845,8 +4690,6 @@ class Fca11LongBrake:
     self._feel_acc = min(new_acc, float(ceiling))
     return max(1, min(int(new_acc), ceiling))
 
-  # ---- 0045 SHADOW: V3 computed post-send + logged, never sent ----
-
   def update(self, CC: structs.CarControl, CS, frame: int, personality=PERSONALITY_STANDARD) -> list[CanData]:
     # 17c FEEDBACK: latch the frame-local facts a driver mark may be typed against later in the same step (the press is
     # seen in card's carState phase, the snapshot must describe THIS frame). Three assignments, no effect on the law.
@@ -4857,215 +4700,9 @@ class Fca11LongBrake:
     for s in sends:   # L5 E: remember our own ACTUATING 0x38D payloads for the byte-matched proof-heal
       if s.address == FCA11_ADDR and len(s.dat) == 8 and s.dat[1] != 0:
         self._sent_act.append((int(frame), bytes(s.dat)))
-    if self.shadow:   # 0045 SEAM: capture the V3 inputs only; V3 runs in v3_post_send() AFTER the send, never on the wire
-      self._v3_pending = (float(CC.actuators.accel), bool(CC.enabled), bool(CC.longActive), CS, int(frame), personality, tuple(sends))
     if self.eh_on:
       self._eh_sent(sends, frame, CS)    # 0070 D8: our own 0x38D frames, until pandad echoes the panda's verdict on them
     return sends
-
-  def v3_post_send(self) -> None:
-    """0045: compute V3 for the frame update() just returned (called by card.py AFTER sendcan is published, via
-    GasInterceptorCarController.fca11_post_send) and write the shadow log. NEVER raises; never touches OLD-LAW state."""
-    p, self._v3_pending = self._v3_pending, None
-    if p is None or not self.shadow:
-      return
-    accel, enabled, long_active, CS, frame, personality, oldlaw_sends = p
-    v3_sends = None
-    if not self._v3_disabled:
-      t0 = time.monotonic()
-      try:
-        v3_sends = self._v3_step(accel, enabled, long_active, CS, frame, personality)
-      except Exception as e:  # noqa: BLE001 - V3 must never take the OLD-LAW path (or card) down
-        self._v3_fault("exception", frame, f"{type(e).__name__}: {e}"[:300], 1e3 * (time.monotonic() - t0))
-        v3_sends = None
-      else:
-        dt = time.monotonic() - t0
-        if dt > FCA11_V3_BUDGET_S:
-          self.v3_overruns += 1
-          self._v3_overrun_streak += 1
-          self._v3_fault("overrun", frame, f"V3 step {1e3 * dt:.2f} ms > budget {1e3 * FCA11_V3_BUDGET_S:.1f} ms",
-                         1e3 * dt, disable=self._v3_overrun_streak >= FCA11_V3_OVERRUN_TRIP)
-        else:
-          self._v3_overrun_streak = 0
-    try:
-      self._shadow_publish(accel, enabled, long_active, CS, frame, personality, oldlaw_sends, v3_sends)
-    except Exception:  # noqa: BLE001 - a log must never take card down
-      pass
-
-  def _v3_step(self, accel: float, enabled: bool, long_active: bool, CS, frame: int, personality) -> list[CanData]:
-    core = self._shadow_v3
-    assert core is not None
-    cc = _ShadowCC(enabled, long_active, max(accel, -FCA11_A_MAX_MSS2))
-    core.observe_echo(list(core._sh_prev_echo))
-    v3_sends = core.update(cc, _ShadowCSView(CS), frame, personality)
-    core._sh_prev_echo = [(128, bytes(s.dat)) for s in v3_sends]
-    return v3_sends
-
-  def _v3_fault(self, kind: str, frame: int, err: str, elapsed_ms: float, disable: bool = True) -> None:
-    self.v3_failures += 1
-    if disable:
-      self._v3_disabled = True
-    try:
-      if self.shadow_log is not None:
-        self.shadow_log.write(dict(k="v3fail", t_wall=time.time(), frame=int(frame), kind=kind, err=err,
-                                   elapsed_ms=round(float(elapsed_ms), 3), n_failures=self.v3_failures,
-                                   n_overruns=self.v3_overruns, v3_disabled=bool(self._v3_disabled)))
-        self.shadow_log.flush()
-    except Exception:  # noqa: BLE001
-      pass
-
-  def _shadow_publish(self, accel, enabled, long_active, CS, frame, personality, oldlaw_sends, v3_sends) -> None:
-    accel_law = max(accel, -FCA11_A_MAX_MSS2)
-    ol = [s for s in oldlaw_sends if (s[0] if isinstance(s, tuple) else s.address) == FCA11_ADDR]
-    ol_lsb = int(bytes(ol[-1][1] if isinstance(ol[-1], tuple) else ol[-1].dat)[1]) if ol else 0
-    inst = clamp_dec_cmd(dec_cmd_from_accel(min(accel_law, FCA11_BRAKE_ONSET_ACCEL)), personality) \
-      if accel_law <= FCA11_BRAKE_ONSET_ACCEL else 0
-    v3_ok = v3_sends is not None
-    self.shadow_out = ShadowOutput(non_actuating=True, frame=int(frame), v3_ok=v3_ok,
-                                   v3_wouldbe_lsb=(int(v3_sends[-1].dat[1]) if v3_sends else 0) if v3_ok else None,
-                                   v3_send_wouldbe=bool(v3_sends), wouldbe_sends=tuple(v3_sends or ()),
-                                   oldlaw_cmd_lsb=ol_lsb, oldlaw_send=bool(ol), oldlaw_instant_lsb=int(inst))
-    self._shadow_record(accel, enabled, long_active, CS, frame, personality, accel_law)
-
-  def _shadow_diag_state(self, CS) -> dict:
-    """0054: the diagnostic tuple the IDLE availability trace watches (and embeds in every idle record as ``diag``).
-
-    These are the OLD-LAW instance's own availability inputs - the ones that actually raise/clear the driver-facing
-    "FCA11 Braking Unavailable" - NOT the V3 core's mirrors the frame record's ``hc_unavailable`` / ``hard_cut`` /
-    ``pedal_cut`` fields carry (V3 synthesises ACCEPTED echoes, so its refusal wall can never latch: route 16a's
-    ``fca11_unavailable`` was True for 170 s while those three fields read false). ``cam_quiet`` is BUCKETED
-    (2 = the camera is braking, 1 = its quiet tail is still running, 0 = quiet) so the once-per-camera-frame decay can
-    never trigger an edge on its own - the budget stays 2 Hz.
-    """
-    quiet = int(self._cam_quiet)
-    try:
-      gear = int(getattr(CS.out.gearShifter, "raw", CS.out.gearShifter))
-    except (TypeError, ValueError):
-      gear = -1
-    return dict(
-      fca11_unavailable=bool(self.fca11_unavailable), pedal_cut=bool(self._pedal_cut),
-      refused_cut=bool(self._refused_cut), cam_brake=bool(self.cam_brake),
-      cam_quiet=(0 if quiet >= FCA11_CAM_RESUME_FRAMES else (1 if quiet > 0 else 2)),
-      interceptor_state=int(getattr(CS, "interceptor_state", 0) or 0),
-      interceptor_fault_seen=bool(getattr(CS, "interceptor_fault_seen", False)),
-      brake_pressed=bool(CS.out.brakePressed), gas_pressed=bool(CS.out.gasPressed),
-      gear=gear,
-    )
-
-  def _shadow_idle_due(self, CS, frame: int, long_active: bool) -> bool:
-    """0054: is an IDLE (availability-trace) frame record due on THIS controller frame?
-
-    True while the feature is ARMED and either longitudinal is NOT active or the surfaced loss (fca11_unavailable)
-    stands; then one record every FCA11_SHADOW_IDLE_FRAMES (2 Hz) and, whatever the cadence, ONE on every change of the
-    _shadow_diag_state tuple. Called on EVERY frame, before the 50 Hz slot gate, so a change is logged on the tick it
-    happens. Cheap on the hot path: an armed + longActive + available frame returns after one boolean expression, and
-    nothing here is read by a send decision or an alert (a log must never change control).
-    """
-    if self.shadow_log is None or not self.shadow_log.enabled or self.shadow_log.truncated:
-      return False                    # nothing can be written: skip the tuple build entirely
-    if not (self.enabled and (not long_active or self.fca11_unavailable)):
-      return False
-    diag = self._shadow_diag_state(CS)
-    changed = self._sh_diag_prev is not None and diag != self._sh_diag_prev
-    self._sh_diag_prev = diag
-    last = self._sh_idle_last_frame
-    due = bool(changed or last is None or frame < last or (frame - last) >= FCA11_SHADOW_IDLE_FRAMES)
-    if due:
-      self._sh_idle_last_frame = int(frame)
-    return due
-
-  def _shadow_record(self, accel, enabled, long_active, CS, frame: int, personality, accel_law: float) -> None:
-    v3 = self._shadow_v3
-    assert v3 is not None
-    o = self.shadow_out
-    if enabled and not self._sh_engaged_prev:
-      self._sh_engage_frame = frame
-    if not enabled:
-      self._sh_engage_frame = None
-    self._sh_engaged_prev = enabled
-    v3_braking = bool(o.v3_ok and v3.braking)
-    v = float(CS.out.vEgo)
-    cap = personality_max_dec(personality)
-    if v3_braking and self._sh_ep is None:
-      self._sh_episode_id += 1
-      self._sh_ep = dict(episode_id=self._sh_episode_id, frame_start=frame, t_wall_start=time.time(), n_frames=0,
-                         n_sent=0, v3_min=None, v3_max=0, v3_last=0, oldlaw_instant_max=0, oldlaw_cmd_max=0,
-                         cap_hit_frames=0, held_band_frames=0, v_start_mps=v, v_min_mps=v, ask_min_mps2=accel_law,
-                         camera_request_seen=False, tier_cap=cap)
-    # 0054: the IDLE availability-trace decision is taken on EVERY frame (not only the 50 Hz slot) so a state change
-    # is recorded on the tick it happens; it is inert unless the feature is armed and either longitudinal is inactive
-    # or fca11_unavailable holds, and it never reaches past the shadow log.
-    idle_due = self._shadow_idle_due(CS, frame, long_active)
-    if frame % FCA11_SEND_EVERY != 0 and not (self._sh_ep is not None and not v3_braking) \
-       and not idle_due:
-      return   # frame records ride the 50 Hz send slot; an episode close is never missed
-    cam = getattr(CS, "fca11_cam_frame", None)
-    dat = cam[1] if cam is not None and len(cam[1]) == 8 else None
-    cam_req = bool(dat is not None and camera_requesting(dat))
-    ep = self._sh_ep
-    if ep is not None and v3_braking:
-      ep["n_frames"] += 1
-      if o.v3_send_wouldbe and o.v3_wouldbe_lsb:
-        ep["n_sent"] += 1
-        ep["v3_min"] = o.v3_wouldbe_lsb if ep["v3_min"] is None else min(ep["v3_min"], o.v3_wouldbe_lsb)
-        ep["v3_max"] = max(ep["v3_max"], o.v3_wouldbe_lsb)
-        ep["v3_last"] = o.v3_wouldbe_lsb
-        ep["cap_hit_frames"] += int(o.v3_wouldbe_lsb >= cap)
-      ep["oldlaw_instant_max"] = max(ep["oldlaw_instant_max"], o.oldlaw_instant_lsb)
-      ep["oldlaw_cmd_max"] = max(ep["oldlaw_cmd_max"], o.oldlaw_cmd_lsb)
-      ep["held_band_frames"] += int(bool(v3._shape_in_hold_band))
-      ep["v_min_mps"] = min(ep["v_min_mps"], v)
-      ep["ask_min_mps2"] = min(ep["ask_min_mps2"], accel_law)
-      ep["camera_request_seen"] = bool(ep["camera_request_seen"] or cam_req)
-    why = ((v3._last_why or None) if long_active else "long_inactive") if o.v3_ok else "v3_disabled"
-    lead = getattr(CS, "fca11_lead_one", None)
-    lead_present = bool(lead is not None and getattr(lead, "status", False))
-    lead_vr = getattr(CS, "fca11_lead_vrel_mps", None) if lead_present else None
-
-    def _lf(name, nd):
-      x = getattr(lead, name, None) if lead_present else None
-      return None if x is None else round(float(x), nd)
-    rec = dict(
-      t_wall=time.time(), t_mono_ns=int(getattr(CS, "fca11_now_nanos", 0) or 0), frame=int(frame),
-      t_since_engage=(None if self._sh_engage_frame is None else round((frame - self._sh_engage_frame) * 0.01, 2)),
-      v_ego_mps=round(v, 4), a_ego_mps2=round(float(getattr(CS.out, "aEgo", 0.0) or 0.0), 4),
-      ask_mps2=round(accel, 4), ask_law_mps2=round(accel_law, 4), camera_requesting=cam_req,
-      camera_request_level=(int(dat[1]) if dat is not None else None),
-      camera_warn=(_get_bits(dat, CAM_ACT_WARN_BITS[0], CAM_ACT_WARN_BITS[1]) if dat is not None else None),
-      cam_hex=(dat.hex() if dat is not None else None),
-      oldlaw_armed=bool(self.enabled), oldlaw_cmd_lsb=int(o.oldlaw_cmd_lsb), oldlaw_send=bool(o.oldlaw_send),
-      oldlaw_braking=bool(self._actuating), oldlaw_instant_lsb=int(o.oldlaw_instant_lsb),
-      v3_ok=bool(o.v3_ok), v3_wouldbe_lsb=o.v3_wouldbe_lsb, v3_send_wouldbe=bool(o.v3_send_wouldbe),
-      v3_target_lsb=((int(cap) if v3._shape_in_hold_band else
-                      int(shape_dec_cmd_from_extra(max(0.0, -min(accel_law, FCA11_BRAKE_ONSET_ACCEL)), cap)))
-                     if v3_braking else 0) if o.v3_ok else None,
-      tier_cap=int(cap), personality=int(getattr(personality, "raw", personality)),
-      engaged=bool(enabled), long_active=bool(long_active), v3_braking=v3_braking,
-      held_band=bool(o.v3_ok and v3._shape_in_hold_band), latched=bool(v3.blocked_until_resume),
-      hc_unavailable=bool(v3.fca11_unavailable), hard_cut=bool(v3.cam_brake), pedal_cut=bool(v3._pedal_cut),
-      excl_reason=why, episode_id=(ep["episode_id"] if ep is not None else None),
-      standstill=bool(getattr(CS.out, "standstill", False)), gas_pressed=bool(CS.out.gasPressed),
-      brake_pressed=bool(CS.out.brakePressed),
-      lead_present=lead_present, lead_drel_m=_lf("dRel", 2),
-      lead_vrel_mps=(None if lead_vr is None else round(float(lead_vr), 3)),
-      lead_vlead_mps=_lf("vLead", 3), lead_alead_mps2=_lf("aLeadK", 3), lead_model_prob=_lf("modelProb", 3),
-      lead_radar=(bool(getattr(lead, "radar", False)) if lead_present else None),
-      v3_alert_bits_wouldbe=(int(v3.supervise_stop) | (int(v3.stop_complete) << 1) | (int(v3.brake_now) << 2)) if o.v3_ok else None,
-    )
-    if self.shadow_log is not None:
-      window = bool(v3_braking or self._actuating or cam_req or (long_active and accel_law <= FCA11_BRAKE_RELEASE_ACCEL))
-      if window or not idle_due:
-        self.shadow_log.frame(rec, window)        # the windowed 50 Hz trace, byte-for-byte as before
-      else:
-        # 0054: the IDLE record - the SAME record, written outside the window, plus `idle` and the diagnostic tuple.
-        self.shadow_log.frame_idle(dict(rec, idle=True, diag=self._sh_diag_prev))
-    if ep is not None and not v3_braking:
-      ep.update(frame_end=int(frame), t_wall_end=time.time(), duration_s=round((frame - ep["frame_start"]) * 0.01, 2),
-                v_end_mps=v, end_reason=(why or "release"), v3_min=(ep["v3_min"] or 0))
-      ep = {kk: (round(x, 4) if isinstance(x, float) else x) for kk, x in ep.items()}
-      if self.shadow_log is not None:
-        self.shadow_log.epilogue(ep)
-      self._sh_ep = None
 
   def _closing_demand(self, CS, accel: float) -> float:
     """The law's OWN closing-lead demand, or ``accel`` unchanged.
@@ -5093,7 +4730,7 @@ class Fca11LongBrake:
     return min(float(accel), a_req)
 
   def _update_law(self, CC: structs.CarControl, CS, frame: int, personality=PERSONALITY_STANDARD) -> list[CanData]:
-    """The FCA11 law path (OLD-LAW, or V3 when affine_gain - never in Shadow). Unchanged by 0045 except its name."""
+    """The FCA11 law path (OLD-LAW, or V3 when affine_gain)."""
     sends: list[CanData] = []
     if self.sh_mode == FCA11_SH_MODE_PROBE:
       # 0057 mode 2: the fastest speed of the ignition, on EVERY frame (engaged or not), so a staircase can never start

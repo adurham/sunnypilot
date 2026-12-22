@@ -135,7 +135,14 @@ Placement: one hook in ``LongitudinalPlannerSP.update_targets`` (return value) +
 Upstream ``longitudinal_planner.py`` / ``get_cruise_accel`` / ``cruise.py`` are untouched.
 ``fork/tests/test_setspeed_ease.py::TestUpstreamHooks`` pins ``update_targets`` / ``get_cruise_accel`` and checks the hook
 end to end through the real ``LongitudinalPlanner``.
+
+B8 cruise law (FORK.md row 182): every rule above is a bound on the cruise request ``v_ease - v_ego`` (v_ego = carState.vEgo).
+Upstream #39589 / #39127 made ``get_cruise_accel`` measure its request from the planner's PREDICTED speed
+(``v_desired_filter.x``) instead, so ``update_targets`` hands the law ``law_reference_speed(...)``: the eased speed re-expressed
+in the law's frame, whose request is exactly the ease's. The ease's own state machine (and every window edge) is unchanged.
 """
+import math
+
 import numpy as np
 
 from openpilot.cereal import log
@@ -225,6 +232,32 @@ def discretionary_down(v_target: float, v_ego: float, v_set: float | None, drop:
   if v_target < v_set - SET_EPS:
     return False                                             # a curve (SCC-V) / an SLA limit is binding: pass through
   return 0. < drop <= DOWN_COAST_DROP and v_ego > v_target   # a small drop, the car still above it
+
+
+def law_reference_speed(v_ease: float, v_target: float, v_ego: float, v_law: float) -> float:
+  """The eased speed in the frame of the cruise law that consumes it (B8, FORK.md row 182).
+
+  Every rule of this module bounds the cruise REQUEST r = v_ease - v_ego, the 1/s P term B6's
+  ``get_cruise_accel(v_cruise, v_ego, ...)`` computed: the DOWN coast is r = 0, the leash r <= rate * LEASH_S, "never above
+  the target" r <= v_target - v_ego, "never a slowdown" r >= min(0, v_target - v_ego). B8's law (upstream #39589 / #39127)
+  computes v_cruise - v_law instead, v_law = ``v_desired_filter.x`` (the planner's predicted speed; ``update_targets``
+  receives it as its ``v_ego`` argument). Handing it v_ease unchanged shifts every rule by (v_ego - v_law): the coast asks
+  v_ego - v_law instead of 0 and the leash bound grows by v_ego - v_law. Handing it
+
+      out = v_law + (v_ease - v_ego)      so that      out - v_law == v_ease - v_ego == r
+
+  restores the rules exactly. On the coast v_ease IS v_ego, so (v_ease - v_ego) == 0.0 and out == v_law: the law's request
+  is exactly 0.0 (no rounding). In the UP branch (v_ease < v_target) "never above the target" also holds in the law's own
+  frame: out <= v_target, i.e. the request is min(r, v_target - v_law), never more than upstream's request with no ease.
+  Outside a window the ease returns v_target itself (pass-through / caught up / not engaged / launching / merging) and so
+  does this function: upstream's law is untouched there. A non-finite input returns v_ease unchanged (the B8 behaviour
+  before row 182: nothing here can turn a finite request into NaN)."""
+  if v_ease == v_target or not all(math.isfinite(v) for v in (v_ease, v_target, v_ego, v_law)):
+    return v_ease
+  out = v_law + (v_ease - v_ego)
+  if v_ease < v_target:
+    out = min(out, v_target)                                 # UP: never above upstream's own request (v_target - v_law)
+  return out
 
 
 def merge_reference(road_type, map_limit: float, map_limit_valid: bool, ahead_limit: float, ahead_valid: bool,

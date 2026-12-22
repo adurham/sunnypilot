@@ -1,4 +1,4 @@
-import pyray as rl
+import raylib_nb as rl  # B8 sync: upstream moved the UI from pyray to raylib_nb (no pyray importer left upstream)
 
 from openpilot.cereal import custom
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -34,7 +34,9 @@ def _fill_polygon(points: list[rl.Vector2], color: rl.Color):
   cy = sum(p.y for p in points) / n
   c = rl.Vector2(cx, cy)
   for i in range(n):
-    rl.draw_triangle(c, points[(i + 1) % n], points[i], color)
+    # B8: raylib_nb has no draw_triangle. A 3-point fan is the same triangle with the same vertex order (upstream's own
+    # migration idiom, system/ui/sunnypilot/widgets/helpers/star_icon.py).
+    rl.draw_triangle_fan([c, points[(i + 1) % n], points[i]], 3, color)
 
 
 def _outline_polygon(points: list[rl.Vector2], thickness: float, color: rl.Color):
@@ -89,7 +91,8 @@ class RoadTypeRenderer(Widget):
 
   def update(self):
     sm = ui_state.sm
-    if sm.recv_frame["carState"] < ui_state.started_frame:
+    # B8: upstream made started_frame private (_started_frame) and reads it through received_since_started()
+    if not ui_state.received_since_started("carState"):
       return
 
     if sm.updated["liveMapDataSP"]:

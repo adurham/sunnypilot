@@ -6,7 +6,7 @@ gate, so one lost frame in the climb can never make the next one a refused +8). 
 stated in INPUT terms (what the car and the planner did), and the property test is run against deliberately broken
 variants that must FAIL it (positive controls).
 
-  (a) wiring: the INT parse, the setup_interfaces writer (FCA11 on, Shadow off), the continuous law only, absent = OFF
+  (a) wiring: the INT parse, the setup_interfaces writer (FCA11 on), the continuous law only, absent = OFF
   (b) OFF (field absent / 0 / junk) is byte-identical, and no strong-hold state moves
   (c) mode 1: identical until the law itself holds 30 at a real standstill, then 32 34 36 38 40 - never above 40, never
       above the last sent + 2, never below the law, and the 0056 clamp below it runs untouched; one lost frame anywhere
@@ -139,9 +139,6 @@ class TestWiring(unittest.TestCase):
     cp = _cp_sp(sh=1, brake=False)
     self.assertEqual(fl.Fca11LongBrake(structs.CarParams(), cp).sh_mode, 0)   # FCA11 braking off -> inert
 
-  def test_the_shadow_core_never_carries_it(self):
-    self.assertEqual(fl.Fca11LongBrake(structs.CarParams(), fl._shadow_core_params(), core=True).sh_mode, 0)
-
   def test_constants_inside_the_panda_box(self):
     self.assertEqual(MAX_DEC, 46)
     self.assertEqual(fl.FCA11_SH_CEIL_LSB, 40)
@@ -184,7 +181,6 @@ class TestWiring(unittest.TestCase):
     self.assertEqual(written([on, {"HyundaiFca11StrongHold": None}]), 0)       # stale libparams
     self.assertEqual(written([on, {"HyundaiFca11StrongHold": "junk"}]), 0)
     self.assertEqual(written([{"HyundaiFca11Brake": False}, {"HyundaiFca11StrongHold": 1}]), 0)
-    self.assertEqual(written([on, {"HyundaiFca11Shadow": True}, {"HyundaiFca11StrongHold": 1}]), 0)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

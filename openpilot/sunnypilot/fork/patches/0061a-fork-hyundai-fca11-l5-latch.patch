@@ -1,0 +1,1260 @@
+0061a fork hyundai: FCA11 L5: braking-unavailable is an engagement interlock, latch reason code, proof-heal (FORK rows 192/193/195) + tests
+Converted by lane SYNC-CONS-S1 (2026-12-21) from car-lineage range a618cf7b2c89f2ee75053e7fcf1ed36014f1a437..ab738604d24d88c015fc601a61a0ba1fb0beda13 (dev line of 4b119c7638),
+generated as `git diff a618cf7b2c:opendbc_repo ab738604d2:opendbc_repo -- opendbc/`. Commits in the range touching opendbc_repo/:
+  5c8975a1c6 fca11: braking-unavailable is an engagement interlock - long cannot engage or stay engaged, never silent, pedal held at 0 (L5 A)
+  9288e5a10a fca11: latch reason code - which branch raised "Braking Unavailable", the frame data behind it, and how it cleared (L5 C)
+  2f3a3a93a3 fca11: latch recovery behind a default-OFF flag - re-arm BOTH layers after 5 s healthy, parked, nothing engaged; byte-matched heal (L5 B+E)
+  6a5e81af4b fca11: shelve the L5 B panda re-arm - revert its parts of 2f3a3a93a3; E kept behind PedalGuard value 4 (L5 X1)
+  73e2df25f8 fca11: the proof-heal byte-matches OUR OWN frame unconditionally - a forwarded camera frame can never lift the interlock (L5 X2, E)
+  d6dec7bde7 fca11 tests: pin the L5 interlock where the independent review's mutants survived - a latch at speed, the wall gate, the takeover's sound and 4 s (
+  87f8e9eff7 fca11: NO grace for refusal walls (measured > the 0.5 s ceiling) - a surfaced wall is sticky until the next ignition, every wall burst logged with 
+  ab738604d2 fca11 tests: pin 'an accepted PASSIVE echo is not proof' (route 156), and E's probation and sub-bite halves, the camera wall class (L5 Y1, delta re
+This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
+
+diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
+index e9f801db952dddfd6e8cf8ee0185a93433854163..6eb9b88ff764d32627f136110bf025dbdfd14279 100644
+--- a/opendbc/car/structs.py
++++ b/opendbc/car/structs.py
+@@ -235,6 +235,11 @@ class CarStateSP:
+   # fca11Unavailable (fca11_long.update). Observability ONLY — it gates no send and changes no byte on the wire.
+   # Coupled with custom.capnp CarStateSP.fca11CutSource (@22).
+   fca11CutSource: int = auto_field()
++  # L5 C: WHICH branch raised fca11Unavailable and the frame data behind it (fca11_long FCA11_LATCH_REASON_*), written
++  # at the raise / clear edges only. Observability ONLY. Coupled with custom.capnp CarStateSP.fca11LatchReason (@23) /
++  # fca11LatchDetail (@24).
++  fca11LatchReason: int = auto_field()
++  fca11LatchDetail: int = auto_field()
+   # 0053: TRANSIENT - the stock camera is BRAKING (braking-class FCA11 frame within the last ~1.5 s of camera frames):
+   # openpilot braking is paused and resumes on its own when the camera stops. Coupled with custom.capnp CarStateSP.
+   fca11CameraBraking: bool = auto_field()
+diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+index 45c22af8bff7dc4c6f6565e4c3f617abc80ce0f7..6fe472fe3ce5cb11826c4f091451a0ad5108de71 100644
+--- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
++++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+@@ -54,6 +54,8 @@ class CarStateExt:
+     # The pedal-fault guards read this instead of the any-frame flag: a fault frame the post-init grace suppressed then
+     # cannot latch later on a stale 1 s window, while a persisting fault keeps the run alive at the window's end.
+     self.interceptor_fault_run = 0
++    self.interceptor_fault_state = 0    # L5 C (log-only): the STATE of the window's first fault frame (0 = none)
++    self.interceptor_fault_frames = 0   # L5 C (log-only): the number of fault frames in the window
+     self.pedal_fault_monitor = PedalFaultMonitor()
+     # fork: FCA11 long braking (HyundaiFca11Brake) inputs the controller reads off CS: the freshest raw bus-2 camera
+     # 0x38D frame (t_nanos, dat) for the byte-exact mirror, and the "now" the freshness check compares it against
+@@ -221,6 +223,11 @@ class CarStateExt:
+       # True if any frame in the window is a fault, False when the window carried no 0x701 frame.
+       state_frames = cp_gas.vl_all[sensor_msg].get("STATE", []) if sensor_msg in cp_gas.vl_all else []
+       self.interceptor_fault_seen = any(int(s) not in HYUNDAI_FCA11_PEDAL_STATE_OK for s in state_frames)
++      # L5 C (log-only): the STATE of the window's first fault frame and how many fault frames it carried - the frame
++      # data behind CarStateSP.fca11LatchDetail. Read by nothing that controls.
++      faults = [int(s) for s in state_frames if int(s) not in HYUNDAI_FCA11_PEDAL_STATE_OK]
++      self.interceptor_fault_state = faults[0] if faults else 0
++      self.interceptor_fault_frames = len(faults)
+       # 0045 (PROPOSAL): the TRAILING consecutive fault run (newest first), the evidence the pedal-fault guards read.
+       # A persisting fault ends the window in a fault state, so the run grows tick after tick; a recovered pedal ends it
+       # at 0. Cheap: the window is ~50 frames and the loop stops at the first accepted state.
+@@ -307,6 +314,10 @@ class CarStateExt:
+     # 0044: WHY it is unavailable (bitfield 1 pedal / 2 refusal wall / 3 both), same armed gate and same 1-frame
+     # pattern. Observability only - read from a qlog; nothing consumes it.
+     ret_sp.fca11CutSource = int(getattr(self, "fca11_cut_source", 0)) if bool(self.CP_SP.fca11Brake) else 0
++    # L5 C: WHICH branch raised it and the frame data behind it (FCA11_LATCH_REASON_*), same armed gate and same 1-frame
++    # pattern; kept between the edges so a qlog sample still sees it. Observability only - nothing consumes it.
++    ret_sp.fca11LatchReason = int(getattr(self, "fca11_latch_reason", 0)) if bool(self.CP_SP.fca11Brake) else 0
++    ret_sp.fca11LatchDetail = int(getattr(self, "fca11_latch_detail", 0)) if bool(self.CP_SP.fca11Brake) else 0
+     # 0053: the transient camera hand-back and the Python <-> panda divergence fault (same 1-frame pattern).
+     ret_sp.fca11CameraBraking = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_camera_braking", False))
+     ret_sp.fca11Divergence = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_divergence", False))
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 1595324a78631f15548ae7f465f701384e12d8d8..50f1194c878d55a4aa8f2f9b1cfed07b36a2f907 100644
+--- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
++++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+@@ -59,6 +59,7 @@ from collections import deque
+ from dataclasses import dataclass
+ 
+ from opendbc.car import structs
++from opendbc.car.carlog import carlog
+ from opendbc.car.hyundai.hyundaican import hyundai_checksum
+ from opendbc.car.can_definitions import CanData
+ from opendbc.sunnypilot.car.hyundai import cal_mode, driver_mark
+@@ -178,6 +179,46 @@ FCA11_CUT_SOURCE_NONE = 0      # not unavailable
+ FCA11_CUT_SOURCE_PEDAL = 1     # the pedal-fault latch (_pedal_cut): pedal STATE not in {0,4,5}
+ FCA11_CUT_SOURCE_REFUSED = 2   # the echo-confirmed refusal wall (_refused_cut)
+ 
++# *** L5 C (2026-12-12): the LATCH REASON (observability only) ***
++# fca11CutSource says which SOURCE holds the latch now; this says which BRANCH raised it and with what frame data, so a
++# qlog alone answers "why did it latch" (route d7 needed the rlog: one STATE-3 0x701 frame at 31:27.105 in Park).
++# Published as CarStateSP.fca11LatchReason / fca11LatchDetail, written at the raise / clear EDGES only (it keeps its
++# value in between, so the qlog's 0.1 Hz sampling still sees it), and logged once per edge (carlog -> cloudlog). It
++# gates no send and changes no byte on the wire. The braking alerts that are NOT this latch (brakeNow: ESC
++# non-response; fca11Divergence: a Python <-> panda disagreement) keep their own flags and never set a reason here.
++FCA11_LATCH_REASON_NONE = 0
++FCA11_LATCH_REASON_PEDAL = 1           # pedal STATE fault, the deployed any-frame rule. detail = STATE << 8 | fault frames
++FCA11_LATCH_REASON_PEDAL_GUARDED = 2   # pedal STATE fault through a 0045 guard. detail = STATE << 8 | trailing run
++FCA11_LATCH_REASON_REFUSED = 3         # echo-confirmed refusal wall. detail = consecutive refused actuating echoes
++FCA11_LATCH_REASON_PROBATION = 4       # 0053 probation: cumulative refusals after a resume. detail = refused count
++FCA11_LATCH_REASON_RESTORED = 5        # re-raised in a card restarted inside the session. detail = the stored cut source
++FCA11_LATCH_REASON_CAMERA = 0x20       # OR-ed in on the clear: the wall was the panda's camera hand-back (divergence)
++FCA11_LATCH_REASON_HEALED = 0x40       # OR-ed in on the clear: an accepted actuating echo proved the panda clear
++FCA11_LATCH_REASON_REQUALIFIED = 0x80  # OR-ed in on the clear: the L5 panda re-arm was acknowledged
++
++# *** L5 E (2026-12-12): the proof-heal BYTE-MATCHES our own frame ***
++# The proof-heal (observe_echo) counts an accepted src-128 actuating 0x38D as proof the panda takes our frames again. A
++# src-128 0x38D can also be the panda FORWARDING a camera frame (route d7: one every 20 ms while openpilot sent none),
++# which proves nothing about our stream; so only an accepted echo that BYTE-MATCHES one of OUR OWN actuating frames of the
++# last FCA11_ECHO_MATCH_FRAMES counts (the alive counter + checksum make ours unique). UNCONDITIONAL (no flag): with the
++# L5 interlock a heal re-enables longitudinal, so a forwarded camera frame healing the car layer while the panda is still
++# cut would hand pedal long back with no brakes (the 1a0 shape). It can only make the heal stricter. (The L5 B panda
++# re-arm is SHELVED: pandad's sources are dev's again, matching the prebuilt binary the car runs.)
++FCA11_ECHO_MATCH_FRAMES = 10           # E: an accepted echo must match one of our actuating frames of the last 100 ms
++# L5 X5 (post-review item 4, 2026-12-12): NO GRACE for the refusal-wall class, and the wall is STICKY. The ruled grace
++# was 2 x the longest self-healed burst on routes 167 + 1c5, ceiling 0.5 s: 167 @607.5 healed 0.90-1.00 s after its
++# first refused frame (onroadEventsSP shows the latch up without a break; the panda refused only ~60 ms, the rest was the
++# driver's gas hold-off + the onset debounce, which no grace can skip), so the formula asks 1.8-2.0 s > 0.5 s and the
++# class gets none (l5-latch/grace/REPORT.md). A wall therefore drops long at once (L5 A), and once it has surfaced (the
++# takeover has fired) no HEAL clears it in this card instance - not an accepted echo of our own frame, not a probation
++# window closing: the next onroad session does (stop in P, car off and on). The one exception is the 0053 divergence
++# attribution, which says the refusals were never a wall but the camera's hand-back (FORK rows 82/89: a camera hand-back
++# never latches until the next ignition). The pedal-fault source keeps its E-proof heal. Every wall burst is logged once.
++FCA11_WALL_BURST_LOG_MAX = 8           # finished wall-burst records kept for the superproject logger (pop_wall_bursts)
++FCA11_WALL_BURST_BYTES_MAX = 6         # refused frames recorded per burst
++FCA11_WALL_BURST_QUIET_FRAMES = 50     # a burst with no refused frame for 0.5 s is over
++FCA11_WALL_ENGAGE_EDGE_FRAMES = 20     # first refusal within 0.2 s of longActive rising: the engage-edge race class
++
+ # *** 0045 (PROPOSAL, OWNER DECISION): the car-layer half of the pedal-fault guards ***
+ # Mirrors safety/modes/hyundai.h exactly (the 0042 design rule: the two layers must not drift). Off unless the owner sets
+ # HyundaiFca11PedalGuard (bit 1 = grace, bit 2 = consecutive frames; 0 = the deployed rule, which is what ships). The
+@@ -1952,6 +1993,7 @@ class Fca11LongBrake:
+     # ONCE here. Masked, so an unknown bit / a hand-built CP_SP / a test double is the deployed rule (0). Mirrors the
+     # panda's safetyParam bits PEDAL_FAULT_GRACE / PEDAL_FAULT_FRAMES - the two layers must not drift.
+     self.pedal_guard = int(getattr(CP_SP, "fca11PedalGuard", 0) or 0) & HYUNDAI_FCA11_PEDAL_GUARD_MASK
++    self._sent_act: deque = deque(maxlen=16)   # L5 E: (frame, payload) of our own recent ACTUATING 0x38D frames
+     # The grace anchor: the first frame this ENABLED instance processed (the ignition's arm on the real path).
+     self._pedal_arm_frame: int | None = None
+     # 0041: the params-gated AFFINE command law (HyundaiFca11AffineGain, DEFAULT OFF). Read ONCE here, never per
+@@ -2017,6 +2059,11 @@ class Fca11LongBrake:
+     # 0044: WHY it is unavailable (FCA11_CUT_SOURCE_*). Written at the same site as fca11_unavailable so the two can
+     # never disagree; CarStateExt publishes it as CarStateSP.fca11CutSource for the qlog. Observability only.
+     self.fca11_cut_source = FCA11_CUT_SOURCE_NONE
++    # L5 C: which branch raised the latch and its frame data (FCA11_LATCH_REASON_*), written at the edges only.
++    self.fca11_latch_reason = FCA11_LATCH_REASON_NONE
++    self.fca11_latch_detail = 0
++    self._latch_prev = False                        # fca11_unavailable on the previous update(), for the edges
++    self._latch_clear_why = FCA11_LATCH_REASON_HEALED   # set by the path that clears a source (heal / camera / re-arm)
+     # 0030 (D2-iii): echo-confirmation of the passive close frame. The panda only CLOSES its FCA11-long episode on an
+     # ACCEPTED passive 0x38D (hyundai.h:1027-1030); if the close frame was REFUSED (engage/disengage edge), the
+     # episode never closes. The car layer sees the pandad echo of every 0x38D it sends (src 128 = sent, 192 = REJECTED)
+@@ -2031,6 +2078,12 @@ class Fca11LongBrake:
+     # actuating echo resets the streak and self-heals the flag (the wall is gone). No send gating rides on this.
+     self._refused_streak = 0
+     self._refused_cut = False
++    # L5 X5: a surfaced wall holds until the next card instance; the refusal run in progress and the finished records
++    self._wall_sticky = False
++    self._burst = None
++    self.wall_bursts = deque(maxlen=FCA11_WALL_BURST_LOG_MAX)
++    self._burst_ctx = {}               # the last update()'s context a new burst is stamped with
++    self._long_on_frame = None         # the frame longActive last rose
+     # 0053: the NON-LATCHING camera hand-back (see the FCA11_CAM_* block). `cam_brake` = the camera is braking (a
+     # braking-class bus-2 0x38D within the last FCA11_CAM_RESUME_FRAMES camera frames): no 0x38D of ours goes out at
+     # all and the pedal command is forced to 0. `_cam_quiet` = non-braking camera frames since the last braking one
+@@ -2590,7 +2643,11 @@ class Fca11LongBrake:
+     # rides on this: refused frames never reach the car, so keeping our sends live keeps the ground truth flowing with
+     # zero deadlock. (A refused PASSIVE close frame is the separate re-owe path below, not counted here.)
+     refused = sum(1 for src, dat in echoes if int(src) == 192 and len(dat) == 8 and dat[1] != 0)
+-    accepted = sum(1 for src, dat in echoes if int(src) == 128 and len(dat) == 8 and dat[1] != 0)
++    # L5 E (unconditional): only an accepted echo that BYTE-MATCHES one of OUR OWN actuating frames of the last
++    # FCA11_ECHO_MATCH_FRAMES counts (alive counter + checksum make ours unique); a src-128 0x38D can also be the panda
++    # FORWARDING a camera frame, which proves nothing about our stream (route d7: one every 20 ms, none of ours).
++    ours = {d for f, d in self._sent_act if self._frame_last - f <= FCA11_ECHO_MATCH_FRAMES}
++    accepted = sum(1 for src, dat in echoes if int(src) == 128 and len(dat) == 8 and dat[1] != 0 and bytes(dat) in ours)
+     # 0053: refusals that land while the camera hand-back is active are the hand-back doing its job, not a wall - see
+     # _camera_owns_refusal. They are EXPECTED and say nothing about a wall or a divergence, so they feed neither the
+     # refusal streak, the probation, nor the guard. (`_refused_streak` is zeroed too: a wall cannot be "in progress"
+@@ -2602,6 +2659,12 @@ class Fca11LongBrake:
+       refused = 0
+       if self._actuating:
+         self._refused_streak = 0
++    # L5 X5 (log-only): a refused actuating frame the camera does not own opens / extends the wall-burst record; an
++    # accepted echo of OUR frame ends a run that never surfaced (a 1-2 frame blip, not a wall: nothing is logged).
++    if refused and self._actuating:
++      self._burst_refused([bytes(dat) for src, dat in echoes if int(src) == 192 and len(dat) == 8 and dat[1] != 0])
++    elif accepted and self._burst is not None and not self._burst["latched"]:
++      self._burst = None
+     # 0053 divergence guard: an ACCEPTED 0x38D of any shape arms it (the panda is in FCA11-long and taking frames) and
+     # breaks a refused-passive streak; a REFUSED PASSIVE echo while we believe the camera is NOT braking extends it.
+     if any(int(src) == 128 and len(dat) == 8 for src, dat in echoes):
+@@ -2642,6 +2705,7 @@ class Fca11LongBrake:
+       self._refused_streak = 0
+       self._refused_cut = False
+       self._pedal_cut = False
++      self._latch_clear_why = FCA11_LATCH_REASON_HEALED   # L5 C: log-only
+     elif refused and self._actuating:
+       # 16a: `refused` is zero here whenever the camera owns the tick's refusals (see _camera_owns_refusal, which also
+       # zeroes the streak), so this increment can only ever count refusals the hand-back does NOT explain.
+@@ -2702,6 +2766,124 @@ class Fca11LongBrake:
+     self._probation_refused = 0
+     self._probation_cut = False
+ 
++  # ---- L5 X5: the sticky wall's burst record (log-only: nothing below gates a send or the pedal) ----
++
++  def _burst_refused(self, frames) -> None:
++    f = self._frame_last
++    if self._burst is None:
++      self._burst = {"first_frame": f, "last_frame": f, "n_refused": 0, "refused": [], "latched": False,
++                     "latch_frame": None, "source": None, **self._burst_ctx}
++    b = self._burst
++    b["last_frame"] = f
++    b["n_refused"] += len(frames)
++    for d in frames:
++      if len(b["refused"]) < FCA11_WALL_BURST_BYTES_MAX:
++        b["refused"].append(d.hex())
++
++  def _burst_surfaced(self, frame: int) -> None:
++    """The wall has just surfaced (fca11_unavailable with the refused source): the takeover fires on this frame."""
++    if self._burst is None:   # a probation trip across runs, or a restored latch: stamp what this frame knows
++      self._burst = {"first_frame": frame, "last_frame": frame, "n_refused": 0, "refused": [], **self._burst_ctx}
++    self._burst.update(latched=True, latch_frame=frame, source="probation" if self._probation_cut else "streak")
++
++  @staticmethod
++  def _burst_class(b) -> str:
++    """The car layer's view of why the panda refused (the panda's own state is added by the superproject logger)."""
++    if b.get("cam_brake") or b.get("cam_tail"):
++      return "camera"
++    if b.get("gas") or b.get("gas_holdoff") or b.get("gas_seen"):
++      return "gas"
++    s = b.get("since_long_on")
++    if s is not None and s <= FCA11_WALL_ENGAGE_EDGE_FRAMES:
++      return "engage_edge"
++    return "unexplained"
++
++  def _burst_step(self, long_active: bool, frame: int, gas: bool = False) -> None:
++    b = self._burst
++    if b is None:
++      return
++    # the panda sees a driver's gas edge before openpilot does (route 167 @607.5): a press at any point of the burst
++    b["gas_seen"] = bool(b.get("gas_seen")) or bool(gas)
++    quiet = frame - b["last_frame"] > FCA11_WALL_BURST_QUIET_FRAMES
++    if not b["latched"]:
++      if quiet:
++        self._burst = None              # refusals stopped below the wall threshold: not a wall
++      return
++    if long_active and not quiet:
++      return
++    rec = {k: v for k, v in b.items() if k != "latched"}
++    rec.update(end_frame=frame, dur_s=round((b["last_frame"] - b["first_frame"]) * 0.01 + 0.02, 3),
++               cls=self._burst_class(b), sticky=True)
++    self.wall_bursts.append(rec)
++    self._burst = None
++    carlog.warning("fca11 WALL burst " + " ".join(f"{k}={rec[k]}" for k in sorted(rec)))
++
++  def pop_wall_bursts(self) -> list:
++    """L5 X5: the finished wall-burst records since the last call (for the superproject logger, which adds the panda's
++    own state). Bounded: at most FCA11_WALL_BURST_LOG_MAX are kept if nobody pops them."""
++    out = list(self.wall_bursts)
++    self.wall_bursts.clear()
++    return out
++
++  def restore_session_latch(self, cut_source: int = FCA11_CUT_SOURCE_PEDAL) -> bool:
++    """L5 A (2026-12-12): re-raise the latch in a NEW controller instance of the SAME onroad session - card restarted
++    while the panda's hyundai_fca11_long_cut (cleared only by hyundai_init, i.e. the next onroad session) may still be
++    latched; without this the new instance starts clean and would let long engage into a panda that refuses every
++    brake frame. Called once by the superproject before the first frame (fork/fca11_latch_hook.py, keyed on the
++    session). It sets the SOURCES the record names (_pedal_cut / _refused_cut; a record without one -> the pedal
++    source), so the restored latch clears exactly like an original one: on an accepted actuating echo only. It only
++    ever ADDS a latch; a feature-off instance ignores it. Returns True when the latch was raised."""
++    if not self.enabled:
++      return False
++    src = int(cut_source) & (FCA11_CUT_SOURCE_PEDAL | FCA11_CUT_SOURCE_REFUSED)
++    if src & FCA11_CUT_SOURCE_REFUSED:
++      self._refused_cut = True
++      self._wall_sticky = True           # L5 X5: it had surfaced in the earlier card: sticky here too
++    if src & FCA11_CUT_SOURCE_PEDAL or not src:
++      self._pedal_cut = True
++    self.fca11_unavailable = True
++    self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
++                             (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
++    # L5 C: the reason says it was restored (not raised by a frame of this instance); no second edge on the first update
++    self.fca11_latch_reason = FCA11_LATCH_REASON_RESTORED
++    self.fca11_latch_detail = int(cut_source) & 0xFFFF
++    self._latch_prev = True
++    carlog.warning(f"fca11 latch RESTORED in a restarted card: cut_source={self.fca11_cut_source}")
++    return True
++
++  def _latch_edges(self, CC, CS, frame: int) -> None:
++    """L5 C: write the latch REASON at the raise / clear edges of fca11_unavailable and log each edge once (carlog ->
++    cloudlog, so the rlog carries the window evidence). Observability only: it reads the state, never writes a source."""
++    now = bool(self.fca11_unavailable)
++    if now and not self._latch_prev:
++      if self._pedal_cut:
++        # the STATE nibble of the first fault frame of the window (carstate_ext; the last STATE as a fallback)
++        state = int(getattr(CS, "interceptor_fault_state", 0) or getattr(CS, "interceptor_state", 0) or 0)
++        if self.pedal_guard:
++          reason, n = FCA11_LATCH_REASON_PEDAL_GUARDED, int(getattr(CS, "interceptor_fault_run", 0) or 0)
++        else:
++          reason, n = FCA11_LATCH_REASON_PEDAL, int(getattr(CS, "interceptor_fault_frames", 0) or 0) or 1
++        detail = ((state & 0xF) << 8) | min(max(n, 0), 0xFF)
++      elif self._probation_cut:
++        reason, detail = FCA11_LATCH_REASON_PROBATION, min(int(self._probation_refused), 0xFFFF)
++      else:
++        reason, detail = FCA11_LATCH_REASON_REFUSED, min(int(self._refused_streak), 0xFFFF)
++      self.fca11_latch_reason, self.fca11_latch_detail = reason, detail
++      carlog.warning(" ".join([
++        "fca11 latch RAISED", f"reason={reason}", f"detail=0x{detail:04x}", f"cut_source={self.fca11_cut_source}",
++        f"frame={frame}", f"pedal_state={int(getattr(CS, 'interceptor_state', 0) or 0)}",
++        f"fault_frames={int(getattr(CS, 'interceptor_fault_frames', 0) or 0)}",
++        f"fault_run={int(getattr(CS, 'interceptor_fault_run', 0) or 0)}", f"guard={self.pedal_guard}",
++        f"vEgo={float(CS.out.vEgo):.2f}", f"gear={CS.out.gearShifter}", f"enabled={bool(CC.enabled)}",
++        f"longActive={bool(CC.longActive)}", f"refused_streak={self._refused_streak}"]))
++    elif self._latch_prev and not now:
++      self.fca11_latch_reason = (self.fca11_latch_reason & 0x1F) | self._latch_clear_why
++      carlog.warning(" ".join([
++        "fca11 latch CLEARED", f"reason={self.fca11_latch_reason}", f"detail=0x{self.fca11_latch_detail:04x}",
++        f"frame={frame}", f"vEgo={float(CS.out.vEgo):.2f}", f"gear={CS.out.gearShifter}"]))
++    self._latch_clear_why = FCA11_LATCH_REASON_HEALED
++    self._latch_prev = now
++
+   def _divergence_event(self) -> None:
+     """The panda refused passive frames while we believed the camera was not braking: adopt the panda's view (the
+     stricter direction), raise the alert, latch on the FCA11_DIVERGENCE_LATCH_EVENTS-th event this ignition."""
+@@ -2711,6 +2893,10 @@ class Fca11LongBrake:
+     self._attrib_hold = 0
+     self._refused_streak = 0             # the refusals were the panda's hand-back, not a wall
+     self._refused_cut = False
++    # L5 X5: the one clear a STICKY wall still takes - it was never a wall but the camera's hand-back, and a camera
++    # hand-back must never latch until the next ignition (FORK rows 82/89, owner)
++    self._wall_sticky = False
++    self._latch_clear_why = FCA11_LATCH_REASON_CAMERA   # L5 C: log-only
+     self.cam_brake = True
+     self._cam_quiet = 0
+     if self._div_events >= FCA11_DIVERGENCE_LATCH_EVENTS:
+@@ -4173,6 +4359,9 @@ class Fca11LongBrake:
+     self._ask_last = float(min(float(CC.actuators.accel), FCA11_A_MAX_MSS2))
+     self._personality_last = int(personality)
+     sends = self._update_law(CC, CS, frame, personality)
++    for s in sends:   # L5 E: remember our own ACTUATING 0x38D payloads for the byte-matched proof-heal
++      if s.address == FCA11_ADDR and len(s.dat) == 8 and s.dat[1] != 0:
++        self._sent_act.append((int(frame), bytes(s.dat)))
+     if self.shadow:   # 0045 SEAM: capture the V3 inputs only; V3 runs in v3_post_send() AFTER the send, never on the wire
+       self._v3_pending = (float(CC.actuators.accel), bool(CC.enabled), bool(CC.longActive), CS, int(frame), personality, tuple(sends))
+     return sends
+@@ -4456,6 +4645,9 @@ class Fca11LongBrake:
+       # 0042: and nothing is UNAVAILABLE while the feature is off (the surfaced flag is the OR of the cut sources).
+       self.fca11_unavailable = False
+       self.fca11_cut_source = FCA11_CUT_SOURCE_NONE   # 0044: same write site as the flag
++      self.fca11_latch_reason = FCA11_LATCH_REASON_NONE   # L5 C: a disable is a fresh start for the reason too
++      self.fca11_latch_detail = 0
++      self._latch_prev = False
+       # 0042 (B): clear the echo-confirmed refusal wall too.
+       self._refused_streak = 0
+       self._refused_cut = False
+@@ -4579,6 +4771,8 @@ class Fca11LongBrake:
+     # 0042: surface the fail-closed loss. _pedal_cut (pedal fault) is the hyundai_fca11_long_cut latch source and
+     # _refused_cut (B) is the echo-confirmed refusal wall. 0053: these two - and ONLY these two - own the PERMANENT
+     # "unavailable until restart" alert; the camera owns the transient camera_braking_alert instead.
++    if self._wall_sticky:
++      self._refused_cut = True   # L5 X5: no heal path (echo, divergence, probation close) clears a wall that has surfaced
+     self.fca11_unavailable = bool(self.enabled and (self._pedal_cut or self._refused_cut))
+     # 0044: the SOURCE bitfield, at the same write site so the two can never disagree. 1 = pedal-fault latch,
+     # 2 = echo-confirmed refusal wall, 3 = both (0 = not unavailable). Published as CarStateSP.fca11CutSource so the
+@@ -4588,6 +4782,22 @@ class Fca11LongBrake:
+     if self.fca11_unavailable:
+       self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
+                                (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
++    self._latch_edges(CC, CS, frame)   # L5 C: the latch reason (log-only)
++    # L5 X5: a wall that surfaces is sticky from this frame (the takeover fires on it); its burst is logged once
++    if self.fca11_unavailable and self._refused_cut and not self._wall_sticky:
++      self._wall_sticky = True
++      self._burst_surfaced(frame)
++    long_now = bool(CC.longActive)
++    if long_now and self._long_on_frame is None:
++      self._long_on_frame = frame
++    elif not long_now:
++      self._long_on_frame = None
++    self._burst_step(long_now, frame, bool(CS.out.gasPressed))
++    self._burst_ctx = {"v_ego": round(float(CS.out.vEgo), 2), "planner_accel": round(float(CC.actuators.accel), 3),
++                       "gas": bool(CS.out.gasPressed), "cam_brake": bool(self.cam_brake), "cam_tail": self._cam_tail > 0,
++                       "gas_holdoff": self._gas_release_frame is not None and frame - self._gas_release_frame < GAS_HOLDOFF_FRAMES,
++                       "level": int(self._dec_last_sent), "why": str(self._last_why),
++                       "since_long_on": None if self._long_on_frame is None else frame - self._long_on_frame}
+ 
+     # 0040: this frame's speed (km/h); the alert state machine + logger both read it.
+     v_kph_now = float(CS.out.vEgo) * 3.6
+diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+index b3a652b40587ceb6342240e8b0992f0db86fff53..017ffb0fc64cdf52163f1a1c92d239cb687abe0f 100644
+--- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
++++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+@@ -1097,6 +1097,8 @@ class GasInterceptorCarController:
+     # fca11CameraBraking, and a Python<->panda disagreement is fca11Divergence.
+     CS.fca11_unavailable = bool(self.fca11_brake.fca11_unavailable)
+     CS.fca11_cut_source = int(self.fca11_brake.fca11_cut_source)   # 0044: the SOURCE bitfield behind it (qlog only)
++    CS.fca11_latch_reason = int(self.fca11_brake.fca11_latch_reason)   # L5 C: which branch raised it (qlog only)
++    CS.fca11_latch_detail = int(self.fca11_brake.fca11_latch_detail)   # L5 C: the frame data behind it (qlog only)
+     CS.fca11_camera_braking = bool(self.fca11_brake.camera_braking_alert)
+     CS.fca11_divergence = bool(self.fca11_brake.fca11_divergence)
+     # 0040: publish the three FCA11 braking alerts (read by CarStateExt -> CarStateSP, then car_specific.py -> events.py).
+@@ -1156,7 +1158,14 @@ class GasInterceptorCarController:
+     accel_raw = CC.actuators.accel
+     accel = ask
+     coast_zero = bool(active) and self._coast_zero(accel_raw, CS.out.vEgo)
+-    if self.fca11_brake.cam_brake or coast_zero:
++    # L5 A (2026-12-12, UNCONDITIONAL): the ACTUATOR GATE. While FCA11 braking is unavailable (fca11_unavailable, the
++    # latch set above in update()) openpilot has no brakes, so it must not throttle either: the pedal command is
++    # held at exactly 0 (pass-through, the driver's own pedal) on this very frame, before selfdrived's interlock
++    # (car_specific.py) has dropped longitudinal - not only through the engagement state machine. The panda's own cut
++    # never refuses GAS_COMMAND (compiled-libsafety probe: 20/20 non-zero GAS_COMMAND accepted while latched), so this
++    # is the only throttle gate. The zero stream keeps flowing (fault-clear path).
++    fca11_latched = bool(self.fca11_brake.fca11_unavailable)
++    if self.fca11_brake.cam_brake or coast_zero or fca11_latched:
+       self.gas_launching = False
+     elif active and not self.fca11_brake.gas_hold and not self.fca11_brake._cal_active:
+       # 0042-Z: the pedal law below consumes the (optionally) lagged ask; ALL THREE latch decisions (over-speed release
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..50e117107dcf91edab9000016717446c61c9a22a
+--- /dev/null
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
+@@ -0,0 +1,803 @@
++"""
++L5 (2026-12-12): the FCA11 braking-unavailable latch in the car layer.
++
++A (unconditional): it is an ENGAGEMENT INTERLOCK (selfdrived, car_specific.py) and here
++  * an ACTUATOR GATE: while fca11_unavailable is set the pedal command is exactly 0 on the very frame it rises, before
++    selfdrived's interlock has dropped longitudinal (the panda's cut never refuses GAS_COMMAND: compiled-libsafety
++    probe, 20/20 accepted while latched);
++  * restore_session_latch(): a card restarted inside the onroad session gets the latch back (fork/fca11_latch_hook.py)
++    as the SAME sources, so it clears exactly like the original - and the deployed surfacing is untouched: the
++    proof-heal (an accepted actuating echo) still clears it, bit for bit as before.
++
++Route d7 (000001d7, 2026-12-11): one STATE-3 pedal frame at 31:27.105 in Park latched the mirror for 54.3 min with nothing
++to stop a RES press from engaging pedal long; route 1a0 did engage, 3.7 s with 187/187 brake frames refused.
++"""
++import unittest
++
++from opendbc.car import structs
++from opendbc.car.car_helpers import interfaces
++from opendbc.car.hyundai.values import CAR
++from opendbc.sunnypilot.car.hyundai import fca11_long as fl
++from opendbc.sunnypilot.car.hyundai import gas_interceptor as gi
++from opendbc.sunnypilot.car.hyundai.tests.test_fca11_long import _CS, _cam
++from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _sensor_frame_state
++from opendbc.sunnypilot.car.interfaces import setup_interfaces
++
++CAR_UNDER_TEST = CAR.HYUNDAI_ELANTRA_2022_NON_SCC
++BASE_FINGERPRINT = {0x260: 8, 0x371: 8, 0x386: 8, 0x394: 8, 0x251: 8, 0x4F1: 4, 0x340: 8}
++STD = {0x201: 6}
++
++
++def _cc(accel=-2.0, engaged=True, long_active=True):
++  cc = structs.CarControl()
++  cc.enabled = engaged
++  cc.longActive = long_active
++  cc.actuators.accel = accel
++  return cc
++
++
++def _brake(fca11=True):
++  cp_sp = structs.CarParamsSP()
++  cp_sp.fca11Brake = fca11
++  cp_sp.enableGasInterceptor = True
++  return fl.Fca11LongBrake(structs.CarParams(), cp_sp)
++
++
++def _act(dec=9):
++  return bytes([0x00, dec] + [0] * 6)
++
++
++def _upd(b, cc, cs, f, sent):
++  """One controller frame; OUR actuating 0x38D payloads (what the panda echoes as src 128 when it accepts them) are
++  appended to `sent` - the only echoes the L5 E proof-heal counts."""
++  sends = b.update(cc, cs, f)
++  sent += [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and len(s.dat) == 8 and s.dat[1] != 0]
++  return sends
++
++
++class TestDeployedSurfacingKept(unittest.TestCase):
++  """The latch is the OR of the two sources and the proof-heal clears it - on an accepted echo of OUR OWN actuating
++  frame (L5 E; a synthetic payload the law never sent proves nothing)."""
++
++  def test_pedal_latch_heals_on_an_accepted_echo_of_our_frame(self):
++    b = _brake()
++    sent = []
++    for f in range(10):                         # braking: our actuating frames go out (a fault frame itself vetoes its own)
++      _upd(b, _cc(), _CS(cam=_cam()), f, sent)
++    _upd(b, _cc(), _CS(state=3, cam=_cam()), 10, sent)
++    self.assertTrue(b.fca11_unavailable)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL, b.fca11_cut_source)
++    self.assertTrue(sent, "control: the law put an actuating frame on the wire")
++    b.observe_echo([(128, _act())])            # an actuating payload that is not ours: no heal
++    _upd(b, _cc(), _CS(state=0, cam=_cam()), 11, sent)
++    self.assertTrue(b.fca11_unavailable)
++    b.observe_echo([(128, sent[-1])])
++    b.update(_cc(), _CS(state=0, cam=_cam()), 12)
++    self.assertFalse(b.fca11_unavailable)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_NONE, b.fca11_cut_source)
++
++
++class TestRestore(unittest.TestCase):
++  def test_restore_raises_it_as_the_pedal_source(self):
++    b = _brake()
++    self.assertTrue(b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL))
++    self.assertTrue(b.fca11_unavailable, "visible before the first frame")
++    self.assertTrue(b._pedal_cut)
++    for f in range(100):
++      b.update(_cc(), _CS(state=0, cam=_cam()), f)
++      self.assertTrue(b.fca11_unavailable, f"frame {f}: a clean pedal does not clear it")
++    self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL, b.fca11_cut_source)
++
++  def test_a_restored_latch_clears_like_the_original(self):
++    """The pedal source clears on the proof exactly like the original; a restored WALL is sticky like the original
++    (L5 X5: a surfaced wall takes no heal in-session)."""
++    b = _brake()
++    b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL)
++    sent = []
++    _upd(b, _cc(), _CS(cam=_cam()), 0, sent)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL, b.fca11_cut_source)
++    b.observe_echo([(128, sent[-1])])          # proof the panda takes OUR actuating frames
++    b.update(_cc(), _CS(cam=_cam()), 1)
++    self.assertFalse(b.fca11_unavailable)
++    b = _brake()
++    b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL | fl.FCA11_CUT_SOURCE_REFUSED)
++    sent = []
++    _upd(b, _cc(), _CS(cam=_cam()), 0, sent)
++    b.observe_echo([(128, sent[-1])])
++    b.update(_cc(), _CS(cam=_cam()), 1)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source, "the pedal part healed, the wall holds")
++
++  def test_restore_keeps_the_stored_source_and_defaults_to_pedal(self):
++    b = _brake()
++    b.restore_session_latch(fl.FCA11_CUT_SOURCE_REFUSED)
++    b.update(_cc(), _CS(cam=_cam()), 0)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
++    b2 = _brake()
++    b2.restore_session_latch(0)               # an unreadable source still latches (fail-closed), as the pedal cut
++    self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL, b2.fca11_cut_source)
++
++  def test_restore_is_inert_when_the_feature_is_off(self):
++    b = _brake(fca11=False)
++    self.assertFalse(b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL))
++    b.update(_cc(), _CS(cam=_cam()), 0)
++    self.assertFalse(b.fca11_unavailable)
++
++
++def _brake_guard(guard):
++  cp_sp = structs.CarParamsSP()
++  cp_sp.fca11Brake = True
++  cp_sp.enableGasInterceptor = True
++  cp_sp.fca11PedalGuard = guard
++  return fl.Fca11LongBrake(structs.CarParams(), cp_sp)
++
++
++# the car's own logged CarParamsSP (route 000001d9, build 015fdab0c3, window header): the law path the car runs
++CAR_1D9_CP_SP = {"fca11Brake": True, "enableGasInterceptor": True, "fca11AffineGain": True, "fca11DynamicBrakes": True,
++                 "fca11StandstillClamp": True, "fca11StrongHold": 1, "fca11PedalGuard": 1, "fca11Shadow": False,
++                 "gasRiseLag": True, "pedalDeliveryLaw": True, "pedalHoldFit": True}
++
++
++def _brake_car():
++  cp_sp = structs.CarParamsSP()
++  for k, v in CAR_1D9_CP_SP.items():
++    assert hasattr(cp_sp, k), k
++    setattr(cp_sp, k, v)
++  return fl.Fca11LongBrake(structs.CarParams(), cp_sp)
++
++
++def _wall(b, start=0):
++  """Brake until the law is actuating, then FCA11_REFUSED_STREAK_CUT refused actuating echoes, then one update."""
++  f = start
++  for f in range(start, start + 30):
++    b.update(_cc(), _CS(cam=_cam()), f)
++  assert b._actuating, "control: refusals only count while braking"
++  for _ in range(fl.FCA11_REFUSED_STREAK_CUT):
++    b.observe_echo([(192, _act())])
++  b.update(_cc(), _CS(cam=_cam()), f + 1)
++  return f + 2
++
++
++class TestReasonCode(unittest.TestCase):
++  """L5 C: WHICH branch raised the latch and the frame data behind it, at the edges; log-only."""
++
++  def test_pedal_state_fault_names_the_state_and_the_frames(self):
++    b = _brake()
++    cs = _CS(state=5, cam=_cam(), fault_seen=True)   # the window's last frame is clean; a STATE-6 frame sat inside it
++    cs.interceptor_fault_state, cs.interceptor_fault_frames = 6, 2
++    b.update(_cc(), cs, 0)
++    self.assertTrue(b.fca11_unavailable)
++    self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL, b.fca11_latch_reason)
++    self.assertEqual((6 << 8) | 2, b.fca11_latch_detail)
++
++  def test_route_d7_single_state3_frame(self):
++    b = _brake()
++    b.update(_cc(long_active=False, engaged=False), _CS(v_ego=0., state=3, cam=_cam(),
++                                                         gear=structs.CarState.GearShifter.park), 0)
++    self.assertEqual((fl.FCA11_LATCH_REASON_PEDAL, (3 << 8) | 1), (b.fca11_latch_reason, b.fca11_latch_detail))
++
++  def test_guarded_pedal_fault_names_the_trailing_run(self):
++    b = _brake_guard(fl.HYUNDAI_FCA11_PEDAL_GUARD_FRAMES)
++    b.update(_cc(), _CS(state=3, cam=_cam(), fault_seen=True, fault_run=4), 0)
++    self.assertTrue(b.fca11_unavailable)
++    self.assertEqual((fl.FCA11_LATCH_REASON_PEDAL_GUARDED, (3 << 8) | 4), (b.fca11_latch_reason, b.fca11_latch_detail))
++
++  def test_refusal_wall_names_the_streak(self):
++    b = _brake()
++    _wall(b)
++    self.assertTrue(b.fca11_unavailable)
++    self.assertEqual((fl.FCA11_LATCH_REASON_REFUSED, fl.FCA11_REFUSED_STREAK_CUT), (b.fca11_latch_reason, b.fca11_latch_detail))
++
++  def test_the_heal_marks_the_clear_and_keeps_the_raise(self):
++    b = _brake()
++    sent = []
++    _upd(b, _cc(), _CS(state=3, cam=_cam()), 0, sent)
++    for f in range(1, 4):
++      _upd(b, _cc(), _CS(cam=_cam()), f, sent)
++      self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL, b.fca11_latch_reason, "kept between the edges")
++    b.observe_echo([(128, sent[-1])])
++    b.update(_cc(), _CS(cam=_cam()), 5)
++    self.assertFalse(b.fca11_unavailable)
++    self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL | fl.FCA11_LATCH_REASON_HEALED, b.fca11_latch_reason)
++    self.assertEqual((3 << 8) | 1, b.fca11_latch_detail)
++
++  def test_a_wall_given_back_to_the_camera_says_so(self):
++    b = _brake()
++    f = _wall(b)
++    b._divergence_event()                     # the 0053 attribution gave the refusals to the panda's cam_brake
++    b.update(_cc(), _CS(cam=_cam()), f)
++    self.assertFalse(b.fca11_unavailable)
++    self.assertEqual(fl.FCA11_LATCH_REASON_REFUSED | fl.FCA11_LATCH_REASON_CAMERA, b.fca11_latch_reason)
++
++  def test_a_new_latch_after_a_clear_overwrites_it(self):
++    b = _brake()
++    sent = []
++    for f in range(10):
++      _upd(b, _cc(), _CS(cam=_cam()), f, sent)
++    _upd(b, _cc(), _CS(state=3, cam=_cam()), 10, sent)
++    b.observe_echo([(128, sent[-1])])
++    b.update(_cc(), _CS(cam=_cam()), 11)
++    self.assertFalse(b.fca11_unavailable, "control: the heal happened")
++    b.update(_cc(), _CS(state=1, cam=_cam()), 12)
++    self.assertEqual((fl.FCA11_LATCH_REASON_PEDAL, (1 << 8) | 1), (b.fca11_latch_reason, b.fca11_latch_detail))
++
++  def test_restore_says_restored_and_raises_no_second_edge(self):
++    b = _brake()
++    b.restore_session_latch(fl.FCA11_CUT_SOURCE_REFUSED)
++    b.update(_cc(), _CS(state=3, cam=_cam()), 0)
++    self.assertEqual((fl.FCA11_LATCH_REASON_RESTORED, fl.FCA11_CUT_SOURCE_REFUSED),
++                     (b.fca11_latch_reason, b.fca11_latch_detail))
++
++  def test_feature_off_never_sets_a_reason(self):
++    b = _brake(fca11=False)
++    b.update(_cc(), _CS(state=3, cam=_cam()), 0)
++    self.assertEqual((0, 0), (b.fca11_latch_reason, b.fca11_latch_detail))
++
++  def test_it_is_log_only(self):
++    """The same frames with the reason writer stubbed out: identical fca11_unavailable and cutSource on every frame."""
++    def run(stub):
++      b = _brake()
++      if stub:
++        b._latch_edges = lambda *a: None
++      seq, sent = [], []
++      for f in range(60):
++        state = 3 if f in (5, 40) else 0
++        _upd(b, _cc(), _CS(state=state, cam=_cam()), f, sent)
++        if f == 20:
++          b.observe_echo([(128, sent[-1])])
++        seq.append((b.fca11_unavailable, b.fca11_cut_source))
++      return seq
++    seq = run(False)
++    self.assertIn((False, fl.FCA11_CUT_SOURCE_NONE), seq[21:40], "control: the heal at frame 20 cleared it")
++    self.assertEqual(seq, run(True))
++
++
++def _get_ci_fca11(fca11="1", guard=None):
++  fingerprint = {i: {} for i in range(8)}
++  fingerprint[0] = {**BASE_FINGERPRINT, **STD}
++  CarInterface = interfaces[CAR_UNDER_TEST]
++  CP = CarInterface.get_params(CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release=False, docs=False)
++  CP_SP = CarInterface.get_params_sp(CP, CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release_sp=False, docs=False)
++  params = [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": fca11}]
++  if guard is not None:
++    params.append({"HyundaiFca11PedalGuard": guard})
++  setup_interfaces(CarInterface, CP, CP_SP, params)
++  return CarInterface(CP, CP_SP)
++
++
++class _GasCS:
++  """The CarState double create_gas_command reads (the pedal state is what latches the mirror)."""
++  def __init__(self, v_ego=15., state=0):
++    self.out = structs.CarState()
++    self.out.vEgo = v_ego
++    self.out.vCruise = 255.
++    self.out.gearShifter = structs.CarState.GearShifter.drive
++    self.interceptor_state = state
++    self.interceptor_fault_seen = state not in (0, 4, 5)
++    self.interceptor_fault_run = 1 if state not in (0, 4, 5) else 0
++    self.fca11_cam_frame = _cam()
++    self.fca11_now_nanos = 0
++    self.fca11_lead_closing = False
++    self.pedal_long_engaged = True
++    self.pedal_fault_monitor = gi.PedalFaultMonitor()
++
++
++def _gcc(accel):
++  cc = structs.CarControl()
++  cc.enabled = cc.latActive = cc.longActive = True
++  cc.actuators.accel = accel
++  return cc.as_reader()
++
++
++def _pedal_frames(sends):
++  # GAS_COMMAND on the standard (0x200) or remapped (0x700, the car's) address
++  return [s for s in sends if s[0] in (0x200, 0x700)]
++
++
++class TestActuatorGate(unittest.TestCase):
++  def _engaged_throttle(self, ci, cs, frames=range(0, 160, 2)):
++    for f in frames:
++      ci.CC.create_gas_command(_gcc(1.5), cs, f, 0)
++    return ci.CC.gas
++
++  def test_control_engaged_positive_ask_throttles(self):
++    ci = _get_ci_fca11()
++    self.assertGreater(self._engaged_throttle(ci, _GasCS()), 0.)
++    self.assertFalse(ci.CC.fca11_brake.fca11_unavailable)
++
++  def test_the_latch_frame_itself_commands_zero_and_it_stays_zero(self):
++    ci = _get_ci_fca11()
++    cs = _GasCS()
++    self.assertGreater(self._engaged_throttle(ci, cs), 0., "control: the pedal was commanding before the fault")
++    cs_fault = _GasCS(state=3)                # ONE STATE-3 pedal frame (route d7's SCE)
++    sends = ci.CC.create_gas_command(_gcc(1.5), cs_fault, 160, 0)
++    self.assertTrue(ci.CC.fca11_brake.fca11_unavailable)
++    self.assertEqual(0., ci.CC.gas, "the latch frame itself carries no throttle")
++    self.assertEqual(1, len(_pedal_frames(sends)), "the pedal stream keeps flowing (a zero frame)")
++    for f in range(162, 400, 2):              # the pedal is healthy again; the planner keeps asking for throttle
++      sends = ci.CC.create_gas_command(_gcc(1.5), cs, f, 0)
++      self.assertEqual(0., ci.CC.gas, f"frame {f}: no throttle while braking is unavailable")
++      self.assertEqual(1, len(_pedal_frames(sends)))
++
++  def test_a_restored_latch_gates_from_the_first_frame(self):
++    ci = _get_ci_fca11()
++    self.assertTrue(ci.CC.fca11_brake.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL))
++    cs = _GasCS()
++    for f in range(0, 200, 2):
++      ci.CC.create_gas_command(_gcc(1.5), cs, f, 0)
++      self.assertEqual(0., ci.CC.gas)
++
++  def test_feature_off_is_untouched(self):
++    ci = _get_ci_fca11("0")
++    cs = _GasCS(state=3)                      # a fault frame with FCA11 braking off: no latch, the pedal law as before
++    self.assertGreater(self._engaged_throttle(ci, cs), 0.)
++    self.assertFalse(ci.CC.fca11_brake.fca11_unavailable)
++
++  def _wall_via_carstate(self, ci, cs):
++    """Brake through the REAL create_gas_command, then FCA11_REFUSED_STREAK_CUT refused actuating echoes on the real path
++    (CS.fca11_echoes -> observe_echo), as the panda's TX hook returns them. Returns the next frame."""
++    for f in range(0, 60, 2):
++      ci.CC.create_gas_command(_gcc(-2.0), cs, f, 0)
++    self.assertTrue(ci.CC.fca11_brake._actuating, "control: braking")
++    f = 60
++    for _ in range(fl.FCA11_REFUSED_STREAK_CUT):
++      cs.fca11_echoes = [(192, _act())]
++      ci.CC.create_gas_command(_gcc(-2.0), cs, f, 0)
++      f += 2
++    cs.fca11_echoes = None
++    return f
++
++  def test_a_live_refusal_wall_gates_the_pedal_and_surfaces_on_carstate(self):
++    """A WALL latch (not the pedal source) must zero the pedal and reach CarState: the independent review's mutants R3
++    (the gate keyed on the pedal source only; probe: 0.35 pedal vs 0.0) and R7 (CarState carrying the pedal cut only)
++    survived. The planner keeps asking for throttle past the 100 ms brake/throttle window (gas_hold), as it would for
++    the 1-2 frames before selfdrived drops long - or for as long as selfdrived is lagging (route 1c5: 348 ms)."""
++    ci = _get_ci_fca11()
++    cs = _GasCS()
++    f = self._wall_via_carstate(ci, cs)
++    b = ci.CC.fca11_brake
++    self.assertTrue(b._refused_cut and not b._pedal_cut, "control: a refusal wall, not the pedal source")
++    self.assertTrue(cs.fca11_unavailable, "the wall reaches CarState (-> CarStateSP.fca11Unavailable)")
++    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, cs.fca11_cut_source)
++    for g in range(f, f + 120, 2):
++      ci.CC.create_gas_command(_gcc(1.5), cs, g, 0)
++      self.assertEqual(0., ci.CC.gas, f"frame {g}: no throttle on a refusal-wall latch")
++    self.assertTrue(cs.fca11_unavailable)
++
++  def test_the_pedal_is_zero_from_the_first_refused_frame(self):
++    """L5 X5: from the FIRST refused FCA11 frame of a wall, through its surfacing, the pedal command is 0 - and it stays
++    0 when the planner then asks for throttle (with no grace for the class, the wall drops long and is sticky)."""
++    ci = _get_ci_fca11()
++    cs = _GasCS()
++    for f in range(0, 60, 2):
++      ci.CC.create_gas_command(_gcc(-2.0), cs, f, 0)
++    f, gas = 60, []
++    for _ in range(fl.FCA11_REFUSED_STREAK_CUT):
++      cs.fca11_echoes = [(192, _act())]
++      ci.CC.create_gas_command(_gcc(-2.0), cs, f, 0)
++      gas.append(ci.CC.gas)
++      f += 2
++    cs.fca11_echoes = None
++    self.assertTrue(cs.fca11_unavailable, "control: the wall surfaced")
++    for g in range(f, f + 300, 2):
++      ci.CC.create_gas_command(_gcc(1.5), cs, g, 0)
++      gas.append(ci.CC.gas)
++    self.assertEqual([0.0] * len(gas), gas)
++    self.assertTrue(cs.fca11_unavailable, "sticky")
++
++  def test_a_restored_wall_latch_gates_from_the_first_frame(self):
++    ci = _get_ci_fca11()
++    self.assertTrue(ci.CC.fca11_brake.restore_session_latch(fl.FCA11_CUT_SOURCE_REFUSED))
++    cs = _GasCS()
++    for f in range(0, 200, 2):
++      ci.CC.create_gas_command(_gcc(1.5), cs, f, 0)
++      self.assertEqual(0., ci.CC.gas, f"frame {f}: a restored wall latch carries no throttle")
++    self.assertTrue(cs.fca11_unavailable)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, cs.fca11_cut_source)
++
++
++def _ci_remapped(fca11="1", extra=None):
++  """The car's own pedal dialect (GAS_SENSOR_R 0x701) through the REAL CarInterface.update -> CarState -> CarStateExt."""
++  fingerprint = {i: {} for i in range(8)}
++  fingerprint[0] = {**BASE_FINGERPRINT, 0x701: 6}
++  CarInterface = interfaces[CAR_UNDER_TEST]
++  CP = CarInterface.get_params(CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release=False, docs=False)
++  CP_SP = CarInterface.get_params_sp(CP, CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release_sp=False, docs=False)
++  setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": fca11}] + (extra or []))
++  return CarInterface(CP, CP_SP)
++
++
++def _pedal_window(CI, t, states, counter0):
++  """One CAN window carrying len(states) 0x701 frames with consecutive counters from counter0."""
++  frames = [(*_sensor_frame_state(gi.REMAPPED_IDS, 0, counter0 + i, s), 0) for i, s in enumerate(states)]
++  return CI.update([(t, frames)])
++
++
++class TestReasonPlumbing(unittest.TestCase):
++  """L5 C: the reason's inputs and outputs on the real paths (CarStateExt window code, its publish gate, the relay from
++  the controller to CS) and the probation branch."""
++
++  def test_carstate_ext_names_the_first_fault_state_and_counts_the_fault_frames(self):
++    CI = _ci_remapped()
++    t, c = 0, 0
++    for _ in range(4):
++      t += int(0.01e9)
++      _pedal_window(CI, t, [0], c)
++      c += 1
++    self.assertEqual((0, 0), (CI.CS.interceptor_fault_state, CI.CS.interceptor_fault_frames))
++    t += int(0.01e9)
++    _pedal_window(CI, t, [5, 3, 6, 5], c)    # two fault frames inside an otherwise clean window, the first a STATE 3
++    c += 4
++    self.assertEqual((3, 2), (CI.CS.interceptor_fault_state, CI.CS.interceptor_fault_frames))
++    t += int(0.01e9)
++    _pedal_window(CI, t, [0], c)
++    self.assertEqual((0, 0), (CI.CS.interceptor_fault_state, CI.CS.interceptor_fault_frames), "per window, not sticky")
++
++  def test_the_reason_is_published_only_when_armed(self):
++    for fca11, want in (("1", (3, 0x0301)), ("0", (0, 0))):
++      CI = _ci_remapped(fca11)
++      CI.CS.fca11_latch_reason, CI.CS.fca11_latch_detail = 3, 0x0301   # as the controller leaves them on CS
++      ret_sp = _pedal_window(CI, int(0.01e9), [0], 0)[1]
++      self.assertEqual(want, (ret_sp.fca11LatchReason, ret_sp.fca11LatchDetail), fca11)
++
++  def test_the_controller_relays_the_reason_to_carstate(self):
++    ci = _get_ci_fca11()
++    cs = _GasCS(state=3)
++    ci.CC.create_gas_command(_gcc(-1.0), cs, 0, 0)
++    b = ci.CC.fca11_brake
++    self.assertTrue(b.fca11_unavailable)
++    self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL, cs.fca11_latch_reason)
++    self.assertEqual((b.fca11_latch_reason, b.fca11_latch_detail), (cs.fca11_latch_reason, cs.fca11_latch_detail))
++
++  def test_a_probation_trip_says_probation(self):
++    b = _brake()
++    for f in range(30):
++      b.update(_cc(), _CS(cam=_cam()), f)
++    self.assertTrue(b._actuating, "control: the law is braking")
++    b._start_probation()
++    b.observe_echo([(192, _act())] * fl.FCA11_PROBATION_REFUSED_CUT)
++    b.update(_cc(), _CS(cam=_cam()), 30)
++    self.assertTrue(b._probation_cut and b.fca11_unavailable)
++    self.assertEqual((fl.FCA11_LATCH_REASON_PROBATION, fl.FCA11_PROBATION_REFUSED_CUT),
++                     (b.fca11_latch_reason, b.fca11_latch_detail))
++
++
++def _real_camera_frame(**kw):
++  from opendbc.sunnypilot.car.hyundai.tests.test_fca11_long import _real_camera_frame as frame
++  return frame(**kw)
++
++
++FOREIGN_CAM_BRAKING = bytes([0x19, 0x04, 0x18, 0x00, 0xe0, 0x7f, 0xfe, 0x61])   # a camera braking-class frame (DecCmd 4)
++
++
++class TestHealByteMatch(unittest.TestCase):
++  """L5 E, UNCONDITIONAL: the proof-heal counts only an accepted echo of OUR OWN actuating frame of the last
++  FCA11_ECHO_MATCH_FRAMES - with every HyundaiFca11PedalGuard value (bit 2 / value 4 is retired; the B re-arm that
++  shared it is shelved). A panda-forwarded camera frame can never heal the latch and so lift the L5 interlock while the
++  panda's cut still holds."""
++
++  def test_e_foreign_src128_frame_never_heals_with_any_guard_value(self):
++    for guard in (0, 1, 2, 3, 4, 5):
++      b = _brake_guard(guard)
++      start = fl.FCA11_PEDAL_GUARD_GRACE_FRAMES + 10   # past the 0045 grace, so every guard value latches
++      for f in range(start):
++        b.update(_cc(), _CS(cam=_cam()), f)
++      b.update(_cc(), _CS(state=3, cam=_cam(), fault_seen=True, fault_run=3), start)
++      self.assertTrue(b.fca11_unavailable, f"guard={guard}: control, it latched")
++      for f in range(start + 1, start + 40):   # one forwarded camera braking frame every 20 ms, as on route d7
++        if f % 2 == 0:
++          b.observe_echo([(128, FOREIGN_CAM_BRAKING)])
++        b.update(_cc(), _CS(cam=_cam()), f)
++        self.assertTrue(b.fca11_unavailable, f"guard={guard} frame {f}: a forwarded camera frame is not the proof")
++
++  def test_e_our_own_echo_still_heals_with_the_flag(self):
++    b = _brake_guard(0)
++    sent = []
++    for f in range(40):
++      sends = b.update(_cc(), _CS(state=3 if f == 30 else 0, cam=_cam()), f)
++      sent += [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] != 0]
++    self.assertTrue(b.fca11_unavailable)
++    self.assertTrue(sent, "control: the law sent actuating frames")
++    tampered = bytes([sent[-1][0] ^ 0x01]) + sent[-1][1:]
++    b.observe_echo([(128, tampered)])
++    b.update(_cc(), _CS(cam=_cam()), 40)
++    self.assertTrue(b.fca11_unavailable, "one flipped bit is not our frame")
++    b.observe_echo([(128, sent[-1])])
++    b.update(_cc(), _CS(cam=_cam()), 41)
++    self.assertFalse(b.fca11_unavailable, "our own accepted actuating frame is still the proof")
++
++  def test_e_matches_only_our_recent_frames(self):
++    b = _brake_guard(0)
++    sent = []
++    for f in range(40):                        # the camera's alive counter advances, so our mirrored frames differ
++      cs = _CS(state=3 if f == 30 else 0, cam=(0, _real_camera_frame(alive=(f // 2) & 0xF)))
++      sends = b.update(_cc(), cs, f)
++      sent += [(f, bytes(s.dat)) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] != 0]
++    old = [d for f, d in sent if f <= 39 - fl.FCA11_ECHO_MATCH_FRAMES - 1 and d not in {x for g, x in sent if g > 28}]
++    self.assertTrue(old, "control: an actuating frame of ours older than the match window")
++    b.observe_echo([(128, old[-1])])
++    b.update(_cc(), _CS(cam=(0, _real_camera_frame(alive=4))), 40)
++    self.assertTrue(b.fca11_unavailable, "our frame, but older than 100 ms: not the proof")
++    recent = [d for f, d in sent if 40 - f <= fl.FCA11_ECHO_MATCH_FRAMES - 2][:1]
++    self.assertTrue(recent and recent[0] != sent[-1][1], "control: a recent frame that is not the newest")
++    b.observe_echo([(128, recent[0])])
++    b.update(_cc(), _CS(cam=(0, _real_camera_frame(alive=5))), 41)
++    self.assertFalse(b.fca11_unavailable, "any of our frames of the last 100 ms is the proof")
++
++  def _sent_at(self, b, frames, fault_at):
++    """Brake over `frames` with the camera's alive counter advancing (so every frame of ours differs) and one pedal fault
++    frame at `fault_at`; return {frame: payload} of our actuating frames."""
++    out = {}
++    for f in frames:
++      cs = _CS(state=3 if f == fault_at else 0, cam=(0, _real_camera_frame(alive=(f // 2) & 0xF)))
++      for s in b.update(_cc(), cs, f):
++        if s.address == fl.FCA11_ADDR and s.dat[1] != 0:
++          out[f] = bytes(s.dat)
++    return out
++
++  def test_the_match_window_is_inclusive_at_exactly_echo_match_frames(self):
++    """An echo of our frame sent exactly FCA11_ECHO_MATCH_FRAMES before the last update still counts; one frame older
++    does not (the window is `<=`, pinned at both edges)."""
++    n = fl.FCA11_ECHO_MATCH_FRAMES
++    for age, heals in ((n, True), (n + 1, False)):
++      b = _brake_guard(0)
++      sent = self._sent_at(b, range(30), fault_at=29)
++      f0 = 18
++      self.assertIn(f0, sent, "control: an actuating frame of ours at f0")
++      self.assertEqual(1, list(sent.values()).count(sent[f0]), "control: that payload is unique")
++      b.update(_cc(), _CS(cam=(0, _real_camera_frame(alive=0))), f0 + age)   # the last update: age frames after f0
++      self.assertTrue(b.fca11_unavailable, "control: latched by the frame-29 fault")
++      b.observe_echo([(128, sent[f0])])
++      b.update(_cc(), _CS(cam=(0, _real_camera_frame(alive=1))), f0 + age + 1)
++      self.assertEqual(not heals, b.fca11_unavailable, f"age {age}: heals={heals}")
++
++  def test_value_4_is_retired(self):
++    """HyundaiFca11PedalGuard bit 2 (value 4) switched E (and the shelved B); with E unconditional nothing reads it:
++    5 is exactly 1, on the car layer and on the panda's safety param."""
++    five, one = _get_ci_fca11(guard="5"), _get_ci_fca11(guard="1")
++    self.assertEqual(one.CP_SP.fca11PedalGuard, five.CP_SP.fca11PedalGuard)
++    self.assertEqual(one.CP_SP.safetyParam, five.CP_SP.safetyParam, "the panda's safety param is identical")
++    self.assertEqual(one.CC.fca11_brake.pedal_guard, five.CC.fca11_brake.pedal_guard, "the guards are unchanged")
++    self.assertFalse(hasattr(five.CC.fca11_brake, "heal_byte_match"))
++    from opendbc.sunnypilot.car.hyundai import values as hv
++    self.assertFalse(hasattr(hv, "HYUNDAI_FCA11_PEDAL_GUARD_REARM"))
++
++  def test_the_b_re_arm_is_gone(self):
++    """B shelved: no re-arm request/ACK anywhere in the car layer, so nothing can wait on the panda re-arm."""
++    b = _brake_guard(5)
++    for name in ("rearm_request", "observe_rearm_ack", "_rearm_step"):
++      self.assertFalse(hasattr(b, name), name)
++    self.assertFalse(any(n.startswith("FCA11_REARM_") for n in dir(fl)))
++    self.assertNotIn("fca11RearmRequest", structs.CarStateSP.__dataclass_fields__)
++
++  def test_an_accepted_echo_of_our_own_passive_frame_never_heals(self):
++    """Delta review defect 1 / mutant N1 (route 156: the panda accepts PASSIVE frames with its cut latched - 150,709 of
++    them): an accepted echo of our OWN passive close frame is not proof the panda is clear and must never heal the
++    pedal latch. Since L5 E this rests on the two `dat[1] != 0` filters (what _sent_act records, what `accepted`
++    counts); each alone is masked by the other (an equivalent pair), both removed is N1. The review's probe, real class."""
++    b = _brake()
++    for f in range(40):                                        # braking: our actuating frames go out
++      b.update(_cc(), _CS(cam=_cam()), f)
++    sends = b.update(_cc(), _CS(state=3, cam=_cam()), 40)     # one pedal fault frame: the pedal source latches and
++    passive = [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] == 0]   # the episode closes
++    self.assertEqual(["00004800a07ffe43"], [d.hex() for d in passive], "control: our passive close frame went out")
++    self.assertTrue(fl.fca11_passive(passive[0]))
++    self.assertEqual((True, True, 1), (b.fca11_unavailable, b._pedal_cut, b.fca11_cut_source))   # 1 = the pedal source
++    b.observe_echo([(128, passive[0])])                        # the panda ACCEPTED it (it does, with its cut latched)
++    b.update(_cc(0.5), _CS(cam=_cam()), 41)
++    self.assertEqual((True, True, 1), (b.fca11_unavailable, b._pedal_cut, b.fca11_cut_source), "a passive echo is no proof")
++    ours = _recent_ours(b)                                     # control: the same path heals on OUR actuating frame
++    self.assertIsNotNone(ours)
++    self.assertNotEqual(0, ours[1])
++    b.observe_echo([(128, ours)])
++    b.update(_cc(0.5), _CS(cam=_cam()), 42)
++    self.assertEqual((False, False, 0), (b.fca11_unavailable, b._pedal_cut, b.fca11_cut_source))
++
++  def test_only_our_own_echoes_advance_the_probation_window(self):
++    """Delta review N2 (X2's 'or advances the 0053 probation count'): forwarded camera frames (src 128, not ours) must
++    not use up the probation window. Counted, 50 of them would close it, and the 5 scattered refusals that follow would
++    no longer trip the cumulative wall check (each is reset by an accepted echo of ours, so the streak rule never fires)."""
++    b = _brake()
++    f = 0
++    for f in range(20):                                        # the engage edge opens the window; braking
++      b.update(_cc(), _CS(cam=_cam()), f)
++    f = 20
++    for _ in range(fl.FCA11_PROBATION_ECHOES):                 # a forwarded camera braking frame every frame
++      b.observe_echo([(128, FOREIGN_CAM_BRAKING)])
++      b.update(_cc(), _CS(cam=_cam()), f)
++      f += 1
++    self.assertFalse(b.fca11_unavailable)
++    for _ in range(fl.FCA11_PROBATION_REFUSED_CUT):            # 5 scattered refusals of our frames
++      b.observe_echo([(192, _recent_ours(b))])
++      b.update(_cc(), _CS(cam=_cam()), f)
++      f += 1
++      b.observe_echo([(128, _recent_ours(b))])                 # each followed by an accepted echo of ours
++      b.update(_cc(), _CS(cam=_cam()), f)
++      f += 1
++    self.assertEqual((True, 2, 4), (b.fca11_unavailable, b.fca11_cut_source, b.fca11_latch_reason & 0x1F),
++                     "the probation tripped: wall (cut source 2), reason 4 = probation")
++
++  def test_our_1_to_3_lsb_frames_are_proof_too_with_the_cars_own_config(self):
++    """Delta review N3: with the car's own logged CarParamsSP (route 1d9: affine gain, dynamic brakes, standstill clamp,
++    strong hold 1, PedalGuard 1) an episode opens at 1 LSB, 8 frames after the ask; an accepted echo of such a sub-bite
++    frame of OURS is proof like any other - E must remember every actuating frame we send, not only >= 4 LSB ones."""
++    b = _brake_car()
++    n = fl.FCA11_PEDAL_GUARD_GRACE_FRAMES + 10
++    for f in range(n):                                         # engaged and cruising (no brake ask), past the grace
++      b.update(_cc(0.0), _CS(cam=_cam()), f)
++    b.update(_cc(0.0), _CS(state=3, cam=_cam(), fault_seen=True, fault_run=1), n)
++    self.assertEqual((True, 1, 2), (b.fca11_unavailable, b.fca11_cut_source, b.fca11_latch_reason))   # 2 = guarded
++    sent, f = [], n + 1
++    while not sent and f < n + 30:                             # the brake ask: the first frame of the episode
++      _upd(b, _cc(-1.5), _CS(cam=_cam()), f, sent)
++      f += 1
++    self.assertEqual([1], [d[1] for d in sent], "control: the episode opens at 1 LSB (CR_VSM_DecCmd, byte 1)")
++    b.observe_echo([(128, sent[0])])
++    b.update(_cc(-1.5), _CS(cam=_cam()), f)
++    self.assertEqual((False, 0), (b.fca11_unavailable, b.fca11_cut_source), "healed by our own 1 LSB frame")
++
++
++def _recent_ours(b):
++  """The newest actuating payload of OURS still inside the E match window (an echo of it passes E), or None."""
++  live = [d for fr, d in b._sent_act if b._frame_last - fr <= fl.FCA11_ECHO_MATCH_FRAMES]
++  return live[-1] if live else None
++
++
++class TestStickyWall(unittest.TestCase):
++  """L5 X5 (post-review item 4): NO grace for the refusal-wall class - the ruled grace, 2 x the longest self-healed burst
++  on 167 + 1c5, is 1.8-2.0 s > the 0.5 s ceiling - so a wall drops long at once (L5 A) and is STICKY: once it has
++  surfaced, nothing in this card instance clears it. A 1-2 frame refusal blip is not a wall. Every wall burst is recorded
++  once for the logger (log-only)."""
++
++  def _braking(self, b, n=60, cs=None):
++    for f in range(n):
++      b.update(_cc(), cs or _CS(cam=_cam()), f)
++    self.assertTrue(b._actuating and _recent_ours(b), "control: braking, our frames on the wire")
++    return n
++
++  def _refuse(self, b, f, n, cs=None):
++    refused = []
++    for _ in range(n):
++      d = _recent_ours(b) or _act()
++      refused.append(d)
++      b.observe_echo([(192, d)])
++      b.update(_cc(), cs or _CS(cam=_cam()), f)
++      f += 1
++    return f, refused
++
++  def _echo_ours(self, b, f, n, cc=None):
++    healed_any = False
++    for _ in range(n):
++      d = _recent_ours(b)
++      if d is not None:
++        b.observe_echo([(128, d)])
++        healed_any = True
++      b.update(cc or _cc(), _CS(cam=_cam()), f)
++      f += 1
++    self.assertTrue(healed_any, "control: E-passing echoes of our own frames were delivered")
++    return f
++
++  def test_a_surfaced_wall_holds_against_echoes_of_our_own_frames(self):
++    b = _brake()
++    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT)
++    self.assertTrue(b.fca11_unavailable)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
++    for _ in range(4):
++      f = self._echo_ours(b, f, 10)
++      self.assertTrue(b.fca11_unavailable, "a surfaced wall is sticky: an accepted echo of our frame does not clear it")
++      self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
++
++  def test_the_same_echo_still_heals_the_pedal_source(self):
++    """Control that the echoes ARE the proof: with both sources latched, they clear the pedal part (3 -> 2); the wall holds."""
++    b = _brake()
++    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT)
++    b.update(_cc(), _CS(state=3, cam=_cam()), f)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL | fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
++    self._echo_ours(b, f + 1, 20)
++    self.assertFalse(b._pedal_cut, "the E-proof heal of the pedal source is unchanged")
++    self.assertTrue(b.fca11_unavailable)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
++
++  def test_a_sub_threshold_blip_heals_and_is_neither_a_wall_nor_logged(self):
++    b = _brake()
++    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT - 1)
++    f = self._echo_ours(b, f, 3)
++    self.assertFalse(b.fca11_unavailable)
++    self.assertFalse(b._wall_sticky)
++    self._echo_ours(b, f, 60, cc=_cc(long_active=False))
++    self.assertEqual([], b.pop_wall_bursts())
++
++  def test_the_camera_attribution_still_clears_a_surfaced_wall(self):
++    """The one exception: the 0053 divergence attribution says the refusals were the camera's hand-back, never a wall,
++    and a camera hand-back must never latch until the next ignition (FORK rows 82/89, owner)."""
++    b = _brake()
++    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT)
++    self.assertTrue(b.fca11_unavailable and b._wall_sticky)
++    b._divergence_event()
++    b.update(_cc(), _CS(cam=_cam()), f)
++    self.assertFalse(b.fca11_unavailable)
++    self.assertFalse(b._wall_sticky)
++
++  def test_a_restored_wall_is_sticky_too(self):
++    """...and it is not a new burst: the earlier card logged it (no record from the restore itself)."""
++    b = _brake()
++    self.assertTrue(b.restore_session_latch(fl.FCA11_CUT_SOURCE_REFUSED))
++    f = self._braking(b, n=30)
++    f = self._echo_ours(b, f, 30)
++    self.assertTrue(b.fca11_unavailable)
++    self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source)
++    b.update(_cc(long_active=False), _CS(cam=_cam()), f)
++    self.assertEqual([], b.pop_wall_bursts())
++
++  def test_one_record_per_wall_burst_when_long_drops(self):
++    b = _brake()
++    f0 = self._braking(b)
++    f, refused = self._refuse(b, f0, fl.FCA11_REFUSED_STREAK_CUT)
++    latch = f - 1
++    self.assertEqual([], b.pop_wall_bursts(), "nothing until the burst is over")
++    b.update(_cc(long_active=False), _CS(cam=_cam()), f)        # selfdrived dropped long (L5 A)
++    recs = b.pop_wall_bursts()
++    self.assertEqual(1, len(recs))
++    r = recs[0]
++    self.assertEqual(fl.FCA11_REFUSED_STREAK_CUT, r["n_refused"])
++    self.assertEqual([d.hex() for d in refused], r["refused"], "the refused frames' bytes")
++    # the echoes are observed before the frame's update: the first one lands on the last braking frame (f0 - 1)
++    self.assertEqual((f0 - 1, f - 2, latch, f, "streak", True),
++                     (r["first_frame"], r["last_frame"], r["latch_frame"], r["end_frame"], r["source"], r["sticky"]))
++    self.assertAlmostEqual(r["dur_s"], (f - 2 - (f0 - 1)) * 0.01 + 0.02)
++    self.assertEqual((20.0, -2.0, False, "unexplained"), (r["v_ego"], r["planner_accel"], r["gas"], r["cls"]))
++    b.update(_cc(long_active=False), _CS(cam=_cam()), f + 1)
++    self.assertEqual([], b.pop_wall_bursts(), "once")
++
++  def test_a_burst_with_long_still_active_ends_after_the_quiet_window(self):
++    b = _brake()
++    f, _ = self._refuse(b, self._braking(b), fl.FCA11_REFUSED_STREAK_CUT)
++    for g in range(f, f + fl.FCA11_WALL_BURST_QUIET_FRAMES + 2):
++      b.update(_cc(), _CS(cam=_cam()), g)
++    self.assertEqual(1, len(b.pop_wall_bursts()))
++
++  def test_a_wall_at_the_end_of_the_camera_tail_is_classed_camera(self):
++    """Delta review N6 (log-only): a wall whose first refusal lands right after the camera hand-back's release tail
++    stopped owning refusals (the panda's own hand-back can outlast ours: route 16a, FORK row 89) is classed "camera"."""
++    from opendbc.sunnypilot.car.hyundai.tests import fca11_cam_vectors as cv
++    idle, brk = cv.frame(), cv.frame(CR_VSM_DecCmd=15, FCA_CmdAct=1)
++    b = _brake()
++    clock = [0]
++
++    def step(dat, echoes=(), cc=None):
++      f = clock[0]
++      cs = _CS(cam=(f * 10_000_000, dat), now=f * 10_000_000)
++      cs.fca11_cam_frames = [(f * 10_000_000, dat)] if f % 2 == 0 else []   # one camera frame per 20 ms
++      b.ingest_camera(cs, f)
++      b.observe_echo(list(echoes))
++      b.update(cc or _cc(), cs, f)
++      clock[0] += 1
++
++    for _ in range(20):                                        # braking on an idle camera
++      step(idle)
++    for _ in range(10):                                        # the camera brakes for 100 ms: the hand-back
++      step(brk)
++    self.assertTrue(b.cam_brake)
++    while b.cam_brake:                                         # quiet until our release
++      step(idle)
++    while b._cam_tail > 1:                                     # the release tail runs down to its last frame
++      step(idle)
++    self.assertIsNotNone(_recent_ours(b), "control: braking again")
++    for _ in range(fl.FCA11_REFUSED_STREAK_CUT):               # refused from the first frame the tail no longer owns
++      step(idle, [(192, _recent_ours(b))])
++    self.assertEqual((True, 2), (b.fca11_unavailable, b.fca11_cut_source))
++    step(idle, cc=_cc(long_active=False))                      # selfdrived drops long: the burst is over
++    self.assertEqual(["camera"], [r["cls"] for r in b.pop_wall_bursts()])
++
++  def test_the_car_layer_class(self):
++    """The driver's gas edge reaches the panda before openpilot (route 167 @607.5): a press seen at ANY point of the burst
++    classes it "gas"; a first refusal within 0.2 s of longActive rising is the engage-edge race (167 @232.8)."""
++    for name, n_brake, gas_at_drop, want in (("gas", 60, True, "gas"), ("engage edge", 8, False, "engage_edge"),
++                                             ("neither", 60, False, "unexplained")):
++      b = _brake()
++      f, _ = self._refuse(b, self._braking(b, n=n_brake), fl.FCA11_REFUSED_STREAK_CUT)
++      b.update(_cc(long_active=False), _CS(cam=_cam(), gas=gas_at_drop), f)
++      self.assertEqual(want, b.pop_wall_bursts()[0]["cls"], name)
++
++
++if __name__ == "__main__":
++  unittest.main()
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
+index 9fcbb81bf949f6744a48ecdd857dc1d1be642087..c74e92b5a3becaef27b7abd20ba8fa1f58e8d6a7 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
+@@ -3075,14 +3075,19 @@ class TestFca11PedalCutLatch(_RefusalBrakeMixin, unittest.TestCase):
+   def test_accepted_actuating_echo_heals_the_pedal_latch(self):
+     """0042 v2 PROOF-BASED self-heal: an accepted ACTUATING echo (src 128, len 8, dat[1]!=0) proves the panda is
+     NOT latched (it accepted a frame that only goes out while armed AND cut-clear) -> it clears _pedal_cut (and
+-    _refused_cut / the streak). A new fault frame then RE-LATCHES normally (the heal is not a permanent re-arm)."""
++    _refused_cut / the streak). A new fault frame then RE-LATCHES normally (the heal is not a permanent re-arm).
++    L5 E: the echo must be one of OUR OWN actuating frames (a forwarded camera frame is not the proof)."""
+     b = self._brake()
+     b.update(self._cc(-2.0), _CS(state=1, cam=_cam()), 0)      # one fault frame latches the mirror
+     self.assertTrue(b._pedal_cut)
+-    b.update(self._cc(-2.0), _CS(state=0, cam=_cam()), 2)
++    sends = b.update(self._cc(-2.0), _CS(state=0, cam=_cam()), 2)
++    ours = [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] != 0]
++    self.assertTrue(ours, "control: the mirror keeps sending actuating frames while latched")
+     self.assertTrue(b.fca11_unavailable)
+     self.assertFalse(b._refused_cut)
+-    b.observe_echo([(128, self._act())])                       # accepted ACTUATING frame: proof the panda is clear
++    b.observe_echo([(128, self._act())])                       # an actuating payload we never sent: no proof
++    self.assertTrue(b._pedal_cut, "L5 E: only OUR frame proves the panda clear")
++    b.observe_echo([(128, ours[-1])])                          # OUR accepted ACTUATING frame: proof the panda is clear
+     self.assertFalse(b._pedal_cut, "an accepted actuating echo must heal the pedal latch")
+     self.assertEqual(0, b._refused_streak)
+     self.assertFalse(b._refused_cut)
+@@ -3178,11 +3183,13 @@ class TestFca11RefusedCutSurfacing(_RefusalBrakeMixin, unittest.TestCase):
+ 
+   def test_accepted_echo_resets_and_self_heals(self):
+     b = self._brake()
+-    b.update(self._cc(-2.0), _CS(cam=_cam()), 0)
++    sends = b.update(self._cc(-2.0), _CS(cam=_cam()), 0)
++    ours = [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and s.dat[1] != 0]
++    self.assertTrue(ours, "control: an actuating frame of ours is on the wire")
+     for _ in range(3):
+       b.observe_echo([(192, self._act())])
+     self.assertTrue(b._refused_cut)
+-    b.observe_echo([(128, self._act())])                  # the panda accepts our actuating frame again
++    b.observe_echo([(128, ours[-1])])                     # the panda accepts OUR actuating frame again (L5 E)
+     self.assertFalse(b._refused_cut)
+     self.assertEqual(0, b._refused_streak)
+     b.update(self._cc(-2.0), _CS(cam=_cam()), 2)

@@ -47,7 +47,6 @@ import sys
 FORK_KEY_PREFIXES = ("HyundaiFca11", "HyundaiGasInterceptor", "DriveModePersonality",
                      "HyundaiLongitudinalMode",  # 0046: the master selector; not under any Hyundai* prefix used here
                      "HyundaiFca11Shaping",      # 0046: named explicitly even though HyundaiFca11 covers it
-                     "HyundaiFca11Shadow",   # 0045: named explicitly (also covered by HyundaiFca11) so a prefix edit can't drop it
                      "StopApproachCommit",   # 17c lane C: a whole key, not a prefix; without this the compiled-libparams guard
                                              #          never checks it and a stale libparams_c.so would silently disable the feature
                      "MinGapBrakeFloor",     # 2026-11-19: low-speed minimum-gap brake floor (fork/min_gap_floor.py) - a whole
@@ -58,8 +57,6 @@ FORK_KEY_PREFIXES = ("HyundaiFca11", "HyundaiGasInterceptor", "DriveModePersonal
                                              #          stale libparams_c.so raises UnknownKeyName and the UI cannot start;
                                              #          naming it puts it under the compiled-libparams guard
                      "HyundaiPedalDeliveryLaw",  # 17c delivery: inside Hyundai*, but named so a prefix edit cannot drop it
-                     "GasTrim",              # lane-zeroask 2026-11-27: a whole key outside every Hyundai* prefix; without
-                                             #          this the compiled-libparams guard never checks it
                      "HyundaiGasRiseLag",  # 0042-Z rise-lag: named for the same reason (a fork key that must stay registered)
                      "HyundaiPedalHoldFit")  # 0047 hold-fit: same reason (inside the pedal family, but named so a prefix edit cannot drop it)
 
@@ -78,9 +75,6 @@ ENV_ALLOWLIST = {
 ENV_GUARD_ALLOWLIST = {
   ("opendbc/sunnypilot/car/hyundai/fca11_long.py", "_refuse_affine_env"): {
     "FCA11_AFFINE": "refusal guard (0044): raises RuntimeError when the removed override is set; never enables anything",
-  },
-  ("opendbc/sunnypilot/car/hyundai/fca11_long.py", "_refuse_shadow_env"): {
-    "FCA11_SHADOW": "refusal guard (0045): raises RuntimeError when FCA11_SHADOW is set; Shadow is param-only",
   },
 }
 

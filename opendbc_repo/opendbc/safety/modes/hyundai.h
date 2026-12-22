@@ -1,7 +1,22 @@
-#pragma once
+#ifndef SAFETY_MODES_HYUNDAI_H
+#define SAFETY_MODES_HYUNDAI_H
 
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/modes/hyundai_common.h"
+
+// sunnypilot fork (0064): helpers for the removed SAFETY_MIN/SAFETY_MAX/SAFETY_ABS macros. Wheel speeds are raw
+// uint32_t (no signed/unsigned mixing); the int uses take upstream's safety_min_int/safety_max_int.
+static uint32_t hyundai_u32_min(uint32_t a, uint32_t b) {
+  return (a < b) ? a : b;
+}
+
+static uint32_t hyundai_u32_max(uint32_t a, uint32_t b) {
+  return (a > b) ? a : b;
+}
+
+static int hyundai_abs_int(int a) {
+  return (a < 0) ? -a : a;
+}
 
 #define HYUNDAI_LIMITS(steer, rate_up, rate_down) { \
   .max_torque = (steer), \
@@ -19,15 +34,14 @@
   .has_steer_req_tolerance = true, \
 }
 
-extern const LongitudinalLimits HYUNDAI_LONG_LIMITS;
-const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
+static const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
   .max_accel = 200,   // 1/100 m/s2
   .min_accel = -350,  // 1/100 m/s2
 };
 
 #define HYUNDAI_COMMON_TX_MSGS(scc_bus) \
   {0x340, 0,       8, .check_relay = true},   /* LKAS11 Bus 0                              */ \
-  {0x4F1, scc_bus, 4, .check_relay = false},  /* CLU11 Bus 0 (radar-SCC) or 2 (camera-SCC) */ \
+  {0x4F1, (scc_bus), 4, .check_relay = false},  /* CLU11 Bus 0 (radar-SCC) or 2 (camera-SCC) */ \
   {0x485, 0,       4, .check_relay = true},   /* LFAHDA_MFC Bus 0                          */ \
 
 #define HYUNDAI_LONG_COMMON_TX_MSGS(scc_bus) \
@@ -38,13 +52,21 @@ const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
   {0x389, 0,       8, .check_relay = true},   /* SCC14 Bus 0       */ \
   {0x4A2, 0,       2, .check_relay = false},  /* FRT_RADAR11 Bus 0 */ \
 
-#define HYUNDAI_COMMON_RX_CHECKS(legacy)                                                                                                                                               \
-  {.msg = {{0x260, 0, 8, 100U, .max_counter = 3U, .ignore_quality_flag = true},                                                                                           \
-           {0x371, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }}},                                                    \
-  {.msg = {{0x386, 0, 8, 100U, .ignore_checksum = (legacy), .ignore_counter = (legacy), .max_counter = (legacy) ? 0U : 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
-  {.msg = {{0x394, 0, 8, 100U, .ignore_checksum = (legacy), .ignore_counter = (legacy), .max_counter = (legacy) ? 0U : 7U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
-  {.msg = {{0x251, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},                                              \
-  {.msg = {{0x4F1, 0, 4, 50U, .ignore_checksum = true, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                                                  \
+#define HYUNDAI_COMMON_RX_CHECKS                                                                                                       \
+  {.msg = {{0x260, 0, 8, 100U, .max_counter = 3U, .ignore_quality_flag = true},                                                         \
+           {0x371, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }}},                  \
+  {.msg = {{0x251, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},            \
+  {.msg = {{0x4F1, 0, 4, 50U, .ignore_checksum = true, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                \
+
+// WHL_SPD11 and TCS13
+#define HYUNDAI_WHL_SPD_TCS_RX_CHECKS                                                                                                  \
+  {.msg = {{0x386, 0, 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                                        \
+  {.msg = {{0x394, 0, 8, 100U, .max_counter = 7U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                                         \
+
+// older hyundai models have no counters and checksums on WHL_SPD11 and TCS13
+#define HYUNDAI_LEGACY_WHL_SPD_TCS_RX_CHECKS                                                                                           \
+  {.msg = {{0x386, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},           \
+  {.msg = {{0x394, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},           \
 
 #define HYUNDAI_SCC11_ADDR_CHECK(scc_bus)                                                                                                         \
   {.msg = {{0x420, (scc_bus), 8, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .frequency = 50U}, { 0 }, { 0 }}}, \
@@ -79,8 +101,6 @@ const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
 static const CanMsg HYUNDAI_TX_MSGS[] = {
   HYUNDAI_COMMON_TX_MSGS(0)
 };
-
-static bool hyundai_legacy = false;
 
 // Must equal HYUNDAI_GAS_INTERCEPTOR_THRESHOLD in opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 // (a unit test enforces this). Raw GAS_SENSOR units = average of the pedal's two 12-bit ADC tracks of the DRIVER's pedal.
@@ -225,26 +245,12 @@ enum {
   HYUNDAI_LONG_SEEN_GAS = 8,
   HYUNDAI_LONG_SEEN_ALL = 15,
 };
-static bool hyundai_fca11_long_cut;         // LATCHED (pedal fault only since 0053): no further actuation until the next init
-static uint32_t hyundai_fca11_long_seen;    // HYUNDAI_LONG_SEEN_* bits
-static bool hyundai_fca11_long_gear_d;
-static uint32_t hyundai_fca11_long_speed_min;  // raw, slowest wheel
-static uint32_t hyundai_fca11_long_speed_max;  // 0033: raw, FASTEST wheel (the stop-hold lane's walking-pace bound)
-static bool hyundai_fca11_long_esc_ack;        // 0036: TCS13 FCA_ACK (bit 18) of the last frame - the ESC executes our brake
-static bool hyundai_fca11_long_esc_standstill; // 0036: TCS13 StandStill (bit 47) of the last frame - the ESC's own standstill
-static uint32_t hyundai_fca11_long_ts_speed;
-static uint32_t hyundai_fca11_long_ts_gear;
-static uint32_t hyundai_fca11_long_ts_brake;
-static uint32_t hyundai_fca11_long_ts_gas;
+// SafetyState.hyundai_fca11_long_* (11 fields, declarations.h): one per copy of the dual computation
 // 0053: the camera hand-back is NOT latched any more. cam_brake is set by any braking-class bus-2 0x38D and cleared
 // after HYUNDAI_FCA11_CAM_QUIET_FRAMES consecutive non-braking camera frames. While set: every host 0x38D is refused
 // (TX hook), the camera's own 0x38D is forwarded to the ESC (fwd hook), and a non-zero pedal GAS_COMMAND is refused.
 // Never gated on engagement (an engagement gate is exactly what diverged on drive 14d). Only hyundai_init resets it.
-static bool hyundai_fca11_long_cam_brake;
-static uint32_t hyundai_fca11_long_cam_quiet;  // saturating at HYUNDAI_FCA11_CAM_QUIET_FRAMES
-static bool hyundai_fca11_long_tx_seen;       // panda has transmitted an accepted 0x38D since this arm
-static uint32_t hyundai_fca11_long_ts_tx;     // ... last one at
-static int hyundai_fca11_long_dec_last;       // last ACCEPTED CR_VSM_DecCmd (rate-limit reference; -1 = none this arm)
+// SafetyState.hyundai_fca11_long_* (5 fields, declarations.h): one per copy of the dual computation
 // G9 (R7-B): the DRIVER-INPUT cut (brake / gear != D) is kept in its own latch so it can re-arm on the
 // openpilot resume edge (controls_allowed rising), mirroring the car layer's blocked_until_resume. The camera
 // hand-back and the pedal-fault cut stay in hyundai_fca11_long_cut, latched for the whole arm (fail-closed).
@@ -252,12 +258,11 @@ static int hyundai_fca11_long_dec_last;       // last ACCEPTED CR_VSM_DecCmd (ra
 // short elapsed-time hold-off (hyundai_fca11_long_gas_holdoff_ok); see the block comment below. The latch now
 // covers brake and gear != D ONLY - both are deliberate "I own this car right now" assertions, and a brake press
 // already drops controls_allowed (generic_rx_checks), so the latch is mostly belt-and-braces on top of that.
-static bool hyundai_fca11_long_driver_cut;    // LATCHED (brake / gear != D) until the first CLEAN frame after the next openpilot RESUME edge
-static bool hyundai_fca11_long_controls_prev; // resume-edge tracker (controls_allowed prev sample)
+// SafetyState.{hyundai_fca11_long_driver_cut, hyundai_fca11_long_controls_prev} (declarations.h): one per copy of the dual computation
 // G9b (drive-14): the resume edge only ARMS the re-arm; the latch clears on the first CLEAN frame after the grant.
 // A driver input merely HELD at the grant (the drive-14 case: engage with the foot still on the gas) therefore keeps
 // the latch for that frame but stops barring actuation the moment it is actually released.
-static bool hyundai_fca11_long_driver_cut_pending;
+// SafetyState.hyundai_fca11_long_driver_cut_pending (declarations.h): one per copy of the dual computation
 
 // *** 0038: gas = per-frame suppression + a short hold-off, NOT a latch ***
 // The owner's requirement: hitting the gas to escape an over-brake must override the CURRENT frame (human always
@@ -276,9 +281,7 @@ static bool hyundai_fca11_long_driver_cut_pending;
 // and NOT a hold cap: it self-clears purely on elapsed time, needs no edge, and a NEW braking request after it is
 // served normally (first frame at the onset floor, then ramping as usual).
 #define HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US 500000U  // 0.5 s
-static uint32_t hyundai_fca11_long_gas_released_ts;  // ts of the last gas release edge
-static bool hyundai_fca11_long_gas_release_seen;     // a release edge has been observed this arm (avoids the ts==0 sentinel aliasing a real release at t=0)
-static bool hyundai_fca11_long_gas_prev;             // previous RX sample's gas_pressed (release-edge tracker)
+// SafetyState.{hyundai_fca11_long_gas_released_ts, hyundai_fca11_long_gas_release_seen, hyundai_fca11_long_gas_prev} (declarations.h): one per copy of the dual computation
 
 // *** 0038: panda heartbeat / host-liveness watchdog (~500 ms), a LIVENESS bound, never a hold cap ***
 // If the host stops streaming frames for this long, the controls loop that produces the brake command is gone;
@@ -291,7 +294,7 @@ static bool hyundai_fca11_long_gas_prev;             // previous RX sample's gas
 // BEFORE any new command. It acts on ACTUATING frames only: the passive close frame (how the car layer releases)
 // is never gated by it, and neither is any non-brake host frame.
 #define HYUNDAI_FCA11_LONG_HOST_HB_TIMEOUT_US 500000U  // 0.5 s
-static uint32_t hyundai_fca11_long_host_hb_ts;  // ts of the previous host TX hook call (0 = none yet this arm)
+// SafetyState.hyundai_fca11_long_host_hb_ts (declarations.h): one per copy of the dual computation
 
 // *** 0038: throttle exclusivity ***
 // While the host is commanding ACTUATING brake fields, strip throttle pass-through: a host frame at the pedal's
@@ -300,7 +303,7 @@ static uint32_t hyundai_fca11_long_host_hb_ts;  // ts of the previous host TX ho
 // a couple of camera periods wide so the FCA11 mirror and the GAS_COMMAND frame (separate TX-hook calls in the same
 // ~20 ms tick) are caught in either order. A wedged host can therefore never brake AND throttle simultaneously.
 #define HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US 100000U  // 100 ms
-static uint32_t hyundai_fca11_long_host_brake_active_ts;  // last host 0x38D frame that carried actuating brake fields (0 = none)
+// SafetyState.hyundai_fca11_long_host_brake_active_ts (declarations.h): one per copy of the dual computation
 
 // *** PROPOSAL (0045, OWNER DECISION): the two pedal-fault guards ***
 // The deployed rule latches hyundai_fca11_long_cut on ANY 0x701 frame whose STATE is a fault (not 0/4/5), and only
@@ -320,82 +323,78 @@ static uint32_t hyundai_fca11_long_host_brake_active_ts;  // last host 0x38D fra
 // 0045: the last pedal-fault OBSERVATION (its frame time, not the evaluation time - a grace-suppressed frame must never
 // latch later on a stale flag) and its CONSECUTIVE run, both reset by any accepted 0x701 frame. hyundai_init_ts is
 // stamped by every hyundai_init (the panda's ignition / re-arm edge) in hyundai_fca11_long_reset().
-static uint32_t hyundai_init_ts;
-static uint32_t hyundai_interceptor_pedal_fault_ts;
-static uint32_t hyundai_interceptor_pedal_fault_run;
+// SafetyState.{hyundai_init_ts, hyundai_interceptor_pedal_fault_ts, hyundai_interceptor_pedal_fault_run} (declarations.h): one per copy of the dual computation
 
 // 0045: may the CURRENT pedal-fault observation latch the cut? Both guards are vetoes, so with their safetyParam bits
 // clear this is exactly the deployed `fault -> cut` rule. A persisting fault keeps sending frames, so guard (a) only
 // DELAYS the latch to the first observation outside the window, and guard (b) to the Nth consecutive frame.
 static bool hyundai_fca11_pedal_fault_cut_ok(void) {
-  if (!hyundai_interceptor_pedal_fault) {
-    return false;
+  // 0064: one exit (MISRA 15.5), same truth table: no fault -> false; a guard's veto -> false; else true
+  bool ok = safety.hyundai_interceptor_pedal_fault;
+  if (ok && safety_setup.hyundai_fca11_pedal_grace &&
+      (safety_get_ts_elapsed(safety.hyundai_interceptor_pedal_fault_ts, safety.hyundai_init_ts) < HYUNDAI_FCA11_PEDAL_FAULT_GRACE_US)) {
+    ok = false;
   }
-  if (hyundai_fca11_pedal_grace &&
-      (safety_get_ts_elapsed(hyundai_interceptor_pedal_fault_ts, hyundai_init_ts) < HYUNDAI_FCA11_PEDAL_FAULT_GRACE_US)) {
-    return false;
+  if (ok && safety_setup.hyundai_fca11_pedal_frames_guard && (safety.hyundai_interceptor_pedal_fault_run < HYUNDAI_FCA11_PEDAL_FAULT_FRAMES)) {
+    ok = false;
   }
-  if (hyundai_fca11_pedal_frames_guard && (hyundai_interceptor_pedal_fault_run < HYUNDAI_FCA11_PEDAL_FAULT_FRAMES)) {
-    return false;
-  }
-  return true;
+  return ok;
 }
 
 static void hyundai_fca11_long_reset(void) {
-  hyundai_fca11_long_cut = false;
+  safety.hyundai_fca11_long_cut = false;
   // G9: the driver-input latch starts SET. hyundai_init also clears brake_pressed/gas_pressed, so a mid-drive
   // re-init (0xdc re-arm / pandad restart) while the driver physically holds the brake would otherwise read the
   // parsed brake "up" until the next pedal frame; the seed keeps that window closed. The edge tracker is seeded
   // from controls_allowed, the canonical "no edge until a genuine fresh sample" idiom: set_safety_hooks (the
-  // function the panda's 0xdc re-arm calls) forces controls_allowed = false BEFORE the mode init runs, so at init
-  // it is always false and this is exactly `controls_prev = false` today -- but writing it this way keeps the
+  // function the panda's 0xdc re-arm calls) zero-fills controls_allowed (in both copies) BEFORE the mode init runs, so
+  // at init it is always false and this is exactly `controls_prev = false` today -- but writing it this way keeps the
   // "clearing driver_cut needs a genuine controls_allowed rising edge" property locally true, so it does not depend
-  // on the init-time controls_allowed = false invariant holding forever.
-  hyundai_fca11_long_driver_cut = true;
-  hyundai_fca11_long_controls_prev = controls_allowed;
+  // on the init-time controls_allowed == false invariant holding forever.
+  safety.hyundai_fca11_long_driver_cut = true;
+  safety.hyundai_fca11_long_controls_prev = safety.controls_allowed;
   // G9b: no resume edge has been OBSERVED yet, so no re-arm is pending. A cut carried across the re-init (driver
   // physically holding a pedal / the gear out of D) therefore stays latched, exactly like the G9 rule: only a
   // genuine controls_allowed rising edge this arm observed may arm its clearing.
-  hyundai_fca11_long_driver_cut_pending = false;
+  safety.hyundai_fca11_long_driver_cut_pending = false;
   // 0038: a fresh arm starts with no gas release on record and no host-liveness evidence (host_hb_ts = 0 reads as
   // "not stale" so the FIRST brake of an engagement is never refused by the watchdog).
-  hyundai_fca11_long_gas_released_ts = 0U;
-  hyundai_fca11_long_gas_release_seen = false;
-  hyundai_fca11_long_gas_prev = false;
-  hyundai_fca11_long_host_hb_ts = 0U;
-  hyundai_fca11_long_host_brake_active_ts = 0U;
-  hyundai_fca11_long_seen = 0U;
-  hyundai_fca11_long_gear_d = false;
-  hyundai_fca11_long_speed_min = 0U;
-  hyundai_fca11_long_speed_max = 0xFFFFU;  // fail-closed until a real WHL_SPD11 lands (above any raw wheel value)
-  hyundai_fca11_long_esc_ack = false;          // 0036: fail-closed until a TCS13 frame reports them
-  hyundai_fca11_long_esc_standstill = false;
-  hyundai_fca11_long_ts_speed = 0U;
-  hyundai_fca11_long_ts_gear = 0U;
-  hyundai_fca11_long_ts_brake = 0U;
-  hyundai_fca11_long_ts_gas = 0U;
-  hyundai_fca11_long_cam_brake = false;
-  hyundai_fca11_long_cam_quiet = HYUNDAI_FCA11_CAM_QUIET_FRAMES;
-  hyundai_fca11_long_tx_seen = false;
-  hyundai_fca11_long_ts_tx = 0U;
-  hyundai_fca11_long_dec_last = -1;
+  safety.hyundai_fca11_long_gas_released_ts = 0U;
+  safety.hyundai_fca11_long_gas_release_seen = false;
+  safety.hyundai_fca11_long_gas_prev = false;
+  safety.hyundai_fca11_long_host_hb_ts = 0U;
+  safety.hyundai_fca11_long_host_brake_active_ts = 0U;
+  safety.hyundai_fca11_long_seen = 0U;
+  safety.hyundai_fca11_long_gear_d = false;
+  safety.hyundai_fca11_long_speed_max = 0xFFFFU;  // fail-closed until a real WHL_SPD11 lands (above any raw wheel value)
+  safety.hyundai_fca11_long_esc_ack = false;          // 0036: fail-closed until a TCS13 frame reports them
+  safety.hyundai_fca11_long_esc_standstill = false;
+  safety.hyundai_fca11_long_ts_speed = 0U;
+  safety.hyundai_fca11_long_ts_gear = 0U;
+  safety.hyundai_fca11_long_ts_brake = 0U;
+  safety.hyundai_fca11_long_ts_gas = 0U;
+  safety.hyundai_fca11_long_cam_brake = false;
+  safety.hyundai_fca11_long_cam_quiet = HYUNDAI_FCA11_CAM_QUIET_FRAMES;
+  safety.hyundai_fca11_long_tx_seen = false;
+  safety.hyundai_fca11_long_ts_tx = 0U;
+  safety.hyundai_fca11_long_dec_last = -1;
   // 0045 (PROPOSAL): the pedal-fault guard anchors. Every hyundai_init is the reference for the grace window (it is the
   // only thing that clears the cut, so it is the exact edge the guards protect), and a fresh arm has no fault
   // observation / run on record.
-  hyundai_init_ts = microsecond_timer_get();
-  hyundai_interceptor_pedal_fault_ts = 0U;
-  hyundai_interceptor_pedal_fault_run = 0U;
+  safety.hyundai_init_ts = safety_ts;
+  safety.hyundai_interceptor_pedal_fault_ts = 0U;
+  safety.hyundai_interceptor_pedal_fault_run = 0U;
 }
 
 // 0053: one bus-2 camera 0x38D frame through the hand-back state machine (counted in CAMERA FRAMES).
 static void hyundai_fca11_long_cam_step(const CANPacket_t *msg) {
   if ((GET_BYTES_LE(msg, 0, 4) & HYUNDAI_FCA11_CAM_BRAKE_MASK) != 0U) {
-    hyundai_fca11_long_cam_brake = true;
-    hyundai_fca11_long_cam_quiet = 0U;
-  } else if (hyundai_fca11_long_cam_quiet < HYUNDAI_FCA11_CAM_QUIET_FRAMES) {
-    hyundai_fca11_long_cam_quiet += 1U;
-    if (hyundai_fca11_long_cam_quiet >= HYUNDAI_FCA11_CAM_QUIET_FRAMES) {
-      hyundai_fca11_long_cam_brake = false;
+    safety.hyundai_fca11_long_cam_brake = true;
+    safety.hyundai_fca11_long_cam_quiet = 0U;
+  } else if (safety.hyundai_fca11_long_cam_quiet < HYUNDAI_FCA11_CAM_QUIET_FRAMES) {
+    safety.hyundai_fca11_long_cam_quiet += 1U;
+    if (safety.hyundai_fca11_long_cam_quiet >= HYUNDAI_FCA11_CAM_QUIET_FRAMES) {
+      safety.hyundai_fca11_long_cam_brake = false;
     }
   } else {
   }
@@ -408,7 +407,7 @@ static void hyundai_fca11_long_cam_step(const CANPacket_t *msg) {
 // 0053: the camera hand-back is NOT a latch any more (hyundai_fca11_long_cam_step: braking class only, released after
 // HYUNDAI_FCA11_CAM_QUIET_FRAMES quiet camera frames; a WARNING-class frame changes nothing).
 static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
-  uint32_t ts = microsecond_timer_get();
+  uint32_t ts = safety_ts;
   if ((msg->bus == 2U) && (msg->addr == 0x38DU)) {
     hyundai_fca11_long_cam_step(msg);
   }
@@ -418,25 +417,24 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
       uint32_t fr = GET_BYTES_LE(msg, 2, 2) & 0x3FFFU;
       uint32_t rl = GET_BYTES_LE(msg, 4, 2) & 0x3FFFU;
       uint32_t rr = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
-      hyundai_fca11_long_speed_min = SAFETY_MIN(SAFETY_MIN(fl, fr), SAFETY_MIN(rl, rr));
-      hyundai_fca11_long_speed_max = SAFETY_MAX(SAFETY_MAX(fl, fr), SAFETY_MAX(rl, rr));
-      hyundai_fca11_long_ts_speed = ts;
-      hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_SPEED;
+      safety.hyundai_fca11_long_speed_max = hyundai_u32_max(hyundai_u32_max(fl, fr), hyundai_u32_max(rl, rr));
+      safety.hyundai_fca11_long_ts_speed = ts;
+      safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_SPEED;
     }
     if (msg->addr == 0x367U) {
-      hyundai_fca11_long_gear_d = (msg->data[4] & 0xFU) == HYUNDAI_FCA11_LONG_GEAR_D;  // CF_Lvr_Gear 32|4
-      hyundai_fca11_long_ts_gear = ts;
-      hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_GEAR;
+      safety.hyundai_fca11_long_gear_d = (msg->data[4] & 0xFU) == HYUNDAI_FCA11_LONG_GEAR_D;  // CF_Lvr_Gear 32|4
+      safety.hyundai_fca11_long_ts_gear = ts;
+      safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_GEAR;
     }
     if (msg->addr == 0x394U) {
-      hyundai_fca11_long_ts_brake = ts;
-      hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_BRAKE;
-      hyundai_fca11_long_esc_ack = GET_BIT(msg, 18U);         // 0036: TCS13 FCA_ACK
-      hyundai_fca11_long_esc_standstill = GET_BIT(msg, 47U);  // 0036: TCS13 StandStill
+      safety.hyundai_fca11_long_ts_brake = ts;
+      safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_BRAKE;
+      safety.hyundai_fca11_long_esc_ack = GET_BIT(msg, 18U);         // 0036: TCS13 FCA_ACK
+      safety.hyundai_fca11_long_esc_standstill = GET_BIT(msg, 47U);  // 0036: TCS13 StandStill
     }
     if (msg->addr == 0x260U) {
-      hyundai_fca11_long_ts_gas = ts;
-      hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_GAS;
+      safety.hyundai_fca11_long_ts_gas = ts;
+      safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_GAS;
     }
   }
 
@@ -444,11 +442,11 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
   // (interceptor 0x201/0x701). On every RX sample, if gas was pressed last sample and is now released, stamp the
   // release time; the actuating gate (hyundai_fca11_long_window_ok) refuses for GAS_HOLDOFF_US after it. This is a
   // plain elapsed-time hold-off, NOT a latch: nothing needs an edge to clear it, it just expires.
-  if (hyundai_fca11_long_gas_prev && !gas_pressed) {
-    hyundai_fca11_long_gas_released_ts = ts;
-    hyundai_fca11_long_gas_release_seen = true;
+  if (safety.hyundai_fca11_long_gas_prev && !safety.gas_pressed) {
+    safety.hyundai_fca11_long_gas_released_ts = ts;
+    safety.hyundai_fca11_long_gas_release_seen = true;
   }
-  hyundai_fca11_long_gas_prev = gas_pressed;
+  safety.hyundai_fca11_long_gas_prev = safety.gas_pressed;
 
   // G9b (drive-14): the DRIVER-INPUT latch re-arms on the openpilot RESUME edge (controls_allowed rising, mirroring
   // the car layer's blocked_until_resume) - but only CLEARS on the first CLEAN frame after that grant. G9 cleared the
@@ -461,36 +459,36 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
   // that a gas press never lock out future braking): it is enforced per-frame by the window (`!gas_pressed`) plus the
   // elapsed-time hold-off above. Brake and gear != D keep the G9/G9b semantics unchanged - both are deliberate "I
   // own this" assertions, and a brake press also drops controls_allowed via generic_rx_checks.
-  bool controls_rising = controls_allowed && !hyundai_fca11_long_controls_prev;
+  bool controls_rising = safety.controls_allowed && !safety.hyundai_fca11_long_controls_prev;
   if (controls_rising) {
-    hyundai_fca11_long_driver_cut_pending = true;
+    safety.hyundai_fca11_long_driver_cut_pending = true;
   }
 
-  bool driver_cut = brake_pressed;
-  if ((hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_GEAR) != 0U) {
-    driver_cut |= !hyundai_fca11_long_gear_d;
+  bool driver_cut = safety.brake_pressed;
+  if ((safety.hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_GEAR) != 0U) {
+    driver_cut |= !safety.hyundai_fca11_long_gear_d;
   }
   if (driver_cut) {
-    hyundai_fca11_long_driver_cut = true;
-  } else if (hyundai_fca11_long_driver_cut_pending && controls_allowed) {
+    safety.hyundai_fca11_long_driver_cut = true;
+  } else if (safety.hyundai_fca11_long_driver_cut_pending && safety.controls_allowed) {
     // first CLEAN frame of the episode: the driver input that set the latch is gone, so the new engagement starts
     // fresh. Gated on controls_allowed ("after engaging"): a clean frame while disengaged does not re-arm, so a cut
     // held across a mid-drive re-init still refuses until a genuine resume edge (G9 item 2).
-    hyundai_fca11_long_driver_cut = false;
-    hyundai_fca11_long_driver_cut_pending = false;
+    safety.hyundai_fca11_long_driver_cut = false;
+    safety.hyundai_fca11_long_driver_cut_pending = false;
   } else {
   }
   // a disengage abandons any armed-but-unused re-arm: it must be consumed by a clean frame of the SAME engagement.
-  if (!controls_allowed) {
-    hyundai_fca11_long_driver_cut_pending = false;
+  if (!safety.controls_allowed) {
+    safety.hyundai_fca11_long_driver_cut_pending = false;
   }
   // Pedal FAULT stays hard-latched for the whole arm in hyundai_fca11_long_cut (see hyundai_rx_hook): the pedal is
   // passing through with no throttle authority, which a resume press must not paper over. 0045 (PROPOSAL): the two
   // opt-in guards are vetoes on this same rule; with their safetyParam bits clear it is exactly the deployed rule.
   if (hyundai_fca11_pedal_fault_cut_ok()) {
-    hyundai_fca11_long_cut = true;
+    safety.hyundai_fca11_long_cut = true;
   }
-  hyundai_fca11_long_controls_prev = controls_allowed;
+  safety.hyundai_fca11_long_controls_prev = safety.controls_allowed;
 }
 
 static bool hyundai_fca11_long_fresh(uint32_t ts, uint32_t ts_last) {
@@ -501,8 +499,8 @@ static bool hyundai_fca11_long_fresh(uint32_t ts, uint32_t ts_last) {
 // released (a plain elapsed-time check on the last release sample; no edge, no latch, self-clearing). 0 = no release
 // seen yet this arm -> allowed (the FIRST brake of an engagement is never held off).
 static bool hyundai_fca11_long_gas_holdoff_ok(uint32_t ts) {
-  return !hyundai_fca11_long_gas_release_seen ||
-         (safety_get_ts_elapsed(ts, hyundai_fca11_long_gas_released_ts) >= HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US);
+  return !safety.hyundai_fca11_long_gas_release_seen ||
+         (safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_gas_released_ts) >= HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US);
 }
 
 // The window, evaluated for every actuating FCA11 frame in the long mode. The cut inputs are re-checked here (not
@@ -512,11 +510,11 @@ static bool hyundai_fca11_long_gas_holdoff_ok(uint32_t ts) {
 // `!gas_pressed` (per-frame, the driver's live pedal) plus the short elapsed-time hold-off are the ONLY gas barriers;
 // there is no gas latch.
 static bool hyundai_fca11_long_window_ok(void) {
-  uint32_t ts = microsecond_timer_get();
-  bool ok = (hyundai_fca11_long_seen == (uint32_t)HYUNDAI_LONG_SEEN_ALL);
-  ok = ok && hyundai_fca11_long_fresh(ts, hyundai_fca11_long_ts_speed) && hyundai_fca11_long_fresh(ts, hyundai_fca11_long_ts_gear) &&
-       hyundai_fca11_long_fresh(ts, hyundai_fca11_long_ts_brake) && hyundai_fca11_long_fresh(ts, hyundai_fca11_long_ts_gas);
-  ok = ok && !hyundai_fca11_long_cut && !hyundai_fca11_long_driver_cut && hyundai_fca11_long_gear_d && !brake_pressed && !gas_pressed;
+  uint32_t ts = safety_ts;
+  bool ok = (safety.hyundai_fca11_long_seen == (uint32_t)HYUNDAI_LONG_SEEN_ALL);
+  ok = ok && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_speed) && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_gear) &&
+       hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_brake) && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_gas);
+  ok = ok && !safety.hyundai_fca11_long_cut && !safety.hyundai_fca11_long_driver_cut && safety.hyundai_fca11_long_gear_d && !safety.brake_pressed && !safety.gas_pressed;
   ok = ok && hyundai_fca11_long_gas_holdoff_ok(ts);
   return ok;
 }
@@ -529,51 +527,38 @@ enum {
   HYUNDAI_ROLL_SEEN_GAS = 8,
   HYUNDAI_ROLL_SEEN_ALL = 15,
 };
-static bool hyundai_fca11_roll_cut;        // LATCHED: no further actuation until the next init
-static uint32_t hyundai_fca11_roll_seen;   // HYUNDAI_ROLL_SEEN_* bits
-static bool hyundai_fca11_roll_gear_d;
-static uint32_t hyundai_fca11_roll_speed_min;  // raw, slowest wheel
-static uint32_t hyundai_fca11_roll_speed_max;  // raw, fastest wheel
-static uint32_t hyundai_fca11_roll_ts_speed;
-static uint32_t hyundai_fca11_roll_ts_gear;
-static uint32_t hyundai_fca11_roll_ts_brake;
-static uint32_t hyundai_fca11_roll_ts_gas;
-static bool hyundai_fca11_roll_camera_owns;  // LATCHED: camera requested actuation -> camera FCA11 forwarded, our TX blocked
-static bool hyundai_fca11_roll_tx_seen;      // panda has transmitted an accepted 0x38D since this arm
-static uint32_t hyundai_fca11_roll_ts_tx;    // ... last one at
-static bool hyundai_fca11_roll_act_active;   // inside a continuous actuation
-static uint32_t hyundai_fca11_roll_ts_act;   // ... which started at
+// SafetyState.hyundai_fca11_roll_* (14 fields, declarations.h): one per copy of the dual computation
 
 static void hyundai_fca11_rolling_reset(void) {
-  hyundai_fca11_roll_cut = false;
-  hyundai_fca11_roll_seen = 0U;
-  hyundai_fca11_roll_gear_d = false;
-  hyundai_fca11_roll_speed_min = 0U;
-  hyundai_fca11_roll_speed_max = 0U;
-  hyundai_fca11_roll_ts_speed = 0U;
-  hyundai_fca11_roll_ts_gear = 0U;
-  hyundai_fca11_roll_ts_brake = 0U;
-  hyundai_fca11_roll_ts_gas = 0U;
-  hyundai_fca11_roll_camera_owns = false;
-  hyundai_fca11_roll_tx_seen = false;
-  hyundai_fca11_roll_ts_tx = 0U;
-  hyundai_fca11_roll_act_active = false;
-  hyundai_fca11_roll_ts_act = 0U;
+  safety.hyundai_fca11_roll_cut = false;
+  safety.hyundai_fca11_roll_seen = 0U;
+  safety.hyundai_fca11_roll_gear_d = false;
+  safety.hyundai_fca11_roll_speed_min = 0U;
+  safety.hyundai_fca11_roll_speed_max = 0U;
+  safety.hyundai_fca11_roll_ts_speed = 0U;
+  safety.hyundai_fca11_roll_ts_gear = 0U;
+  safety.hyundai_fca11_roll_ts_brake = 0U;
+  safety.hyundai_fca11_roll_ts_gas = 0U;
+  safety.hyundai_fca11_roll_camera_owns = false;
+  safety.hyundai_fca11_roll_tx_seen = false;
+  safety.hyundai_fca11_roll_ts_tx = 0U;
+  safety.hyundai_fca11_roll_act_active = false;
+  safety.hyundai_fca11_roll_ts_act = 0U;
 }
 
 // Called at the END of hyundai_rx_hook (after brake_pressed / gas_pressed were updated from this frame) for valid,
 // RX-checked bus-0 frames. Records the window inputs and LATCHES the cut on: driver brake, driver gas, gear != D,
 // any wheel above the ceiling, or the slowest wheel at/below the floor. A cut never clears inside the armed session.
 static void hyundai_fca11_rolling_rx(const CANPacket_t *msg) {
-  uint32_t ts = microsecond_timer_get();
+  uint32_t ts = safety_ts;
   if ((msg->bus == 2U) && (msg->addr == 0x38DU)) {
     // the camera's OWN request: any actuation or warning field -> it is a real event, the camera gets FCA11 back for
     // the rest of this arm (latched; fwd hook stops blocking, tx hook rejects every 0x38D)
     bool cam_act = (msg->data[1] != 0U) || ((msg->data[0] & 0x1FU) != 0U) || GET_BIT(msg, 20U) || GET_BIT(msg, 21U) ||
                    GET_BIT(msg, 31U);
     if (cam_act) {
-      hyundai_fca11_roll_camera_owns = true;
-      hyundai_fca11_roll_cut = true;
+      safety.hyundai_fca11_roll_camera_owns = true;
+      safety.hyundai_fca11_roll_cut = true;
     }
   }
   if (msg->bus == 0U) {
@@ -582,36 +567,36 @@ static void hyundai_fca11_rolling_rx(const CANPacket_t *msg) {
       uint32_t fr = GET_BYTES_LE(msg, 2, 2) & 0x3FFFU;
       uint32_t rl = GET_BYTES_LE(msg, 4, 2) & 0x3FFFU;
       uint32_t rr = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
-      hyundai_fca11_roll_speed_min = SAFETY_MIN(SAFETY_MIN(fl, fr), SAFETY_MIN(rl, rr));
-      hyundai_fca11_roll_speed_max = SAFETY_MAX(SAFETY_MAX(fl, fr), SAFETY_MAX(rl, rr));
-      hyundai_fca11_roll_ts_speed = ts;
-      hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_SPEED;
+      safety.hyundai_fca11_roll_speed_min = hyundai_u32_min(hyundai_u32_min(fl, fr), hyundai_u32_min(rl, rr));
+      safety.hyundai_fca11_roll_speed_max = hyundai_u32_max(hyundai_u32_max(fl, fr), hyundai_u32_max(rl, rr));
+      safety.hyundai_fca11_roll_ts_speed = ts;
+      safety.hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_SPEED;
     }
     if (msg->addr == 0x367U) {
-      hyundai_fca11_roll_gear_d = (msg->data[4] & 0xFU) == HYUNDAI_FCA11_ROLL_GEAR_D;  // CF_Lvr_Gear 32|4
-      hyundai_fca11_roll_ts_gear = ts;
-      hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_GEAR;
+      safety.hyundai_fca11_roll_gear_d = (msg->data[4] & 0xFU) == HYUNDAI_FCA11_ROLL_GEAR_D;  // CF_Lvr_Gear 32|4
+      safety.hyundai_fca11_roll_ts_gear = ts;
+      safety.hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_GEAR;
     }
     if (msg->addr == 0x394U) {
-      hyundai_fca11_roll_ts_brake = ts;
-      hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_BRAKE;
+      safety.hyundai_fca11_roll_ts_brake = ts;
+      safety.hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_BRAKE;
     }
     if (msg->addr == 0x260U) {
-      hyundai_fca11_roll_ts_gas = ts;
-      hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_GAS;
+      safety.hyundai_fca11_roll_ts_gas = ts;
+      safety.hyundai_fca11_roll_seen |= HYUNDAI_ROLL_SEEN_GAS;
     }
   }
 
-  bool cut = brake_pressed || gas_pressed;
-  if ((hyundai_fca11_roll_seen & HYUNDAI_ROLL_SEEN_GEAR) != 0U) {
-    cut |= !hyundai_fca11_roll_gear_d;
+  bool cut = safety.brake_pressed || safety.gas_pressed;
+  if ((safety.hyundai_fca11_roll_seen & HYUNDAI_ROLL_SEEN_GEAR) != 0U) {
+    cut |= !safety.hyundai_fca11_roll_gear_d;
   }
-  if ((hyundai_fca11_roll_seen & HYUNDAI_ROLL_SEEN_SPEED) != 0U) {
-    cut |= hyundai_fca11_roll_speed_max > HYUNDAI_FCA11_ROLL_MAX_SPEED;
-    cut |= hyundai_fca11_roll_speed_min <= HYUNDAI_FCA11_ROLL_MIN_SPEED;
+  if ((safety.hyundai_fca11_roll_seen & HYUNDAI_ROLL_SEEN_SPEED) != 0U) {
+    cut |= safety.hyundai_fca11_roll_speed_max > HYUNDAI_FCA11_ROLL_MAX_SPEED;
+    cut |= safety.hyundai_fca11_roll_speed_min <= HYUNDAI_FCA11_ROLL_MIN_SPEED;
   }
   if (cut) {
-    hyundai_fca11_roll_cut = true;
+    safety.hyundai_fca11_roll_cut = true;
   }
 }
 
@@ -653,44 +638,29 @@ enum {
   HYUNDAI_PARK_SEEN_GAS = 16,
   HYUNDAI_PARK_SEEN_ALL = 31,
 };
-static bool hyundai_lkas_park_cut;             // LATCHED: only passive frames until the next init (re-arm)
-static uint32_t hyundai_lkas_park_seen;        // HYUNDAI_PARK_SEEN_* since this arm
-static uint32_t hyundai_lkas_park_ts_arm;      // init time (the 60 s cap runs from here)
-static uint32_t hyundai_lkas_park_ts_mdps;
-static uint32_t hyundai_lkas_park_ts_speed;
-static uint32_t hyundai_lkas_park_ts_gear;
-static uint32_t hyundai_lkas_park_ts_angle;
-static uint32_t hyundai_lkas_park_ts_gas;
-static uint32_t hyundai_lkas_park_gear_ref;    // gear at the first LVR12 of this arm (must be P or N, must not change)
-static uint32_t hyundai_lkas_park_gear;        // latest LVR12 gear
-static uint32_t hyundai_lkas_park_wheel_max;   // latest WHL_SPD11, fastest wheel (raw)
-static bool hyundai_lkas_park_tx_seen;         // an accepted 0x340 since this arm ...
-static uint32_t hyundai_lkas_park_ts_tx;       // ... last one at
-static int hyundai_lkas_park_torque_last;      // last ACCEPTED torque (rate reference)
-static int hyundai_lkas_park_rt_last;          // real-time reference torque
-static uint32_t hyundai_lkas_park_ts_rt;       // ... set at
+// SafetyState.hyundai_lkas_park_* (16 fields, declarations.h): one per copy of the dual computation
 
 static void hyundai_lkas_park_reset(void) {
-  hyundai_lkas_park_cut = false;
-  hyundai_lkas_park_seen = 0U;
-  hyundai_lkas_park_ts_arm = microsecond_timer_get();
-  hyundai_lkas_park_ts_mdps = 0U;
-  hyundai_lkas_park_ts_speed = 0U;
-  hyundai_lkas_park_ts_gear = 0U;
-  hyundai_lkas_park_ts_angle = 0U;
-  hyundai_lkas_park_ts_gas = 0U;
-  hyundai_lkas_park_gear_ref = 0xFFU;
-  hyundai_lkas_park_gear = 0xFFU;
-  hyundai_lkas_park_wheel_max = 0xFFFFU;
-  hyundai_lkas_park_tx_seen = false;
-  hyundai_lkas_park_ts_tx = 0U;
-  hyundai_lkas_park_torque_last = 0;
-  hyundai_lkas_park_rt_last = 0;
-  hyundai_lkas_park_ts_rt = hyundai_lkas_park_ts_arm;
+  safety.hyundai_lkas_park_cut = false;
+  safety.hyundai_lkas_park_seen = 0U;
+  safety.hyundai_lkas_park_ts_arm = safety_ts;
+  safety.hyundai_lkas_park_ts_mdps = 0U;
+  safety.hyundai_lkas_park_ts_speed = 0U;
+  safety.hyundai_lkas_park_ts_gear = 0U;
+  safety.hyundai_lkas_park_ts_angle = 0U;
+  safety.hyundai_lkas_park_ts_gas = 0U;
+  safety.hyundai_lkas_park_gear_ref = 0xFFU;
+  safety.hyundai_lkas_park_gear = 0xFFU;
+  safety.hyundai_lkas_park_wheel_max = 0xFFFFU;
+  safety.hyundai_lkas_park_tx_seen = false;
+  safety.hyundai_lkas_park_ts_tx = 0U;
+  safety.hyundai_lkas_park_torque_last = 0;
+  safety.hyundai_lkas_park_rt_last = 0;
+  safety.hyundai_lkas_park_ts_rt = safety.hyundai_lkas_park_ts_arm;
 }
 
 static bool hyundai_lkas_park_capped(uint32_t ts) {
-  return safety_get_ts_elapsed(ts, hyundai_lkas_park_ts_arm) > HYUNDAI_LKAS_PARK_MAX_ARM_US;
+  return safety_get_ts_elapsed(ts, safety.hyundai_lkas_park_ts_arm) > HYUNDAI_LKAS_PARK_MAX_ARM_US;
 }
 
 // Called at the END of hyundai_rx_hook for valid, RX-checked bus-0 frames while armed. Records the window inputs and
@@ -698,50 +668,50 @@ static bool hyundai_lkas_park_capped(uint32_t ts) {
 // the limit, any wheel above standstill, a gear that is not P/N or differs from the arm's first gear, |angle| over the
 // limit, or the driver's gas. A cut never clears inside the armed session (re-arm = the next init).
 static void hyundai_lkas_park_rx(const CANPacket_t *msg) {
-  uint32_t ts = microsecond_timer_get();
+  uint32_t ts = safety_ts;
   bool cut = false;
   if (msg->bus == 0U) {
     if (msg->addr == 0x251U) {
       bool fault = GET_BIT(msg, 11U) || GET_BIT(msg, 12U) || GET_BIT(msg, 14U) || GET_BIT(msg, 15U) || GET_BIT(msg, 37U);
       uint32_t str_tq_raw = GET_BYTES_LE(msg, 5, 2) & 0xFFFU;  // CR_Mdps_StrTq 40|12, 0.01 Nm, offset -20.48
       int str_tq = (int)str_tq_raw - 2048;
-      cut = fault || (SAFETY_ABS(str_tq) > HYUNDAI_LKAS_PARK_MAX_DRIVER_TQ);
-      hyundai_lkas_park_ts_mdps = ts;
-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_MDPS;
+      cut = fault || (hyundai_abs_int(str_tq) > HYUNDAI_LKAS_PARK_MAX_DRIVER_TQ);
+      safety.hyundai_lkas_park_ts_mdps = ts;
+      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_MDPS;
     }
     if (msg->addr == 0x386U) {
       uint32_t fl = GET_BYTES_LE(msg, 0, 2) & 0x3FFFU;
       uint32_t fr = GET_BYTES_LE(msg, 2, 2) & 0x3FFFU;
       uint32_t rl = GET_BYTES_LE(msg, 4, 2) & 0x3FFFU;
       uint32_t rr = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
-      hyundai_lkas_park_wheel_max = SAFETY_MAX(SAFETY_MAX(fl, fr), SAFETY_MAX(rl, rr));
-      cut = cut || (hyundai_lkas_park_wheel_max > HYUNDAI_LKAS_PARK_WHEEL_MAX);
-      hyundai_lkas_park_ts_speed = ts;
-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_SPEED;
+      safety.hyundai_lkas_park_wheel_max = hyundai_u32_max(hyundai_u32_max(fl, fr), hyundai_u32_max(rl, rr));
+      cut = cut || (safety.hyundai_lkas_park_wheel_max > HYUNDAI_LKAS_PARK_WHEEL_MAX);
+      safety.hyundai_lkas_park_ts_speed = ts;
+      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_SPEED;
     }
     if (msg->addr == 0x367U) {
       uint32_t gear = msg->data[4] & 0xFU;  // CF_Lvr_Gear 32|4
-      if (hyundai_lkas_park_gear_ref == 0xFFU) {
-        hyundai_lkas_park_gear_ref = gear;
+      if (safety.hyundai_lkas_park_gear_ref == 0xFFU) {
+        safety.hyundai_lkas_park_gear_ref = gear;
       }
-      hyundai_lkas_park_gear = gear;
-      cut = cut || ((gear != HYUNDAI_LKAS_PARK_GEAR_P) && (gear != HYUNDAI_LKAS_PARK_GEAR_N)) || (gear != hyundai_lkas_park_gear_ref);
-      hyundai_lkas_park_ts_gear = ts;
-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_GEAR;
+      safety.hyundai_lkas_park_gear = gear;
+      cut = cut || ((gear != HYUNDAI_LKAS_PARK_GEAR_P) && (gear != HYUNDAI_LKAS_PARK_GEAR_N)) || (gear != safety.hyundai_lkas_park_gear_ref);
+      safety.hyundai_lkas_park_ts_gear = ts;
+      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_GEAR;
     }
     if (msg->addr == 0x2B0U) {
       int angle = (int)(int16_t)(uint16_t)GET_BYTES_LE(msg, 0, 2);  // SAS_Angle 0|16 signed, 0.1 deg
-      cut = cut || (SAFETY_ABS(angle) > HYUNDAI_LKAS_PARK_MAX_ANGLE);
-      hyundai_lkas_park_ts_angle = ts;
-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_ANGLE;
+      cut = cut || (hyundai_abs_int(angle) > HYUNDAI_LKAS_PARK_MAX_ANGLE);
+      safety.hyundai_lkas_park_ts_angle = ts;
+      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_ANGLE;
     }
     if (msg->addr == 0x260U) {
-      hyundai_lkas_park_ts_gas = ts;
-      hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_GAS;
+      safety.hyundai_lkas_park_ts_gas = ts;
+      safety.hyundai_lkas_park_seen |= HYUNDAI_PARK_SEEN_GAS;
     }
   }
-  if (cut || gas_pressed) {
-    hyundai_lkas_park_cut = true;
+  if (cut || safety.gas_pressed) {
+    safety.hyundai_lkas_park_cut = true;
   }
 }
 
@@ -752,33 +722,33 @@ static bool hyundai_lkas_park_fresh(uint32_t ts, uint32_t ts_last) {
 // The parked window for every actuating frame: every input seen this arm and fresh, not cut. The cut conditions
 // themselves are latched at RX time (a frame can never race them: rx and tx hooks run in the same context).
 static bool hyundai_lkas_park_window_ok(uint32_t ts) {
-  bool ok = (hyundai_lkas_park_seen == (uint32_t)HYUNDAI_PARK_SEEN_ALL) && !hyundai_lkas_park_cut;
-  ok = ok && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_mdps) && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_speed);
-  ok = ok && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_gear) && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_angle);
-  ok = ok && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_gas) && !gas_pressed;
+  bool ok = (safety.hyundai_lkas_park_seen == (uint32_t)HYUNDAI_PARK_SEEN_ALL) && !safety.hyundai_lkas_park_cut;
+  ok = ok && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_mdps) && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_speed);
+  ok = ok && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_gear) && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_angle);
+  ok = ok && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_gas) && !safety.gas_pressed;
   return ok;
 }
 
 // Rate law of opendbc apply_driver_steer_torque_limits (no driver term): growth <= +3, decay <= 7 per accepted frame,
 // zero crossing in at most 3 per frame; plus the normal real-time bound.
 static bool hyundai_lkas_park_rate_ok(int torque, uint32_t ts) {
-  int last = hyundai_lkas_park_torque_last;
+  int last = safety.hyundai_lkas_park_torque_last;
   int hi;
   int lo;
   if (last > 0) {
     hi = last + HYUNDAI_LKAS_PARK_RATE_UP;
-    lo = SAFETY_MAX(last - HYUNDAI_LKAS_PARK_RATE_DOWN, -HYUNDAI_LKAS_PARK_RATE_UP);
+    lo = safety_max_int(last - HYUNDAI_LKAS_PARK_RATE_DOWN, -HYUNDAI_LKAS_PARK_RATE_UP);
   } else {
-    hi = SAFETY_MIN(last + HYUNDAI_LKAS_PARK_RATE_DOWN, HYUNDAI_LKAS_PARK_RATE_UP);
+    hi = safety_min_int(last + HYUNDAI_LKAS_PARK_RATE_DOWN, HYUNDAI_LKAS_PARK_RATE_UP);
     lo = last - HYUNDAI_LKAS_PARK_RATE_UP;
   }
   bool ok = (torque <= hi) && (torque >= lo);
-  if (safety_get_ts_elapsed(ts, hyundai_lkas_park_ts_rt) > HYUNDAI_LKAS_PARK_RT_INTERVAL_US) {
-    hyundai_lkas_park_rt_last = last;
-    hyundai_lkas_park_ts_rt = ts;
+  if (safety_get_ts_elapsed(ts, safety.hyundai_lkas_park_ts_rt) > HYUNDAI_LKAS_PARK_RT_INTERVAL_US) {
+    safety.hyundai_lkas_park_rt_last = last;
+    safety.hyundai_lkas_park_ts_rt = ts;
   }
-  int rt_hi = SAFETY_MAX(hyundai_lkas_park_rt_last, 0) + HYUNDAI_LKAS_PARK_RT_DELTA;
-  int rt_lo = SAFETY_MIN(hyundai_lkas_park_rt_last, 0) - HYUNDAI_LKAS_PARK_RT_DELTA;
+  int rt_hi = safety_max_int(safety.hyundai_lkas_park_rt_last, 0) + HYUNDAI_LKAS_PARK_RT_DELTA;
+  int rt_lo = safety_min_int(safety.hyundai_lkas_park_rt_last, 0) - HYUNDAI_LKAS_PARK_RT_DELTA;
   ok = ok && (torque <= rt_hi) && (torque >= rt_lo);
   return ok;
 }
@@ -788,11 +758,11 @@ static bool hyundai_lkas_park_rate_ok(int torque, uint32_t ts) {
 // so after a firmware cut the runner can keep the idle stream going until it disarms - no LKAS11 gap.
 static bool hyundai_lkas_park_parked(uint32_t ts) {
   const uint32_t need = (uint32_t)HYUNDAI_PARK_SEEN_SPEED | (uint32_t)HYUNDAI_PARK_SEEN_GEAR;
-  bool ok = ((hyundai_lkas_park_seen & need) == need);
-  ok = ok && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_speed) && hyundai_lkas_park_fresh(ts, hyundai_lkas_park_ts_gear);
-  ok = ok && (hyundai_lkas_park_wheel_max <= HYUNDAI_LKAS_PARK_WHEEL_MAX);
-  ok = ok && ((hyundai_lkas_park_gear == HYUNDAI_LKAS_PARK_GEAR_P) || (hyundai_lkas_park_gear == HYUNDAI_LKAS_PARK_GEAR_N));
-  ok = ok && (hyundai_lkas_park_gear == hyundai_lkas_park_gear_ref);
+  bool ok = ((safety.hyundai_lkas_park_seen & need) == need);
+  ok = ok && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_speed) && hyundai_lkas_park_fresh(ts, safety.hyundai_lkas_park_ts_gear);
+  ok = ok && (safety.hyundai_lkas_park_wheel_max <= HYUNDAI_LKAS_PARK_WHEEL_MAX);
+  ok = ok && ((safety.hyundai_lkas_park_gear == HYUNDAI_LKAS_PARK_GEAR_P) || (safety.hyundai_lkas_park_gear == HYUNDAI_LKAS_PARK_GEAR_N));
+  ok = ok && (safety.hyundai_lkas_park_gear == safety.hyundai_lkas_park_gear_ref);
   return ok;
 }
 
@@ -802,7 +772,7 @@ static bool hyundai_lkas_park_parked(uint32_t ts) {
 // frame (torque != 0 or ActToi = 1): additionally the full window (no latched cut, every input seen and fresh, no gas),
 // |torque| <= 384, ActToi set whenever torque != 0, and the +3/-7 rate law plus the real-time bound.
 static bool hyundai_lkas_park_tx(const CANPacket_t *msg) {
-  uint32_t ts = microsecond_timer_get();
+  uint32_t ts = safety_ts;
   uint32_t torque_raw = (GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7FFU;  // CR_Lkas_StrToqReq 16|11, offset -1024
   int torque = (int)torque_raw - 1024;
   bool steer_req = GET_BIT(msg, 27U);                                 // CF_Lkas_ActToi
@@ -810,22 +780,22 @@ static bool hyundai_lkas_park_tx(const CANPacket_t *msg) {
 
   bool violation = hyundai_lkas_park_capped(ts) || !hyundai_lkas_park_parked(ts);
   if (actuation && !violation) {
-    violation = (SAFETY_ABS(torque) > HYUNDAI_LKAS_PARK_MAX_TORQUE) || ((torque != 0) && !steer_req);
+    violation = (hyundai_abs_int(torque) > HYUNDAI_LKAS_PARK_MAX_TORQUE) || ((torque != 0) && !steer_req);
     violation = violation || !hyundai_lkas_park_window_ok(ts);
     violation = violation || !hyundai_lkas_park_rate_ok(torque, ts);
   }
   if (!violation && actuation) {
-    hyundai_lkas_park_torque_last = torque;
+    safety.hyundai_lkas_park_torque_last = torque;
   } else {
     // passive frame, or ANY rejected frame: the rate reference drops to zero (as steer_torque_cmd_checks does on a
     // violation), so after a refusal the runner must ramp up from zero again - never resume from the old level
-    hyundai_lkas_park_torque_last = 0;
-    hyundai_lkas_park_rt_last = 0;
-    hyundai_lkas_park_ts_rt = ts;
+    safety.hyundai_lkas_park_torque_last = 0;
+    safety.hyundai_lkas_park_rt_last = 0;
+    safety.hyundai_lkas_park_ts_rt = ts;
   }
   if (!violation) {
-    hyundai_lkas_park_tx_seen = true;
-    hyundai_lkas_park_ts_tx = ts;
+    safety.hyundai_lkas_park_tx_seen = true;
+    safety.hyundai_lkas_park_ts_tx = ts;
   }
   return !violation;
 }
@@ -835,20 +805,20 @@ static bool hyundai_lkas_park_tx(const CANPacket_t *msg) {
 // we stop, or after a real camera request, the camera's own FCA11 reaches the ESC again within one camera period.
 static bool hyundai_fwd_hook(int bus_num, int addr) {
   bool block = false;
-  if (hyundai_fca11_rolling_test && (bus_num == 2) && (addr == 0x38D)) {
-    block = hyundai_fca11_roll_tx_seen && !hyundai_fca11_roll_camera_owns &&
-            (safety_get_ts_elapsed(microsecond_timer_get(), hyundai_fca11_roll_ts_tx) <= HYUNDAI_FCA11_ROLL_TX_STALE_US);
+  if (safety_setup.hyundai_fca11_rolling_test && (bus_num == 2) && (addr == 0x38D)) {
+    block = safety.hyundai_fca11_roll_tx_seen && !safety.hyundai_fca11_roll_camera_owns &&
+            (safety_get_ts_elapsed(safety_ts, safety.hyundai_fca11_roll_ts_tx) <= HYUNDAI_FCA11_ROLL_TX_STALE_US);
   }
-  if (hyundai_fca11_long && (bus_num == 2) && (addr == 0x38D)) {
+  if (safety_setup.hyundai_fca11_long && (bus_num == 2) && (addr == 0x38D)) {
     // same dynamic-blocking model as the rolling test: while openpilot is braking it MIRRORS the camera's 0x38D on bus 0
     // (only the brake fields overridden), so the camera's own copy must not also reach the ESC (two FCA11 sources); the
     // block exists ONLY while panda transmitted an accepted 0x38D recently (<= TX_STALE) and the camera is not braking.
     // Host death / stale stream / a braking-class camera frame -> the camera's FCA11 forwards again within one camera
     // period (~20 ms), the same fail-open the test mode proved on the car. 0053: forwarded for as long as cam_brake holds.
-    block = hyundai_fca11_long_tx_seen && !hyundai_fca11_long_cam_brake &&
-            (safety_get_ts_elapsed(microsecond_timer_get(), hyundai_fca11_long_ts_tx) <= HYUNDAI_FCA11_LONG_TX_STALE_US);
+    block = safety.hyundai_fca11_long_tx_seen && !safety.hyundai_fca11_long_cam_brake &&
+            (safety_get_ts_elapsed(safety_ts, safety.hyundai_fca11_long_ts_tx) <= HYUNDAI_FCA11_LONG_TX_STALE_US);
   }
-  if (hyundai_lkas_park_test && (bus_num == 2) && (addr == 0x340)) {
+  if (safety_setup.hyundai_lkas_park_test && (bus_num == 2) && (addr == 0x340)) {
     // parked steering test: the camera's LKAS11 is blocked ONLY while panda transmitted an accepted 0x340 within
     // TX_STALE (never two LKAS11 sources at the MDPS) AND panda would still accept our next frame (parked, inside the
     // cap). Before our first frame and after runner death / disarm the camera is back within ~100 ms; the moment the
@@ -868,9 +838,9 @@ static bool hyundai_fwd_hook(int bus_num, int addr) {
     // the harness's 50 ms gap allowance. Camera resume stays guaranteed by !parked, !capped and TX_STALE, so the block
     // can never wedge. Keep I4 in mind: it holds only while the runner's max inter-frame gap stays < TX_STALE (100 ms);
     // if the fallback latency ever drifts past that, I4 breaks even with this predicate.
-    uint32_t now = microsecond_timer_get();
-    block = hyundai_lkas_park_tx_seen &&
-            (safety_get_ts_elapsed(now, hyundai_lkas_park_ts_tx) <= HYUNDAI_LKAS_PARK_TX_STALE_US) &&
+    uint32_t now = safety_ts;
+    block = safety.hyundai_lkas_park_tx_seen &&
+            (safety_get_ts_elapsed(now, safety.hyundai_lkas_park_ts_tx) <= HYUNDAI_LKAS_PARK_TX_STALE_US) &&
             !hyundai_lkas_park_capped(now) && hyundai_lkas_park_parked(now);
   }
   return block;
@@ -883,12 +853,12 @@ static bool hyundai_fca11_roll_fresh(uint32_t ts, uint32_t ts_last) {
 // The rolling window, evaluated for every actuating FCA11 frame. Everything must hold; the cut inputs are also
 // re-checked here (not only via the latch) so a frame can never race the latch.
 static bool hyundai_fca11_rolling_window_ok(void) {
-  uint32_t ts = microsecond_timer_get();
-  bool ok = (hyundai_fca11_roll_seen == (uint32_t)HYUNDAI_ROLL_SEEN_ALL);
-  ok = ok && hyundai_fca11_roll_fresh(ts, hyundai_fca11_roll_ts_speed) && hyundai_fca11_roll_fresh(ts, hyundai_fca11_roll_ts_gear) &&
-       hyundai_fca11_roll_fresh(ts, hyundai_fca11_roll_ts_brake) && hyundai_fca11_roll_fresh(ts, hyundai_fca11_roll_ts_gas);
-  ok = ok && !hyundai_fca11_roll_cut && hyundai_fca11_roll_gear_d && !brake_pressed && !gas_pressed;
-  ok = ok && (hyundai_fca11_roll_speed_min > HYUNDAI_FCA11_ROLL_MIN_SPEED) && (hyundai_fca11_roll_speed_max <= HYUNDAI_FCA11_ROLL_MAX_SPEED);
+  uint32_t ts = safety_ts;
+  bool ok = (safety.hyundai_fca11_roll_seen == (uint32_t)HYUNDAI_ROLL_SEEN_ALL);
+  ok = ok && hyundai_fca11_roll_fresh(ts, safety.hyundai_fca11_roll_ts_speed) && hyundai_fca11_roll_fresh(ts, safety.hyundai_fca11_roll_ts_gear) &&
+       hyundai_fca11_roll_fresh(ts, safety.hyundai_fca11_roll_ts_brake) && hyundai_fca11_roll_fresh(ts, safety.hyundai_fca11_roll_ts_gas);
+  ok = ok && !safety.hyundai_fca11_roll_cut && safety.hyundai_fca11_roll_gear_d && !safety.brake_pressed && !safety.gas_pressed;
+  ok = ok && (safety.hyundai_fca11_roll_speed_min > HYUNDAI_FCA11_ROLL_MIN_SPEED) && (safety.hyundai_fca11_roll_speed_max <= HYUNDAI_FCA11_ROLL_MAX_SPEED);
   return ok;
 }
 
@@ -926,11 +896,11 @@ static uint8_t hyundai_interceptor_crc8(const CANPacket_t *msg) {
 
 // active pedal dialect (see hyundai_gas_interceptor_remapped in hyundai_common.h)
 static uint32_t hyundai_interceptor_sensor_addr(void) {
-  return hyundai_gas_interceptor_remapped ? 0x701U : 0x201U;
+  return safety_setup.hyundai_gas_interceptor_remapped ? 0x701U : 0x201U;
 }
 
 static uint32_t hyundai_interceptor_command_addr(void) {
-  return hyundai_gas_interceptor_remapped ? 0x700U : 0x200U;
+  return safety_setup.hyundai_gas_interceptor_remapped ? 0x700U : 0x200U;
 }
 
 // checksum/counter hooks only run for addresses in the active RX checks, of which at most one pedal sensor is present
@@ -985,13 +955,10 @@ static uint32_t hyundai_compute_checksum(const CANPacket_t *msg) {
     // count the bits
     for (int i = 0; i < 8; i++) {
       uint8_t b = msg->data[i];
-      for (int j = 0; j < 8; j++) {
-        uint8_t bit = 0;
-        // exclude checksum and counter
-        if (((i != 1) || (j < 6)) && ((i != 3) || (j < 6)) && ((i != 5) || (j < 6)) && ((i != 7) || (j < 6))) {
-          bit = (b >> (uint8_t)j) & 1U;
-        }
-        chksum += bit;
+      // exclude checksum and counter, the top two bits of odd bytes
+      const int bit_count = ((i % 2) == 0) ? 8 : 6;
+      for (int j = 0; j < bit_count; j++) {
+        chksum += (b >> (uint8_t)j) & 1U;
       }
     }
     chksum = (chksum ^ 9U) & 15U;
@@ -1016,61 +983,60 @@ static uint32_t hyundai_compute_checksum(const CANPacket_t *msg) {
 static void hyundai_rx_hook(const CANPacket_t *msg) {
 
   // SCC12 is on bus 2 for camera-based SCC cars, bus 0 on all others
-  if (msg->addr == 0x421U) {
-    if (((msg->bus == 0U) && !hyundai_camera_scc) || ((msg->bus == 2U) && hyundai_camera_scc)) {
+  if (!safety_setup.hyundai_longitudinal && (msg->addr == 0x421U)) {
+    if (((msg->bus == 0U) && !safety_setup.hyundai_camera_scc) || ((msg->bus == 2U) && safety_setup.hyundai_camera_scc)) {
       // 2 bits: 13-14
-      int cruise_engaged = (GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U;
+      bool cruise_engaged = ((GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U) != 0U;
       hyundai_common_cruise_state_check(cruise_engaged);
     }
   }
 
-  if (msg->addr == 0x420U) {
-    if (((msg->bus == 0U) && !hyundai_camera_scc) || ((msg->bus == 2U) && hyundai_camera_scc)) {
-      if (!hyundai_longitudinal) {
-        acc_main_on = GET_BIT(msg, 0U);
-      }
+  if (!safety_setup.hyundai_longitudinal && (msg->addr == 0x420U)) {
+    if (((msg->bus == 0U) && !safety_setup.hyundai_camera_scc) || ((msg->bus == 2U) && safety_setup.hyundai_camera_scc)) {
+      safety.acc_main_on = GET_BIT(msg, 0U);
     }
   }
 
   if (msg->bus == 0U) {
     if (msg->addr == 0x251U) {
-      int torque_driver_new = (GET_BYTES_LE(msg, 0, 2) & 0x7ffU) - 1024U;
+      int torque_driver_new = from_offset(GET_BYTES_LE(msg, 0, 2) & 0x7ffU, 1024);
       // update array of samples
-      update_sample(&torque_driver, torque_driver_new);
+      update_sample(&safety.torque_driver, torque_driver_new);
     }
 
     if (msg->addr == 0x391U) {
-      mads_button_press = GET_BIT(msg, 4U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+      safety.mads_button_press = GET_BIT(msg, 4U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
     }
 
     // ACC steering wheel buttons
     if (msg->addr == 0x4F1U) {
-      if (hyundai_gas_interceptor) {
+      if (safety_setup.hyundai_gas_interceptor) {
         // timed factory-cruise cancel: the bus is idle right after this cluster frame (hyundai_common.h)
         hyundai_fc_cancel_cluster_frame(msg);
       }
-      int cruise_button = msg->data[0] & 0x7U;
+      uint8_t cruise_button = msg->data[0] & 0x7U;
       bool main_button = GET_BIT(msg, 3U);
       hyundai_common_cruise_buttons_check(cruise_button, main_button);
     }
 
     // gas press, different for EV, hybrid, and ICE models
-    if ((msg->addr == 0x371U) && hyundai_ev_gas_signal) {
-      gas_pressed = (((msg->data[4] & 0x7FU) << 1) | (msg->data[3] >> 7)) != 0U;
-    } else if ((msg->addr == 0x371U) && hyundai_hybrid_gas_signal) {
-      gas_pressed = msg->data[7] != 0U;
-    } else if ((msg->addr == 0x91U) && hyundai_fcev_gas_signal) {
-      gas_pressed = msg->data[6] != 0U;
-    } else if ((msg->addr == 0x260U) && !hyundai_ev_gas_signal && !hyundai_hybrid_gas_signal && !hyundai_gas_interceptor) {
-      gas_pressed = (msg->data[7] >> 6) != 0U;
-    } else if (hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_sensor_addr())) {
+    if ((msg->addr == 0x371U) && safety_setup.hyundai_ev_gas_signal) {
+      // Accel_Pedal_Pos: bit 7 of byte 3 and bits 0-6 of byte 4
+      safety.gas_pressed = ((msg->data[3] >> 7) | (msg->data[4] & 0x7FU)) != 0U;
+    } else if ((msg->addr == 0x371U) && safety_setup.hyundai_hybrid_gas_signal) {
+      safety.gas_pressed = msg->data[7] != 0U;
+    } else if (safety_setup.hyundai_fcev_gas_signal && (msg->addr == 0x91U)) {
+      safety.gas_pressed = msg->data[6] != 0U;
+    } else if ((msg->addr == 0x260U) && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal && !safety_setup.hyundai_gas_interceptor) {
+      safety.gas_pressed = (msg->data[7] >> 6) != 0U;
+    } else if (safety_setup.hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_sensor_addr())) {
       // gas interceptor replaces EMS16 CF_Ems_AclAct as the gas source: the pedal sits between the driver's pedal and the
       // ECU, so the ECU's view of the pedal (EMS16) includes openpilot's command, while 0x201 is the driver's input only.
       // Byte 4 upper nibble = pedal STATE (0 NO_FAULT, 1 BAD_CHECKSUM, 2 SEND, 3 SCE, 4 STARTUP, 5 TIMEOUT, 6 INVALID);
       // in any fault state the pedal passes the driver's pedal straight through and ignores 0x200 (open item: disengage on fault).
       int gas_interceptor = hyundai_get_interceptor_gas(msg);
-      gas_pressed = gas_interceptor > HYUNDAI_GAS_INTERCEPTOR_THRESHOLD;
-      gas_interceptor_prev = gas_interceptor;
+      safety.gas_pressed = gas_interceptor > HYUNDAI_GAS_INTERCEPTOR_THRESHOLD;
+      safety.gas_interceptor_prev = gas_interceptor;
       // FCA11 long (bit 256): a pedal FAULT means openpilot throttle authority is gone (passthrough), so the ESC brake
       // must not mix with a throttle we do not control. LIVE from the pedal's STATE nibble; any observed fault then
       // LATCHES the long cut (hyundai_fca11_long_rx) until the next init - a pedal fault event is rare and serious,
@@ -1081,79 +1047,80 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
       // passes the driver's pedal straight through and 0x701 still reports the driver's raw ADC, so gas_pressed
       // stays truthful - this cut is belt-and-braces on top of the gas_pressed window check.
       uint8_t pedal_state = (uint8_t)((msg->data[4] >> 4) & 0xFU);
-      hyundai_interceptor_pedal_fault = (pedal_state != 0U) && (pedal_state != 4U) && (pedal_state != 5U);
+      safety.hyundai_interceptor_pedal_fault = (pedal_state != 0U) && (pedal_state != 4U) && (pedal_state != 5U);
       // 0045 (PROPOSAL): the guard inputs, recorded on the OBSERVATION (this frame's stamp), so a grace-suppressed
       // fault can never latch later on a stale flag. Any accepted frame ends the run.
-      if (hyundai_interceptor_pedal_fault) {
-        hyundai_interceptor_pedal_fault_ts = microsecond_timer_get();
-        if (hyundai_interceptor_pedal_fault_run < 0xFFFFU) {
-          hyundai_interceptor_pedal_fault_run += 1U;
+      if (safety.hyundai_interceptor_pedal_fault) {
+        safety.hyundai_interceptor_pedal_fault_ts = safety_ts;
+        if (safety.hyundai_interceptor_pedal_fault_run < 0xFFFFU) {
+          safety.hyundai_interceptor_pedal_fault_run += 1U;
         }
       } else {
-        hyundai_interceptor_pedal_fault_run = 0U;
+        safety.hyundai_interceptor_pedal_fault_run = 0U;
       }
     } else {
+      // not a gas message for this platform
     }
 
     // sample wheel speed, averaging opposite corners
     if (msg->addr == 0x386U) {
       uint32_t front_left_speed = GET_BYTES_LE(msg, 0, 2) & 0x3FFFU;
       uint32_t rear_right_speed = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
-      vehicle_moving = (front_left_speed > HYUNDAI_STANDSTILL_THRSLD) || (rear_right_speed > HYUNDAI_STANDSTILL_THRSLD);
+      safety.vehicle_moving = (front_left_speed > HYUNDAI_STANDSTILL_THRSLD) || (rear_right_speed > HYUNDAI_STANDSTILL_THRSLD);
     }
 
     if (msg->addr == 0x394U) {
-      brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
+      safety.brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
     }
 
     if (msg->addr == 0x592U) {
-      acc_main_on = GET_BIT(msg, 34U);
+      safety.acc_main_on = GET_BIT(msg, 34U);
       bool cruise_engaged = GET_BIT(msg, 35U);
       hyundai_common_cruise_state_check(cruise_engaged);
     }
 
     if (msg->addr == 0x595U) {
-      acc_main_on = GET_BIT(msg, 50U);
+      safety.acc_main_on = GET_BIT(msg, 50U);
       bool cruise_engaged = GET_BIT(msg, 51U);
       hyundai_common_cruise_state_check(cruise_engaged);
     }
 
-    if ((msg->addr == 0x260U) && hyundai_non_scc && !hyundai_ev_gas_signal && !hyundai_hybrid_gas_signal) {
-      if (hyundai_gas_interceptor) {
+    if ((msg->addr == 0x260U) && safety_setup.hyundai_non_scc && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
+      if (safety_setup.hyundai_gas_interceptor) {
         // CRUISE_LAMP_M = factory cruise MAIN armed. Pedal-long does not use it as its main switch. Instead it is a
         // lockout: the factory cruise can only engage while armed. openpilot itself never sends CLU11 in this mode.
         // Safety net: factory cruise ACTIVE while openpilot long is engaged -> panda's own timed CANCEL (hyundai_common.h).
         // Evaluated BEFORE the lockout below clears controls_allowed on this same frame.
         hyundai_fc_cancel_ems16(GET_BIT(msg, 26U));
-        hyundai_factory_main_on = GET_BIT(msg, 25U);
+        safety.hyundai_factory_main_on = GET_BIT(msg, 25U);
         // factory cruise active (CRUISE_LAMP_S, implies MAIN armed): also a lockout, belt and braces
-        if (hyundai_factory_main_on || GET_BIT(msg, 26U)) {
-          controls_allowed = false;
+        if (safety.hyundai_factory_main_on || GET_BIT(msg, 26U)) {
+          exit_controls();
         }
         // openpilot reports cruiseState.available = True in this mode (carstate_ext.py); mirror it so the MADS acc_main
         // edges (lateral request / exit) agree between panda and openpilot. Arming MAIN never affects lateral.
-        acc_main_on = true;
+        safety.acc_main_on = true;
       } else {
-        acc_main_on = GET_BIT(msg, 25U);
+        safety.acc_main_on = GET_BIT(msg, 25U);
       }
       bool cruise_engaged = GET_BIT(msg, 26U);
       hyundai_common_cruise_state_check(cruise_engaged);
     }
   }
 
-  if (hyundai_gas_interceptor) {
+  if (safety_setup.hyundai_gas_interceptor) {
     hyundai_gas_interceptor_pedal_check();
   }
 
-  if (hyundai_fca11_rolling_test) {
+  if (safety_setup.hyundai_fca11_rolling_test) {
     hyundai_fca11_rolling_rx(msg);
   }
 
-  if (hyundai_fca11_long) {
+  if (safety_setup.hyundai_fca11_long) {
     hyundai_fca11_long_rx(msg);
   }
 
-  if (hyundai_lkas_park_test) {
+  if (safety_setup.hyundai_lkas_park_test) {
     hyundai_lkas_park_rx(msg);
   }
 
@@ -1176,18 +1143,18 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
   // actuating FCA11 frame is refused; the host's own passive close frame and every non-brake frame still pass, and
   // the very next host frame (a few ms later) is fresh again. This is the LIVENESS bound the owner asked for - it is
   // NOT a duration cap on any hold; while the host keeps streaming, a brake may run unbounded.
-  uint32_t host_hb_now = microsecond_timer_get();
-  bool host_hb_fresh = (hyundai_fca11_long_host_hb_ts == 0U) ||
-                       (safety_get_ts_elapsed(host_hb_now, hyundai_fca11_long_host_hb_ts) <= HYUNDAI_FCA11_LONG_HOST_HB_TIMEOUT_US);
-  hyundai_fca11_long_host_hb_ts = host_hb_now;
+  uint32_t host_hb_now = safety_ts;
+  bool host_hb_fresh = (safety.hyundai_fca11_long_host_hb_ts == 0U) ||
+                       (safety_get_ts_elapsed(host_hb_now, safety.hyundai_fca11_long_host_hb_ts) <= HYUNDAI_FCA11_LONG_HOST_HB_TIMEOUT_US);
+  safety.hyundai_fca11_long_host_hb_ts = host_hb_now;
 
   // FCA11: Block any potential actuation
   if (msg->addr == 0x38DU) {
-    int CR_VSM_DecCmd = msg->data[1];
+    uint8_t CR_VSM_DecCmd = msg->data[1];
     bool FCA_CmdAct = GET_BIT(msg, 20U);
     bool CF_VSM_DecCmdAct = GET_BIT(msg, 31U);
 
-    if (hyundai_fca11_long) {
+    if (safety_setup.hyundai_fca11_long) {
       // PRODUCTION FCA11 long braking (bit 256, on top of the gas interceptor). Openpilot is ENGAGED: every frame
       // (actuating or passive) requires controls_allowed AND the openpilot heartbeat engaged, on top of the
       // window/cap/rate rules. Allowed shapes:
@@ -1205,15 +1172,15 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
       bool CF_VSM_Prefill = GET_BIT(msg, 0U);
       int CF_VSM_Warn = (msg->data[0] >> 3) & 0x3U;
       bool FCA_StopReq = GET_BIT(msg, 21U);
-      bool actuation = (CR_VSM_DecCmd != 0) || FCA_CmdAct || CF_VSM_DecCmdAct || CF_VSM_Prefill;
+      bool actuation = (CR_VSM_DecCmd != 0U) || FCA_CmdAct || CF_VSM_DecCmdAct || CF_VSM_Prefill;
 
       // 0038 throttle exclusivity: record that the host is commanding brake fields (this frame, accepted or not) so
       // the GAS_COMMAND branch below strips its throttle for the next BRAKE_THROTTLE_EXCL window.
       if (actuation) {
-        hyundai_fca11_long_host_brake_active_ts = microsecond_timer_get();
+        safety.hyundai_fca11_long_host_brake_active_ts = safety_ts;
       }
 
-      bool violation = (CR_VSM_DecCmd > HYUNDAI_FCA11_LONG_MAX_DEC);
+      bool violation = ((int)CR_VSM_DecCmd > HYUNDAI_FCA11_LONG_MAX_DEC);
       // 0033: the stop-hold pair is legal ONLY in the narrow standstill window (block comment at
       // HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC). This only decides whether the two bits are acceptable; the frame must
       // STILL pass every rule below (cap, DecCmdAct, Warn shape, camera-owns, controls/heartbeat, window, liveness, rise
@@ -1221,26 +1188,26 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
       if ((CF_VSM_HBACmd != 0) || FCA_StopReq) {
         bool stop_hold_ok = (CF_VSM_HBACmd == HYUNDAI_FCA11_LONG_STOP_HOLD_HBA) && FCA_StopReq;
         stop_hold_ok = stop_hold_ok && FCA_CmdAct && !CF_VSM_DecCmdAct && (CF_VSM_Warn == 3);
-        stop_hold_ok = stop_hold_ok && (CR_VSM_DecCmd >= HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC);
-        stop_hold_ok = stop_hold_ok && ((hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_SPEED) != 0U) &&
-                       hyundai_fca11_long_fresh(microsecond_timer_get(), hyundai_fca11_long_ts_speed) &&
-                       (hyundai_fca11_long_speed_max <= HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED);
+        stop_hold_ok = stop_hold_ok && ((int)CR_VSM_DecCmd >= HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC);
+        stop_hold_ok = stop_hold_ok && ((safety.hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_SPEED) != 0U) &&
+                       hyundai_fca11_long_fresh(safety_ts, safety.hyundai_fca11_long_ts_speed) &&
+                       (safety.hyundai_fca11_long_speed_max <= HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED);
         // 0036: the ESC reports the hold itself - executing our brake AND at its own standstill (TCS13, fresh via the
         // window's ts_brake; repeated here so this predicate alone states the whole stop-hold window)
-        stop_hold_ok = stop_hold_ok && ((hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_BRAKE) != 0U) &&
-                       hyundai_fca11_long_fresh(microsecond_timer_get(), hyundai_fca11_long_ts_brake) &&
-                       hyundai_fca11_long_esc_ack && hyundai_fca11_long_esc_standstill;
+        stop_hold_ok = stop_hold_ok && ((safety.hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_BRAKE) != 0U) &&
+                       hyundai_fca11_long_fresh(safety_ts, safety.hyundai_fca11_long_ts_brake) &&
+                       safety.hyundai_fca11_long_esc_ack && safety.hyundai_fca11_long_esc_standstill;
         // defence in depth: cam_brake, the Warn shape and speed freshness are ALSO enforced by the outer rules below
         // (cam_brake on every frame, Warn 3 on actuation, the window's 100 ms freshness); repeated here so this
         // predicate alone is a complete statement of the stop-hold window.
-        stop_hold_ok = stop_hold_ok && !hyundai_fca11_long_cam_brake;
+        stop_hold_ok = stop_hold_ok && !safety.hyundai_fca11_long_cam_brake;
         violation |= !stop_hold_ok;
       }
       violation |= CF_VSM_DecCmdAct;           // variant B: FCA_CmdAct carries the command, not DecCmdAct
       violation |= actuation ? (CF_VSM_Warn != 3) : (CF_VSM_Warn != 0);
       // 0053: while the camera is BRAKING (braking-class frame within the last HYUNDAI_FCA11_CAM_QUIET_FRAMES camera
       // frames) EVERY host 0x38D is refused, actuating and passive: the camera owns the ESC's FCA11 input outright.
-      violation |= hyundai_fca11_long_cam_brake;
+      violation |= safety.hyundai_fca11_long_cam_brake;
       // 0030 (D2-i): the controls_allowed / heartbeat gate applies to ACTUATING frames only. A PASSIVE frame is the
       // camera's own idle shape (all brake fields 0, Warn 0, DecCmd 0); accepting it can only ever CLOSE an episode
       // (the rate-limit reference drops to 0, so the next episode restarts its onset ramp) and can never command the
@@ -1249,17 +1216,17 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
       // episode never closed (the 860-frame stale act_active defect, 14f). The camera hand-back (0053: cam_brake) still
       // blocks EVERY host frame (a passive host frame injected while the camera is braking could cancel its AEB), and
       // it is checked before any state change.
-      violation |= actuation && (!controls_allowed || !heartbeat_engaged);
+      violation |= actuation && (!safety.controls_allowed || !safety.heartbeat_engaged);
       violation |= actuation && !hyundai_fca11_long_window_ok();
-      // 0040: the speed floor clause is DELETED. `hyundai_fca11_long_speed_min` is still tracked (the slowest-wheel
-      // observable, kept for parity with the SEEN_SPEED evidence the window requires) but it NO LONGER refuses
-      // actuation - the ESC is allowed to be asked to brake at any speed, down to and through zero.
+      // 0040: the speed floor clause is DELETED (0064 also deleted the then write-only slowest-wheel field; the
+      // SEEN_SPEED evidence the window requires is unchanged): nothing refuses actuation by speed - the ESC is
+      // allowed to be asked to brake at any speed, down to and through zero.
       // 0038: host-liveness watchdog. `host_hb_fresh` was sampled at the top of this hook (gap since the PREVIOUS
       // host frame); a stale host may not command actuation. It self-clears on the next host frame (a few ms later),
       // and it never gates a passive frame (the release path).
       violation |= actuation && !host_hb_fresh;
 
-      uint32_t ts = microsecond_timer_get();
+      uint32_t ts = safety_ts;
       if (actuation && !violation) {
         // rate limit on decel growth: at most +0.04 g above the last ACCEPTED frame (release is immediate, and an
         // accepted smaller value RESETS the reference down, so the next ramp starts from the released level).
@@ -1269,21 +1236,21 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
         // camera's own FCA11 again, so the ESC has been back on the camera's idle frame). Without the stale term a
         // host could brake at 30, go silent past TX_STALE (camera re-owns, ESC sees 0) and reopen at 30: a 0 -> 30
         // step at the ESC, repeatable without bound now that no cooldown spaces episodes apart.
-        bool stream_stale = !hyundai_fca11_long_tx_seen ||
-                            (safety_get_ts_elapsed(ts, hyundai_fca11_long_ts_tx) > HYUNDAI_FCA11_LONG_TX_STALE_US);
-        int dec_ref = ((hyundai_fca11_long_dec_last < 0) || stream_stale) ? 0 : hyundai_fca11_long_dec_last;
-        violation |= (CR_VSM_DecCmd > (dec_ref + HYUNDAI_FCA11_LONG_RATE_STEP));
+        bool stream_stale = !safety.hyundai_fca11_long_tx_seen ||
+                            (safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_ts_tx) > HYUNDAI_FCA11_LONG_TX_STALE_US);
+        int dec_ref = ((safety.hyundai_fca11_long_dec_last < 0) || stream_stale) ? 0 : safety.hyundai_fca11_long_dec_last;
+        violation |= ((int)CR_VSM_DecCmd > (dec_ref + HYUNDAI_FCA11_LONG_RATE_STEP));
       }
       if (!violation) {
-        hyundai_fca11_long_tx_seen = true;
-        hyundai_fca11_long_ts_tx = ts;
-        hyundai_fca11_long_dec_last = CR_VSM_DecCmd;
+        safety.hyundai_fca11_long_tx_seen = true;
+        safety.hyundai_fca11_long_ts_tx = ts;
+        safety.hyundai_fca11_long_dec_last = CR_VSM_DecCmd;
       }
       if (violation) {
         tx = false;
       }
-    } else if (!hyundai_fca11_brake_test) {
-      if ((CR_VSM_DecCmd != 0) || FCA_CmdAct || CF_VSM_DecCmdAct) {
+    } else if (!safety_setup.hyundai_fca11_brake_test) {
+      if ((CR_VSM_DecCmd != 0U) || FCA_CmdAct || CF_VSM_DecCmdAct) {
         tx = false;
       }
     } else {
@@ -1297,39 +1264,39 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
       int CF_VSM_HBACmd = (msg->data[0] >> 1) & 0x3U;
       bool CF_VSM_Prefill = GET_BIT(msg, 0U);
       bool FCA_StopReq = GET_BIT(msg, 21U);
-      bool actuation = (CR_VSM_DecCmd != 0) || FCA_CmdAct || CF_VSM_DecCmdAct || CF_VSM_Prefill;
+      bool actuation = (CR_VSM_DecCmd != 0U) || FCA_CmdAct || CF_VSM_DecCmdAct || CF_VSM_Prefill;
 
       int dec_cap = HYUNDAI_FCA11_TEST_MAX_DEC;
-      if (hyundai_fca11_rolling_test) {
+      if (safety_setup.hyundai_fca11_rolling_test) {
         dec_cap = HYUNDAI_FCA11_ROLL_MAX_DEC;
       }
-      bool violation = (CR_VSM_DecCmd > dec_cap);
+      bool violation = ((int)CR_VSM_DecCmd > dec_cap);
       violation |= (CF_VSM_HBACmd != 0);
       violation |= FCA_StopReq;
-      if (hyundai_fca11_rolling_test) {
-        uint32_t ts = microsecond_timer_get();
+      if (safety_setup.hyundai_fca11_rolling_test) {
+        uint32_t ts = safety_ts;
         // CF_VSM_Warn (bits 3-4) raises the dash FCW: in the rolling mode a Warn-only frame (no actuation bits) is
         // policed exactly like actuation: same rolling window, same latched cut, and it runs the same 1.2 s clock
         // (a Warn lead-in followed by actuation counts as ONE continuous episode)
         bool CF_VSM_Warn = ((msg->data[0] >> 3) & 0x3U) != 0U;
         bool gated = actuation || CF_VSM_Warn;
-        violation |= hyundai_fca11_roll_camera_owns;  // real camera request: never a second FCA11 source
+        violation |= safety.hyundai_fca11_roll_camera_owns;  // real camera request: never a second FCA11 source
         violation |= gated && !hyundai_fca11_rolling_window_ok();
-        violation |= gated && hyundai_fca11_roll_act_active &&
-                     (safety_get_ts_elapsed(ts, hyundai_fca11_roll_ts_act) > HYUNDAI_FCA11_ROLL_MAX_ACT_US);
+        violation |= gated && safety.hyundai_fca11_roll_act_active &&
+                     (safety_get_ts_elapsed(ts, safety.hyundai_fca11_roll_ts_act) > HYUNDAI_FCA11_ROLL_MAX_ACT_US);
         if (!violation) {
-          hyundai_fca11_roll_tx_seen = true;
-          hyundai_fca11_roll_ts_tx = ts;
-          if (gated && !hyundai_fca11_roll_act_active) {
-            hyundai_fca11_roll_act_active = true;
-            hyundai_fca11_roll_ts_act = ts;
+          safety.hyundai_fca11_roll_tx_seen = true;
+          safety.hyundai_fca11_roll_ts_tx = ts;
+          if (gated && !safety.hyundai_fca11_roll_act_active) {
+            safety.hyundai_fca11_roll_act_active = true;
+            safety.hyundai_fca11_roll_ts_act = ts;
           } else if (!gated) {
-            hyundai_fca11_roll_act_active = false;
+            safety.hyundai_fca11_roll_act_active = false;
           } else {
           }
         }
       } else {
-        violation |= actuation && vehicle_moving;
+        violation |= actuation && safety.vehicle_moving;
       }
       if (violation) {
         tx = false;
@@ -1338,27 +1305,24 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
   }
 
   if (msg->addr == 0x420U) {
-    acc_main_on_tx = GET_BIT(msg, 0U);
+    safety.hyundai_acc_main_on_tx = GET_BIT(msg, 0U);
     hyundai_common_acc_main_on_sync();
   }
 
   // ACCEL: safety check
   if (msg->addr == 0x421U) {
-    int desired_accel_raw = (((msg->data[4] & 0x7U) << 8) | msg->data[3]) - 1023U;
-    int desired_accel_val = ((msg->data[5] << 3) | (msg->data[4] >> 5)) - 1023U;
+    int desired_accel_raw = from_offset(GET_BYTES_LE(msg, 3, 2) & 0x7FFU, 1023);
+    int desired_accel_val = from_offset(GET_BYTES_LE(msg, 4, 2) >> 5, 1023);
 
-    int aeb_decel_cmd = msg->data[2];
+    uint8_t aeb_decel_cmd = msg->data[2];
     bool aeb_req = GET_BIT(msg, 54U);
     bool aeb_stop_req = GET_BIT(msg, 55U);
 
-    bool violation = false;
-
-    violation |= longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS);
-    violation |= longitudinal_accel_checks(desired_accel_val, HYUNDAI_LONG_LIMITS);
-    if (!hyundai_escc) {
-      violation |= (aeb_decel_cmd != 0);
-      violation |= aeb_req;
-      violation |= aeb_stop_req;
+    const bool raw_violation = longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS);
+    const bool val_violation = longitudinal_accel_checks(desired_accel_val, HYUNDAI_LONG_LIMITS);
+    bool violation = raw_violation || val_violation;
+    if (!safety_setup.hyundai_escc && ((aeb_decel_cmd != 0U) || aeb_req || aeb_stop_req)) {
+      violation = true;
     }
 
     if (violation) {
@@ -1368,15 +1332,15 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
 
   // LKA STEER: safety check
   if (msg->addr == 0x340U) {
-    int desired_torque = ((GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7ffU) - 1024U;
+    int desired_torque = from_offset((GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7ffU, 1024);
     bool steer_req = GET_BIT(msg, 27U);
 
-    const bool cn7_ramp = hyundai_cn7_steer_ramp && hyundai_non_scc;
-    const TorqueSteeringLimits limits = hyundai_alt_limits_2 ? HYUNDAI_STEERING_LIMITS_ALT_2 :
-                                        hyundai_alt_limits ? HYUNDAI_STEERING_LIMITS_ALT :
+    const bool cn7_ramp = safety_setup.hyundai_cn7_steer_ramp && safety_setup.hyundai_non_scc;
+    const TorqueSteeringLimits limits = safety_setup.hyundai_alt_limits_2 ? HYUNDAI_STEERING_LIMITS_ALT_2 :
+                                        safety_setup.hyundai_alt_limits ? HYUNDAI_STEERING_LIMITS_ALT :
                                         cn7_ramp ? HYUNDAI_STEERING_LIMITS_CN7_RAMP : HYUNDAI_STEERING_LIMITS;
 
-    if (hyundai_lkas_park_test) {
+    if (safety_setup.hyundai_lkas_park_test) {
       // TEST-ONLY parked sweep (bit 512): openpilot is stopped and controls_allowed plays no part; panda's own parked
       // rules (hyundai_lkas_park_tx) are the only enforcer. The normal path below is untouched when the bit is unset.
       tx = hyundai_lkas_park_tx(msg);
@@ -1395,7 +1359,7 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
 
   // GAS: safety check (interceptor). Any non-zero GAS_COMMAND requires longitudinal to be allowed. Only the active
   // dialect's command id is in the TX allowlist; the other one is already rejected before this hook.
-  if (hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_command_addr())) {
+  if (safety_setup.hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_command_addr())) {
     if (longitudinal_interceptor_checks(msg)) {
       tx = false;
     }
@@ -1409,15 +1373,15 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     // throttle pass-through for this frame. A non-zero GAS_COMMAND within the brake window is refused; a zero
     // (clear) frame is always accepted, and this clause never touches 0x38D - so braking authority is UNCHANGED, it
     // only ever removes throttle while braking. A wedged host can therefore never brake AND throttle at once.
-    if (hyundai_fca11_long && hyundai_fca11_long_host_brake_active_ts != 0U &&
-        (safety_get_ts_elapsed(microsecond_timer_get(), hyundai_fca11_long_host_brake_active_ts) <= HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US)) {
+    if (safety_setup.hyundai_fca11_long && (safety.hyundai_fca11_long_host_brake_active_ts != 0U) &&
+        (safety_get_ts_elapsed(safety_ts, safety.hyundai_fca11_long_host_brake_active_ts) <= HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US)) {
       if ((gas_a != 0U) || (gas_b != 0U)) {
         tx = false;
       }
     }
     // 0053: while the CAMERA is braking, openpilot may not throttle against it: a non-zero GAS_COMMAND is refused (a
     // zero / clear frame is always accepted, so the pedal stream and its fault-clear path keep flowing).
-    if (hyundai_fca11_long && hyundai_fca11_long_cam_brake && ((gas_a != 0U) || (gas_b != 0U))) {
+    if (safety_setup.hyundai_fca11_long && safety.hyundai_fca11_long_cam_brake && ((gas_a != 0U) || (gas_b != 0U))) {
       tx = false;
     }
   }
@@ -1425,12 +1389,12 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
   // BUTTONS: used for resume spamming and cruise cancellation
   // (gas interceptor: CLU11 is not in the TX allowlist at all, so openpilot/USB can never send one; the only CLU11 in
   // this mode is panda's own timed CANCEL, built and policed in hyundai_common.h, which does not pass through here)
-  if ((msg->addr == 0x4F1U) && !hyundai_longitudinal) {
-    int button = msg->data[0] & 0x7U;
+  if ((msg->addr == 0x4F1U) && !safety_setup.hyundai_longitudinal) {
+    uint8_t button = msg->data[0] & 0x7U;
 
-    bool allowed_resume = (button == 1) && controls_allowed;
-    bool allowed_set = (button == 2) && controls_allowed;
-    bool allowed_cancel = (button == 4) && cruise_engaged_prev;
+    bool allowed_resume = (button == 1U) && safety.controls_allowed;
+    bool allowed_set = (button == 2U) && safety.controls_allowed;
+    bool allowed_cancel = (button == 4U) && safety.cruise_engaged_prev;
     if (!(allowed_resume || allowed_set || allowed_cancel)) {
       tx = false;
     }
@@ -1525,58 +1489,63 @@ static safety_config hyundai_init(uint16_t param) {
   };
 
   hyundai_common_init(param);
-  hyundai_legacy = false;
+  safety_setup.hyundai_legacy = false;
   hyundai_fca11_rolling_reset();
   hyundai_fca11_long_reset();
   hyundai_lkas_park_reset();
 
   safety_config ret;
-  if (hyundai_longitudinal) {
+  if (safety_setup.hyundai_longitudinal) {
     // Use CLU11 (buttons) to manage controls allowed instead of SCC cruise state
-    static RxCheck hyundai_long_rx_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_long_rx_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
     };
 
-    static RxCheck hyundai_lda_button_long_rx_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_lda_button_long_rx_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    static RxCheck hyundai_fcev_long_rx_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_fcev_long_rx_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_FCEV_GAS_ADDR_CHECK
     };
 
-    static RxCheck hyundai_fcev_lda_button_long_rx_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_fcev_lda_button_long_rx_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_FCEV_GAS_ADDR_CHECK
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    if (hyundai_fcev_gas_signal) {
-      if (hyundai_has_lda_button) {
+    if (safety_setup.hyundai_fcev_gas_signal) {
+      if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_fcev_lda_button_long_rx_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_fcev_long_rx_checks, ret);
       }
     } else {
-      if (hyundai_has_lda_button) {
+      if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_lda_button_long_rx_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_long_rx_checks, ret);
       }
     }
-    if (hyundai_escc) {
+    if (safety_setup.hyundai_escc) {
       SET_TX_MSGS(HYUNDAI_LONG_ESCC_TX_MSGS, ret);
-    } else if (hyundai_camera_scc) {
+    } else if (safety_setup.hyundai_camera_scc) {
       SET_TX_MSGS(HYUNDAI_CAMERA_SCC_LONG_TX_MSGS, ret);
     } else {
       SET_TX_MSGS(HYUNDAI_LONG_TX_MSGS, ret);
     }
 
-  } else if (hyundai_camera_scc) {
-    static RxCheck hyundai_cam_scc_rx_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+  } else if (safety_setup.hyundai_camera_scc) {
+    static const RxCheck hyundai_cam_scc_rx_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_SCC12_ADDR_CHECK(2)
       HYUNDAI_SCC11_ADDR_CHECK(2)
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
@@ -1584,126 +1553,146 @@ static safety_config hyundai_init(uint16_t param) {
 
     ret = BUILD_SAFETY_CFG(hyundai_cam_scc_rx_checks, HYUNDAI_CAMERA_SCC_TX_MSGS);
   } else {
-    static RxCheck hyundai_rx_checks[] = {
-       HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_rx_checks[] = {
+       HYUNDAI_COMMON_RX_CHECKS
+       HYUNDAI_WHL_SPD_TCS_RX_CHECKS
        HYUNDAI_SCC12_ADDR_CHECK(0)
        HYUNDAI_SCC11_ADDR_CHECK(0)
     };
 
-    static RxCheck hyundai_lda_button_rx_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_lda_button_rx_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_SCC12_ADDR_CHECK(0)
       HYUNDAI_SCC11_ADDR_CHECK(0)
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    static RxCheck hyundai_fcev_rx_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
-      HYUNDAI_SCC12_ADDR_CHECK(0)
-      HYUNDAI_SCC11_ADDR_CHECK(0)
-      HYUNDAI_FCEV_GAS_ADDR_CHECK
-    };
-
-    static RxCheck hyundai_fcev_lda_button_rx_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_fcev_rx_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_SCC12_ADDR_CHECK(0)
       HYUNDAI_SCC11_ADDR_CHECK(0)
       HYUNDAI_FCEV_GAS_ADDR_CHECK
+    };
+
+    static const RxCheck hyundai_fcev_lda_button_rx_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
+      HYUNDAI_SCC12_ADDR_CHECK(0)
+      HYUNDAI_SCC11_ADDR_CHECK(0)
+      HYUNDAI_FCEV_GAS_ADDR_CHECK
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
     };
 
-    static RxCheck hyundai_non_scc_lda_button_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_lda_button_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    static RxCheck hyundai_hev_non_scc_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_hev_non_scc_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_NON_SCC_HEV_ADDR_CHECK
     };
 
-    static RxCheck hyundai_hev_non_scc_lda_button_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_hev_non_scc_lda_button_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_NON_SCC_HEV_ADDR_CHECK
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    static RxCheck hyundai_ev_non_scc_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_ev_non_scc_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_NON_SCC_EV_ADDR_CHECK
     };
 
-    static RxCheck hyundai_ev_non_scc_lda_button_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_ev_non_scc_lda_button_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_NON_SCC_EV_ADDR_CHECK
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_fca11_rolling_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_fca11_rolling_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_fca11_rolling_lda_button_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_fca11_rolling_lda_button_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_interceptor_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_interceptor_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_interceptor_lda_button_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_interceptor_lda_button_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_interceptor_remapped_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_interceptor_remapped_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_GAS_INTERCEPTOR_REMAPPED_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_interceptor_remapped_lda_button_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_interceptor_remapped_lda_button_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_GAS_INTERCEPTOR_REMAPPED_ADDR_CHECK
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
     // PRODUCTION FCA11 long (bit 256): the pedal's RX check + gear (LVR12, the D gate) + the camera's own FCA11
     // (bus 2; lag-policed and the source of the camera-request hand-back latch). Both pedal dialects.
-    static RxCheck hyundai_non_scc_fca11_long_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_fca11_long_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_fca11_long_lda_button_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_fca11_long_lda_button_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_GAS_INTERCEPTOR_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_fca11_long_remapped_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_fca11_long_remapped_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_GAS_INTERCEPTOR_REMAPPED_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_fca11_long_remapped_lda_button_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_fca11_long_remapped_lda_button_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_GAS_INTERCEPTOR_REMAPPED_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
       HYUNDAI_FCA11_ROLL_CAMERA_ADDR_CHECK
@@ -1711,108 +1700,110 @@ static safety_config hyundai_init(uint16_t param) {
     };
 
     // parked LKAS11 sweep: gear (LVR12) + steering angle (SAS11) join the RX checks so their lag/validity is policed
-    static RxCheck hyundai_non_scc_lkas_park_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_lkas_park_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
       HYUNDAI_LKAS_PARK_SAS_ADDR_CHECK
     };
 
-    static RxCheck hyundai_non_scc_lkas_park_lda_button_addr_checks[] = {
-      HYUNDAI_COMMON_RX_CHECKS(false)
+    static const RxCheck hyundai_non_scc_lkas_park_lda_button_addr_checks[] = {
+      HYUNDAI_COMMON_RX_CHECKS
+      HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_FCA11_ROLL_GEAR_ADDR_CHECK
       HYUNDAI_LKAS_PARK_SAS_ADDR_CHECK
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
     SET_TX_MSGS(HYUNDAI_TX_MSGS, ret);
-    if (hyundai_lkas_park_test) {  // hyundai_common_init: non-SCC ICE only, no longitudinal, no pedal, no FCA11 bits
+    if (safety_setup.hyundai_lkas_park_test) {  // hyundai_common_init: non-SCC ICE only, no longitudinal, no pedal, no FCA11 bits
       SET_TX_MSGS(HYUNDAI_LKAS_PARK_TX_MSGS, ret);
-      if (hyundai_has_lda_button) {
+      if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_non_scc_lkas_park_lda_button_addr_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_non_scc_lkas_park_addr_checks, ret);
       }
-    } else if (hyundai_fca11_brake_test) {  // hyundai_common_init: non-SCC ICE only, never with any openpilot longitudinal
+    } else if (safety_setup.hyundai_fca11_brake_test) {  // hyundai_common_init: non-SCC ICE only, never with any openpilot longitudinal
       SET_TX_MSGS(HYUNDAI_FCA11_TEST_TX_MSGS, ret);
-      if (hyundai_fca11_rolling_test) {
+      if (safety_setup.hyundai_fca11_rolling_test) {
         SET_TX_MSGS(HYUNDAI_FCA11_ROLL_TX_MSGS, ret);
         // same TX list; RX adds the gear (LVR12) so its lag/validity is policed like every other window input
-        if (hyundai_has_lda_button) {
+        if (safety_setup.hyundai_has_lda_button) {
           SET_RX_CHECKS(hyundai_non_scc_fca11_rolling_lda_button_addr_checks, ret);
         } else {
           SET_RX_CHECKS(hyundai_non_scc_fca11_rolling_addr_checks, ret);
         }
-      } else if (hyundai_has_lda_button) {
+      } else if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_non_scc_lda_button_addr_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_non_scc_addr_checks, ret);
       }
-    } else if (hyundai_fca11_long) {  // implies hyundai_gas_interceptor (hyundai_common_init); never with the test bits
+    } else if (safety_setup.hyundai_fca11_long) {  // implies hyundai_gas_interceptor (hyundai_common_init); never with the test bits
       // PRODUCTION FCA11 long: the pedal TX list + FCA11 (dynamic camera blocking); RX adds gear (LVR12) and the
       // camera's own FCA11 (bus 2) so the window inputs are policed for lag/validity and a camera request latches
       // the hand-back, exactly like the rolling test. The pedal sensor check stays (whichever dialect is active).
-      if (hyundai_gas_interceptor_remapped) {
+      if (safety_setup.hyundai_gas_interceptor_remapped) {
         SET_TX_MSGS(HYUNDAI_FCA11_LONG_REMAPPED_TX_MSGS, ret);
       } else {
         SET_TX_MSGS(HYUNDAI_FCA11_LONG_TX_MSGS, ret);
       }
-      if (hyundai_has_lda_button) {
-        if (hyundai_gas_interceptor_remapped) {
+      if (safety_setup.hyundai_has_lda_button) {
+        if (safety_setup.hyundai_gas_interceptor_remapped) {
           SET_RX_CHECKS(hyundai_non_scc_fca11_long_remapped_lda_button_addr_checks, ret);
         } else {
           SET_RX_CHECKS(hyundai_non_scc_fca11_long_lda_button_addr_checks, ret);
         }
       } else {
-        if (hyundai_gas_interceptor_remapped) {
+        if (safety_setup.hyundai_gas_interceptor_remapped) {
           SET_RX_CHECKS(hyundai_non_scc_fca11_long_remapped_addr_checks, ret);
         } else {
           SET_RX_CHECKS(hyundai_non_scc_fca11_long_addr_checks, ret);
         }
       }
-    } else if (hyundai_gas_interceptor_remapped) {  // implies hyundai_gas_interceptor (hyundai_common_init)
+    } else if (safety_setup.hyundai_gas_interceptor_remapped) {  // implies hyundai_gas_interceptor (hyundai_common_init)
       // remapped pedal IDs: TX 0x700 / RX 0x701, mutually exclusive with the standard set below
       SET_TX_MSGS(HYUNDAI_GAS_INTERCEPTOR_REMAPPED_TX_MSGS, ret);
-      if (hyundai_has_lda_button) {
+      if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_non_scc_interceptor_remapped_lda_button_addr_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_non_scc_interceptor_remapped_addr_checks, ret);
       }
-    } else if (hyundai_gas_interceptor) {
+    } else if (safety_setup.hyundai_gas_interceptor) {
       // hyundai_common_init only allows this for non-SCC ICE (EMS16) cars; RX is the non-SCC set + the pedal
       SET_TX_MSGS(HYUNDAI_GAS_INTERCEPTOR_TX_MSGS, ret);
-      if (hyundai_has_lda_button) {
+      if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_non_scc_interceptor_lda_button_addr_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_non_scc_interceptor_addr_checks, ret);
       }
-    } else if (hyundai_fcev_gas_signal) {
-      if (hyundai_has_lda_button) {
+    } else if (safety_setup.hyundai_fcev_gas_signal) {
+      if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_fcev_lda_button_rx_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_fcev_rx_checks, ret);
       }
-    } else if (hyundai_non_scc) {
-      if (hyundai_ev_gas_signal) {
-        if (hyundai_has_lda_button) {
+    } else if (safety_setup.hyundai_non_scc) {
+      if (safety_setup.hyundai_ev_gas_signal) {
+        if (safety_setup.hyundai_has_lda_button) {
           SET_RX_CHECKS(hyundai_ev_non_scc_lda_button_addr_checks, ret);
         } else {
           SET_RX_CHECKS(hyundai_ev_non_scc_addr_checks, ret);
         }
-      } else if (hyundai_hybrid_gas_signal) {
-        if (hyundai_has_lda_button) {
+      } else if (safety_setup.hyundai_hybrid_gas_signal) {
+        if (safety_setup.hyundai_has_lda_button) {
           SET_RX_CHECKS(hyundai_hev_non_scc_lda_button_addr_checks, ret);
         } else {
           SET_RX_CHECKS(hyundai_hev_non_scc_addr_checks, ret);
         }
       } else {
-        if (hyundai_has_lda_button) {
+        if (safety_setup.hyundai_has_lda_button) {
           SET_RX_CHECKS(hyundai_non_scc_lda_button_addr_checks, ret);
         } else {
           SET_RX_CHECKS(hyundai_non_scc_addr_checks, ret);
         }
       }
     } else {
-      if (hyundai_has_lda_button) {
+      if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_lda_button_rx_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_rx_checks, ret);
@@ -1824,26 +1815,27 @@ static safety_config hyundai_init(uint16_t param) {
 
 static safety_config hyundai_legacy_init(uint16_t param) {
   // older hyundai models have less checks due to missing counters and checksums
-  static RxCheck hyundai_legacy_rx_checks[] = {
-    HYUNDAI_COMMON_RX_CHECKS(true)
+  static const RxCheck hyundai_legacy_rx_checks[] = {
+    HYUNDAI_COMMON_RX_CHECKS
+    HYUNDAI_LEGACY_WHL_SPD_TCS_RX_CHECKS
     HYUNDAI_SCC12_ADDR_CHECK(0)
     HYUNDAI_SCC11_ADDR_CHECK(0)
   };
 
   hyundai_common_init(param);
-  hyundai_legacy = true;
-  hyundai_longitudinal = false;
-  hyundai_gas_interceptor = false;
-  hyundai_gas_interceptor_remapped = false;
-  hyundai_fca11_brake_test = false;
-  hyundai_fca11_rolling_test = false;
-  hyundai_fca11_long = false;
-  hyundai_lkas_park_test = false;
-  hyundai_camera_scc = false;
+  safety_setup.hyundai_legacy = true;
+  safety_setup.hyundai_longitudinal = false;
+  safety_setup.hyundai_gas_interceptor = false;
+  safety_setup.hyundai_gas_interceptor_remapped = false;
+  safety_setup.hyundai_fca11_brake_test = false;
+  safety_setup.hyundai_fca11_rolling_test = false;
+  safety_setup.hyundai_fca11_long = false;
+  safety_setup.hyundai_lkas_park_test = false;
+  safety_setup.hyundai_camera_scc = false;
   return BUILD_SAFETY_CFG(hyundai_legacy_rx_checks, HYUNDAI_TX_MSGS);
 }
 
-const safety_hooks hyundai_hooks = {
+static const safety_hooks hyundai_hooks = {
   .init = hyundai_init,
   .rx = hyundai_rx_hook,
   .tx = hyundai_tx_hook,
@@ -1853,7 +1845,7 @@ const safety_hooks hyundai_hooks = {
   .compute_checksum = hyundai_compute_checksum,
 };
 
-const safety_hooks hyundai_legacy_hooks = {
+static const safety_hooks hyundai_legacy_hooks = {
   .init = hyundai_legacy_init,
   .rx = hyundai_rx_hook,
   .tx = hyundai_tx_hook,
@@ -1861,3 +1853,5 @@ const safety_hooks hyundai_legacy_hooks = {
   .get_checksum = hyundai_get_checksum,
   .compute_checksum = hyundai_compute_checksum,
 };
+
+#endif  // SAFETY_MODES_HYUNDAI_H

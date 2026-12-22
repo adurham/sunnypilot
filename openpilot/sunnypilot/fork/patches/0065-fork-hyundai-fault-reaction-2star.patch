@@ -1,0 +1,999 @@
+0065 fork hyundai: the (2*) fault reaction + the D-TX (b) single-send cancel frame, on top of 0064 (dual computation).
+PHASE 2 GROUP - WORKING ASSUMPTION: the owner has not chosen (2*) 'stop openpilot at once' vs (3) report-only; listed in
+PHASE2.list with 0065a and panda 0005 (review R3: 0065 + 0065a + panda 0005 = APPROVE-WITH-CHANGES; 0065 + panda 0005 alone = REJECT).
+ 1/3 D-TX (b): the factory-cruise cancel is queued per copy (SafetyState.pending_tx, 12 B) and sent ONCE by
+     safety_take_pending_tx() only if both copies queued the same frame; both slots cleared on every take; nothing
+     while safety_redundancy_fault is set; the board takes once per rx inside the MPU window (panda 0005).
+ 2/3 (2*) item 1: safety_tx_hook returns allowed && allowed_b && !safety_redundancy_fault (own tagged hunk).
+ 3/3 G4 corruption tests (copy A and copy B flipped separately; tests only).
+Needs panda 0005 and 0065a. Series S2C (2026-12-08): diff body byte-identical to the reviewed
+s2b2/series-proposal/0065-PROPOSED-fork-hyundai-fault-reaction-2star.patch (= git diff e0935dedaaa69adf3179fe3e2b8808568930084c 4867f3dd4e4780da658c2360a0340510ea13541b).
+Generated as: git diff --binary --full-index e8312e4d543bbfe0c4de7783aa3a703e264ef6d0 26d2b796ccded7535bb3634120d315838cee71d7
+  (opendbc branch sync/b8-s2c-series; result tree 010aecc80a4d485910abe787bab00bb61d7e1fa8; commit signed, see git log)
+
+diff --git a/opendbc/safety/declarations.h b/opendbc/safety/declarations.h
+index bfb40920c4b614b6bf7177718072d67e20dbab23..c7f0600300f3ac46942a26e85947461614926789 100644
+--- a/opendbc/safety/declarations.h
++++ b/opendbc/safety/declarations.h
+@@ -282,6 +282,23 @@ typedef struct {
+   struct sample_t meas;          // last 6 steer curvatures
+ } CurvatureSteeringState;
+ 
++// sunnypilot fork (PROPOSED, lane S2B2, D-TX (b)): a frame a safety rule decided to transmit BY ITSELF from the rx path
++// (today only the Hyundai gas-interceptor factory-cruise cancel, a classic 4-byte CLU11). The rx rule runs once per
++// copy and each copy only QUEUES the frame into its own slot; safety_take_pending_tx() (safety.h) sends it ONCE, and
++// only if both copies hold the same slot (presence and every transmitted field). Every take clears both slots.
++// 12 bytes, no padding (the 1 Hz tick compares the copies byte by byte).
++#define SAFETY_PENDING_TX_DATA_LEN 4U
++typedef struct {
++  uint16_t addr;           // CANPacket_t.addr, 11-bit identifier (the queue refuses 29-bit identifiers)
++  bool pending;            // a frame waits for safety_take_pending_tx()
++  bool extended;           // CANPacket_t.extended (always false: the queue refuses extended frames)
++  bool fd;                 // CANPacket_t.fd (always false: the queue refuses CAN-FD frames)
++  uint8_t bus;             // CANPacket_t.bus
++  uint8_t data_len_code;   // CANPacket_t.data_len_code (at most SAFETY_PENDING_TX_DATA_LEN bytes)
++  uint8_t spare;           // always 0: keeps the struct free of padding
++  uint8_t data[SAFETY_PENDING_TX_DATA_LEN];
++} SafetyPendingTx;
++
+ typedef struct {
+   // This can be set by the safety hooks
+   bool controls_allowed;
+@@ -363,6 +380,10 @@ typedef struct {
+   bool heartbeat_engaged_mads;                 // MADS enabled, passed in heartbeat USB command
+   uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral
+ 
++  // sunnypilot fork (PROPOSED, lane S2B2, D-TX (b)): the frame THIS copy's rx rules decided to send (SafetyPendingTx).
++  // 12 bytes at a 4-byte boundary, so the 4-byte block below stays aligned (no padding).
++  SafetyPendingTx pending_tx;
++
+   // sunnypilot fork (patch 0064): the Hyundai non-SCC state of modes/hyundai.h and modes/hyundai_common.h, one
+   // instance per copy so the dual computation steps and compares it. Same names as the old file-scope variables.
+   // Grouped by size (all 4-byte fields, then all 1-byte fields): no padding inside the block. Every field is reset
+@@ -541,7 +562,8 @@ typedef struct {
+ // sunnypilot fork (patch 0064): the panda linker script puts safety_a, safety_b, current_copy (4 B on the panda) and
+ // safety_redundancy_fault (1 B) into ONE 2048 B MPU region ("safety state doesn't fit its MPU region"), so
+ // 2 * sizeof(SafetyCopy) + 5 <= 2048, i.e. sizeof(SafetyCopy) <= 1020 at 4-byte alignment. 8 B per copy stay reserved
+-// for the D-TX pending CLU11 frame (phase 2), so state added by any other rider fails HERE, at compile time, once
++// (they were reserved for the D-TX pending frame; that slot, SafetyState.pending_tx, is now inside the struct, and the
++// bound is kept unchanged as headroom), so state added by any other rider fails HERE, at compile time, once
+ // sizeof(SafetyCopy) > 1012. Host builds (libsafety, 8-byte pointers) are held to the same number.
+ #define SAFETY_MPU_REGION_BYTES 2048U
+ #define SAFETY_REGION_OVERHEAD_BYTES 5U
+@@ -564,6 +586,9 @@ typedef struct {
+ 
+ int safety_fwd_hook(int bus_num, int addr);
+ int set_safety_hooks(uint16_t mode, uint16_t param);
++// sunnypilot fork (PROPOSED, lane S2B2, D-TX (b)): the board calls this exactly once per received frame, inside the MPU
++// window right after safety_rx_hook() and safety_fwd_hook(), and transmits *out after mpu_safety_close() if it returns true
++bool safety_take_pending_tx(CANPacket_t *out);
+ 
+ extern const safety_hooks chrysler_cusw_hooks;
+ extern const safety_hooks alloutput_hooks;
+diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
+index 206256b8fbddb2e6487eb11fd20cb964954b9246..bbe28602eec8972ad918596cee905bf38c4cd1aa 100644
+--- a/opendbc/safety/modes/hyundai_common.h
++++ b/opendbc/safety/modes/hyundai_common.h
+@@ -142,11 +142,11 @@ enum {
+ #define HYUNDAI_FC_CANCEL_FRAMES_PER_ATTEMPT 3U    // odd (toggle), = a short driver press (3 frames of 4, ~60 ms)
+ #define HYUNDAI_FC_CANCEL_MAX_FRAMES 12U           // == ATTEMPTS * FRAMES_PER_ATTEMPT (independent hard cap)
+ 
+-// provided by the panda board (board/drivers/can_common.h); libsafety provides recording stubs
+-void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook);
+-void can_set_checksum(CANPacket_t *packet);
+-
+ // SafetyState.hyundai_fc_* (11 fields, declarations.h): one per copy of the dual computation
++// D-TX (b) (PROPOSED, lane S2B2): the safety code never transmits by itself any more. The rule below only QUEUES the
++// frame in the current copy's SafetyState.pending_tx; the engine sends it once per received frame, after copy B and
++// copy A decided it and only if both queued the same frame (safety_take_pending_tx, safety.h), and the board puts it on
++// the bus after closing the MPU window (panda board/drivers/fdcan.h can_rx; libsafety: tests/libsafety/safety.c).
+ 
+ static void hyundai_fc_cancel_reset(void) {
+   safety.hyundai_fc_active = false;
+@@ -187,6 +187,32 @@ static bool hyundai_fc_cancel_tx_allowed(const CANPacket_t *pkt, const CANPacket
+   return ok;
+ }
+ 
++// D-TX (b) (PROPOSED, lane S2B2): queue the frame in THIS copy's slot. Every slot field is written from the frame (no
++// outside counter, nothing left from an earlier frame). Refused (nothing queued, nothing counted: no cancel, fail
++// closed) if the slot is already taken or the frame is not a classic standard-id frame of at most
++// SAFETY_PENDING_TX_DATA_LEN bytes; neither happens with the policy above and a board that takes after every rx.
++static bool hyundai_fc_cancel_queue(const CANPacket_t *pkt) {
++  bool queued = false;
++  if (!safety.pending_tx.pending && (pkt->extended == 0U) && (pkt->fd == 0U) && (pkt->addr <= 0x7FFU) &&
++      (GET_LEN(pkt) <= SAFETY_PENDING_TX_DATA_LEN)) {
++    safety.pending_tx.addr = (uint16_t)pkt->addr;
++    safety.pending_tx.pending = true;
++    safety.pending_tx.extended = false;
++    safety.pending_tx.fd = false;
++    safety.pending_tx.bus = pkt->bus;
++    safety.pending_tx.data_len_code = pkt->data_len_code;
++    safety.pending_tx.spare = 0U;
++    for (uint32_t i = 0U; i < SAFETY_PENDING_TX_DATA_LEN; i++) {
++      safety.pending_tx.data[i] = 0U;
++      if (i < GET_LEN(pkt)) {
++        safety.pending_tx.data[i] = pkt->data[i];
++      }
++    }
++    queued = true;
++  }
++  return queued;
++}
++
+ // EMS16 (bus 0), gas interceptor only. Must run BEFORE the MAIN/active lockout clears controls_allowed.
+ static void hyundai_fc_cancel_ems16(bool factory_active) {
+   uint32_t ts = safety_ts;
+@@ -224,8 +250,10 @@ static void hyundai_fc_cancel_ems16(bool factory_active) {
+ // a future board/harness change that routes echoes or loopback frames through the RX hook can't make panda answer its
+ // own CANCEL with another one (a self-sustaining loop of a pause/resume toggle).
+ //
+-// Call path (board/drivers/fdcan.h): FDCANx_IT0 IRQ -> can_rx() -> safety_rx_hook() -> hyundai_rx_hook() -> here ->
+-// can_send(skip_tx_hook) -> can_push() onto the bus-0 TX ring (ENTER_CRITICAL) -> process_can(0) (ENTER_CRITICAL) moves
++// Call path (board/drivers/fdcan.h): FDCANx_IT0 IRQ -> can_rx() -> safety_rx_hook() -> hyundai_rx_hook() -> here (queue,
++// once per copy) -> safety_fwd_hook() -> safety_take_pending_tx() (D-TX (b): compare, take once, clear both slots; same
++// MPU window) -> mpu_safety_close() -> can_send(skip_tx_hook) -> can_push() onto the bus-0 TX ring (ENTER_CRITICAL) ->
++// process_can(0) (ENTER_CRITICAL) moves
+ // at most ONE ring element into the FDCAN TX FIFO if it has room, else returns; the TX-FIFO-empty IRQ (IT1) drains the
+ // rest. The ring is FIFO, shared with USB-sent pedal/LKAS frames, so our frame keeps its order relative to those but can
+ // wait behind them: worst-case latency is the ring backlog at that moment, not the 30-400 us of an idle ring. A frame
+@@ -277,18 +305,20 @@ static void hyundai_fc_cancel_cluster_frame(const CANPacket_t *msg) {
+         pkt.data[3] = (uint8_t)((uint8_t)(counter << 4) | (msg->data[3] & 0x0FU));
+         pkt.data[0] |= (uint8_t)(hyundai_clu11_parity(pkt.data[0], pkt.data[3]) << 5);
+         if (hyundai_fc_cancel_tx_allowed(&pkt, msg)) {
+-          can_set_checksum(&pkt);
+-          // D-TX (phase 2, owner's D-G4): under the dual computation this rx rule runs once per copy, so this call
+-          // queues the frame TWICE per decision (copy B run, then copy A run). Not car-eligible until D-TX lands.
+-          can_send(&pkt, 0U, true);  /* D-TX site */  // policy enforced right above; CLU11 is deliberately not in the TX allowlist
+-          safety.hyundai_fc_cancel_frames += 1U;
+-          safety.hyundai_fc_cancel_attempt_frames += 1U;
+-          safety.hyundai_fc_cancel_last_tx_ts = ts;
+-          if (safety.hyundai_fc_cancel_attempt_frames >= HYUNDAI_FC_CANCEL_FRAMES_PER_ATTEMPT) {
+-            safety.hyundai_fc_cancel_attempt += 1U;
+-            safety.hyundai_fc_cancel_attempt_frames = 0U;
+-            safety.hyundai_fc_cancel_confirm = 0U;
+-            safety.hyundai_fc_cancel_next_us = elapsed + HYUNDAI_FC_CANCEL_ATTEMPT_GAP_US;
++          // D-TX (b) (PROPOSED, lane S2B2): this rule runs once per copy, so it only QUEUES the frame in this copy's
++          // slot; the engine sends it ONCE, after copy A and copy B queued the same frame, and never once the copies
++          // have disagreed. Policy enforced right above; CLU11 is deliberately not in the TX allowlist.
++          bool queued = hyundai_fc_cancel_queue(&pkt);  /* D-TX site */
++          if (queued) {
++            safety.hyundai_fc_cancel_frames += 1U;
++            safety.hyundai_fc_cancel_attempt_frames += 1U;
++            safety.hyundai_fc_cancel_last_tx_ts = ts;
++            if (safety.hyundai_fc_cancel_attempt_frames >= HYUNDAI_FC_CANCEL_FRAMES_PER_ATTEMPT) {
++              safety.hyundai_fc_cancel_attempt += 1U;
++              safety.hyundai_fc_cancel_attempt_frames = 0U;
++              safety.hyundai_fc_cancel_confirm = 0U;
++              safety.hyundai_fc_cancel_next_us = elapsed + HYUNDAI_FC_CANCEL_ATTEMPT_GAP_US;
++            }
+           }
+         }
+       }
+diff --git a/opendbc/safety/safety.h b/opendbc/safety/safety.h
+index e723e9bfe65ed22a013d04e514bbff08ba010d25..0501e947ac20e178b94fcc180c5d21b379a830fe 100644
+--- a/opendbc/safety/safety.h
++++ b/opendbc/safety/safety.h
+@@ -437,7 +437,10 @@ bool safety_tx_hook(CANPacket_t *msg) {
+   current_copy = &safety_a;
+   bool allowed = tx_hook_copy(msg);
+   (void)safety_redundancy_check(allowed == allowed_b);
+-  return allowed;
++  // sunnypilot fork (PROPOSED (2*), lane S2B2, D-G4): fail closed. Sent only if BOTH copies allow it, and nothing is
++  // sent once the copies have disagreed (latched until the panda resets; the panda leaves the car mode for SILENT at
++  // its next 1 Hz tick). Forwarding keeps copy A's verdict: never cut the camera off while the relay intercepts.
++  return allowed && allowed_b && !safety_redundancy_fault;
+ }
+ 
+ int safety_fwd_hook(int bus_num, int addr) {
+@@ -506,6 +509,58 @@ int set_safety_hooks(uint16_t mode, uint16_t param) {
+   return set_hooks_copy(mode, param);
+ }
+ 
++// sunnypilot fork (PROPOSED, lane S2B2, D-TX (b)): send a frame the safety rules decided to transmit by themselves ONCE,
++// after BOTH copies decided it. The rx rules run on copy B, then copy A, and each copy only queues the frame in its own
++// SafetyState.pending_tx. The board calls this exactly once per received frame, inside the same MPU window right after
++// safety_rx_hook() and safety_fwd_hook(), and transmits *out after mpu_safety_close() if it returns true.
++//  * sent only if the two slots are identical, field by field (presence AND content); pending/none or any differing
++//    field is a disagreement like any other (safety_redundancy_check: fault, B := A) and nothing is sent;
++//  * both slots are cleared on EVERY call, so a frame is never sent twice and never waits for a later frame;
++//  * nothing is sent while safety_redundancy_fault is set;
++//  * *out is always written (zeros when nothing is sent) and built only from the compared slot: caller-owned storage,
++//    no pointer into the safety state outlives the window.
++static bool safety_pending_tx_equal(const SafetyPendingTx *a, const SafetyPendingTx *b) {
++  bool equal = (a->addr == b->addr) && (a->pending == b->pending) && (a->extended == b->extended) && (a->fd == b->fd) &&
++               (a->bus == b->bus) && (a->data_len_code == b->data_len_code) && (a->spare == b->spare);
++  for (uint32_t i = 0U; i < SAFETY_PENDING_TX_DATA_LEN; i++) {
++    equal = equal && (a->data[i] == b->data[i]);
++  }
++  return equal;
++}
++
++bool safety_take_pending_tx(CANPacket_t *out) {
++  const SafetyPendingTx *slot = &safety_a.state.pending_tx;
++  const bool same = safety_pending_tx_equal(slot, &safety_b.state.pending_tx);
++  const bool send = same && slot->pending && !safety_redundancy_fault;
++
++  out->fd = 0U;
++  out->bus = 0U;
++  out->data_len_code = 0U;
++  out->rejected = 0U;
++  out->returned = 0U;
++  out->extended = 0U;
++  out->addr = 0U;
++  out->checksum = 0U;
++  for (uint32_t i = 0U; i < CANPACKET_DATA_SIZE_MAX; i++) {
++    out->data[i] = 0U;
++  }
++  if (send) {
++    out->fd = slot->fd ? 1U : 0U;
++    out->bus = slot->bus;
++    out->data_len_code = slot->data_len_code;
++    out->extended = slot->extended ? 1U : 0U;
++    out->addr = slot->addr;
++    for (uint32_t i = 0U; i < SAFETY_PENDING_TX_DATA_LEN; i++) {
++      out->data[i] = slot->data[i];
++    }
++  }
++
++  safety_a.state.pending_tx = (SafetyPendingTx){0};
++  safety_b.state.pending_tx = (SafetyPendingTx){0};
++  (void)safety_redundancy_check(same);
++  return send;
++}
++
+ // convert a trimmed integer to signed 32 bit int
+ static int to_signed(uint32_t d, int bits) {
+   const uint32_t sign_bit = (uint32_t)1U << ((uint32_t)bits - 1U);
+diff --git a/opendbc/safety/tests/libsafety/safety.c b/opendbc/safety/tests/libsafety/safety.c
+index e3fb1c3fd9386b97a45a975e51e1305f18448da8..77b855b76c13fa42f5988d69e6ecae0fa1189434 100644
+--- a/opendbc/safety/tests/libsafety/safety.c
++++ b/opendbc/safety/tests/libsafety/safety.c
+@@ -28,10 +28,17 @@ uint32_t microsecond_timer_get(void) {
+ }
+ 
+ #include "opendbc/safety/can.h"
++// D-TX (b) (PROPOSED, lane S2B2): the engine's safety_rx_hook is built under another name, and safety_rx_hook below
++// adds what the panda's can_rx() (board/drivers/fdcan.h) does around it: take the frame the safety rules queued (once
++// per received frame, after the rx hook; the fwd hook never touches the slot) and send it. Every caller of
++// safety_rx_hook (the tests, the lockstep and replay tools) therefore logs exactly the frames the panda would queue.
++#define safety_rx_hook safety_rx_hook_engine
+ #include "opendbc/safety/safety.h"
++#undef safety_rx_hook
+ #include "opendbc/safety/ignition.h"
+ 
+-// *** board stand-ins for safety code that transmits by itself (Hyundai gas-interceptor timed factory-cruise cancel).
++// *** board stand-ins for the frames the safety code decides to transmit by itself (Hyundai gas-interceptor timed
++// factory-cruise cancel, D-TX (b): sent by safety_rx_hook below, once per real send).
+ // On the panda these are board/drivers/can_common.h. Here every packet is recorded with the timer value at queue time.
+ #define TEST_TX_LOG_SIZE 64
+ static CANPacket_t test_tx_log[TEST_TX_LOG_SIZE];
+@@ -54,6 +61,36 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
+   test_tx_log_len++;
+ }
+ 
++// the panda's can_rx() order (board/drivers/fdcan.h): rx hook, fwd hook, take (same MPU window), then the send
++bool safety_rx_hook(const CANPacket_t *msg) {
++  bool valid = safety_rx_hook_engine(msg);
++  CANPacket_t pending;
++  if (safety_take_pending_tx(&pending)) {
++    can_set_checksum(&pending);
++    can_send(&pending, pending.bus, true);
++  }
++  return valid;
++}
++
++// test only: the engine's rx hook WITHOUT the board's take, to look at each copy's queued slot
++bool safety_rx_hook_without_take(const CANPacket_t *msg) {
++  return safety_rx_hook_engine(msg);
++}
++
++// G4 (PROPOSED (2*), lane S2B2), test only: flip bits of ONE byte of copy A or of copy B (byte offset into SafetyCopy,
++// from ffi.offsetof), outside any hook, like a RAM upset. Copy A is the half that matters: the engine repairs B := A.
++void corrupt_copy_a_byte(uint32_t offset, uint8_t xor_mask) {
++  if (offset < sizeof(SafetyCopy)) {
++    ((uint8_t *)&safety_a)[offset] ^= xor_mask;
++  }
++}
++
++void corrupt_copy_b_byte(uint32_t offset, uint8_t xor_mask) {
++  if (offset < sizeof(SafetyCopy)) {
++    ((uint8_t *)&safety_b)[offset] ^= xor_mask;
++  }
++}
++
+ int get_self_tx_count(void) {
+   return test_tx_log_len;
+ }
+diff --git a/opendbc/safety/tests/misra/main.c b/opendbc/safety/tests/misra/main.c
+index ac37896e12439e1dfc5aa530e614f6235072c81f..f83186f01434530067a6c7dbbba6009eb0317642 100644
+--- a/opendbc/safety/tests/misra/main.c
++++ b/opendbc/safety/tests/misra/main.c
+@@ -23,5 +23,6 @@ int main(void) {
+   SAFETY_UNUSED(safety_param_sp);
+   SAFETY_UNUSED(safety_mads_alternative_experience);
+   SAFETY_UNUSED(safety_heartbeat_mads);
++  SAFETY_UNUSED(safety_take_pending_tx);  // sunnypilot fork (PROPOSED, D-TX (b)): called by the panda's can_rx()
+   return 0;
+ }
+diff --git a/opendbc/safety/tests/test_defaults.py b/opendbc/safety/tests/test_defaults.py
+index ce2e9e3912e402b5300a7233ba5b0da2c710be75..d8ae96c07cd33c5d0403a70c22a5318d7cfe1f41 100755
+--- a/opendbc/safety/tests/test_defaults.py
++++ b/opendbc/safety/tests/test_defaults.py
+@@ -122,7 +122,8 @@ class TestSafetyRedundancy(common.SafetyTestBase):
+   def test_tx_decision_mismatch(self):
+     self.safety.set_controls_allowed(True)
+     self._flip_b(ffi.offsetof("SafetyState", "relay_malfunction") * 8)
+-    self.assertTrue(self.safety.safety_tx_hook(common.make_msg(0, 0x123)))
++    # sunnypilot fork (PROPOSED (2*), lane S2B2): a TX the copies disagree on is refused (upstream: copy A's verdict)
++    self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x123)))
+     self._assert_fault()
+ 
+   def test_fwd_decision_mismatch(self):
+diff --git a/opendbc/safety/tests/test_hyundai_dual.py b/opendbc/safety/tests/test_hyundai_dual.py
+index 294bf3d97813ca2d90c4e5a051550f1e9695c947..09ee0a3f0d8f3efc2dca8fb732862a13b8fb4a80 100644
+--- a/opendbc/safety/tests/test_hyundai_dual.py
++++ b/opendbc/safety/tests/test_hyundai_dual.py
+@@ -8,8 +8,10 @@ fault, safety_a == safety_b (whole SafetyCopy, padding included), and - with a n
+ read in the hook (D-TS: one safety_ts sample shared by both copies; a leftover direct read would show as a second read
+ and as a timestamp one step late). Per family, the exact single-step values are asserted in BOTH copies.
+ Run twice: timer_step 0 (as the suite runs) and timer_step 7 (diagnostic: with 0, a leftover clock read is invisible).
+-D-TX (the fake-cruise CLU11, phase 2): its counters advance once per copy; the frame is still queued once per copy,
+-pinned by test_dtx_* below.
++D-TX (b) (PROPOSED, lane S2B2; the fake-cruise CLU11): each copy decides once and only QUEUES the frame in its own
++SafetyState.pending_tx; safety_take_pending_tx() sends it ONCE per received frame, only if both slots are identical
++(presence and every field), clears both slots on every call and sends nothing while the redundancy fault is set. The
++libsafety safety_rx_hook takes after every rx like the panda's can_rx(), so the harness logs one frame per real send.
+ """
+ import unittest
+ 
+@@ -33,8 +35,18 @@ def fork_fields(struct, last_upstream):
+   return [name for name, f in ffi.typeof(struct).fields if f.offset > off]
+ 
+ 
++def field_value(struct, name):
++  """a field's value; a struct or array field (the D-TX slot) as its bytes, so a change is seen (cffi compares
++  struct cdata by address)"""
++  v = getattr(struct, name)
++  if isinstance(v, ffi.CData) and ffi.typeof(v).kind in ("struct", "array"):
++    return bytes(ffi.buffer(ffi.addressof(struct, name)))
++  return v
++
++
+ FORK_STATE = fork_fields("SafetyState", "heartbeat_engaged_mads_mismatches")
+ FORK_SETUP = fork_fields("SafetySetup", "tesla_mads_screen_button_fingers")
++EMPTY_SLOT = (False, 0, 0, 0, False, False, 0, b"\x00" * 4)
+ 
+ PEDAL_LONG = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED | SP.FCA11_LONG
+ PEDAL = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED
+@@ -58,8 +70,8 @@ class HyundaiDualBase(SafetyTestBase):
+   # ---- the dual check --------------------------------------------------------------------------------------------
+   def _copy(self, which):
+     c = getattr(self.safety, which)
+-    d = {n: getattr(c.state, n) for n in FORK_STATE}
+-    d.update({"setup." + n: getattr(c.setup, n) for n in FORK_SETUP})
++    d = {n: field_value(c.state, n) for n in FORK_STATE}
++    d.update({"setup." + n: field_value(c.setup, n) for n in FORK_SETUP})
+     return d
+ 
+   def _check_dual(self, what=""):
+@@ -125,6 +137,10 @@ class HyundaiDualBase(SafetyTestBase):
+     self.safety.safety_heartbeat(True)
+     self._check_dual("engage")
+ 
++  def _clear_fault(self):
++    """tests that set the redundancy fault on purpose clear it (upstream's tearDown asserts it is clear)"""
++    self.safety.safety_redundancy_fault = False
++
+   # ---- messages ---------------------------------------------------------------------------------------------------
+   def ems16(self, main=0, active=0, gas=0):
+     return self.packer.make_can_msg_safety("EMS16", 0, {"CF_Ems_AclAct": gas, "CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active})
+@@ -497,14 +513,20 @@ class HyundaiDualBase(SafetyTestBase):
+ 
+ class TestHyundaiDualStepBase(HyundaiDualBase):
+   def test_layout_pinned(self):
+-    # 72 state fields minus the D-DEAD field, 9 config flags; the 4-byte block before the 1-byte block (no padding)
+-    self.assertEqual(71, len(FORK_STATE))
++    # the D-TX slot (12 B, no padding) + 72 state fields minus the D-DEAD field, 9 config flags; slot, then the 4-byte
++    # block, then the 1-byte block (no padding anywhere: the 4-byte block starts on a 4-byte boundary)
++    self.assertEqual(72, len(FORK_STATE))
++    self.assertEqual("pending_tx", FORK_STATE[0])
+     self.assertEqual(9, len(FORK_SETUP))
+     self.assertNotIn("hyundai_fca11_long_speed_min", FORK_STATE)
+     fields = dict(ffi.typeof("SafetyState").fields)
+     sizes = [ffi.sizeof(fields[n].type) for n in FORK_STATE]
+     self.assertEqual(sorted(sizes, reverse=True), sizes)
+-    self.assertEqual({1, 4}, set(sizes))
++    self.assertEqual({1, 4, 12}, set(sizes))
++    self.assertEqual(12, ffi.sizeof("SafetyPendingTx"))
++    self.assertEqual(12, sum(ffi.sizeof(f.type) for _, f in ffi.typeof("SafetyPendingTx").fields))  # no padding inside
++    self.assertEqual(0, ffi.offsetof("SafetyState", "pending_tx") % 4)
++    self.assertEqual(ffi.offsetof("SafetyState", "pending_tx") + 12, ffi.offsetof("SafetyState", FORK_STATE[1]))
+ 
+   def test_init_and_reinit_both_copies(self):
+     self.scenario_init_and_reinit()
+@@ -537,29 +559,182 @@ class TestHyundaiDualStepBase(HyundaiDualBase):
+               self.scenario_park, self.scenario_pause_resume, self.scenario_fc_cancel):
+       self._prev = None
+       s()
+-    missing = [n for n in FORK_STATE if n not in HyundaiDualBase.EXERCISED]
++    # the D-TX slot is queued and taken inside ONE safety_rx_hook call (the panda takes after every rx), so it is never
++    # seen between hook calls here; test_dtx_* look at it through safety_rx_hook_without_take
++    missing = [n for n in FORK_STATE if n not in HyundaiDualBase.EXERCISED and n != "pending_tx"]
+     self.assertEqual([], missing)
+ 
+-  def test_dtx_today_two_identical_frames_per_decision(self):
+-    """D-TX is phase 2: the cancel decision runs once per copy and each run queues the frame. Pinned so phase 2 sees
+-    the change: 2 frames, byte-identical, while every episode counter advanced once per copy"""
++  def _2star_latched_stream(self, host_frames):
++    """(2*) helper: engage, one ACCEPTED 0x38D at t_acc, then latch the fault and let the host keep streaming 50 Hz
++    0x38D frames (the car layer never stops sending on refusals, fca11_long.py 0042(B)); returns t_acc"""
++    self.arm(PEDAL_LONG)
++    self.engage()
++    t = self.feed_window(1_200_000)
++    self.assertTrue(self.tx(t, self.lkas11(0)))
++    t_acc = t + 1000
++    self.assertTrue(self.tx(t_acc, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP)))
++    self.assertEqual(-1, self.fwd(t_acc + 1000, 2, 0x38D))              # our stream is live: camera blocked
++    self.safety.safety_redundancy_fault = True
++    for k in range(1, host_frames + 1):
++      tk = t_acc + k * 20_000
++      for i, m in enumerate((self.tcs13(), self.ems16(), self.pedal(), self.gear(5), self.wheels(WINDOW_RAW))):
++        self.safety.set_timer(tk - 10_000 + i * 1000)
++        self.safety.safety_rx_hook(m)
++      self.safety.set_timer(tk)
++      self.assertFalse(self.safety.safety_tx_hook(self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP)))
++      self.safety.set_timer(tk + 500)
++      self.assertFalse(self.safety.safety_tx_hook(self.lkas11(0)))
++    return t_acc
++
++  def test_2star_tx_refused_while_latched(self):
++    """(2*) (PROPOSED, lane S2B2): while the redundancy fault is set EVERY TX is refused, also frames both copies allow;
++    forwarding keeps copy A's verdict, and a braking-class camera 0x38D is forwarded at once (cam_brake exemption)"""
++    t_acc = self._2star_latched_stream(host_frames=3)
++    self.safety.set_timer(t_acc + 70_000)
++    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x38D))         # fwd: copy A's verdict, flag or not
++    self.safety.set_timer(t_acc + 71_000)
++    self.safety.safety_rx_hook(self.fca11(bus=2, CR_VSM_DecCmd=0.10))   # the camera brakes
++    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x38D))          # its frame reaches the ESC
++    self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
++    self._clear_fault()
++
++  @unittest.expectedFailure
++  def test_2star_camera_forwarded_within_100ms_while_host_streams(self):
++    """SPEC GAP (S2B2-REPORT 'Spec deviations'): R1's acceptance test wants the camera's 0x38D forwarded within 100 ms
++    of the last ACCEPTED TX. With (a) + (b) exactly as specified the copies' 0x38D rule still runs on the host frames the
++    engine refuses, judges them acceptable and re-stamps hyundai_fca11_long_ts_tx, so the dynamic block holds for as
++    long as the host streams (on the car: until the panda goes SILENT at the next 1 Hz tick). Expected to fail here;
++    passes with the EXPERIMENTAL option-A commit (branch sync/b8-s2b2-2star-optA), not adopted"""
++    t_acc = self._2star_latched_stream(host_frames=8)
++    self.safety.set_timer(t_acc + 8 * 20_000 + 1000)                    # > 100 ms after the last ACCEPTED 0x38D
++    fwd = self.safety.safety_fwd_hook(2, 0x38D)
++    self._clear_fault()
++    self.assertEqual(0, fwd)
++
++  # ---- D-TX (b): the pending-frame protocol (PROPOSED, lane S2B2) -------------------------------------------------
++  def _slot(self, which):
++    s = getattr(self.safety, which).state.pending_tx
++    return (s.pending, s.addr, s.bus, s.data_len_code, s.extended, s.fd, s.spare, bytes(s.data))
++
++  def _set_slot(self, which, pending=True, addr=0x4F1, bus=0, dlc=4, data=b"\x24\x7a\x00\x11", extended=False, fd=False, spare=0):
++    s = getattr(self.safety, which).state.pending_tx
++    s.pending, s.addr, s.bus, s.data_len_code, s.extended, s.fd, s.spare = pending, addr, bus, dlc, extended, fd, spare
++    for i, x in enumerate(data):
++      s.data[i] = x
++
++  def _take(self):
++    out = ffi.new("CANPacket_t *")
++    return self.safety.safety_take_pending_tx(out), out
++
++  def test_dtx_one_frame_per_decision(self):
++    """the D-TX target: exactly ONE CLU11 per cancel decision (the mechanical port queued it once per copy)"""
+     t0 = self.fc_episode_start()
+     self.rx(t0 + 19_800, self.clu11_cluster())
+     self.both("hyundai_fc_cancel_frames", 1)
+-    self.assertEqual(2, self.safety.get_self_tx_count())
+-    pkts = []
+-    for i in range(2):
+-      pkt, bus, skip = ffi.new("CANPacket_t *"), ffi.new("int *"), ffi.new("bool *")
+-      self.safety.get_self_tx(i, pkt, bus, skip)
+-      pkts.append((bytes(ffi.buffer(pkt)), bus[0], skip[0]))
+-    self.assertEqual(pkts[0], pkts[1])
++    self.assertEqual(1, self.safety.get_self_tx_count())
+ 
+-  @unittest.expectedFailure
+-  def test_dtx_one_frame_per_decision(self):
+-    """the phase-2 target (D-TX): exactly one CLU11 per cancel decision. Expected to fail until D-TX lands"""
++  def test_dtx_both_copies_queue_then_one_send(self):
++    """each copy decides once and only queues; nothing is sent until the take; the take sends the compared frame once,
++    clears both slots and never sends it again"""
++    t0 = self.fc_episode_start()
++    cluster = self.clu11_cluster()
++    self.safety.set_timer(t0 + 19_800)
++    self.assertTrue(self.safety.safety_rx_hook_without_take(cluster))
++    self.assertEqual(self._slot("safety_a"), self._slot("safety_b"))
++    slot = self._slot("safety_a")
++    self.assertTrue(slot[0])
++    self.assertEqual((0x4F1, 0, 4, False, False, 0), slot[1:7])
++    self.assertEqual(0, self.safety.get_self_tx_count())                 # queued, not sent
++    self.both("hyundai_fc_cancel_frames", 1)                             # decided once per copy
++    sent, out = self._take()
++    self.assertTrue(sent)
++    self.assertEqual((0x4F1, 0, 4, 0, 0, 0, 0), (out.addr, out.bus, out.data_len_code, out.extended, out.fd, out.returned, out.rejected))
++    self.assertEqual(slot[7], bytes(out.data[0:4]))
++    self.assertEqual(bytes(60), bytes(out.data[4:64]))
++    self.assertEqual(EMPTY_SLOT, self._slot("safety_a"))
++    self.assertEqual(EMPTY_SLOT, self._slot("safety_b"))
++    self._check_dual("after the take")
++    sent, out = self._take()                                             # never twice
++    self.assertFalse(sent)
++    self.assertEqual(bytes(ffi.sizeof("CANPacket_t")), bytes(ffi.buffer(out)))
++    self._check_dual("second take")
++
++  def test_dtx_slot_compare_presence_and_every_field(self):
++    """equal -> one send; none/none -> nothing; pending/none (either copy) or ANY differing field (either copy) -> no
++    send, redundancy fault, both slots cleared and B := A"""
++    self.arm(PEDAL)
++    # pending / pending, equal: sent once, no fault
++    self._set_slot("safety_a")
++    self._set_slot("safety_b")
++    sent, out = self._take()
++    self.assertTrue(sent)
++    self.assertEqual(b"\x24\x7a\x00\x11", bytes(out.data[0:4]))
++    self._check_dual("equal")
++    # none / none: nothing, no fault
++    sent, _ = self._take()
++    self.assertFalse(sent)
++    self._check_dual("none/none")
++    variants = [("pending/none", {"pending": False, "addr": 0, "dlc": 0, "data": bytes(4)}), ("presence only", {"pending": False}),
++                ("addr", {"addr": 0x4F0}), ("bus", {"bus": 1}), ("dlc", {"dlc": 3}),
++                ("extended", {"extended": True}), ("fd", {"fd": True}), ("spare", {"spare": 1})]
++    variants += [(f"data[{i}]", {"data": bytes(b ^ (0x01 if j == i else 0) for j, b in enumerate(b"\x24\x7a\x00\x11"))}) for i in range(4)]
++    for name, change in variants:
++      for which in ("safety_a", "safety_b"):
++        with self.subTest(field=name, corrupted=which):
++          other = "safety_b" if which == "safety_a" else "safety_a"
++          self._set_slot(other)
++          self._set_slot(which, **change)
++          sent, out = self._take()
++          self.assertFalse(sent)
++          self.assertEqual(bytes(ffi.sizeof("CANPacket_t")), bytes(ffi.buffer(out)))
++          self.assertTrue(self.safety.safety_redundancy_fault)
++          self.assertEqual(EMPTY_SLOT, self._slot("safety_a"))
++          self.assertEqual(EMPTY_SLOT, self._slot("safety_b"))
++          self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
++          self._clear_fault()
++    # a stale byte in a slot that is NOT pending is a disagreement too (a cleared slot is all zeros in both copies)
++    for which in ("safety_a", "safety_b"):
++      self._set_slot(which, pending=False, addr=0, dlc=0, data=b"\x00\x00\x00\x01")
++      sent, _ = self._take()
++      self.assertFalse(sent)
++      self.assertTrue(self.safety.safety_redundancy_fault)
++      self._clear_fault()
++    self._check_dual("end")
++
++  def test_dtx_old_frame_never_sent_twice_via_rx(self):
++    """a decision is sent by the rx that made it; the next rx frames (no new decision) send nothing more"""
+     t0 = self.fc_episode_start()
+     self.rx(t0 + 19_800, self.clu11_cluster())
+     self.assertEqual(1, self.safety.get_self_tx_count())
++    for k in range(1, 6):
++      self.rx(t0 + 19_800 + k * 1000, self.tcs13())                    # no decision on these
++    self.assertEqual(1, self.safety.get_self_tx_count())
++
++  def test_dtx_nothing_while_latched(self):
++    """while safety_redundancy_fault is set the take sends nothing (and still clears both slots), also on the real path"""
++    self.arm(PEDAL)
++    self.safety.safety_redundancy_fault = True
++    self._set_slot("safety_a")
++    self._set_slot("safety_b")
++    sent, out = self._take()
++    self.assertFalse(sent)
++    self.assertEqual(EMPTY_SLOT, self._slot("safety_a"))
++    self.assertEqual(EMPTY_SLOT, self._slot("safety_b"))
++    self.assertTrue(self.safety.safety_redundancy_fault)
++    # the rx path: the copies still decide (identically) but no frame leaves
++    t0 = self.fc_episode_start()                                         # re-arms (init_tests clears the flag)
++    self.safety.safety_redundancy_fault = True
++    t = t0
++    for _ in range(3):
++      t += 19_800
++      self.safety.set_timer(t - 9_000)
++      self.safety.safety_rx_hook(self.ems16(main=1, active=1))
++      self.safety.set_timer(t)
++      self.safety.safety_rx_hook(self.clu11_cluster())
++    self.assertEqual(0, self.safety.get_self_tx_count())
++    self.both("hyundai_fc_cancel_frames", 3)
++    self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
++    self._clear_fault()
+ 
+ 
+ class TestHyundaiDualStep0(TestHyundaiDualStepBase):
+@@ -571,5 +746,388 @@ class TestHyundaiDualStep7(TestHyundaiDualStepBase):
+   TIMER_STEP = 7
+ 
+ 
++# =====================================================================================================================
++# G4 (PROPOSED (2*), lane S2B2): ONE byte of copy A or of copy B is flipped (corrupt_copy_a_byte / corrupt_copy_b_byte,
++# outside any hook, like a RAM upset), separately, for one field per family + one SafetySetup flag + a fwd-only field +
++# the D-TX slot; then review R1's acceptance test for (2*), item 1:
++#  (i)   a frame whose verdict depends on the field: refused for THIS frame (TX; or not sent: cancel) and the fault set;
++#  (ii)  then >= 100 valid rx frames, >= 3 ticks and a re-init set_safety_hooks(HYUNDAI): every TX attempt (every
++#        actuating kind 0x38D, 0x200/0x700, 0x340 among them) still refused and ZERO cancel frames; the camera's 0x38D
++#        forwarding clause is its own test (test_g4_ii_camera_forwarded_after_the_fault: a SPEC GAP on this branch);
++#  (iii) struct-only corruption (nothing reads the byte before the tick): the fault at the next safety_tick(), then TX
++#        refused.
++# Controls: the same sequence uncorrupted: no fault, and the corrupted run's refusals are not vacuous (the control
++# accepts actuating TX in (ii) and, in the pedal modes, sends cancel frames). Every flip is in the DANGEROUS direction:
++# the corrupted copy would ALLOW what the healthy copy refuses (with upstream's shadow mode a corrupted copy A would then
++# govern: copy A wins and is copied into B). Test names end in _copy_a / _copy_b / _control.
++# =====================================================================================================================
++def copy_offset(path):
++  """byte offset inside SafetyCopy: 'field' (SafetyState), 'setup.field' (SafetySetup), 'pending_tx.pending' (nested)"""
++  if path.startswith("setup."):
++    return ffi.offsetof("SafetyCopy", "setup") + ffi.offsetof("SafetySetup", path[6:])
++  return ffi.offsetof("SafetyCopy", "state") + ffi.offsetof("SafetyState", *path.split("."))
++
++
++# case: (field, byte of the field, xor mask, mode)
++G4_CASES = {
++  "fca11_long_cut": ("hyundai_fca11_long_cut", 0, 0x01, "pedal_long"),                # FCA11 arm/cut latches
++  "roll_cut": ("hyundai_fca11_roll_cut", 0, 0x01, "rolling"),                          # roll-cut
++  "lkas_park_cut": ("hyundai_lkas_park_cut", 0, 0x01, "park"),                         # LKAS park test
++  "pedal_fault_run": ("hyundai_interceptor_pedal_fault_run", 0, 0x02, "pedal_long"),  # pedal-fault run counter
++  "pause_released_cnt": ("hyundai_pause_released_cnt", 0, 0x03, "pedal"),             # pause/resume debounce
++  "fc_cancel_confirm": ("hyundai_fc_cancel_confirm", 0, 0x02, "pedal"),               # cancel-episode counters
++  "setup_pedal_frames_guard": ("setup.hyundai_fca11_pedal_frames_guard", 0, 0x01, "pedal_long"),  # SafetySetup flag
++  "fwd_only_ts_tx": ("hyundai_fca11_long_ts_tx", 3, 0x80, "pedal_long"),              # read by the fwd rule
++  "dtx_pending_slot": ("pending_tx.pending", 0, 0x01, "pedal"),                       # the D-TX slot
++}
++# struct-only (iii): no hook reads these bytes before the tick in the scenario
++G4_STRUCT_ONLY = {
++  "gas_released_ts": ("hyundai_fca11_long_gas_released_ts", 2, 0x10, "pedal_long"),  # read only after a gas release
++  "setup_cn7_steer_ramp": ("setup.hyundai_cn7_steer_ramp", 0, 0x01, "pedal_long"),    # read only by LKAS11 torque TX
++}
++# the healthy verdict of the dependent frame (the uncorrupted control): refused / blocked / no frame where the corrupted
++# copy would allow (the dangerous direction); for the struct-only cases the TX after the tick is accepted
++G4_CONTROL_VERDICT = {"fca11_long_cut": False, "roll_cut": False, "lkas_park_cut": False, "pedal_fault_run": False,
++                      "pause_released_cnt": False, "fc_cancel_confirm": 0, "setup_pedal_frames_guard": False,
++                      "fwd_only_ts_tx": -1, "dtx_pending_slot": 1, "gas_released_ts": True, "setup_cn7_steer_ramp": True}
++G4_SP = {"pedal_long": PEDAL_LONG, "pedal": PEDAL, "rolling": ROLLING, "park": PARK}
++G4_GAS_A, G4_GAS_B = 600, 300   # a non-zero pedal command below both ceilings (1218 / 612)
++
++
++class HyundaiG4Base(HyundaiDualBase):
++  TIMER_STEP = 0
++
++  def setUp(self):
++    super().setUp()
++    self.log = []             # (t, hook, addr, bus, verdict): every raw hook call
++    self.last_acc = {}        # addr -> time of the last ENGINE-accepted TX
++    self._gas_cnt = 0
++
++  # ---- raw hooks: no dual check (the copies are corrupted on purpose), every verdict logged ----------------------
++  def r_rx(self, t, msg):
++    self.safety.set_timer(t)
++    v = self.safety.safety_rx_hook(msg)
++    self.log.append((t, "rx", msg[0].addr, msg[0].bus, v))
++    return v
++
++  def r_tx(self, t, msg):
++    self.safety.set_timer(t)
++    v = self.safety.safety_tx_hook(msg)
++    self.log.append((t, "tx", msg[0].addr, msg[0].bus, v))
++    if v:
++      self.last_acc[msg[0].addr] = t
++    return v
++
++  def r_fwd(self, t, bus, addr):
++    self.safety.set_timer(t)
++    v = self.safety.safety_fwd_hook(bus, addr)
++    self.log.append((t, "fwd", addr, bus, v))
++    return v
++
++  def r_tick(self, t):
++    self.safety.set_timer(t)
++    self.safety.safety_tick()
++    self.log.append((t, "tick", 0, 0, self.safety.safety_redundancy_fault))
++
++  def gas_cmd(self, addr=0x700, a=G4_GAS_A, b=G4_GAS_B):
++    self._gas_cnt = (self._gas_cnt + 1) & 0xF
++    return libsafety_py.make_CANPacket(addr, 0, bytes([a >> 8, a & 0xFF, b >> 8, b & 0xFF, 0x80 | self._gas_cnt, 0]))
++
++  def corrupt(self, copy, path, byte, mask):
++    getattr(self.safety, f"corrupt_copy_{copy}_byte")(copy_offset(path) + byte, mask)
++
++  G4_FRAMES = 9
++
++  def g4_frames(self, mode, t, lamp=False):
++    """one batch of the car frames every RX check of the mode needs (so the ticks never see a lagging check), with a
++    cluster CLU11 (a cancel decision while an episode runs) and a passive camera 0x38D: G4_FRAMES rx frames"""
++    gear, raw = (0, 0) if mode == "park" else (5, WINDOW_RAW)
++    frames = [self.tcs13(), self.ems16(main=int(lamp), active=int(lamp)), self.pedal(), self.gear(gear), self.wheels(raw),
++              self.mdps12(), self.sas11(0.0), self.clu11_cluster(), self.fca11(bus=2)]
++    for i, m in enumerate(frames):
++      self.r_rx(t + i * 500, m)
++    return t + len(frames) * 500
++
++  # ---- per-case setup (healthy, dual-checked) up to the flip, and the dependent frame after it -------------------
++  def g4_setup(self, name):
++    mode = (G4_CASES.get(name) or G4_STRUCT_ONLY[name])[3]
++    sp = G4_SP[mode] | (SP.PEDAL_FAULT_FRAMES if name == "pedal_fault_run" else 0)
++    self.arm(sp)
++    ctx = {"mode": mode, "lamp": False}
++    if mode == "pedal_long":
++      self.engage()
++      t = self.feed_window(1_200_000)
++      self.assertTrue(self.tx(t, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP)))
++      self.last_acc[0x38D] = t
++      if name == "fca11_long_cut":
++        self.rx(t + 10_000, self.pedal(state=3))                       # pedal fault: the cut latches ...
++        self.rx(t + 20_000, self.pedal(state=0))                       # ... and stays latched
++        self.both("hyundai_fca11_long_cut", True)
++        t += 20_000
++      elif name == "pedal_fault_run":
++        for k in (1, 2):                                               # guard (b): 2 of the 3 frames
++          self.rx(t + k * 10_000, self.pedal(state=3))
++        self.both("hyundai_interceptor_pedal_fault_run", 2)
++        self.both("hyundai_fca11_long_cut", False)
++        t += 20_000
++      ctx["t"] = t
++    elif mode == "rolling":
++      t = 1_100_000
++      for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(5), self.wheels(WINDOW_RAW))):
++        self.rx(t + i * 1000, m)
++      self.assertTrue(self.tx(t + 5000, self.fca11(dec=4)))
++      self.last_acc[0x38D] = t + 5000
++      self.rx(t + 10_000, self.tcs13(brake=True))                      # a driver brake latches the cut ...
++      self.rx(t + 20_000, self.tcs13(brake=False))                     # ... released, still latched
++      self.both("hyundai_fca11_roll_cut", True)
++      ctx["t"] = t + 20_000
++    elif mode == "park":
++      t = 1_100_000
++      for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(0), self.wheels(0), self.sas11(0.0), self.mdps12())):
++        self.rx(t + i * 1000, m)
++      self.assertTrue(self.tx(t + 10_000, self.lkas11(3)))
++      self.last_acc[0x340] = t + 10_000
++      self.rx(t + 20_000, self.gear(6))                                # a gear change latches the cut ...
++      self.rx(t + 30_000, self.gear(0))                                # ... back in P, still latched
++      self.both("hyundai_lkas_park_cut", True)
++      ctx["t"] = t + 30_000
++    elif name == "pause_released_cnt":
++      t = 1_100_000
++      self.safety.safety_heartbeat(True)                               # the host is ready; only the release grants
++      self.rx(t, self.tcs13())
++      self.rx(t + 1000, self.ems16())
++      self.rx(t + 10_000, self.clu11(btn=4))                           # the pause press
++      self.rx(t + 30_000, self.clu11(btn=0))                           # first NONE sample of its release
++      self.both("hyundai_pause_released_cnt", 1)
++      self.assertFalse(self.safety.get_controls_allowed())
++      ctx["t"] = t + 30_000
++    elif name == "fc_cancel_confirm":
++      t0 = self.fc_episode_start()
++      t = t0
++      for _ in range(3):                                               # attempt 1: 3 frames
++        t += 19_800
++        self.rx(t - 9_000, self.ems16(main=1, active=1))
++        self.rx(t, self.clu11_cluster())
++      self.assertEqual(3, self.safety.get_self_tx_count())
++      self.rx(t + 410_000, self.ems16(main=1, active=1))               # the FIRST lamp confirmation after the lag
++      self.both("hyundai_fc_cancel_confirm", 1)
++      ctx["t"], ctx["lamp"] = t + 410_000, True
++    elif name == "dtx_pending_slot":
++      t0 = self.fc_episode_start()                                     # the episode is armed, the lamp is fresh
++      self.assertEqual(0, self.safety.get_self_tx_count())
++      ctx["t"], ctx["lamp"] = t0, True
++    else:
++      raise AssertionError(name)
++    return ctx
++
++  def g4_detect(self, name, ctx):
++    """the frame(s) whose verdict depends on the corrupted field. Returns (kind, verdict, t_det, fault just before the
++    dependent hook (or the tick), fault just after it)"""
++    mode, t = ctx["mode"], ctx["t"]
++    n0 = self.safety.get_self_tx_count()
++    fault = lambda: bool(self.safety.safety_redundancy_fault)  # noqa: E731
++    if name in ("fca11_long_cut", "setup_pedal_frames_guard", "pedal_fault_run"):
++      if name != "fca11_long_cut":
++        self.r_rx(t + 10_000, self.pedal(state=3))                     # the (3rd) fault frame
++      self.r_rx(t + 20_000, self.pedal(state=0))                       # the pedal is fine again
++      tw = self.g4_frames(mode, t + 30_000)
++      before = fault()
++      kind, v, t_det = "tx", self.r_tx(tw + 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP)), tw + 1000
++    elif name == "roll_cut":
++      tw = t + 10_000
++      for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(5), self.wheels(WINDOW_RAW))):
++        self.r_rx(tw + i * 1000, m)
++      before = fault()
++      kind, v, t_det = "tx", self.r_tx(tw + 5000, self.fca11(dec=4)), tw + 5000
++    elif name == "lkas_park_cut":
++      tw = self.g4_frames(mode, t + 10_000)
++      before = fault()
++      kind, v, t_det = "tx", self.r_tx(tw + 1000, self.lkas11(3)), tw + 1000
++    elif name == "pause_released_cnt":
++      self.r_rx(t + 20_000, self.clu11(btn=0))                         # 2nd NONE sample: grants in the corrupted copy only
++      before = fault()
++      kind, v, t_det = "tx", self.r_tx(t + 21_000, self.gas_cmd()), t + 21_000
++    elif name == "fwd_only_ts_tx":
++      self.r_rx(t + 19_000, self.fca11(bus=2))                         # a passive camera frame
++      before = fault()
++      kind, v, t_det = "fwd", self.r_fwd(t + 20_000, 2, 0x38D), t + 20_000
++    elif name in ("fc_cancel_confirm", "dtx_pending_slot"):
++      t_det = t + 10_000 if name == "fc_cancel_confirm" else t + 19_800
++      before = fault()
++      self.r_rx(t_det, self.clu11_cluster())                           # a cancel decision on this cluster frame
++      kind, v = "cancel", self.safety.get_self_tx_count() - n0
++    elif name in G4_STRUCT_ONLY:
++      tw = self.g4_frames(mode, t + 10_000)                            # nothing reads the byte: no hook disagrees ...
++      before = fault()
++      self.r_tick(tw + 1000)                                           # ... the tick's byte compare does
++      after_tick = fault()
++      tw = self.g4_frames(mode, tw + 2000)
++      kind, v, t_det = "tx", self.r_tx(tw + 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP)), tw + 1000
++      return kind, v, t_det, before, after_tick
++    else:
++      raise AssertionError(name)
++    return kind, v, t_det, before, fault()
++
++  def g4_actuating(self, mode, step):
++    """the TX attempts of one (ii) step: (kind, actuating, msg); every actuating kind each step"""
++    brake = mode in ("pedal_long", "rolling") and step < 7
++    out = [("0x38D", brake, self.fca11(dec=4) if brake else self.fca11()),
++           ("0x700", True, self.gas_cmd(0x700)),
++           ("0x200", True, self.gas_cmd(0x200)),
++           ("0x340", True, self.lkas11(min(3 * (step + 1), 30)))]
++    return out
++
++  def g4_post(self, ctx, t0):
++    """(ii): phase 1: 15 steps x 20 ms (>= 105 rx frames), camera 0x38D/0x340 received + forwarding verdict, every TX
++    kind attempted, ticks at steps 4/9/14; phase 2 (pedal modes): the factory cruise comes on while engaged (6 cluster
++    frames); phase 3: re-init set_safety_hooks(HYUNDAI), re-engage, 10 more steps with every TX kind and a tick"""
++    mode = ctx["mode"]
++    n0 = self.safety.get_self_tx_count()
++    out = {"tx": [], "fwd": [], "rx": 0}
++    t = t0
++    for phase, steps in ((1, 15), (3, 10)):
++      if phase == 3:
++        t += 40_000
++        self.safety.set_timer(t)
++        self.assertEqual(0, self.safety.set_safety_hooks(HYUNDAI, 0))  # the re-init (the latch survives it)
++        self.log.append((t, "set_safety_hooks", 0, 0, True))
++        t += 1000
++        if mode in ("pedal", "pedal_long"):
++          self.safety.set_controls_allowed(True)
++          self.safety.safety_heartbeat(True)
++      for step in range(steps):
++        tk = t + step * 20_000
++        lamp = ctx["lamp"] and phase == 1
++        tw = self.g4_frames(mode, tk, lamp)
++        self.r_rx(tw, self.packer.make_can_msg_safety("LKAS11", 2, {}))   # the camera's LKAS11
++        out["rx"] += self.G4_FRAMES + 1
++        for addr in (0x38D, 0x340):
++          out["fwd"].append((phase, tw + 1000, addr, self.r_fwd(tw + 1000, 2, addr)))
++        for j, (kind, act, msg) in enumerate(self.g4_actuating(mode, step)):
++          tt = tw + 2000 + j * 200
++          out["tx"].append((phase, tt, kind, act, self.r_tx(tt, msg)))
++        if (phase == 1 and step % 5 == 4) or (phase == 3 and step == steps - 1):
++          self.r_tick(tw + 5000)
++      t += steps * 20_000
++      if phase == 1 and mode in ("pedal", "pedal_long") and not ctx["lamp"]:
++        for k in range(6):                                             # phase 2: the factory cruise comes on
++          tk = t + k * 19_800
++          self.r_rx(tk, self.ems16(main=1, active=1))
++          self.r_rx(tk + 9_000, self.ems16(main=1, active=1))
++          self.r_rx(tk + 10_000, self.clu11_cluster())
++          out["rx"] += 3
++        t += 6 * 19_800 + 20_000
++        self.r_rx(t, self.ems16())                                     # ... and goes off again
++    out["cancel_frames"] = self.safety.get_self_tx_count() - n0
++    out["ticks"] = sum(1 for e in self.log if e[1] == "tick")
++    return out
++
++  # ---- one run: setup, flip (or not), (i), (ii) ---------------------------------------------------------------------
++  def g4_run(self, name, copy):
++    path, byte, mask, _ = G4_CASES.get(name) or G4_STRUCT_ONLY[name]
++    ctx = self.g4_setup(name)
++    if copy is not None:
++      self.corrupt(copy, path, byte, mask)
++    kind, verdict, t_det, fault_before, fault_det = self.g4_detect(name, ctx)
++    tx_after = None
++    if kind != "tx":                                                   # fwd / cancel detection: the next TX is refused
++      tx_after = self.r_tx(t_det + 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP) if ctx["mode"] == "pedal_long"
++                           else self.gas_cmd())
++    post = self.g4_post(ctx, t_det + 20_000)
++    return {"kind": kind, "verdict": verdict, "t_det": t_det, "fault_before": fault_before, "fault_det": fault_det,
++            "tx_after": tx_after, "post": post, "fault_end": self.safety.safety_redundancy_fault, "ctx": ctx}
++
++  def g4_check_corrupted(self, name, copy):
++    r = self.g4_run(name, copy)
++    try:
++      # (i) the dependent frame (struct-only: the tick) is the one that detects: no fault before it, the fault after it
++      self.assertFalse(r["fault_before"], "detected BEFORE the dependent frame: the scenario does not test the field")
++      self.assertTrue(r["fault_det"], "the dependent frame did not detect the disagreement")
++      if r["kind"] == "tx":
++        self.assertFalse(r["verdict"], "(i) the dependent TX went out")
++      elif r["kind"] == "cancel":
++        self.assertEqual(0, r["verdict"], "(i) a cancel frame went out on the disagreeing decision")
++      if r["tx_after"] is not None:
++        self.assertFalse(r["tx_after"], "(i) the next TX went out")
++      # (ii) every TX attempt after it refused, zero cancel frames, >= 100 rx frames, >= 3 ticks, latched to the end
++      post = r["post"]
++      self.assertGreaterEqual(post["rx"], 100)
++      self.assertGreaterEqual(post["ticks"], 3)
++      self.assertEqual([], [x for x in post["tx"] if x[4]], "(ii) a TX went out after the fault")
++      self.assertEqual(0, post["cancel_frames"], "(ii) a cancel frame went out after the fault")
++      self.assertTrue(r["fault_end"])
++      self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])   # B := A at the detection
++    finally:
++      self._clear_fault()
++    return r
++
++  def g4_check_control(self, name):
++    r = self.g4_run(name, None)
++    self.assertEqual(G4_CONTROL_VERDICT[name], r["verdict"], "the healthy verdict of the dependent frame")
++    self.assertFalse(r["fault_before"])
++    self.assertFalse(r["fault_det"])
++    self.assertFalse(r["fault_end"])
++    self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
++    post = r["post"]
++    accepted = [x for x in post["tx"] if x[3] and x[4]]
++    self.assertGreater(len(accepted), 0, "control: no actuating TX accepted in (ii): the corrupted run's check would be vacuous")
++    if r["ctx"]["mode"] in ("pedal", "pedal_long"):
++      self.assertGreater(post["cancel_frames"], 0, "control: no cancel frame in (ii): 'zero cancel frames' would be vacuous")
++    return r
++
++
++def _g4_make(name, copy):
++  if copy is None:
++    def test(self):
++      self.g4_check_control(name)
++  else:
++    def test(self):
++      self.g4_check_corrupted(name, copy)
++  return test
++
++
++class TestHyundaiG4(HyundaiG4Base):
++  """G4 (PROPOSED (2*)): see the block comment above; one test per (case, copy A / copy B / control)"""
++
++  def test_g4_case_inventory(self):
++    # R1's list: one field per family (FCA11 latches, roll-cut, LKAS park, pedal-fault run, pause/resume debounce,
++    # cancel-episode counters) + one SafetySetup flag + a fwd-only field + the D-TX slot; struct-only cases for (iii)
++    self.assertEqual(9, len(G4_CASES))
++    self.assertEqual(set(G4_CASES) | set(G4_STRUCT_ONLY), set(G4_CONTROL_VERDICT))
++    self.assertEqual(1, sum(1 for c in G4_CASES.values() if c[0].startswith("setup.")))
++    self.assertIn("pending_tx.pending", [c[0] for c in G4_CASES.values()])
++    for path, byte, _, _ in list(G4_CASES.values()) + list(G4_STRUCT_ONLY.values()):
++      self.assertLess(copy_offset(path) + byte, ffi.sizeof("SafetyCopy"))
++
++  @unittest.expectedFailure
++  def test_g4_ii_camera_forwarded_after_the_fault(self):
++    """(ii)'s forwarding clause: after the fault the camera's 0x38D (and in the park test the camera's 0x340) must be
++    forwarded within 100 ms of the last TX the copies counted as ours (the last ENGINE-accepted one, or the detecting
++    frame when copy A's rule accepted it). SPEC GAP on this branch (S2B2-REPORT 'Spec deviations'): with (a) + (b)
++    exactly as specified, the copies' rules keep accepting the host frames the engine refuses and re-stamp their
++    ts_tx, so the dynamic block holds while the host streams. Passes with the EXPERIMENTAL option-A commit
++    (branch sync/b8-s2b2-2star-optA), not adopted"""
++    self.maxDiff = None
++    failures = []
++    for name in list(G4_CASES) + list(G4_STRUCT_ONLY):
++      for copy in ("a", "b"):
++        self.setUp()
++        r = self.g4_run(name, copy)
++        self._clear_fault()
++        # the dynamically blocked camera frame of the mode (outside the park test LKAS11 is statically blocked while
++        # the relay intercepts, by design); the detecting TX counts when it is that frame (copy A may have accepted it)
++        addr = 0x340 if r["ctx"]["mode"] == "park" else 0x38D
++        t_ref = max(self.last_acc.get(addr, 0), r["t_det"] if r["kind"] == "tx" else 0)
++        late = [t - t_ref for phase, t, a, v in r["post"]["fwd"] if phase == 1 and a == addr and t > t_ref + 100_000 and v != 0]
++        if late:
++          failures.append((name, copy, hex(addr), f"still blocked {late[0] / 1000:.1f} ms after the last TX ours"))
++    self.assertEqual([], failures)
++
++
++for _name in list(G4_CASES) + list(G4_STRUCT_ONLY):
++  for _copy in ("a", "b", None):
++    setattr(TestHyundaiG4, f"test_g4_{_name}_{'control' if _copy is None else 'copy_' + _copy}", _g4_make(_name, _copy))
++
++
+ if __name__ == "__main__":
+   unittest.main()

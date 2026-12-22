@@ -69,7 +69,7 @@ def _fake_map_data(road_name, road_type, gps_ok):
       return road_type
 
   fake = FakeMapData()
-  fake.sm['liveLocationKalman'].gpsOK = gps_ok
+  fake.sm['gpsLocationSP'].gpsOK = gps_ok  # B8 sync: upstream's BaseMapData reads gpsLocationSP (LLK removed, #2112)
   return fake
 
 

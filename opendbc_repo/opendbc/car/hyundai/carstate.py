@@ -229,7 +229,7 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     if self.CP.openpilotLongitudinalControl:
       ret.cruiseState.available = self.get_main_cruise(ret)
 
-    CarStateExt.update(self, ret, ret_sp, can_parsers, speed_conv)
+    CarStateExt.update_ext(self, ret, ret_sp, can_parsers, speed_conv)
 
     ret.blockPcmEnable = not self.recent_button_interaction()
 
@@ -382,7 +382,7 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
       # pedal's rate so a dead pedal times out -> canValid=False (CarInterfaceBase ANDs every parser).
       # Only the active ID dialect's sensor (0x201 GAS_SENSOR or remapped 0x701 GAS_SENSOR_R) is subscribed.
       parsers[GAS_INTERCEPTOR_BUS_KEY] = CANParser(GAS_INTERCEPTOR_DBC, [(get_interceptor_ids(CP_SP).sensor_msg, 50)], 0)
-    if CP_SP.fca11Brake or CP_SP.fca11Shadow:   # 0045: the Shadow V3 core reads the camera frame too (parser only, RX)
+    if CP_SP.fca11Brake:
       # fork: production FCA11 long braking mirrors the camera's byte-exact 0x38D, so the bus-2 parser must keep the
       # freshest RAW frame (not just decoded signals). Opt-in; empty set = zero cost in the hot loop.
       parsers[Bus.cam].capture_addrs.add(FCA11_ADDR)

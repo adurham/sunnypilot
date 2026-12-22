@@ -32,10 +32,10 @@ identical pre-existing set (78 x test_ignore_frequency_check, F3/F5 FCA11-long).
 Touches safety/ -> firmware bytes change -> REFLASH required.
 
 diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
-index ed954e6..10872e4 100644
+index 8c4a5610b3bef19a799e290f19ec543da59557f7..d7655dfbf4785ce6e0c6cfb6418dbfadd268e845 100644
 --- a/opendbc/safety/modes/hyundai.h
 +++ b/opendbc/safety/modes/hyundai.h
-@@ -164,6 +164,29 @@ static bool hyundai_legacy = false;
+@@ -170,6 +170,29 @@ static const CanMsg HYUNDAI_TX_MSGS[] = {
  #define HYUNDAI_FCA11_LONG_TX_STALE_US 100000U
  #define HYUNDAI_FCA11_LONG_GEAR_D 5U  // LVR12 CF_Lvr_Gear: 5 = D (same decode as the rolling window)
  
@@ -65,7 +65,7 @@ index ed954e6..10872e4 100644
  // *** 0053: NON-LATCHING camera hand-back (owner policy 2026-10-21) ***
  // "A camera WARNING must not stop openpilot braking. If the camera starts sending actual BRAKE messages, hand back -
  // but do not latch until the next ignition: when the camera stops braking, openpilot resumes."
-@@ -194,6 +217,7 @@ static bool hyundai_fca11_long_cut;         // LATCHED (pedal fault only since 0
+@@ -200,6 +223,7 @@ static bool hyundai_fca11_long_cut;         // LATCHED (pedal fault only since 0
  static uint32_t hyundai_fca11_long_seen;    // HYUNDAI_LONG_SEEN_* bits
  static bool hyundai_fca11_long_gear_d;
  static uint32_t hyundai_fca11_long_speed_min;  // raw, slowest wheel
@@ -73,7 +73,7 @@ index ed954e6..10872e4 100644
  static uint32_t hyundai_fca11_long_ts_speed;
  static uint32_t hyundai_fca11_long_ts_gear;
  static uint32_t hyundai_fca11_long_ts_brake;
-@@ -290,6 +314,7 @@ static void hyundai_fca11_long_reset(void) {
+@@ -296,6 +320,7 @@ static void hyundai_fca11_long_reset(void) {
    hyundai_fca11_long_seen = 0U;
    hyundai_fca11_long_gear_d = false;
    hyundai_fca11_long_speed_min = 0U;
@@ -81,7 +81,7 @@ index ed954e6..10872e4 100644
    hyundai_fca11_long_ts_speed = 0U;
    hyundai_fca11_long_ts_gear = 0U;
    hyundai_fca11_long_ts_brake = 0U;
-@@ -333,6 +358,7 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+@@ -339,6 +364,7 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
        uint32_t rl = GET_BYTES_LE(msg, 4, 2) & 0x3FFFU;
        uint32_t rr = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
        hyundai_fca11_long_speed_min = SAFETY_MIN(SAFETY_MIN(fl, fr), SAFETY_MIN(rl, rr));
@@ -89,7 +89,7 @@ index ed954e6..10872e4 100644
        hyundai_fca11_long_ts_speed = ts;
        hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_SPEED;
      }
-@@ -1095,7 +1121,8 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+@@ -1098,7 +1124,8 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
        //     CF_VSM_Prefill (bit 0), CF_VSM_Warn = 3 (bits 3-4), FCA_CmdAct (bit 20), CF_VSM_DecCmdAct = 0;
        //   * PASSIVE: the camera's own idle shape (all brake fields 0, Warn = 0) - the clean release/hand-back frame,
        //     byte-identical to what the ESC sees from the camera every idle frame.
@@ -99,7 +99,7 @@ index ed954e6..10872e4 100644
        // Warn 1/2 (never a shape this car answered), Warn 3 on a passive frame (a warning we have no reason to send),
        // any ACTUATION outside the window / after a cut / while the camera owns FCA11 / from a host
        // that has gone silent past HOST_HB_TIMEOUT_US (0038 liveness watchdog). 0040: there is NO speed floor any more
-@@ -1113,8 +1140,23 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+@@ -1116,8 +1143,23 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
        }
  
        bool violation = (CR_VSM_DecCmd > HYUNDAI_FCA11_LONG_MAX_DEC);
@@ -126,10 +126,10 @@ index ed954e6..10872e4 100644
        violation |= actuation ? (CF_VSM_Warn != 3) : (CF_VSM_Warn != 0);
        // 0053: while the camera is BRAKING (braking-class frame within the last HYUNDAI_FCA11_CAM_QUIET_FRAMES camera
 diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
-index 27013a8..0133a45 100755
+index 067b722a6fe540b5ea7aeaa97af67421e1e4ec71..2fe1175ad56fa751375dc507291e8d2aa764af88 100755
 --- a/opendbc/safety/tests/test_hyundai.py
 +++ b/opendbc/safety/tests/test_hyundai.py
-@@ -2797,12 +2797,155 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -2776,12 +2776,155 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
      self.assertEqual(self.DEC_CAP, HYUNDAI_FCA11_LONG_MAX_DEC)
  
    def test_hba_stopreq_dec_cmd_act_blocked(self):

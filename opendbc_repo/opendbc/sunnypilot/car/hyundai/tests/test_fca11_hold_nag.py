@@ -70,22 +70,18 @@ def _cp_sp(fca11=True):
 #   HyundaiPedalDeliveryLaw=1    -> pedalDeliveryLaw
 #   HyundaiGasRiseLag=1          -> gasRiseLag
 #   HyundaiGasInterceptor=1      -> enableGasInterceptor
-#   HyundaiFca11Shadow=0         -> fca11Shadow          (OFF)
 # (the 0034 stop-hold clutch pair is retired - patch 0044 - so its key is no longer read or set here)
 # The countdown proofs used to be built with `_cp_sp()` (Brake + interceptor only), which leaves the CONTINUOUS brake
 # law OFF - so they measured a configuration the car does not run. Everything that says "deployed" below uses this.
 DEPLOYED_ON = ("fca11Brake", "fca11AffineGain", "fca11DynamicBrakes", "pedalDeliveryLaw", "gasRiseLag",
                "enableGasInterceptor")
-DEPLOYED_OFF = ("fca11Shadow",)
 
 
 def _cp_sp_deployed():
-  """CarParamsSP exactly as the car builds it (see DEPLOYED_ON / DEPLOYED_OFF)."""
+  """CarParamsSP exactly as the car builds it (see DEPLOYED_ON)."""
   cp_sp = structs.CarParamsSP()
   for name in DEPLOYED_ON:
     setattr(cp_sp, name, True)
-  for name in DEPLOYED_OFF:
-    setattr(cp_sp, name, False)
   return cp_sp
 
 
@@ -95,8 +91,8 @@ def _assert_deployed(brake):
   The instance attributes are the law's own resolution of CP_SP (Fca11LongBrake.__init__), so this catches a
   mis-built struct rather than re-asserting the fields back at itself. Measured on this tree:
     cont_law      True   <- FCA11_CONT_ENABLED and shape_track (the continuous law the car runs)
-    shape_track   True   <- affine_gain AND fca11DynamicBrakes AND not shadow/core
-    affine_gain   True   <- fca11AffineGain AND fca11Brake AND not shadow
+    shape_track   True   <- affine_gain AND fca11DynamicBrakes
+    affine_gain   True   <- fca11AffineGain AND fca11Brake
     feel          False  <- the 0049 feel layer is OLD-LAW-instance only (`and not self.affine_gain`)
     dynamic_brakes False <- scoped to the feel path, so it is False on the shaped/continuous instance even with
                             CP_SP.fca11DynamicBrakes True. The release RAMP is a feel-path feature and therefore
@@ -104,9 +100,8 @@ def _assert_deployed(brake):
   """
   assert brake.enabled, "deployed config must actuate (fca11Brake AND the gas interceptor)"
   assert brake.affine_gain, "deployed config must resolve affine_gain"
-  assert brake.shape_track, "deployed config must resolve shape_track (affine AND fca11DynamicBrakes AND not shadow)"
+  assert brake.shape_track, "deployed config must resolve shape_track (affine AND fca11DynamicBrakes)"
   assert brake.cont_law, "deployed config must resolve cont_law - the continuous brake law the car runs"
-  assert not brake.shadow, "the car runs Shadow OFF"
   assert not brake.feel, "affine_gain supersedes the feel layer - feel must be False on the deployed instance"
   assert not brake.dynamic_brakes, "the release ramp is feel-path only: dynamic_brakes is False on the shaped instance"
   assert not brake.standstill_hold, "standstill_hold is feel-path only"
@@ -607,7 +602,7 @@ class TestDeployedConfig(unittest.TestCase):
 
   def test_config_resolves_the_continuous_law_and_not_the_brake_only_arm(self):
     dep = fl.Fca11LongBrake(structs.CarParams(), _cp_sp_deployed())
-    _assert_deployed(dep)          # cont_law/shape_track/affine_gain True; feel/dynamic_brakes/shadow False
+    _assert_deployed(dep)          # cont_law/shape_track/affine_gain True; feel/dynamic_brakes False
     bo = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
     _assert_brake_only(bo)         # feel True; affine/cont_law False
     # the two arms really are different laws, not a relabelled struct

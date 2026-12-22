@@ -1,8 +1,8 @@
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index d5bec360..9d799a18 100644
+index 9e552aca8493d7f41074913779e32285284bd72e..c41a85c0818882604471e3f7315ec8631fadae8d 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
-@@ -89,6 +89,12 @@ class CarParamsSP:
+@@ -93,6 +93,12 @@ class CarParamsSP:
    # latches, fail-closed). Written ONLY by setup_interfaces; read once by the car layer and mirrored into the panda's
    # safetyParam bits PEDAL_FAULT_GRACE / PEDAL_FAULT_FRAMES. Coupled with custom.capnp CarParamsSP @13.
    fca11PedalGuard: int = auto_field()
@@ -16,7 +16,7 @@ index d5bec360..9d799a18 100644
    neuralNetworkLateralControl: 'CarParamsSP.NeuralNetworkLateralControl' = field(default_factory=lambda: CarParamsSP.NeuralNetworkLateralControl())
  
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 9fef2b9b..6d041c2a 100644
+index 9fef2b9b45db1db9181c5b60d8266449344ffbb6..6d041c2a5e927f82532e4feff902b598a75eff66 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -1239,6 +1239,41 @@ FCA11_CONT_TRIM_ENABLED = True
@@ -269,7 +269,7 @@ index 9fef2b9b..6d041c2a 100644
  
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_standstill_clamp.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_standstill_clamp.py
 new file mode 100644
-index 00000000..9f35bc7e
+index 0000000000000000000000000000000000000000..9f35bc7effd4b38f1f3f2c53605a93c18ff65c15
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_standstill_clamp.py
 @@ -0,0 +1,567 @@
@@ -841,10 +841,10 @@ index 00000000..9f35bc7e
 +if __name__ == "__main__":
 +  unittest.main()
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index d35896de..2b407f9c 100644
+index 31c06877926939033925e88220fdf67faed37940..4e05d7257536b8ac0ed9eab7023be1c5fc1d4946 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
-@@ -222,6 +222,15 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -234,6 +234,15 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # armed). Read at CarParams build time => a toggle takes effect at the NEXT ignition. OFF = byte for byte deployed.
    if _param_truthy(params_dict.get("HyundaiGasRiseLag")):
      CP_SP.gasRiseLag = True

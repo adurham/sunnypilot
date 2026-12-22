@@ -487,14 +487,14 @@ class TestCarStateRpm:
 
   @pytest.mark.parametrize("flag", [False, True])
   def test_update_reads_rpm_only_with_the_lane_on(self, flag):
-    # through CarStateExt.update itself (the per-frame entry): a valid TCU_DCT13 rpm on the bus is read with the lane's
+    # through CarStateExt.update_ext itself (the per-frame entry): a valid TCU_DCT13 rpm on the bus is read with the lane's
     # flag ON and never with it OFF (the OFF car layer must not even parse the gear term's input)
     cp_sp = structs.CarParamsSP()
     cp_sp.enableGasInterceptor = True
     cp_sp.cruiseDeliveryMap = flag
     ext = CarStateExt(structs.CarParams(), cp_sp)
     p = _AnyParser({"TCU_DCT13": {"Cluster_Engine_RPM": [2000.]}})
-    ext.update(structs.CarState(), structs.CarStateSP(), collections.defaultdict(lambda: p), 1.0)
+    ext.update_ext(structs.CarState(), structs.CarStateSP(), collections.defaultdict(lambda: p), 1.0)
     assert ext.engine_rpm == (2000. if flag else None)
 
 

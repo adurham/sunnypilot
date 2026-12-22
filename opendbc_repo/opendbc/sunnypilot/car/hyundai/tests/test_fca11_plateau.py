@@ -164,28 +164,6 @@ class TestPlateauEpisodeRecord(unittest.TestCase):
       self.assertEqual(1, len(recs))
       self.assertNotIn(26, [p["lsb"] for p in recs[0]["plateaus"]])
 
-  def test_shadow_instance_episode_log_carries_plateaus(self):
-    """In Shadow the wire instance (OLD-LAW) writes the SAME episodes.jsonl through the same _log_tick, so it carries the
-    plateaus too; the V3 core's episode log stays disabled, and no extra file appears (FCA11_LOG_DIR is the one dir
-    both the episode log and the shadow stream resolve to)."""
-    cp_sp = _cp_sp()
-    cp_sp.fca11Shadow = True
-    with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"FCA11_LOG_DIR": d}):
-      dr = _Drive(d, cp_sp)
-      self.assertTrue(dr.b.shadow)
-      self.assertFalse(dr.b._shadow_v3.log.enabled)
-      for _ in range(300):
-        dr.run(1, -3.0, v_ego=20.0, a_ego=-1.9)
-        dr.b.v3_post_send()
-      dr.run(2, 0.5, v_ego=20.0, brake=True)
-      dr.b.v3_post_send()
-      recs = dr.records()
-      self.assertEqual(1, len(recs))
-      self.assertEqual([26], [p["lsb"] for p in recs[0]["plateaus"]])
-      self.assertEqual(-1.9, recs[0]["plateaus"][0]["a_mss2"])
-      # exactly the two pre-existing streams: the episode log and the shadow trace - no new plateau file
-      self.assertEqual({"episodes.jsonl", "fca11-shadow.jsonl"}, set(os.listdir(d)))
-
 
 def _identity_stream(make_log):
   """A 3 s urgent 26 LSB hold at 20 m/s, then the 600-frame identity scenario from test_fca11_long; returns raw frames."""

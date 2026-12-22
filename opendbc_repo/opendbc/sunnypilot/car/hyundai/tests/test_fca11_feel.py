@@ -143,20 +143,6 @@ class TestFeelScope(unittest.TestCase):
       off = fl.Fca11LongBrake(structs.CarParams(), structs.CarParamsSP(fca11Brake=False, enableGasInterceptor=True))
     self.assertFalse(off.feel)
 
-  def test_shadow_v3_core_never_runs_feel_and_old_law_does(self):
-    import os
-    import tempfile
-    from unittest import mock
-    with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"FCA11_LOG_DIR": d}):
-      with _FeelSwitch(True):
-        cp_sp = structs.CarParamsSP(fca11Brake=True, enableGasInterceptor=True, fca11Shadow=True)
-        b = fl.Fca11LongBrake(structs.CarParams(), cp_sp)
-      self.assertTrue(b.shadow)
-      self.assertTrue(b.feel, "the actuating OLD-LAW instance runs the feel layer")
-      core = b._shadow_v3
-      assert core is not None
-      self.assertFalse(core.feel, "the V3 core is the frozen shaping law")
-
   def test_feel_disabled_is_byte_identical_to_pre_0049(self):
     """FCA11_FEEL_ENABLED False must reproduce the pre-0049 law - pinned against the deployed sequence shape."""
     b = _brake(False)

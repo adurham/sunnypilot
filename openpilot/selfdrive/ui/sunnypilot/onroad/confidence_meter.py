@@ -25,7 +25,7 @@ Meaning, unchanged from mici:
 """
 import math
 
-import pyray as rl
+import raylib_nb as rl  # B8 sync: upstream moved the UI from pyray to raylib_nb (no pyray importer left upstream)
 
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiState

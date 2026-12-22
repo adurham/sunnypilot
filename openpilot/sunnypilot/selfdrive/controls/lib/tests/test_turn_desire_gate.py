@@ -295,7 +295,8 @@ def test_desire_helper_feeds_the_model_the_gated_desire():
   fr += [(2.0, False, True, GO)] * 40
   out = _dh_run(dh, fr)
   stop = out[32:132]
-  assert all(d == TL for d, _, _ in stop)                    # B5's desire is unchanged
+  # DH.desire is upstream's: turnLeft with a one-frame gap every turn_repulse (98) frames (its re-pulse, sync 7875c7bb3a)
+  assert [i for i, (d, _, _) in enumerate(stop) if d != TL] == [dh.turn_repulse - 1]
   assert all(m == NONE and t == N for _, m, t in stop)       # the model and laneTurnDirection get nothing at the stop
   assert _rising([m for _, m, _ in out], TL) == [132 + tdg.OPEN_CONFIRM_FRAMES - 1]
   assert _rising([t for _, _, t in out], L) == [132 + tdg.OPEN_CONFIRM_FRAMES - 1]

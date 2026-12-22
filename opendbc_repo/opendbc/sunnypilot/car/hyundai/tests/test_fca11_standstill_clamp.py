@@ -4,7 +4,7 @@ At a stop the continuous law's standstill hold reaches its 30 steps at the panda
 2 m/s^3 slew. Every assertion below is stated in INPUT terms (what the car and the planner did), not in the clamp's own
 state, and the property test is run against two deliberately broken variants that must FAIL it (positive controls).
 
-  (a) wiring: setup_interfaces writes the field only with FCA11 braking on and Shadow off; the car layer reads it only on
+  (a) wiring: setup_interfaces writes the field only with FCA11 braking on; the car layer reads it only on
       the continuous-law instance; a CP_SP without the field is OFF
   (b) OFF (field absent / False) is byte-identical to the law without the clamp code path
   (c) ON: identical before the stop, +4 per sent frame to 30 after it, never above 30, never above the last sent + 4
@@ -110,9 +110,6 @@ class TestWiring(unittest.TestCase):
                              fca11StandstillClamp=True)
     self.assertFalse(fl.Fca11LongBrake(structs.CarParams(), cp).ss_clamp)   # FCA11 braking off -> inert
 
-  def test_the_shadow_core_never_carries_it(self):
-    self.assertFalse(fl.Fca11LongBrake(structs.CarParams(), fl._shadow_core_params(), core=True).ss_clamp)
-
   def test_setup_interfaces_writer(self):
     from opendbc.car.car_helpers import interfaces
     from opendbc.car.hyundai.values import CAR
@@ -137,8 +134,6 @@ class TestWiring(unittest.TestCase):
     self.assertFalse(written([{"HyundaiFca11Brake": True}, {"HyundaiFca11StandstillClamp": None}]))   # stale libparams
     self.assertFalse(written([{"HyundaiFca11Brake": True}, {"HyundaiFca11StandstillClamp": "junk"}]))
     self.assertFalse(written([{"HyundaiFca11Brake": False}, {"HyundaiFca11StandstillClamp": True}]))
-    self.assertFalse(written([{"HyundaiFca11Brake": True}, {"HyundaiFca11Shadow": True},
-                              {"HyundaiFca11StandstillClamp": True}]))
 
 
 # ---------------------------------------------------------------------------------------------------------------------

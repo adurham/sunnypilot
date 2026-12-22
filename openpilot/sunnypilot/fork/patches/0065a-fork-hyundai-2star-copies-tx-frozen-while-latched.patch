@@ -1,0 +1,74 @@
+0065a fork hyundai: (2*) while the redundancy fault is latched, safety_tx_hook does not run the copies' TX rules, so the
+dynamic camera forwarding blocks (0x38D FCA11) lapse even while the host keeps streaming. Applies on top of 0065.
+PHASE 2 GROUP - WORKING ASSUMPTION (see 0065, PHASE2.list). Review R3 approved it and the PM ruled option A ADOPTED (no
+longer experimental). Series S2C (2026-12-08): diff body byte-identical to the reviewed
+s2b2/series-proposal/experimental/0065a-EXPERIMENTAL-fork-hyundai-2star-copies-tx-frozen-while-latched.patch (= git diff 4867f3dd4e4780da658c2360a0340510ea13541b 06d319fe93ed21ae9132981376a789954f2d43ba).
+Generated as: git diff --binary --full-index 26d2b796ccded7535bb3634120d315838cee71d7 b586a738cf9aff94ad5647601895a772e8a6316f
+  (opendbc branch sync/b8-s2c-series; result tree dedf6aab02f8b3415086ec22cb1f895f398266a7; commit signed, see git log)
+
+diff --git a/opendbc/safety/safety.h b/opendbc/safety/safety.h
+index 0501e947ac20e178b94fcc180c5d21b379a830fe..ed204793ca7a6f2f923bfc2d673abd32a3375be4 100644
+--- a/opendbc/safety/safety.h
++++ b/opendbc/safety/safety.h
+@@ -432,11 +432,19 @@ bool safety_rx_hook(const CANPacket_t *msg) {
+ 
+ bool safety_tx_hook(CANPacket_t *msg) {
+   safety_ts = microsecond_timer_get();
+-  current_copy = &safety_b;
+-  bool allowed_b = tx_hook_copy(msg);
+-  current_copy = &safety_a;
+-  bool allowed = tx_hook_copy(msg);
+-  (void)safety_redundancy_check(allowed == allowed_b);
++  // sunnypilot fork (EXPERIMENTAL option A, lane S2B2, NOT in the (2*) spec, needs the spec owner): once the copies have
++  // disagreed, the copies' TX rules no longer run at all. Otherwise they keep judging the host frames the engine
++  // refuses as acceptable and re-stamp their "our frame was sent" times, so the dynamic forwarding blocks (the camera's
++  // 0x38D / the park test's 0x340) never lapse while the host streams. Same return value; fwd untouched.
++  bool allowed_b = false;
++  bool allowed = false;
++  if (!safety_redundancy_fault) {
++    current_copy = &safety_b;
++    allowed_b = tx_hook_copy(msg);
++    current_copy = &safety_a;
++    allowed = tx_hook_copy(msg);
++    (void)safety_redundancy_check(allowed == allowed_b);
++  }
+   // sunnypilot fork (PROPOSED (2*), lane S2B2, D-G4): fail closed. Sent only if BOTH copies allow it, and nothing is
+   // sent once the copies have disagreed (latched until the panda resets; the panda leaves the car mode for SILENT at
+   // its next 1 Hz tick). Forwarding keeps copy A's verdict: never cut the camera off while the relay intercepts.
+diff --git a/opendbc/safety/tests/test_hyundai_dual.py b/opendbc/safety/tests/test_hyundai_dual.py
+index 09ee0a3f0d8f3efc2dca8fb732862a13b8fb4a80..0260bcdebfc4182323cd15c04efe98a156e9d27d 100644
+--- a/opendbc/safety/tests/test_hyundai_dual.py
++++ b/opendbc/safety/tests/test_hyundai_dual.py
+@@ -598,13 +598,12 @@ class TestHyundaiDualStepBase(HyundaiDualBase):
+     self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
+     self._clear_fault()
+ 
+-  @unittest.expectedFailure
+   def test_2star_camera_forwarded_within_100ms_while_host_streams(self):
+     """SPEC GAP (S2B2-REPORT 'Spec deviations'): R1's acceptance test wants the camera's 0x38D forwarded within 100 ms
+     of the last ACCEPTED TX. With (a) + (b) exactly as specified the copies' 0x38D rule still runs on the host frames the
+     engine refuses, judges them acceptable and re-stamps hyundai_fca11_long_ts_tx, so the dynamic block holds for as
+-    long as the host streams (on the car: until the panda goes SILENT at the next 1 Hz tick). Expected to fail here;
+-    passes with the EXPERIMENTAL option-A commit (branch sync/b8-s2b2-2star-optA), not adopted"""
++    long as the host streams (on the car: until the panda goes SILENT at the next 1 Hz tick). EXPERIMENTAL option A
++    (this branch): while latched the copies' TX rules do not run, so the block lapses; passes here"""
+     t_acc = self._2star_latched_stream(host_frames=8)
+     self.safety.set_timer(t_acc + 8 * 20_000 + 1000)                    # > 100 ms after the last ACCEPTED 0x38D
+     fwd = self.safety.safety_fwd_hook(2, 0x38D)
+@@ -1099,14 +1098,11 @@ class TestHyundaiG4(HyundaiG4Base):
+     for path, byte, _, _ in list(G4_CASES.values()) + list(G4_STRUCT_ONLY.values()):
+       self.assertLess(copy_offset(path) + byte, ffi.sizeof("SafetyCopy"))
+ 
+-  @unittest.expectedFailure
+   def test_g4_ii_camera_forwarded_after_the_fault(self):
+     """(ii)'s forwarding clause: after the fault the camera's 0x38D (and in the park test the camera's 0x340) must be
+     forwarded within 100 ms of the last TX the copies counted as ours (the last ENGINE-accepted one, or the detecting
+-    frame when copy A's rule accepted it). SPEC GAP on this branch (S2B2-REPORT 'Spec deviations'): with (a) + (b)
+-    exactly as specified, the copies' rules keep accepting the host frames the engine refuses and re-stamp their
+-    ts_tx, so the dynamic block holds while the host streams. Passes with the EXPERIMENTAL option-A commit
+-    (branch sync/b8-s2b2-2star-optA), not adopted"""
++    frame when copy A's rule accepted it). SPEC GAP on the main branch (S2B2-REPORT 'Spec deviations'); with the
++    EXPERIMENTAL option A (this branch: the copies' TX rules do not run while latched) it holds in every case"""
+     self.maxDiff = None
+     failures = []
+     for name in list(G4_CASES) + list(G4_STRUCT_ONLY):

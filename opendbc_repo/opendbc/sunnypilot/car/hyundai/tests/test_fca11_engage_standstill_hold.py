@@ -317,7 +317,6 @@ class TestWiring(unittest.TestCase):
     self.assertFalse(_brake(aff=False).eh_on)                         # no shaping -> feel/old law -> inert
     self.assertFalse(_brake(dyn=False).eh_on)                         # no DynamicBrakes -> no continuous law -> inert
     self.assertFalse(_brake(brake=False).eh_on)                       # FCA11 braking off -> inert
-    self.assertFalse(fl.Fca11LongBrake(structs.CarParams(), fl._shadow_core_params(), core=True).eh_on)
 
   def test_the_kill_file_and_the_build_switch(self):
     self.assertFalse(_brake(eh=False).eh_on)
@@ -1719,9 +1718,8 @@ class TestLog(unittest.TestCase):
       _brake()
     self.assertIn("OFF: build switch False", _floor_lines(info)[-1])
     with unittest.mock.patch.object(fl.carlog, "info") as info:
-      fl.Fca11LongBrake(structs.CarParams(), fl._shadow_core_params(), core=True)
       _brake(aff=False)
-    self.assertEqual(_floor_lines(info), [])                        # no floor on those instances: no line
+    self.assertEqual(_floor_lines(info), [])                        # no floor on that instance: no line
 
   def test_each_ended_engagement_is_logged_with_its_numbers(self):
     with unittest.mock.patch.object(fl.carlog, "info") as info:

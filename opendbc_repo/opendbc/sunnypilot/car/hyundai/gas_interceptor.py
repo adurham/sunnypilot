@@ -1578,9 +1578,3 @@ class GasInterceptorCarController:
     # Set on every call (including the inactive frames that reset the episode), after all command paths above.
     self._was_active = active
     return can_sends
-
-  def fca11_post_send(self) -> None:
-    """0045 FCA11 Shadow: compute + log V3 for the frame create_gas_command just returned. Called by the superproject
-    card.py AFTER sendcan is published (so V3 can never delay or alter the OLD-LAW frame on the wire). No-op unless
-    Shadow; never raises (Fca11LongBrake.v3_post_send catches + logs every V3 failure)."""
-    self.fca11_brake.v3_post_send()
