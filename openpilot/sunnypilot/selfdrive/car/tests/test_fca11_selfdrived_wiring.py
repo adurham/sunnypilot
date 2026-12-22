@@ -25,7 +25,7 @@ import inspect
 import pytest
 
 from opendbc.car.structs import car
-from openpilot.cereal import custom
+from openpilot.cereal import custom, log
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.selfdrived import selfdrived as selfdrived_mod
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
@@ -41,6 +41,8 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
 EventNameSP = custom.OnroadEventSP.EventName
 AudibleAlert = car.CarControl.HUDControl.AudibleAlert
+# sync 7875c7bb3a: upstream split the log enum's warningImmediate; the fork's urgent brake alerts keep the sound they had
+BRAKE_FAILED_SOUND = log.SelfdriveState.AudibleAlert.warningImmediateUser   # dm_critical.wav
 ALT_MADS = 1 << 10   # ALTERNATIVE_EXPERIENCE.ENABLE_MADS (sunnypilot)
 TAKEOVER = {True: "TAKE CONTROL OF SPEED", False: "TAKE CONTROL IMMEDIATELY"}
 BANNER = "FCA11 Braking Unavailable"
@@ -155,7 +157,7 @@ def test_a_latch_during_a_gas_override_sounds_the_takeover(monkeypatch, name, ov
   assert out["dropped"], f"[{name}] the takeover must be raised on the drop frame: {out}"
   mads_on = bool(overrides is None or overrides.get("Mads", True))
   assert out["text1"] == TAKEOVER[mads_on], f"[{name}] the takeover is on screen: {out}"
-  assert out["sound"] == AudibleAlert.warningImmediate, f"[{name}] and it is audible: {out}"
+  assert out["sound"] == BRAKE_FAILED_SOUND, f"[{name}] and it is audible: {out}"
   if mads_on:
     assert not out["pcm_disable_left"], "MADS stripped pcmDisable (no disengage chime) - the takeover is the sound"
   assert out["mads"] == lateral_before, f"[{name}] lateral is untouched by the drop: {out}"
@@ -195,7 +197,7 @@ def test_b_lateral_only_driving_never_sounds_the_takeover(monkeypatch, uem):
   assert out["mads"] and not out["enabled"], f"control: lateral only: {out}"
   for _ in range(450):
     out = s.step(latched=True)
-    assert not out["dropped"] and out["sound"] != AudibleAlert.warningImmediate, out
+    assert not out["dropped"] and out["sound"] != BRAKE_FAILED_SOUND, out
     assert not out["enabled"] and out["mads"], out
   assert out["banner"] and out["text1"] == BANNER
   assert all(la is False for la, _ in s.calls), "the car layer was told long is not engaged on every frame"
@@ -214,7 +216,7 @@ def test_c_the_takeover_lasts_4s_and_is_audible_under_mads(monkeypatch, gas):
     shown.append(s.step(latched=True))
   take = [i for i, o in enumerate(shown) if o["text1"] == TAKEOVER[True]]
   assert take[0] == 0 and take == list(range(take[-1] + 1)) and take[-1] >= 399, f"{take[:3]}..{take[-3:]}"
-  assert {shown[i]["sound"] for i in take} == {AudibleAlert.warningImmediate}
+  assert {shown[i]["sound"] for i in take} == {BRAKE_FAILED_SOUND}
   assert not any(o["pcm_disable_left"] for o in shown), "MADS strips pcmDisable on every latched frame"
   assert shown[-1]["text1"] == BANNER and shown[-1]["mads"]
 
@@ -291,7 +293,7 @@ def test_with_lateral_not_engaged_the_takeover_promises_no_steering(monkeypatch)
   out = _engage_long(s)
   assert out["mads"] is False, f"control: lateral is not engaged: {out}"
   out = s.step(latched=True)
-  assert out["dropped"] and out["sound"] == AudibleAlert.warningImmediate, out
+  assert out["dropped"] and out["sound"] == BRAKE_FAILED_SOUND, out
   a = s.d.AM.current_alert
   assert (a.alert_text_1, a.alert_text_2) == ("TAKE CONTROL OF SPEED", "FCA11 braking failed: speed control is off")
 
@@ -301,4 +303,4 @@ def test_unlatched_control_engages_and_the_override_is_silent_of_alerts(monkeypa
   s = Sd(monkeypatch)
   _engage_long(s)
   out = _gas_override(s, frames=50)
-  assert not out["dropped"] and not out["banner"] and out["sound"] != AudibleAlert.warningImmediate
+  assert not out["dropped"] and not out["banner"] and out["sound"] != BRAKE_FAILED_SOUND

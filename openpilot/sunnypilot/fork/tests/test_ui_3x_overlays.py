@@ -134,7 +134,7 @@ class TestStoppedCircle(unittest.TestCase):
     self.sm = SM(carState=self.still, selfdriveState=self.alerts["none"], longitudinalPlanSP=reader("longitudinalPlanSP"))
     self.rl, self.gui = _RlRecorder(mod.rl), _GuiStub(self.FPS)
     for target, name, value in (
-        (ui_state, "sm", self.sm), (ui_state, "started", True), (ui_state, "started_frame", 0),
+        (ui_state, "sm", self.sm), (ui_state, "started", True), (ui_state, "_started_frame", 0),
         (ui_state, "standstill_timer", True), (ui_state, "developer_ui", DeveloperUiState.OFF),
         (mod, "rl", self.rl), (mod, "gui_app", self.gui),
         (mod, "measure_text_cached", lambda _font, text, size, _spacing=0: self.rl.Vector2(len(text) * size / 2, size))):

@@ -311,6 +311,8 @@ def _make_selfdrived(params, cached=True, initialized=True, log_fn=None):
   d.is_ldw_enabled = False
   d.disengage_on_accelerator = False
   d.personality = 0
+  d._personality_param = 0   # upstream: only a CHANGE of the param overrides the live personality
+  d.startup_cruise_checked = True   # upstream: the one-shot "cruise was already on at startup" check is behind us
   d.drive_mode_personality = False
   d.dm_lockout_set = False
   d.dm_uncertain_alerted = False

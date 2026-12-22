@@ -46,9 +46,9 @@ def make_planner(stage, no_close_on=False):
     from openpilot.sunnypilot.fork.no_close import NoCloseCap
     p.no_close = NoCloseCap(params=NoCloseOn())
   if stage is None:
-    p.curve_speed = Removed()
+    p.curve_preview = Removed()
   else:
-    p.curve_speed = cs.CurveSpeedPreview(stage=stage, scc_vision=p.scc.vision)
+    p.curve_preview = cs.CurveSpeedPreview(stage=stage, scc_vision=p.scc.vision)
   return p
 
 
@@ -113,8 +113,8 @@ class TestCurveSpeedThroughPlanner(OpenpilotTestCase):
     frames = approach(27., 260., 1. / 128., 120) + approach(20., 300., 0., 40) + approach(25., 200., 1. / 200., 60, lead=True)
     a_off, a_base, _, off, _ = lockstep(frames, 0, None)
     np.testing.assert_array_equal(a_off, a_base)
-    self.assertFalse(off.curve_speed.enabled)
-    self.assertEqual(off.curve_speed.state, cs.IDLE)        # OFF never steps the state machine
+    self.assertFalse(off.curve_preview.enabled)
+    self.assertEqual(off.curve_preview.state, cs.IDLE)        # OFF never steps the state machine
 
   def test_on_lowers_the_ask_and_never_into_the_gap(self):
     frames = approach(27., 230., 1. / 128., 100)
@@ -125,7 +125,7 @@ class TestCurveSpeedThroughPlanner(OpenpilotTestCase):
     lowered = a_on < a_base - 1e-9
     gap = (a_on > cs.GAP_LO) & (a_on < cs.GAP_HI)
     self.assertFalse(np.any(lowered & gap))                  # every frame this stage set is outside the gap
-    self.assertIn(on.curve_speed.state, (cs.BRAKING, cs.RELEASING, cs.ARMED))
+    self.assertIn(on.curve_preview.state, (cs.BRAKING, cs.RELEASING, cs.ARMED))
 
   def test_stage_sits_after_the_no_close_cap(self):
     """with a lead the no_close cap acts on (a positive model ask held at 0): its decision state (factor, applies -- lead
@@ -147,7 +147,7 @@ class TestCurveSpeedThroughPlanner(OpenpilotTestCase):
       app_b.append(bool(b.no_close.applies))
       out_a.append(float(a.output_a_target))
       out_b.append(float(b.output_a_target))
-      cap = b.curve_speed.output
+      cap = b.curve_preview.output
       self.assertLessEqual(float(b.output_a_target), b._log_post_cap + 1e-9)   # never above the cap's output
       if cap < b._log_post_cap - 1e-9:
         bind.append(True)
@@ -189,18 +189,18 @@ class TestCurveSpeedThroughPlanner(OpenpilotTestCase):
     self.assertEqual(states_off, states_on)
     VS = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
     self.assertIn(int(VS.entering), states_on)
-    self.assertEqual(on.curve_speed.state, cs.IDLE)
+    self.assertEqual(on.curve_preview.state, cs.IDLE)
 
     p = make_planner(1)
     p.scc.vision.params = ParamsOn()
     seen = []
     for kw in approach(25., 230., 1. / 128., 80) + approach(25., 400., 0., 260):
       p.update(planner_sm(**kw))
-      seen.append((p.curve_speed.state, bool(p.scc.vision.enabled), p.curve_speed.sccv_suppress))
+      seen.append((p.curve_preview.state, bool(p.scc.vision.enabled), p.curve_preview.sccv_suppress))
     held = [i for i, (st, _, _) in enumerate(seen) if st in (cs.ARMED, cs.BRAKING, cs.RELEASING, cs.RISE)]
     self.assertTrue(held)
     self.assertTrue(all(not seen[i][1] for i in held if i > held[0]))   # disabled from the frame after the arming
-    self.assertEqual(p.curve_speed.state, cs.IDLE)
+    self.assertEqual(p.curve_preview.state, cs.IDLE)
     self.assertTrue(seen[-1][1] and not seen[-1][2])                     # back after the episode
     # SCC-V is disabled only by the gate (its read lags the stage's decision by one frame) -- after its first param read
     self.assertTrue(all(en or sup or seen[i - 1][2] for i, (_, en, sup) in enumerate(seen) if i >= 2))
@@ -219,4 +219,4 @@ class TestCurveSpeedThroughPlanner(OpenpilotTestCase):
     msg.controlsState.longControlState = LongCtrlState.off
     sm['controlsState'] = msg.controlsState
     on.update(sm)
-    self.assertTrue(math.isinf(on.curve_speed.output))
+    self.assertTrue(math.isinf(on.curve_preview.output))

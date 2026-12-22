@@ -223,7 +223,8 @@ def test_floor_hook_sits_after_boost_and_before_the_stop_commitment():
 
 def test_post_hook_reads_the_debounce_state_before_its_update_and_runs_after_it():
   held = _at("_ls_held_before = self.standstill_launch.held")
-  upd = _at("self.output_should_stop, output_a_target = self.standstill_launch.update(")
+  upd = _at("held_stop, output_a_target = self.standstill_launch.update(")
+  pub = _at("self.stop_hold.should_stop = held_stop")     # what step_post reads back as output_should_stop
   post = _at("if self.launch_style.enabled:\n      self._launch_style_post(_ls_held_before, sm['carState'].standstill,")
   deep = _at("output_a_target_e2e < _ls_e2e_pre_commit, not reset_state)")
-  assert held < upd < post < deep
+  assert held < upd < pub < post < deep

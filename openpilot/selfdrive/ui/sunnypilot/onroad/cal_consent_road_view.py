@@ -58,5 +58,10 @@ class AugmentedRoadViewCal(AugmentedRoadView):
       return
     # Throttled, best-effort file poll; then render inside the camera content area (never over the
     # sidebar or the border). Pure draw calls -- never blocks.
-    self._cal_consent.update()
-    self._cal_consent.render(self._content_rect)
+    # Guarded like the 3X top overlays (AugmentedRoadViewSP._top_overlay_failed): the widget's draw AND its touch
+    # handling run inside render(), and a raise there must skip the prompt for one frame, never end the UI process.
+    try:
+      self._cal_consent.update()
+      self._cal_consent.render(self._content_rect)
+    except Exception:
+      self._top_overlay_failed("cal consent prompt")

@@ -54,9 +54,18 @@ MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+# fork (2026-12-08, lane S2B-5, FORK.md row 186): the panda's safety-redundancy fault bit (log.capnp PandaState.FaultType
+# @30). getattr: a schema without it makes the check inert (logged once) instead of ending selfdrived at import.
+SAFETY_REDUNDANCY_FAULT = getattr(log.PandaState.FaultType, "safetyRedundancy", None)
+SAFETY_REDUNDANCY_MAX_LOGS = 20
 
 
 class SelfdriveD:
+  # fork (S2B-5): class-level defaults, so the check also works on an instance built without __init__ (as tests do)
+  safety_redundancy_fault = False
+  safety_redundancy_errors = 0
+  safety_redundancy_logs = 0
+
   def __init__(self, CP=None, CP_SP=None):
     self.params = Params()
 
@@ -120,6 +129,9 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    # B8 merge: upstream's chestnut_loading/chestnut_active attributes are replaced by the fork's ChestnutCache (self.chestnut,
+    # same reads: once at construction, then every params_thread batch)
+    openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
     car_recognized = self.CP.brand != 'mock'
 
@@ -142,7 +154,7 @@ class SelfdriveD:
     self.events_prev = []
     self.logged_comm_issue = None
     self.not_running_prev = None
-    self.personality = get_sanitize_int_param(
+    self.personality = self._personality_param = get_sanitize_int_param(
       "LongitudinalPersonality",
       min(log.LongitudinalPersonality.schema.enumerants.values()),
       max(log.LongitudinalPersonality.schema.enumerants.values()),
@@ -153,6 +165,7 @@ class SelfdriveD:
     self.drive_mode_personality = dmp.read_enabled(self.params)
     self.drive_mode_result = dmp.UNKNOWN
     self.recalibrating_seen = False
+    self.startup_cruise_checked = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
@@ -184,9 +197,9 @@ class SelfdriveD:
     elif self.CP.secOcRequired and not self.CP.secOcKeyAvailable:
       self.startup_event = EventName.startupNoSecOcKey
 
-    if not car_recognized:
+    set_offroad_alert("Offroad_CarUnrecognized", not car_recognized)
+    if not car_recognized and openpilot_enabled:
       self.events.add(EventName.carUnrecognized, static=True)
-      set_offroad_alert("Offroad_CarUnrecognized", True)
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
 
@@ -199,6 +212,35 @@ class SelfdriveD:
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
 
     self.button_state_tracker = ButtonStateTracker()
+
+  def update_safety_redundancy(self) -> bool:
+    """fork (2026-12-08, lane S2B-5, FORK.md row 186): does any panda's LATEST pandaStates sample carry the safety-redundancy
+    fault? Stateless: recomputed from the current sample on every frame (the panda latches the bit until it is reset), so it
+    holds exactly as long as the panda reports it. A missing or empty faults list reads as no fault. FAIL-CLOSED: any
+    exception reads as a fault (disengage + no entry), is counted and logged (bounded); nothing here raises into selfdrived."""
+    prev = self.safety_redundancy_fault
+    error = None
+    try:
+      if SAFETY_REDUNDANCY_FAULT is None:
+        fault = False
+      else:
+        fault = any(SAFETY_REDUNDANCY_FAULT in ps.faults for ps in self.sm['pandaStates'])
+    except Exception as e:
+      fault = True
+      error = e
+    self.safety_redundancy_fault = fault
+    try:
+      if error is not None:
+        self.safety_redundancy_errors += 1
+      first_inert = SAFETY_REDUNDANCY_FAULT is None and self.safety_redundancy_logs == 0
+      if (error is not None or fault != prev or first_inert) and self.safety_redundancy_logs < SAFETY_REDUNDANCY_MAX_LOGS:
+        self.safety_redundancy_logs += 1
+        cloudlog.event("selfdrived.safety_redundancy", present=fault, previous=prev, frame=int(self.sm.frame),
+                       schema_inert=SAFETY_REDUNDANCY_FAULT is None, errors=self.safety_redundancy_errors,
+                       exception=repr(error) if error is not None else None, error=True)
+    except Exception:
+      pass
+    return fault
 
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
@@ -253,6 +295,12 @@ class SelfdriveD:
       self.events.add(self.startup_event)
       self.startup_event = None
 
+    # fork (2026-12-08, lane S2B-5, FORK.md row 186): the panda's safety-redundancy fault. Checked BEFORE the initialization
+    # gate and outside the 10 s safety-mismatch mute below, so a fault the panda reports from its first sample (e.g. one
+    # latched in an earlier drive without a reboot) blocks engagement from selfdrived's first frame on.
+    if self.update_safety_redundancy():
+      self.events.add(EventName.safetyRedundancyFault)
+
     # Don't add any more events if not initialized
     if not self.initialized:
       self.events.add(EventName.selfdriveInitializing)
@@ -286,6 +334,9 @@ class SelfdriveD:
       if self.sm['driverMonitoringState'].lockout or self.sm['driverMonitoringState'].alwaysOnLockout:
         self.events.add(EventName.tooDistracted)
       # Alerts
+      if self.sm.updated['driverMonitoringState'] and self.sm['driverMonitoringState'].visionPolicyState.alwaysOnSleep.warning and \
+         self.sm['driverMonitoringState'].alertLevel == AlertLevel.none:
+        self.events.add(EventName.sleepWarning)
       vision_dm = self.sm['driverMonitoringState'].activePolicy == MonitoringPolicy.vision
       if self.sm['driverMonitoringState'].alertLevel == AlertLevel.one:
         self.events.add(EventName.driverDistracted1 if vision_dm else EventName.driverUnresponsive1)
@@ -330,6 +381,12 @@ class SelfdriveD:
         (CS.brakePressed and (not self.CS_prev.brakePressed or not CS.standstill)) or \
         (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
         self.events.add(EventName.pedalPressed)
+
+      # Audible alert when stock cruise was already on at startup, since openpilot will cancel it
+      if not self.startup_cruise_checked:
+        self.startup_cruise_checked = True
+        if CS.cruiseState.enabled and not self.events.contains(ET.ENABLE) and not REPLAY:
+          self.events.add(EventName.startupCruiseCanceled)
 
     # Create events for temperature, disk space, and memory
     if self.sm['deviceState'].thermalStatus >= ThermalStatus.overheated:
@@ -433,6 +490,11 @@ class SelfdriveD:
 
       if log.PandaState.FaultType.relayMalfunction in pandaState.faults:
         self.events.add(EventName.relayMalfunction)
+
+    # fork (S2B-5): while the redundancy fault is up its specific alert supersedes the generic mismatch (on (2*) the panda
+    # reports the fault bit and SILENT in the same sample); safetyRedundancyFault carries the same IMMEDIATE_DISABLE + NO_ENTRY
+    if self.safety_redundancy_fault:
+      self.events.remove(EventName.controlsMismatch)
 
     # Handle HW and system malfunctions
     # Order is very intentional here. Be careful when modifying this.
@@ -721,6 +783,7 @@ class SelfdriveD:
       **self.self_report.snapshot(),
     }
 
+  # file reads can block for 100+ ms when the disk is busy, so keep them off the 100 Hz loop
   def params_thread(self, evt):
     while not evt.is_set():
       self._params_step()
@@ -733,7 +796,11 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
-    self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+    # B8 merge (upstream): only a CHANGE of the param overrides the live personality, so a live write (distance button,
+    # fork drive-mode-follows-personality) is never clobbered by a stale param read before its own write lands
+    personality = self.params.get("LongitudinalPersonality", return_default=True)
+    if personality != self._personality_param:
+      self.personality = self._personality_param = personality
     self.drive_mode_personality = dmp.read_enabled(self.params)
 
     self.mads.read_params()

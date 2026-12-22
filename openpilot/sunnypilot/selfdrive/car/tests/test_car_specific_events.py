@@ -258,8 +258,9 @@ class TestFca11HoldNagEvents:
     assert expired_perm.priority == Priority.HIGHEST
     assert soft.audible_alert == log.SelfdriveState.AudibleAlert.none, "60 s is the SILENT banner"
     assert loud.audible_alert == log.SelfdriveState.AudibleAlert.warningSoft
-    assert final.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediate
-    assert expired_perm.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediate
+    # B8 sync: log's warningImmediate was split; the fork keeps B6's dm_critical.wav sound = warningImmediateUser
+    assert final.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediateUser
+    assert expired_perm.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediateUser
     # a real brake fault still outranks the loudest TIER (expiry is a different thing - it is not a nag)
     assert loud.priority < brake_now.priority and final.priority <= brake_now.priority
 

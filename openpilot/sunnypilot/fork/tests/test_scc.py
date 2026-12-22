@@ -524,6 +524,9 @@ class TestEndToEndPlanner(OpenpilotTestCase):
     msgs['gpsLocation'].gpsLocation.longitude = LON0
     sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0] * 6
     sm['modelV2'].position.x = [float(x) for x in (v + 0.5) * np.array(ModelConstants.T_IDXS)]
+    # B8 sync (S5T): production modeld fills position.t with ModelConstants.T_IDXS (fill_xyzt) next to x; upstream's
+    # AccelBoost reads pos.x[-1] / pos.t[-1], and [-1] on an EMPTY capnp list raises (pycapnp ZeroDivisionError)
+    sm['modelV2'].position.t = [float(t) for t in ModelConstants.T_IDXS]
     sm['modelV2'].action.desiredAcceleration = 0.5
     sm['controlsState'].longControlState = LongCtrlState.pid
     sm.update({k: getattr(m, k) for k, m in msgs.items()})

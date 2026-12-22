@@ -11,6 +11,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -28,6 +29,7 @@ from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_DRIVE_MODE
 from openpilot.sunnypilot.fork.curve_speed import CurveSpeedPreview
 from openpilot.sunnypilot.fork.launch_style import LaunchStyle, LaunchInputs, nearest_lead_d, plan_speed_at, PLAN_T4, \
   EXIT_REASONS, IDLE as LS_IDLE
+from openpilot.sunnypilot.fork.lead_forecast import lead_forecast_enabled
 
 DRIVER_GO_BUTTONS = ('resumeCruise', 'accelCruise')  # fork (lane G1): RES / SET+ = "go" (selfdrive/car/cruise.py:220)
 # fork (0063, review D2): LOG-ONLY telemetry of the cruise-delivery ceiling binding (cloudlog, no message field). An
@@ -39,6 +41,7 @@ CEIL_LOG_MIN_GAP = 200
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
+A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 
@@ -129,6 +132,8 @@ def model_plan_travel(plan_x) -> float | None:
   intent test of the standstill roll-in hold (fork/standstill_launch.py): a launch plans 21-70 m, a model-flag flicker -0.4..+7.
   An empty or non-finite plan is None = no evidence of intent (the hold then falls back to its frame count)."""
   try:
+    if len(plan_x) == 0:  # fork (row 184): an EMPTY capnp list raises ZeroDivisionError on [-1], not IndexError
+      return None
     x = float(plan_x[-1])
   except (TypeError, ValueError, IndexError):
     return None
@@ -145,10 +150,10 @@ def turn_accel_limit(v_ego, angle_steers, CP):
   return math.sqrt(max(a_total_max ** 2 - a_y ** 2, 0.))
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt):
-  target_accel = np.clip(v_cruise - v_ego, A_CRUISE_MIN, ACCEL_MAX)
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN):
+  target_accel = np.clip(v_cruise - v_ego, a_min, ACCEL_MAX)
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
-  target_accel = float(np.clip(target_accel, a_cruise_prev - j_cruise * dt, a_cruise_prev + j_cruise * dt))
+  target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
   return target_accel
 
@@ -170,7 +175,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
     self.dt = dt
-    self.accel_boost = AccelBoost()
+    self.accel_boost = AccelBoost()  # upstream's personality boost (#39248); LongitudinalPlannerSP.update may swap in AccelBoostSP
+    self.curve_speed = CurveSpeed(dt)  # upstream; LongitudinalPlannerSP swaps in NoCurveSpeed while SCC-V is on
+    # fork (FORK.md row 180): upstream's model-lead-forecast MPC path is OPT-IN, read once here. OFF (default) = the MPC gets
+    # modelV2=None = the radar-only lead estimate the car has always had (fork/lead_forecast.py)
+    self.lead_forecast = lead_forecast_enabled()
+    cloudlog.info(f"fork: lead forecast MPC path {'ON (/data/lead_forecast_on)' if self.lead_forecast else 'OFF (default)'}")
     self.stop_commit = StopCommit()  # fork (17c): no-lead stop-approach commitment, param-gated (default OFF)
     # fork: never accelerate toward a lead (fork/no_close.py, param NoCloseOnLead). Owner 2026-11-01: the car must
     # not speed up to reach the follow gap on a car it can already see.
@@ -184,7 +194,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.standstill_launch = StandstillBlinkerHold()  # fork (lane G1): + the blinker hold (output filter, see the file)
     # fork (lane L1, 2026-12-12): slow down before a curve the model can see (fork/curve_speed.py; file switch
     # /data/curve_speed_preview = 1|2, read once here, default OFF). SCC-V yields only while the stage holds a curve.
-    self.curve_speed = CurveSpeedPreview(scc_vision=self.scc.vision)
+    # (named curve_preview since the 7875c7bb3a sync: self.curve_speed is upstream's own CurveSpeed, set above)
+    self.curve_preview = CurveSpeedPreview(scc_vision=self.scc.vision)
     # fork (lane launch-style, 2026-12-21): the owner's no-lead take-off as a floor on the e2e candidate after a released
     # held stop (fork/launch_style.py; FILE switch /data/launch_style_on, read once here, default OFF). OFF: no message
     # field is read for it and the e2e candidate is passed through as the same object.
@@ -303,10 +314,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.update(self, sm)
 
     v_ego = sm['carState'].vEgo
+    personality = sm['selfdriveState'].personality
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
+    a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
       v_cruise = 0.0
+      a_cruise_min = A_FORCE_DECEL_MIN
 
     long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
 
@@ -322,6 +336,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
+      self.accel_boost.reset()
+      self.curve_speed.reset()
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -330,15 +346,20 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
+    prev_output_a_target = self.output_a_target  # the cruise law's lower bound, before update_targets reseeds it
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
 
-    self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality)
+    self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
     t_follow = LongitudinalPlannerSP.get_effective_t_follow(self, sm, v_ego)  # fork: adaptive follow + optional earlier braking
-    self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality, t_follow=t_follow)
+    # upstream's MPC takes modelV2 for the lead forecast (#39445). Fork default: None = the radar-only lead estimate;
+    # modelV2 only with the opt-in switch AND openpilot longitudinal (upstream passes None without it). t_follow
+    # (AdaptiveFollowDistance + PlannerEarlierBraking) is the MPC's lead_t_follow on both paths.
+    mpc_model = sm['modelV2'] if (self.lead_forecast and self.CP.openpilotLongitudinalControl) else None
+    self.mpc.update(mpc_model, sm['radarState'], personality=personality, t_follow=t_follow)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
@@ -356,6 +377,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
+    # upstream: CurveSpeed offset (-0.5 m/s^2 before a sharp bend); 0.0 while SCC-V is on (NoCurveSpeed, the car's setting)
+    curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     self.launch_style.log_raw = output_a_target_e2e  # fork (lane launch-style): log-only, the raw model ask read above
     # fork (cycle 1): far-lead e2e gate. Applied to the RAW e2e value, before the turn limit (raising e2e after the
@@ -368,6 +391,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                                                t_follow if t_follow is not None else
                                                get_T_FOLLOW(sm['selfdriveState'].personality))
     self._log_e2e_gate = bool(self.e2e_gate)  # fork (2026-11-19): log-only
+    # sync: upstream adds the curve offset to the model's wish; here it goes AFTER the raise-only gate (and before the
+    # turn limit), so the gate can never raise curve braking away - the same rule the fork already applies to the turn limit
+    output_a_target_e2e = output_a_target_e2e + curve_offset
     # G4: the e2e candidate owns the launch and was never turn-limited (get_cruise_accel's
     # limit_accel_in_turns only clips the cruise candidate). Limit its positive accel to the
     # leftover longitudinal budget of the same a_total_max(v) ellipse, floored at 0.3 m/s^2 so a
@@ -375,13 +401,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # MPC/lead candidate's braking is untouched.
     output_a_target_e2e = min(output_a_target_e2e,
                               max(turn_accel_limit(v_ego, steer_angle_without_offset, self.CP), 0.3))
-    self._log_e2e_gated = float(output_a_target_e2e)  # fork (2026-11-19): log-only, after gate + turn limit
+    self._log_e2e_gated = float(output_a_target_e2e)  # fork (2026-11-19): log-only, after gate + curve offset + turn limit
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt)
+    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, prev_output_a_target, self.dt, a_cruise_min)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
-    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
+    # the boost: LongitudinalPlannerSP.update picks the law (sunnypilot's AccelBoostSP while its param is on, else upstream's)
+    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
     # fork (lane launch-style, 2026-12-21): the launch floor on the e2e candidate - after the far-lead gate, the turn limit
     # and AccelBoost, BEFORE the stop commitment, the min() and NoClose (so the MPC, a stop commitment and the cap still
     # bind). OFF (no /data/launch_style_on at plannerd start): not evaluated, no message field read, same object.
@@ -419,7 +446,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._log_post_cap = float(output_a_target)
     # fork (lane L1): the curve-speed candidate joins by min() AFTER the no_close cap (a min() only lowers the ask, so the
     # cap's input and frame set are untouched). OFF: returns the ask object itself and reads no message field.
-    output_a_target = self.curve_speed.apply(sm, output_a_target, v_ego, not reset_state, self.events_sp)
+    output_a_target = self.curve_preview.apply(sm, output_a_target, v_ego, not reset_state, self.events_sp)
     # fork: low-speed minimum-gap brake floor (fork/min_gap_floor.py, param MinGapBrakeFloor, default OFF). The last
     # resort for when every lead-SPEED rule is blinded (2026-11-19: vision read a trailer as pulling away while the gap
     # shrank): keys on the 0.5 s median GAP alone and only ever deepens the ask. CONTAINED: with the param OFF it reads
@@ -427,7 +454,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # latches the floor off for the drive. (v1 evaluated sm['radarState'].modelProb - not a RadarState field - here on
     # EVERY frame, param OFF included, which raises AttributeError on the first planner frame.)
     output_a_target = self.min_gap_floor.apply(sm, output_a_target, v_ego, not reset_state)
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    # sync (7875c7bb3a): the stop the candidates ask for stays LOCAL until the hold below has decided. Upstream made
+    # self.output_should_stop a property whose setter is a stateful 0.1 s release debounce (#2178, StopHold), written once a
+    # frame. This planner wrote it twice a frame and read it in between: through that setter the hold would be handed its own
+    # held stop back on every frame, and a held car would never launch.
+    should_stop_ask = any(should_stop for _, _, should_stop in candidates)
     # fork (lane C): a model shouldStop flicker must not release a held standstill (route 194 #8). Hold-only: never adds a
     # go, never raises the ask; a moving car and a reset planner pass through unchanged. fork (stop-creep, 2026-11-29): the
     # same hold also arms while the stop is published at v < 0.30 m/s BEFORE carState.standstill comes on (the roll-in),
@@ -445,10 +476,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.standstill_launch.in_gas = _gas              # go-ahead survives the reset its own gas press causes, a brake
     self.standstill_launch.in_brake = _blinker and bool(_cs.brakePressed)  # takes it back (sign-off 8 SF2)
     _ls_held_before = self.standstill_launch.held   # fork (lane launch-style): the debounce's state before this frame
-    self.output_should_stop, output_a_target = self.standstill_launch.update(self.output_should_stop, output_a_target,
-                                                                             sm['carState'].standstill, not reset_state,
-                                                                             finite_or_none(v_ego),
-                                                                             model_plan_travel(sm['modelV2'].position.x))
+    held_stop, output_a_target = self.standstill_launch.update(should_stop_ask, output_a_target,
+                                                               sm['carState'].standstill, not reset_state,
+                                                               finite_or_none(v_ego),
+                                                               model_plan_travel(sm['modelV2'].position.x))
+    # published as the hold decided it, PAST upstream's StopHold and not through it. All three candidates can only ask for a stop
+    # below 0.3 m/s (drive_helpers.should_stop, the model's own flag), and there this hold already confirms a release for
+    # longer (10 / 16 frames against 2). Behind it, StopHold would only publish every confirmed launch one frame (50 ms) later, and
+    # launch style would never see the release frame it arms on.
+    self.stop_hold.should_stop = held_stop
     # fork (lane launch-style): arm on the debounce's release of a held stop, or abort on what the stages after the floor
     # did this frame (a published stop, NoClose capping, the stop commitment deepening). Never changes this frame's ask.
     if self.launch_style.enabled:
@@ -475,19 +511,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     longitudinalPlan = plan_send.longitudinalPlan
     longitudinalPlan.modelMonoTime = sm.logMonoTime['modelV2']
-    longitudinalPlan.processingDelay = (plan_send.logMonoTime / 1e9) - sm.logMonoTime['modelV2']
+    longitudinalPlan.processingDelay = (plan_send.logMonoTime - sm.logMonoTime['modelV2']) / 1e9
     longitudinalPlan.solverExecutionTime = self.mpc.solve_time
 
     longitudinalPlan.speeds = self.v_desired_trajectory.tolist()
     longitudinalPlan.accels = self.a_desired_trajectory.tolist()
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
-    longitudinalPlan.hasLead = sm['radarState'].leadOne.present
+    longitudinalPlan.hasLead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
     longitudinalPlan.longitudinalPlanSource = self.mpc.source
     longitudinalPlan.fcw = self.fcw
 
     longitudinalPlan.aTarget = float(self.output_a_target)
-    longitudinalPlan.accelBoost = float(self.accel_boost.total_boost)
     longitudinalPlan.shouldStop = bool(self.output_should_stop)
     longitudinalPlan.allowBrake = True
 

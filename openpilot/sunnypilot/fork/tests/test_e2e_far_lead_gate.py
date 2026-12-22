@@ -408,6 +408,9 @@ def planner_sm(v_ego, desired_accel, should_stop=False, lead_present=True, d_rel
                                                 'gpsLocation', 'gpsLocationExternal', 'selfdriveStateSP')}
   md = msgs['modelV2'].modelV2
   md.position.x = [v_ego * t for t in ModelConstants.T_IDXS]
+  # B8 sync (S5T): production modeld fills position.t with ModelConstants.T_IDXS (fill_xyzt) next to x; upstream's
+  # AccelBoost reads pos.x[-1] / pos.t[-1], and [-1] on an EMPTY capnp list raises (pycapnp ZeroDivisionError)
+  md.position.t = [float(t) for t in ModelConstants.T_IDXS]
   md.velocity.x = [v_ego] * N
   md.orientationRate.z = [0.] * N
   md.action.desiredAcceleration = float(desired_accel)

@@ -41,7 +41,6 @@ from openpilot.common.version import terms_version, training_version, get_build_
 ThermalStatus = log.DeviceState.ThermalStatus
 NetworkType = log.DeviceState.NetworkType
 NetworkStrength = log.DeviceState.NetworkStrength
-CURRENT_TAU = 15.   # 15s time constant
 TEMP_TAU = 5.   # 5s time constant
 DISCONNECT_TIMEOUT = 5.  # wait 5 seconds before going offroad after disconnect so you get an alert
 PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)  # 1.5x the expected pandaState frequency
@@ -664,6 +663,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   in_car = False
   engaged_prev = False
   pwrsave = False
+  network_metered_prev: bool | None = None
   offroad_cycle_count = 0
 
   # startup-only reads (before the 2 Hz loop) stay synchronous
@@ -694,6 +694,12 @@ def hardware_thread(end_event, hw_queue) -> None:
   # diagnostic only: names the kernel wait of a future stall of this thread (state / CPU / wchan / syscall + file /
   # run_delay / stack); SensorSampler's reads carry their own
   timer.watch = StallWatch(timer.in_progress, threading.get_native_id(), "hardwared-stallwatch")
+
+  # if an unsupported device and branch is detected, going onroad is blocked (upstream: evaluated once, before the loop;
+  # B8 merge: the fork's ParamsWorker.set_alert replaces upstream's set_offroad_alert_if_changed, which the fork removed)
+  startup_conditions["not_tici"] = not is_unsupported_combo
+  onroad_conditions["not_tici"] = not is_unsupported_combo
+  params.set_alert("Offroad_TiciSupport", is_unsupported_combo, extra_text=build_metadata.channel)
 
   while not end_event.is_set():
     sm.update(PANDA_STATES_TIMEOUT)
@@ -855,23 +861,10 @@ def hardware_thread(end_event, hw_queue) -> None:
       jetlink_reason = jetlink_adapter.reason()
       params.set_alert("Offroad_JetlinkUnavailable", jetlink_reason is not None, extra_text=jetlink_reason)
 
-    # ensure device is fully booted
-    startup_conditions["device_booted"] = startup_conditions.get("device_booted", False) or HARDWARE.booted()
-
     # user-forced status
     offroad_mode = params.get_bool("OffroadMode")
     startup_conditions["not_always_offroad"] = not offroad_mode
     onroad_conditions["not_always_offroad"] = not offroad_mode
-
-    # if an unsupported device and branch is detected, going onroad is blocked
-    # only allow going onroad when:
-    # - TIZI, or
-    # - TICI and channel_type is "tici"
-    # (is_unsupported_combo is computed once at startup; set_alert is idempotent - this used to unlink+fsync
-    #  /data/params/d on EVERY iteration)
-    startup_conditions["not_tici"] = not is_unsupported_combo
-    onroad_conditions["not_tici"] = not is_unsupported_combo
-    params.set_alert("Offroad_TiciSupport", is_unsupported_combo, extra_text=build_metadata.channel)
 
     # if the temperature enters the danger zone, go offroad to cool down
     onroad_conditions["device_temp_good"] = thermal_status < ThermalStatus.critical
@@ -934,10 +927,6 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     # Offroad power monitoring
     voltage = None if peripheralState.pandaType == log.PandaState.PandaType.unknown else peripheralState.voltage
-
-    # GitHub runner auto off: 9V is used as the threshold because most desktop runners
-    # will rarely exceed 5V so 9V is set as our buffer between desk use and car use.
-    params.put_bool("GithubRunnerSufficientVoltage", bool((voltage or 0) and voltage > 9000), dedupe=True)
 
     # the INA231 reading SensorSampler took last. The offroad energy budget integrates it even past the hold: 0 W there
     # would stop the virtual battery draining while the device still draws (the last real draw is the car-battery-safe
@@ -1024,7 +1013,10 @@ def hardware_thread(end_event, hw_queue) -> None:
           cloudlog.exception("failed to save offroad status")
     timer.mark("status_packet")
 
-    params.put_bool("NetworkMetered", msg.deviceState.networkMetered, dedupe=True)
+    # a param write is a file write and two fsyncs, which keep the storage from going idle. only write on change
+    if msg.deviceState.networkMetered != network_metered_prev:
+      params.put_bool("NetworkMetered", msg.deviceState.networkMetered)
+      network_metered_prev = msg.deviceState.networkMetered
 
     now_ts = time.monotonic()
     if off_ts:

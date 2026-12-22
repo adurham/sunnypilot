@@ -84,7 +84,7 @@ def test_the_takeover_is_audible_and_held_4s_after_a_one_frame_raise(mads, text1
   take = [f for f, t, _ in shown if t == text1]
   assert take[0] == 1 and take[-1] >= 399 and take == list(range(1, take[-1] + 1)), \
     f"the takeover must stay up without a gap for 4 s: frames {take[:3]}..{take[-3:]}"
-  assert {s for f, t, s in shown if t == text1} == {AudibleAlert.warningImmediate}, "and sound warningImmediate"
+  assert {s for f, t, s in shown if t == text1} == {AudibleAlert.warningImmediateUser}, "and keep the sound they had (dm_critical.wav)"
   assert shown[-1][1] == "FCA11 Braking Unavailable", "then the banner owns the screen again"
 
 
@@ -102,7 +102,7 @@ def test_the_drop_frame_raises_the_long_only_takeover(rig):
   assert got, "the takeover alert is actually built on the drop frame"
   a = got[0]
   assert a.alert_status == AlertStatus.critical and a.priority == Priority.HIGHEST
-  assert a.audible_alert == AudibleAlert.warningImmediate
+  assert a.audible_alert == AudibleAlert.warningImmediateUser
   # L5 Y2: neutral about steering (the variant follows the Mads toggle, not live lateral - delta review defect 3)
   assert (a.alert_text_1, a.alert_text_2) == ("TAKE CONTROL OF SPEED", "FCA11 braking failed: speed control is off")
   assert "steering" not in a.alert_text_2.lower()

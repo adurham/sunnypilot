@@ -10,21 +10,33 @@ from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.accel_boost import AccelBoostSP
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
+from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import StopHold
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.fork.adaptive_follow import AdaptiveFollow, is_throttle_only
 from openpilot.sunnypilot.fork.planner_earlier import PlannerEarlierBraking
 from openpilot.sunnypilot.fork.scc import ForkSmartCruiseControl
-from openpilot.sunnypilot.fork.setspeed_ease import SetSpeedEase
+from openpilot.sunnypilot.fork.setspeed_ease import SetSpeedEase, law_reference_speed
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 
 
+class NoCurveSpeed:
+  def reset(self):
+    pass
+
+  def update(self, model, roll) -> float:
+    return 0.0
+
+
 class LongitudinalPlannerSP:
+  dt: float
+
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
     self.events_sp = EventsSP()
     self.resolver = SpeedLimitResolver()
@@ -42,6 +54,16 @@ class LongitudinalPlannerSP:
 
     self.output_v_target = 0.
     self.output_a_target = 0.
+    self.stop_hold = StopHold()
+
+  # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
+  @property
+  def output_should_stop(self) -> bool:
+    return self.stop_hold.should_stop
+
+  @output_should_stop.setter
+  def output_should_stop(self, should_stop: bool) -> None:
+    self.stop_hold.update(should_stop)
 
   def get_t_follow(self, sm: messaging.SubMaster, v_ego: float) -> float | None:
     """Fork adaptive follow distance; None when the AdaptiveFollowDistance param is off (stock T_FOLLOW)."""
@@ -112,11 +134,25 @@ class LongitudinalPlannerSP:
     # fork: personality-dependent ramp toward a higher target (fork/setspeed_ease.py); vTarget stays raw.
     # `merging` was evaluated once this tick, above, and shared with the SCC-V exclusion.
     v_cruise_eased = self.setspeed_ease.update(sm, self.output_v_target, long_enabled, long_override, a_ego, v_cruise, merging)
+    # fork (FORK.md row 182): get_cruise_accel measures its request from the planner's predicted speed (this method's v_ego is
+    # v_desired_filter.x), the ease from carState.vEgo: hand the law the speed whose request IS the ease's request. Returns
+    # v_target unchanged outside an ease window, so upstream's law is untouched there.
+    v_cruise_eased = law_reference_speed(v_cruise_eased, self.output_v_target, CS.vEgo, v_ego)
     return v_cruise_eased, self.output_a_target
+
+  def _update_curve_speed(self) -> None:
+    # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset
+    # fork (lane L1): CurveSpeedPreview switches scc.vision off for the one curve it brakes for itself. Read the owner's setting it
+    # remembers, or upstream's offset would come in on top of it for exactly that curve.
+    scc_vision = self.scc.vision.enabled or getattr(getattr(self, 'curve_preview', None), '_sccv_param', False)
+    scc_curves = scc_vision and self.openpilot_longitudinal
+    if scc_curves != isinstance(self.curve_speed, NoCurveSpeed):
+      self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)
 
   def update(self, sm: messaging.SubMaster) -> None:
     if self.accel_boost_sp.update_params():
       self.accel_boost = self.accel_boost_sp if self.accel_boost_sp.enabled and self.openpilot_longitudinal else AccelBoost()
+    self._update_curve_speed()
 
     self.events_sp.clear()
     self.e2e_alerts_helper.update(sm, self.events_sp)
