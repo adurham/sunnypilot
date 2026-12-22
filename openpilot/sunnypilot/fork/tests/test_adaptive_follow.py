@@ -4,6 +4,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import numpy as np
+
 from openpilot.cereal import log
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_T_FOLLOW
@@ -69,7 +71,7 @@ class TestClosingMargin(OpenpilotTestCase):
     self.assertEqual(af.closing_margin(0.5, 0.), 0.)
 
   def test_margin_matches_coast_physics(self):
-    # 30 m/s closing on a 28 m/s lead: coasting at 0.42 vs braking at 2.5 needs vrel^2/2*(1/0.42-1/2.5) extra meters
+    # 30 m/s closing on a 28 m/s lead: coasting at 0.42 vs braking at 2.5 needs vrel^2/2*(1/0.42-1/2.5) extra metres
     v, vl = 30., 28.
     expected = (2. ** 2 / 2. * (1. / 0.42 - 1. / 2.5)) / v
     self.assertAlmostEqual(af.closing_margin(v, vl), expected, places=6)
@@ -132,20 +134,15 @@ class TestAdaptiveFollowController(OpenpilotTestCase):
   def test_rate_limits(self):
     a = af.AdaptiveFollow(True, params=FakeParams())
     t0 = a.update(STANDARD, 15., "urban", False, 0.)
-    assert t0 is not None
     self.assertAlmostEqual(t0, af.BASE_T_FOLLOW)
     # jump to highway speed with no lead: the gap now SHRINKS, at most T_FOLLOW_RATE_DOWN per second
     t1 = a.update(STANDARD, 31., "highway", False, 0.)
-    assert t1 is not None
     self.assertAlmostEqual(t0 - t1, af.T_FOLLOW_RATE_DOWN * a.dt, places=6)
-    t_hi = None
     for _ in range(100):
       t_hi = a.update(STANDARD, 31., "highway", False, 0.)
-    assert t_hi is not None
     self.assertAlmostEqual(t_hi, af.get_adaptive_t_follow(STANDARD, 31., "highway", False, 0., True), places=6)
     # back to urban: the gap is given back slowly
     t2 = a.update(STANDARD, 15., "urban", False, 0.)
-    assert t2 is not None
     self.assertAlmostEqual(t2 - t_hi, af.T_FOLLOW_RATE_UP * a.dt, places=6)
 
   def test_throttle_only_detection(self):
@@ -201,24 +198,57 @@ class TestThrottleOnlyRealCarParams(OpenpilotTestCase):
 
 
 class TestPlannerFollowsOverride(OpenpilotTestCase):
-  """End to end through the real LongitudinalPlanner + acados MPC (openpilot's longitudinal_maneuvers Plant).
+  """End to end through the real LongitudinalPlanner + acados MPC (openpilot's longitudinal_maneuvers harness).
 
   Asserts the wiring (the time gap the MPC was actually given) and the steady-state gap change vs stock.
+
+  B8 sync: upstream deleted longitudinal_maneuvers/plant.py and rewrote the harness as maneuver.Maneuver (radard Track for
+  the lead, the planner stepped on its own output). Ported to it: the same planner, lead and set speed as the old Plant
+  run; the result object exposes `.planner` like the old plant did. The fork's own change to plant.py (publish
+  vehicleParameters, which the G4 turn limit reads) is in upstream's Maneuver already, so nothing uses plant.py any more.
   """
 
   @staticmethod
   def _run(adaptive, v_lead=30., t_end=120.):
-    from openpilot.selfdrive.test.longitudinal_maneuvers.plant import Plant
-    plant = Plant(lead_relevancy=True, speed=v_lead, distance_lead=100., personality=STANDARD)
-    # Plant's non-essential Honda CP has openpilotLongitudinalControl False and Plant never sets selfdriveState.enabled,
-    # so the planner would reset to carState every step (why upstream's test_following_distance fails 15/18 here).
-    plant.planner.CP.openpilotLongitudinalControl = True
-    # the Plant builds a Honda planner (has brakes) -> no closing margin; its liveMapDataSP is empty -> roadType
-    # unknown -> speed-only factor (0.82 at >= 32 m/s)
-    plant.planner.adaptive_follow = af.AdaptiveFollow(False, params=FakeParams(enabled=adaptive))
-    while plant.current_time < t_end:
-      out = plant.step(v_lead=v_lead, prob_lead=1.0, v_cruise=40.)
-    return plant, out['distance_lead'] - out['distance']
+    from opendbc.car.honda.interface import CarInterface
+    from opendbc.car.honda.values import CAR
+    from openpilot.common.realtime import DT_MDL
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.selfdrive.controls.radard import KalmanParams, Track
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    from openpilot.selfdrive.test.longitudinal_maneuvers.maneuver import Maneuver
+
+    class PlantModelManeuver(Maneuver):
+      """B8 sync (S5T): upstream's Maneuver sends a modelV2 whose position / velocity plan is EMPTY. The deleted Plant this
+      test was written against filled position.x = (v + 0.5) * T_IDXS and velocity.x = v + 0.5 (first point v), and
+      production modeld always fills position.x AND position.t (= T_IDXS, fill_xyzt). Restore the old Plant's model plan
+      plus the production time grid. (With the empty plan the fork's model_plan_travel() raises on position.x[-1]: an
+      empty capnp list raises ZeroDivisionError, which its except clause does not catch - reported in S5T.)"""
+      def _make_messages(self, i):
+        msgs = super()._make_messages(i)
+        v = float(self.v_ego[i])
+        model = msgs['modelV2']
+        model.position.x = [float(x) for x in (v + 0.5) * np.array(ModelConstants.T_IDXS)]
+        model.position.t = [float(t) for t in ModelConstants.T_IDXS]
+        model.velocity.x = [v] + [v + 0.5] * (len(ModelConstants.T_IDXS) - 1)
+        return msgs
+
+    man = PlantModelManeuver("adaptive follow", t_end, initial_speed=v_lead, initial_distance_lead=100., lead_relevancy=True,
+                             speed_lead_values=[v_lead, v_lead], cruise_values=[40., 40.], personality=STANDARD)
+    # Maneuver.evaluate() builds the planner itself; build the same one here so adaptive_follow can be swapped in first
+    CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+    CP_SP = CarInterface.get_non_essential_params_sp(CP, CAR.HONDA_CIVIC)
+    man.planner = LongitudinalPlanner(CP, CP_SP, init_v=man.v_ego[0])
+    # the non-essential Honda CP may have openpilotLongitudinalControl False; the harness never sets selfdriveState.enabled,
+    # so the planner would reset to carState every step
+    man.planner.CP.openpilotLongitudinalControl = True
+    # a Honda planner (has brakes) -> no closing margin; liveMapDataSP is empty -> roadType unknown -> speed-only factor
+    man.planner.adaptive_follow = af.AdaptiveFollow(False, params=FakeParams(enabled=adaptive))
+    man.track = Track(0, float(man.v_lead[0]), KalmanParams(DT_MDL))
+    for i in range(len(man.t) - 1):
+      man._step(i)
+    n = len(man.t)
+    return man, float(man.x_lead[n - 1] - man.x_ego[n - 1])
 
   def test_disabled_passes_stock_t_follow_to_mpc(self):
     plant, _ = self._run(adaptive=False, t_end=2.)

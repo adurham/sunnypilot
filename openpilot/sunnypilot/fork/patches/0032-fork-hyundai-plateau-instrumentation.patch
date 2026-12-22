@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_log.py b/opendbc/sunnypilot/car/hyundai/fca11_log.py
-index 0f6b2115..f5bb9f00 100644
+index 0f6b2115749d7f6291497765d24b3b0c77c9c086..f5bb9f00ef55f6062bb652cda4ad72a855a240f0 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_log.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_log.py
 @@ -43,6 +43,81 @@ FCA11_LOG_DIR = "/data/fca11-log"
@@ -129,7 +129,7 @@ index 0f6b2115..f5bb9f00 100644
      rec = self.episode_record(frame, reason, stop_kph)
      self.reset()
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index c0722d76..4cf7588d 100644
+index c0722d76e2edcaa99ef5959475c78142fc6b228c..4cf7588d774671d90ae1938fc820fdf49fb1e948 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -1680,6 +1680,7 @@ class Fca11LongBrake:
@@ -164,7 +164,7 @@ index c0722d76..4cf7588d 100644
      """The writer for the k="m" channel: the SAME stream (fca11-shadow.jsonl) and the SAME one-writer-per-path rule as
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py
 new file mode 100644
-index 00000000..9a78dfcc
+index 0000000000000000000000000000000000000000..9a78dfcc26a7d3e6115bb767301219d5f3f81e1e
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py
 @@ -0,0 +1,235 @@

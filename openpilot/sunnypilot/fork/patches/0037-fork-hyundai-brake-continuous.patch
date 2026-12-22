@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_log.py b/opendbc/sunnypilot/car/hyundai/fca11_log.py
-index f5bb9f00..16eff704 100644
+index f5bb9f00ef55f6062bb652cda4ad72a855a240f0..16eff7045890f9ba52d79b98d04f4b99eb36de34 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_log.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_log.py
 @@ -220,7 +220,7 @@ class EpisodeLogger:
@@ -34,7 +34,7 @@ index f5bb9f00..16eff704 100644
      if rec is not None:
        self._append(rec)
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index d21562e5..87428b03 100644
+index d21562e57365546324e088e0cf7a74541d42c86d..87428b038205f35fb51f7faee5ab949bf9ea477e 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -53,6 +53,7 @@ Byte layout (hyundai_can.dbc BO_ 909 FCA11, Intel/LSB-first start bits):
@@ -370,7 +370,7 @@ index d21562e5..87428b03 100644
          # Release hysteresis: inside the band [-0.50, -0.30] the command is floored at the ONSET value so
          # the ESC never sees a 0 mid-episode (a 0 would be an immediate release, defeating the hysteresis).
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index b22cb68e..19731345 100644
+index b22cb68ec1d0c41937f3fe842427ee4c4d3c95a8..1973134546c48c22bb5c35508ebf8456b52bc41e 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -27,7 +27,7 @@ from opendbc.car import Bus, DT_CTRL, structs
@@ -492,7 +492,7 @@ index b22cb68e..19731345 100644
      else:
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py
 new file mode 100644
-index 00000000..88ce4c6a
+index 0000000000000000000000000000000000000000..88ce4c6ae93d9cb678def2ed7479596a4d2ae4f6
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py
 @@ -0,0 +1,656 @@
@@ -1154,7 +1154,7 @@ index 00000000..88ce4c6a
 +  unittest.main()
 \ No newline at end of file
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_track.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_track.py
-index 412b432d..d2d482b1 100644
+index 412b432da9a51ac7474e84d4c185e094342655bc..d2d482b14fa2a1fdbd7fe62796fe2ac6facffc67 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_track.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_track.py
 @@ -14,6 +14,19 @@ from opendbc.sunnypilot.car.hyundai.tests.test_fca11_long import _CS, _cam

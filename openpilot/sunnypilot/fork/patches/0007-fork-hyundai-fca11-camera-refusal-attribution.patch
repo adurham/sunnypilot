@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index f0e2581a..31ef38bf 100644
+index f0e2581a372d05c7c1ec5d2a136d69d6f859fd2b..31ef38bfacb773290489ded82efef9ff62fd9e85 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -178,6 +178,16 @@ FCA11_REFUSED_STREAK_CUT = 3

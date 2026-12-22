@@ -4,14 +4,18 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import time
+
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Priority, ET, Alert, \
   NoEntryAlert, ImmediateDisableAlert, EngagementAlert, NormalPermanentAlert, AlertCallbackType, wrong_car_mode_alert
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, CONFIRM_SPEED_THRESHOLD
 from openpilot.common.hardware import HARDWARE
+from openpilot.sunnypilot.selfdrive.controls.lib.turn_desire_gate import TurnAssistWarning
 
 AlertSize = log.SelfdriveState.AlertSize
 AlertStatus = log.SelfdriveState.AlertStatus
@@ -19,12 +23,96 @@ VisualAlert = car.CarControl.HUDControl.VisualAlert
 AudibleAlert = car.CarControl.HUDControl.AudibleAlert
 AudibleAlertSP = custom.SelfdriveStateSP.AudibleAlert
 EventNameSP = custom.OnroadEventSP.EventName
+# fork (B8 sync): upstream split selfdriveState.alertSound's warningImmediate @5 into warningImmediateSystem @5 (critical.wav)
+# and warningImmediateUser @11 (dm_critical.wav). The car-side enum above still has warningImmediate = 5, which soundd would
+# now play as critical.wav. The fork's urgent brake alerts (BRAKE NOW, the two hold alerts, FCA11 braking failed) keep
+# the sound they had on B6 (dm_critical.wav) through this constant. Open question Q-SND1 (s1/S1-open-questions.md).
+WARNING_IMMEDIATE_B6_SOUND = log.SelfdriveState.AudibleAlert.warningImmediateUser
 
 
 # get event name from enum
 EVENT_NAME_SP = {v: k for k, v in EventNameSP.schema.enumerants.items()}
 
 IS_MICI = HARDWARE.get_device_type() == 'mici'
+
+
+FCA11_STOP_COMPLETE_ALERT = Alert("stop complete - hold brake pedal", "FCA11 is holding the stop; keep a foot ready",
+                                  AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none, AudibleAlert.none, 2.)
+FCA11_STOP_COMPLETE_BLINKER_ALERT = Alert("Blinker on: press gas to go", "FCA11 is holding the stop; keep a foot ready",
+                                          AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none,
+                                          AudibleAlert.none, 2.)
+_BLINKER_HOLD_CACHE = {"t": None, "on": True}
+
+
+def blinker_hold_banner_enabled() -> bool:
+  """Is the blinker hold on (for the banner text)? The planner's own rule: ON unless /data/blinker_hold_off exists. The
+  file is stat()ed at most once a second, and only while the hold banner is up with a blinker on (the only caller)."""
+  now = time.monotonic()
+  c = _BLINKER_HOLD_CACHE
+  if c["t"] is None or now - c["t"] >= 1.0:
+    c["t"] = now
+    try:
+      from openpilot.sunnypilot.fork.standstill_launch import blinker_hold_killed
+      c["on"] = not blinker_hold_killed()
+    except Exception:
+      c["on"] = True
+  return bool(c["on"])
+
+
+def fca11_stop_complete_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  if (CS.leftBlinker or CS.rightBlinker) and blinker_hold_banner_enabled():
+    return FCA11_STOP_COMPLETE_BLINKER_ALERT
+  return FCA11_STOP_COMPLETE_ALERT
+
+
+# L5 (2026-12-12): with longitudinal held off nothing can prove the panda clear again before the next onroad session, so
+# every alert about the FCA11 braking-unavailable latch names the remedy: an offroad -> onroad cycle. L5 X6: worded as
+# the ignition cycle, which the logs prove is enough - no reboot (49/49 next routes started unlatched, 33 on the same
+# boot; the comma goes offroad <= 0.13 s after key-off; the shortest proven off->on cycles were 3.6-3.9 s:
+# l5-latch/grace/REPORT.md section d) - because Settings > Device > Reboot answers "Disengage to Reboot" while MADS is
+# paused in Park, the common case.
+# Widths (Inter, alert_renderer.py sizes; scripts/alert_text_width.py): every mid-size line fits 1660 px, i.e. even with
+# a 300 px sidebar showing, because _draw_centered does not wrap (this one: 1359.5 px).
+FCA11_REMEDY_TEXT = "To restore: stop in P, turn the car off and on"
+# L5 Y2 (delta review defect 3): the long-only takeover's second line is NEUTRAL about steering. The variant is picked
+# from the Mads TOGGLE (CarParams), not live lateral: with UEM off and long engaged by RES alone, or lateral turned off
+# with LKAS, MADS is not steering, so "steering stays on" would promise what is not there.
+FCA11_LONG_DROPPED_LATERAL_ALERT = Alert("TAKE CONTROL OF SPEED", "FCA11 braking failed: speed control is off",
+                                         AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
+                                         WARNING_IMMEDIATE_B6_SOUND, 4.)
+FCA11_LONG_DROPPED_ALL_ALERT = Alert("TAKE CONTROL IMMEDIATELY", "FCA11 braking failed: openpilot is off",
+                                     AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
+                                     WARNING_IMMEDIATE_B6_SOUND, 4.)
+
+
+def fca11_long_dropped_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  """Long-only takeover when MADS keeps lateral (CarParams.alternativeExperience carries ENABLE_MADS, set by card from the
+  Mads toggle); without MADS the same pcmDisable drops lateral too, and the text must not promise steering."""
+  mads = bool(int(getattr(CP, "alternativeExperience", 0) or 0) & ALTERNATIVE_EXPERIENCE.ENABLE_MADS)
+  return FCA11_LONG_DROPPED_LATERAL_ALERT if mads else FCA11_LONG_DROPPED_ALL_ALERT
+
+
+# fork (lane TA, 2026-12-05): turn assist ending. The model keeps the turn desire for 100 model frames (5.00 s) after it
+# reaches it, then the turn unwinds (F-VIDEO-REPLAY-2026-12-04, mark #2). selfdrived updates TURN_ASSIST_WARNING every
+# frame from the published laneTurnDirection (the turn direction the model has: it starts on the frame the desire reached
+# the model); 4.0 s later, with the blinker still on and the wheel still turned toward the turn, the turn alert's text
+# becomes "Turn assist ending: steer" with one soft chime. Same event (laneTurnLeft/Right), same LOWER priority, so it never
+# displaces a hold or safety alert; no visual HUD alert (nothing changes on CAN); the model input is not touched.
+TURN_ASSIST_WARNING = TurnAssistWarning(none_direction=0, left_direction=1)  # custom.ModelDataV2SP.TurnDirection: none 0, turnLeft 1
+LANE_TURN_LEFT_ALERT = Alert("Turning Left", "", AlertStatus.normal, AlertSize.small, Priority.LOWER, VisualAlert.none,
+                             AudibleAlert.none, 1.)
+LANE_TURN_RIGHT_ALERT = Alert("Turning Right", "", AlertStatus.normal, AlertSize.small, Priority.LOWER, VisualAlert.none,
+                              AudibleAlert.none, 1.)
+TURN_ASSIST_ENDING_ALERT = Alert("Turn assist ending: steer", "", AlertStatus.userPrompt, AlertSize.small, Priority.LOWER,
+                                 VisualAlert.none, AudibleAlertSP.promptSingleLow, 2.)
+
+
+def lane_turn_left_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  return TURN_ASSIST_ENDING_ALERT if TURN_ASSIST_WARNING.active else LANE_TURN_LEFT_ALERT
+
+
+def lane_turn_right_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  return TURN_ASSIST_ENDING_ALERT if TURN_ASSIST_WARNING.active else LANE_TURN_RIGHT_ALERT
 
 
 def speed_limit_adjust_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -86,6 +174,26 @@ class EventsSP(EventsBase):
 
   def get_event_msg_type(self):
     return custom.OnroadEventSP.Event
+
+
+FCA11_CAMERA_PAUSE_ALERT = Alert("camera braking", "openpilot braking paused",
+                                 AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.none,
+                                 AudibleAlert.warningSoft, .2)
+FCA11_FOOT_PAUSE_ALERT = Alert("foot on throttle", "openpilot braking paused",
+                               AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.none,
+                               AudibleAlert.warningSoft, .2)
+
+
+def fca11_braking_paused_alert(CP, CS, sm, metric: bool, soft_disable_time: int, personality) -> Alert:
+  """fca11CameraBraking: the camera's pause, or (0074 v2, D5) the driver's light throttle's - worded by which
+  CarStateSP bit raised it (the camera wins when both are set). Anything unreadable words it as the camera's."""
+  try:
+    cs_sp = sm['carStateSP']
+    if bool(cs_sp.fca11DriverThrottle) and not bool(cs_sp.fca11CameraBraking):
+      return FCA11_FOOT_PAUSE_ALERT
+  except Exception:  # no SubMaster / no carStateSP (tests, replays): the camera's text, as before
+    pass
+  return FCA11_CAMERA_PAUSE_ALERT
 
 
 EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
@@ -189,20 +297,18 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.WARNING: NoEntryAlert("Pedal Pressed")
   },
 
+  # fork (lane G1, 2026-12-04): LOWER, not LOW. AlertManager ranks (priority, start_frame), so at equal LOW the turn alert
+  # (raised when the blinker comes on) displaced the older "stop complete - hold brake pedal" banner at a held stop
+  # (000001c9 9:36.97). Informational, silent; it now yields to every LOW+ alert and still shows on its own.
   EventNameSP.laneTurnLeft: {
-    ET.WARNING: Alert(
-      "Turning Left",
-      "",
-      AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlert.none, 1.),
+    ET.WARNING: lane_turn_left_alert,  # lane TA: "Turning Left" (as B5), or "Turn assist ending: steer" (LOWER too)
   },
 
+  # fork (lane G1, 2026-12-04): LOWER, not LOW. AlertManager ranks (priority, start_frame), so at equal LOW the turn alert
+  # (raised when the blinker comes on) displaced the older "stop complete - hold brake pedal" banner at a held stop
+  # (000001c9 9:36.97). Informational, silent; it now yields to every LOW+ alert and still shows on its own.
   EventNameSP.laneTurnRight: {
-    ET.WARNING: Alert(
-      "Turning Right",
-      "",
-      AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlert.none, 1.),
+    ET.WARNING: lane_turn_right_alert,  # lane TA: "Turning Right" (as B5), or "Turn assist ending: steer" (LOWER too)
   },
 
   EventNameSP.speedLimitActive: {
@@ -263,9 +369,10 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # steady YELLOW "stop complete - hold brake pedal": FCA11 has brought the car to a stop and is STILL holding. This
   # is an explicit HAND-OFF, not a cap: the brake command keeps flowing. It tells the driver to put a foot on the
   # brake so releasing openpilot/ignition leaves the car held.
+  # fork (lane G1, 2026-12-04): with a turn blinker on the planner does not release the hold (fork/standstill_launch.py
+  # "Blinker hold"), so the same banner says how to go. Without a blinker it is the B4 alert object, unchanged.
   EventNameSP.fca11StopComplete: {
-    ET.WARNING: Alert("stop complete - hold brake pedal", "FCA11 is holding the stop; keep a foot ready",
-                      AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none, AudibleAlert.none, 2.),
+    ET.WARNING: fca11_stop_complete_alert,
   },
 
   # RED persistent "BRAKE NOW": the ESC is not delivering what we asked (non-response) or the hold was lost. Urgent,
@@ -274,7 +381,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventNameSP.fca11BrakeNow: {
     ET.PERMANENT: Alert("BRAKE NOW", "FCA11 braking is not responding - press the brake",
                         AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
-                        AudibleAlert.warningImmediate, 3.),
+                        WARNING_IMMEDIATE_B6_SOUND, 3.),
   },
 
   # fork (0043): the standstill HOLD COUNTDOWN v2 (owner, 2026-11-06: "silent banner after 1 min / an audio alert after
@@ -326,13 +433,13 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.WARNING: Alert("Brakes release in 10 seconds",
                       "Press the brake now to stay stopped",
                       AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
-                      AudibleAlert.warningImmediate, 2.),
+                      WARNING_IMMEDIATE_B6_SOUND, 2.),
   },
 
   EventNameSP.fca11HoldExpired: {
     ET.PERMANENT: Alert("BRAKES RELEASED", "PRESS BRAKE PEDAL",
                         AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
-                        AudibleAlert.warningImmediate, 3.),
+                        WARNING_IMMEDIATE_B6_SOUND, 3.),
     ET.NO_ENTRY: NoEntryAlert("Press the brake pedal first"),
   },
 
@@ -366,8 +473,36 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # 0042 v2: the pedal-fault mirror is ALERT-ONLY (it never gates a send) and self-heals on an accepted ACTUATING
   # echo (proof the panda is not latched), so a pre-arm blip shows this alert only until the first echoed actuating
   # frame proves the panda is clear.
+  # L5 (2026-12-12): no longer alert-only. While it is up openpilot LONGITUDINAL is dropped and cannot be engaged
+  # (car_specific.py, the hold-expiry idiom; lateral/MADS is untouched) and the pedal command is held at 0
+  # (gas_interceptor.py). The self-heal is unchanged but can no longer fire in practice: it needs an accepted ACTUATING
+  # frame, and with long held off none is sent. So, like the panda's own cut that only hyundai_init clears, it lasts
+  # until the next offroad -> onroad cycle, and the second line names that remedy: stop in P and turn the car off and on
+  # (L5 X6: an ignition cycle is enough; a reboot or an Always Offroad cycle does the same). A card restarted inside the session gets the latch
+  # back (fork/fca11_latch_hook.py). The engaged -> dropped edge, a refused engage and leaving Park get their own
+  # alerts below.
   EventNameSP.fca11Unavailable: {
-    ET.PERMANENT: NormalPermanentAlert("FCA11 Braking Unavailable", "openpilot braking is off while this shows"),
+    ET.PERMANENT: NormalPermanentAlert("FCA11 Braking Unavailable", FCA11_REMEDY_TEXT),
+  },
+
+  # L5: the latch dropped an ENGAGED longitudinal. pcmDisable alone is silent here (MADS strips it before the alerts are
+  # built) and with lateral still steering a silent drop reads as "still engaged", so this is the loud long-only takeover.
+  EventNameSP.fca11LongDropped: {
+    ET.PERMANENT: fca11_long_dropped_alert,
+  },
+
+  # L5: an engage request (RES) refused while braking is unavailable - the reason and the remedy, not a swallowed press.
+  EventNameSP.fca11EngageRefused: {
+    ET.PERMANENT: Alert("openpilot Unavailable", FCA11_REMEDY_TEXT, AlertStatus.normal, AlertSize.mid, Priority.LOW,
+                        VisualAlert.none, AudibleAlert.refuse, 3.),
+  },
+
+  # L5: the banner re-announced (with a chime) when the car leaves Park - a latch set while parked must not be news to a
+  # driver who is about to drive off expecting openpilot to brake. L5 X6: it carries the remedy, because leaving Park is
+  # the one moment the driver can still act on it at no cost.
+  EventNameSP.fca11UnavailableReminder: {
+    ET.PERMANENT: Alert("FCA11 Braking Still Unavailable", FCA11_REMEDY_TEXT,
+                        AlertStatus.userPrompt, AlertSize.mid, Priority.MID, VisualAlert.none, AudibleAlert.prompt, 4.),
   },
 
   # fork (adurham), patch 0053: TRANSIENT - the stock camera is sending actual BRAKE commands (braking-class FCA11), so
@@ -377,8 +512,9 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
     # AUDIBLE on purpose (review 2026-10-21): the hand-back pauses openpilot braking while the car may
     # still be cruising toward a lead, so the driver has to hear it, not just catch a small text line.
     # warningSoft (not warningImmediate) keeps it below a take-control alarm and it does not mask one.
-    ET.WARNING: Alert("camera braking", "openpilot braking paused",
-                      AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.none, AudibleAlert.warningSoft, .2),
+    # 0074 v2 (D5): the same pause, caused by the driver's light throttle (CarStateSP.fca11DriverThrottle without
+    # fca11CameraBraking), is worded for the foot - same status, size, priority and sound, no new event ordinal.
+    ET.WARNING: fca11_braking_paused_alert,
   },
 
   # fork (adurham), patch 0053: the panda refused FCA11 frames that only its camera hand-back can refuse while the car
@@ -398,5 +534,18 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
   EventNameSP.driverMarkBad: {
     ET.PERMANENT: NormalPermanentAlert("Marked BAD", duration=2.0),
+  },
+
+  # fork (lane L1, 2026-12-12): CurveSpeedPreview (fork/curve_speed.py, file switch /data/curve_speed_preview). Raised by
+  # the planner while, even braking at the stage's decel cap from now on, the model's curve ahead projects a lateral
+  # accel above 2.8 m/s^2 -- a curve seen too late; the driver hears it BEFORE the curve, not in it. Engaged-only
+  # (WARNING), one prompt chime, never a disengage. Priority.LOWEST (review D1): it must never hide a safety alert
+  # (Take Control / steerSaturated, camera braking, FCA11 Braking Unavailable / Safety Mismatch, DM level 1).
+  # AlertManager breaks a priority tie by the NEWER start, so LOWER would still hide the two LOWER FCA11 permanent
+  # alerts whenever they were raised first; LOWEST loses to every alert in either order. The subtitle does not claim
+  # braking (review D10: FCA11 braking may be unavailable or paused).
+  EventNameSP.curveSpeedTooFast: {
+    ET.WARNING: Alert("Too Fast for the Curve Ahead", "Slow down if needed",
+                      AlertStatus.userPrompt, AlertSize.mid, Priority.LOWEST, VisualAlert.none, AudibleAlert.prompt, 1.),
   },
 }

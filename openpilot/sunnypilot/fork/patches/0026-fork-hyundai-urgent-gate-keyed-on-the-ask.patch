@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 0cf73847..f58285b8 100644
+index 0cf738478634a57da70faf108e4a12bb62a47f70..f58285b851515649f3555c41e832acc8a05e3c99 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -889,7 +889,9 @@ FCA11_CRAWL_MIN_LSB = 7                   # LSB: first level with an unambiguous
@@ -39,7 +39,7 @@ index 0cf73847..f58285b8 100644
      if not self.feel_fix:
        return feel_target_lsb(a_tgt, personality)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
-index 29923357..a3243351 100644
+index 29923357fcdaf46e003ba2ccf750b145e1558aea..a324335113168fe642383652dd28647d60a7870c 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 @@ -355,9 +355,16 @@ class TestAuthorityInvariant(unittest.TestCase):
@@ -62,7 +62,7 @@ index 29923357..a3243351 100644
      self.assertLess(misaligned, 0.01 * total, f"misaligned slots must be rare: {misaligned}/{total}")
  
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel_fix.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel_fix.py
-index 7d2b68a1..21840de6 100644
+index 7d2b68a1dca1e4e6cba1dfae86e7a3db522c7025..21840de62dcc5281c3b8428765967a8de9ae84e4 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel_fix.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel_fix.py
 @@ -266,8 +266,16 @@ class TestLeadLossHold(unittest.TestCase):

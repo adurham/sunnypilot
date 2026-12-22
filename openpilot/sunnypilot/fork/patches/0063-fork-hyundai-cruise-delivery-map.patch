@@ -1,0 +1,1104 @@
+0063 fork hyundai: cruise delivery map (0063, FORK row 197; switch FILE /data/cruise_delivery_map, default OFF) + tests
+Converted by lane SYNC-CONS-S1 (2026-12-21) from car-lineage range ab738604d24d88c015fc601a61a0ba1fb0beda13..bd0fea7bc316566270a537d906e871211836acff (dev line of 4b119c7638),
+generated as `git diff ab738604d2:opendbc_repo bd0fea7bc3:opendbc_repo -- opendbc/`. Commits in the range touching opendbc_repo/:
+  8fce293564 cruise delivery (0063, param CruiseDeliveryMap, default OFF): refitted 2-D pedal map with a gear term, GasTrim forced off, planner ask capped at th
+  20636643ad cruise delivery (0063) tests: the gear term reaches the published pedal; the OFF car layer never parses the rpm (combined)
+  1a4fd1bba5 cruise delivery (0063): the switch is the FILE /data/cruise_delivery_map ("1" = on), not a Params key (combined)
+  8be6764dd4 cruise delivery (0063) tests: the switch file - every content, absent, unreadable, read once per build (combined)
+  bd0fea7bc3 cruise delivery (0063) tests: pin what the first tests left open (review D4, the 8 surviving reviewer mutants) (combined)
+This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
+
+diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
+index 6eb9b88ff764d32627f136110bf025dbdfd14279..186a75b68f7e4a1ce1239742d42682dc6fdbc6ed 100644
+--- a/opendbc/car/structs.py
++++ b/opendbc/car/structs.py
+@@ -107,6 +107,13 @@ class CarParamsSP:
+   # only ever ADDS braking at a standstill. OFF = byte-for-byte today's law. Coupled with custom.capnp
+   # CarParamsSP.fca11StrongHold @16 (UInt8).
+   fca11StrongHold: int = auto_field()
++  # 0063: CRUISE DELIVERY MAP (switch file /data/cruise_delivery_map, default OFF). Written ONLY by setup_interfaces
++  # from that file (read once at CarParams build); it also records in the logged CarParamsSP whether the lane was active;
++  # read ONCE by the car layer (getattr, so every un-wired CP_SP - old builds, test doubles - is OFF) and by the planner
++  # (GasTrim forced off + the map's 0.35-cap accel ceiling). ON = the positive-ask pedal law above 8 m/s is the refitted
++  # 2-D (speed x ask) map with its gear term, NORMAL drive mode only. OFF = byte-for-byte today's law. Coupled with
++  # custom.capnp CarParamsSP.cruiseDeliveryMap @17.
++  cruiseDeliveryMap: bool = auto_field()
+ 
+   neuralNetworkLateralControl: 'CarParamsSP.NeuralNetworkLateralControl' = field(default_factory=lambda: CarParamsSP.NeuralNetworkLateralControl())
+ 
+diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+index 6fe472fe3ce5cb11826c4f091451a0ad5108de71..7baef3290514d6280086fdcf81d47a942c666703 100644
+--- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
++++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+@@ -15,6 +15,7 @@ from opendbc.car.hyundai.values import HyundaiFlags, CAR
+ from opendbc.sunnypilot.car.hyundai.gas_interceptor import GAS_INTERCEPTOR_BUS_KEY, HYUNDAI_GAS_INTERCEPTOR_THRESHOLD, \
+                                                          PedalFaultMonitor, get_interceptor_gas, get_interceptor_ids
+ from opendbc.sunnypilot.car.hyundai.drive_mode import DRIVE_MODE_MSG, DRIVE_MODE_SIGNAL, DriveModeDebouncer
++from opendbc.sunnypilot.car.hyundai.cruise_delivery import ENGINE_RPM_HOLD_TICKS, ENGINE_RPM_RANGE
+ from opendbc.sunnypilot.car.hyundai.fuel_level import FUEL_MSG, FUEL_SIGNAL, FuelLevelTracker
+ from opendbc.sunnypilot.car.hyundai.fca11_long import FCA11_ADDR
+ from opendbc.sunnypilot.car.hyundai.pause_resume import PauseResumeTracker
+@@ -68,6 +69,12 @@ class CarStateExt:
+     # 18x (b): the driveline's creep torque (TCU_DCT13 0x162 Clutch_Driving_Tq, Nm). None = no frame this tick (or no
+     # such message on this platform). Read by the level trace (fca11_long._log_dyn_send) and never by the law itself.
+     self.fca11_clutch_tq_nm: float | None = None
++    # 0063 (cruise delivery lane ON only): the engine speed for the cruise map's gear term, TCU_DCT13 0x162
++    # Cluster_Engine_RPM (already subscribed at a NaN rate, so it can never time a parser out). The newest frame of the
++    # tick; a tick without one keeps the last value for ENGINE_RPM_HOLD_TICKS, then None (= no gear term). Never read
++    # with the lane OFF.
++    self.engine_rpm: float | None = None
++    self._engine_rpm_age = 0
+     # 0029 CAL command mode: the lead's distance (the cal sequencer skips a rep when a lead is within
+     # plan.conditions.min_lead_m), and the cal-hold flag the controller publishes so the gas
+     # neutralization below reads it. Both are inert (False / None) unless cal mode is running.
+@@ -131,6 +138,20 @@ class CarStateExt:
+     frames = cp.vl_all[FUEL_MSG].get(FUEL_SIGNAL, []) if FUEL_MSG in cp.vl_all else []
+     return self.fuel_level_tracker.update(frames)
+ 
++  def update_engine_rpm(self, cp) -> float | None:
++    """0063: the newest TCU_DCT13 Cluster_Engine_RPM of this tick (rpm; the DBC applies the 0.9766 factor). A value
++    outside ENGINE_RPM_RANGE (a silent bus leaves raw 0) is not a reading; no reading for ENGINE_RPM_HOLD_TICKS ticks
++    -> None, so the cruise map's gear term switches itself off (g = 1) instead of acting on a stale gear."""
++    frames = cp.vl_all["TCU_DCT13"].get("Cluster_Engine_RPM", []) if "TCU_DCT13" in cp.vl_all else []
++    rpm = float(frames[-1]) if frames else None
++    if rpm is not None and ENGINE_RPM_RANGE[0] <= rpm <= ENGINE_RPM_RANGE[1]:
++      self.engine_rpm, self._engine_rpm_age = rpm, 0
++    else:
++      self._engine_rpm_age += 1
++      if self._engine_rpm_age > ENGINE_RPM_HOLD_TICKS:
++        self.engine_rpm = None
++    return self.engine_rpm
++
+   def update_telemetry(self, ret_sp, cp) -> None:
+     """0048: KDMLink-derived telemetry off the C-CAN parser (messages folded in by patch 0046;
+     subscribed explicitly in carstate.get_can_parsers). Plain last-value reads - the parser holds each
+@@ -258,6 +279,8 @@ class CarStateExt:
+         tq_frames = cp.vl_all["TCU_DCT13"].get("Clutch_Driving_Tq", []) if "TCU_DCT13" in cp.vl_all else []
+         tq = float(tq_frames[-1]) if tq_frames else None
+         self.fca11_clutch_tq_nm = tq if (tq is not None and -100.0 <= tq <= 100.0) else None
++      if getattr(self.CP_SP, "cruiseDeliveryMap", False):
++        self.update_engine_rpm(cp)
+ 
+       # Factory cruise lockout: openpilot sends no CLU11 in this mode (no CANCEL), so it must never have to fight the
+       # factory cruise. The factory cruise can only engage while its MAIN is armed (EMS16 CRUISE_LAMP_M; off at every
+diff --git a/opendbc/sunnypilot/car/hyundai/cruise_delivery.py b/opendbc/sunnypilot/car/hyundai/cruise_delivery.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4e9f30ed785dfe51df79d1b57b21188861328e8
+--- /dev/null
++++ b/opendbc/sunnypilot/car/hyundai/cruise_delivery.py
+@@ -0,0 +1,181 @@
++"""
++0063: CRUISE DELIVERY MAP (switch file /data/cruise_delivery_map, default OFF) - adurham fork, comma pedal on the 2022
++Elantra N.
++
++WHY (lane L3, wsSTOP/drive-2026-12-11/review/plan/L3-cruise/FINDINGS.md). The deployed positive-ask law is a straight
++line, pedal = scale(v) * ask + hold(v), through a plant that is not straight: held out by route, on steady frames, it
++delivers 0.83 / 0.81 / 0.74 / 0.77 / 1.53 / 1.32 / 1.29 of the ask at 8-10 / 10-12 / 12-15 / 15-20 / 20-25 / 25-30 /
++30-40 m/s, and the
++gas-side trim (GasTrim) that was added to close that gap is what makes the pedal reverse 30 times a minute at the set
++speed (5x the trim-free level). This module is the REFITTED map that replaces both: a 2-D (speed x ask) inverse of the
++car's own measured plant, plus a gear term, and the accel the map can deliver at the 0.35 pedal cap (the planner's
++ceiling). With the switch OFF nothing here is evaluated but the one switch read (cruise_delivery_switch).
++
++THE PLANT FIT (lane scripts wsSTOP/drive-2026-12-06/l3-cruise-delivery/scripts/cd_fit.py; numbers in LAND record)
++  data   28 routes / 1.79 M steady frames (~5 h, NORMAL drive mode): longitudinal engaged, no driver pedal, FCA11 level
++         0, 8-40 m/s, the pedal command (lagged 0.30 s) steady for 1 s. Target = the grade-free specific force the pedal
++         must produce, ESC LONG_ACCEL (1.5 Hz low-pass) + 0.085 (the corpus' standstill offset).
++  table  median per (2 m/s x 0.025 pedal) cell, >= 40 frames and >= 2 routes; smoothed with a Gaussian kernel over the
++         cells with EQUAL cell weights (sigma 1.0 m/s x 0.0125 pedal, run fit_v10_p0125_w0 - count weights let a
++         150k-frame cruise cell swamp its neighbours), made isotonic in pedal per speed row (pool-adjacent-violators,
++         count-weighted),
++         then inverted at the ask nodes: CRUISE_MAP_PEDAL is the pedal that delivers each ask at each speed node.
++  gear   the DCT's ratio is read as engine rpm per m/s (TCU_DCT13 Cluster_Engine_RPM / vEgo: 8 gears at ~420 / 258 /
++         176 / 132 / 104 / 88 / 72 / 56). The table carries, per cell, the gear MIX of its frames (CRUISE_GEAR_RBAR =
++         the geometric-mean ratio); in a LOWER gear than that mix the car delivers (r / rbar)^beta of the table (beta
++         fitted over the speed band x gear classes). The law asks the table for ask * g with
++         g = clip((rbar / r)^beta, CRUISE_GEAR_G_MIN, 1): REDUCTION ONLY - a higher gear than the mix never adds pedal
++         (adding pedal is what invites a kickdown), a missing / implausible rpm is g = 1.
++THE LAW (ask a >= 0 only; the negative branch, the coast-zero / over-speed / launch latches, the rise lag, the rate
++limits, the hand-over seed, the ceilings and the 0.35 cap are the deployed ones):
++  p0 = P(v, a); g = gear(v, p0, r); pm = P(v, a * g)
++  ask 0 lands EXACTLY on the selected hold h (get_hold_command, the anchor of the unchanged negative branch), so the law
++  is continuous through ask 0: for a <= CRUISE_MAP_ASK_RAMP it ramps linearly from h to max(h, P(v, RAMP * g)), above
++  that it is max(h, pm). Monotone in the ask at every speed and ratio (tested), blended to the deployed law over
++  CRUISE_MAP_BLEND_LO_V..HI_V (smoothstep) by the caller, NORMAL drive mode only (the only mode in the data).
++THE SWITCH (no Params key, no libparams rebuild - the curve-preview lane's /data/curve_speed_preview scheme): the file
++CRUISE_DELIVERY_FILE holding "1" (surrounding whitespace allowed: `echo 1 > /data/cruise_delivery_map`) turns the lane
++ON; absent, unreadable, not ASCII, empty, longer than CRUISE_DELIVERY_FILE_MAX characters or any other content = OFF.
++It is read ONCE per card start, at CarParams build (opendbc setup_interfaces -> CP_SP.cruiseDeliveryMap); the car layer
++and the planner (through CarParamsSP) both read that one flag, so a file changed mid-drive takes effect at the next card
++start and the two halves can never disagree. OFF (no file) = byte for byte today's car.
++"""
++import numpy as np
++
++from opendbc.sunnypilot.car.hyundai.drive_mode import DRIVE_MODE_NORMAL
++
++CRUISE_MAP_DRIVE_MODES = (DRIVE_MODE_NORMAL,)   # the corpus is NORMAL only; every other mode keeps the deployed law
++CRUISE_MAP_BLEND_LO_V = 8.0     # m/s: at/below this the law is EXACTLY the deployed one (launches, creep, stops)
++CRUISE_MAP_BLEND_HI_V = 10.0    # m/s: at/above this the map is used whole (smoothstep between)
++CRUISE_MAP_ASK_RAMP = 0.1       # m/s^2: below this the pedal ramps linearly from the hold (continuity at ask 0)
++CRUISE_DELIVERY_FILE: str = "/data/cruise_delivery_map"   # the lane's switch: "1" = ON; absent / anything else = OFF
++CRUISE_DELIVERY_FILE_MAX = 64   # characters: a longer file is not a switch value (OFF)
++
++# --- BEGIN generated by l3-cruise-delivery/scripts/gen_tables.py (cd_fit.py tables) ---
++# PLANT FIT: 28 routes, steady frames (see the docstring); smoothing sigma 1.0 m/s x 0.0125 pedal.
++CRUISE_MAP_V = (9.0, 11.0, 13.0, 15.0, 17.0, 19.0, 21.0, 23.0, 25.0, 27.0, 29.0, 31.0, 33.0, 35.0)   # m/s, speed nodes (2 m/s cell centres)
++CRUISE_MAP_ASK = (0.00, 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.60, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00, 2.50)   # m/s^2, ask nodes
++# pedal fraction that delivers each ask node at each speed node (rows = CRUISE_MAP_V); monotone in the ask;
++# 0.35 = the pedal cap (asks beyond what the cap delivers at that speed).
++CRUISE_MAP_PEDAL = (
++  (0.0488, 0.0551, 0.0614, 0.0798, 0.0954, 0.1175, 0.1332, 0.1483, 0.1634, 0.1885, 0.2151, 0.2312, 0.2494, 0.2697, 0.3009, 0.3500),  # 9 m/s
++  (0.0473, 0.0542, 0.0611, 0.0809, 0.1025, 0.1291, 0.1496, 0.1676, 0.1825, 0.2035, 0.2345, 0.2581, 0.2752, 0.2925, 0.3500, 0.3500),  # 11 m/s
++  (0.0529, 0.0611, 0.0802, 0.1109, 0.1238, 0.1459, 0.1651, 0.1818, 0.1987, 0.2220, 0.2489, 0.2736, 0.3095, 0.3500, 0.3500, 0.3500),  # 13 m/s
++  (0.0607, 0.0793, 0.1087, 0.1260, 0.1401, 0.1619, 0.1812, 0.1989, 0.2152, 0.2361, 0.2661, 0.2964, 0.3186, 0.3500, 0.3500, 0.3500),  # 15 m/s
++  (0.0774, 0.1070, 0.1239, 0.1380, 0.1516, 0.1758, 0.1953, 0.2118, 0.2281, 0.2536, 0.2910, 0.3159, 0.3317, 0.3500, 0.3500, 0.3500),  # 17 m/s
++  (0.0927, 0.1203, 0.1405, 0.1552, 0.1682, 0.1902, 0.2099, 0.2257, 0.2421, 0.2758, 0.3295, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500),  # 19 m/s
++  (0.1133, 0.1395, 0.1533, 0.1666, 0.1788, 0.2026, 0.2220, 0.2387, 0.2600, 0.2903, 0.3452, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500),  # 21 m/s
++  (0.1312, 0.1512, 0.1684, 0.1822, 0.1937, 0.2134, 0.2302, 0.2509, 0.2727, 0.3164, 0.3473, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500),  # 23 m/s
++  (0.1447, 0.1662, 0.1805, 0.1929, 0.2036, 0.2241, 0.2527, 0.2733, 0.2870, 0.3139, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500),  # 25 m/s
++  (0.1535, 0.1717, 0.1874, 0.2008, 0.2137, 0.2340, 0.2600, 0.2771, 0.2981, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500),  # 27 m/s
++  (0.1598, 0.1888, 0.2006, 0.2124, 0.2232, 0.2554, 0.2904, 0.3154, 0.3361, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500),  # 29 m/s
++  (0.1832, 0.1979, 0.2106, 0.2232, 0.2357, 0.2618, 0.2953, 0.3200, 0.3476, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500),  # 31 m/s
++  (0.2009, 0.2190, 0.2309, 0.2419, 0.2521, 0.2738, 0.2997, 0.3262, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500),  # 33 m/s
++  (0.2149, 0.2322, 0.2432, 0.2515, 0.2597, 0.2798, 0.3124, 0.3301, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500, 0.3500),  # 35 m/s
++)
++# gear mix of the table: geometric-mean engine rpm per m/s of the steady frames in each (speed, pedal) cell
++# pedal fraction (cell centres)
++CRUISE_GEAR_RBAR_PEDAL = (0.0125, 0.0375, 0.0625, 0.0875, 0.1125, 0.1375, 0.1625, 0.1875, 0.2125, 0.2375, 0.2625, 0.2875, 0.3125, 0.3375, 0.3625)
++CRUISE_GEAR_RBAR = (
++  (150.5, 160.9, 162.7, 167.6, 171.7, 176.0, 182.3, 185.9, 210.0, 240.2, 254.9, 258.3, 258.3, 258.3, 258.3),  # 9 m/s
++  (124.7, 127.9, 133.3, 133.3, 139.7, 142.5, 149.4, 155.3, 163.6, 169.3, 198.6, 224.5, 238.0, 238.0, 238.0),  # 11 m/s
++  (113.9, 117.2, 117.2, 117.2, 123.3, 129.7, 130.1, 130.1, 132.2, 137.5, 172.6, 174.7, 188.0, 196.3, 196.3),  # 13 m/s
++  (101.6, 104.9, 105.5, 105.5, 105.6, 107.6, 110.5, 115.0, 118.3, 127.3, 134.7, 134.7, 176.6, 176.9, 177.0),  # 15 m/s
++  (90.5, 92.9, 93.8, 93.8, 93.8, 95.2, 100.1, 100.8, 104.6, 106.5, 106.5, 118.4, 144.6, 166.4, 173.0),  # 17 m/s
++  (83.6, 83.6, 83.6, 84.4, 84.4, 84.4, 84.4, 88.1, 91.4, 96.0, 96.0, 96.0, 96.0, 96.0, 120.6),  # 19 m/s
++  (76.4, 76.4, 76.4, 76.4, 76.4, 76.4, 76.4, 81.1, 84.5, 86.0, 86.0, 86.0, 86.0, 86.0, 107.2),  # 21 m/s
++  (67.9, 70.0, 71.1, 71.5, 71.5, 71.5, 71.5, 71.5, 71.9, 80.2, 80.2, 80.2, 80.2, 80.2, 102.4),  # 23 m/s
++  (58.5, 58.5, 58.5, 58.9, 61.6, 62.9, 62.9, 62.9, 66.9, 66.9, 66.9, 66.9, 68.0, 79.4, 79.7),  # 25 m/s
++  (56.5, 56.7, 57.0, 57.3, 57.3, 57.3, 57.3, 58.6, 62.9, 62.9, 62.9, 62.9, 62.9, 62.9, 62.9),  # 27 m/s
++  (56.4, 56.5, 56.7, 57.1, 57.1, 57.1, 57.1, 57.1, 57.2, 57.2, 57.2, 57.8, 57.8, 58.1, 58.1),  # 29 m/s
++  (56.5, 56.5, 56.8, 57.0, 57.0, 57.0, 57.0, 57.0, 57.0, 57.4, 57.5, 57.5, 57.5, 57.9, 58.2),  # 31 m/s
++  (56.5, 56.5, 56.9, 57.0, 57.0, 57.0, 57.0, 57.0, 57.0, 57.0, 57.0, 57.1, 57.5, 57.5, 58.2),  # 33 m/s
++  (56.6, 56.6, 56.6, 56.8, 56.8, 56.8, 56.9, 57.0, 57.0, 57.0, 57.0, 57.2, 57.3, 57.3, 57.3),  # 35 m/s
++)
++CRUISE_GEAR_BETA = 0.372   # delivered (r / rbar)^beta of the table in a lower gear (speed-band x gear fit)
++CRUISE_GEAR_G_MIN = 0.80  # the gear term never cuts the ask by more than 20 %
++# planner ceiling (lane ON): the accel the table delivers at the 0.35 cap minus CRUISE_CEIL_MARGIN, floor 0.3;
++# ACCEL_MAX (= no bound) at/below 19 m/s.
++CRUISE_CEIL_MARGIN = 0.05
++CRUISE_CEIL_V = (19.0, 21.0, 23.0, 25.0, 27.0, 29.0, 31.0, 33.0, 35.0)
++CRUISE_CEIL_A = (2.000, 1.011, 0.979, 0.814, 0.630, 0.566, 0.554, 0.518, 0.512)
++# accel at the 0.35 cap per speed node (before the margin), for the record:
++#   9: 2.10, 11: 1.97, 13: 1.72, 15: 1.72, 17: 1.63, 19: 1.19, 21: 1.06, 23: 1.03, 25: 0.86, 27: 0.68, 29: 0.62, 31: 0.60, 33: 0.57, 35: 0.56
++# --- END generated tables ---
++
++ENGINE_RPM_RANGE = (300., 8000.)   # rpm: a TCU_DCT13 Cluster_Engine_RPM outside this is not a reading (silent bus = 0)
++ENGINE_RPM_HOLD_TICKS = 10          # CarState ticks (100 Hz) a missing frame may reuse the last reading (then None)
++CRUISE_GEAR_RATIO_MIN = 20.     # rpm per m/s: below this the ratio is not a gear (clutch open, a stale/garbage rpm)
++CRUISE_GEAR_RATIO_MAX = 600.    # rpm per m/s: above it neither (1st gear is ~420)
++CRUISE_GEAR_V_MIN = 5.0         # m/s: no ratio below this (division by a crawl speed)
++
++
++def _bilinear(v: float, x: float, vs, xs, z) -> float:
++  """bilinear interpolation on a (len(vs) x len(xs)) table; both axes clamped to the table's range."""
++  v = min(max(float(v), vs[0]), vs[-1])
++  x = min(max(float(x), xs[0]), xs[-1])
++  i = int(np.clip(np.searchsorted(vs, v) - 1, 0, len(vs) - 2))
++  w = (v - vs[i]) / (vs[i + 1] - vs[i])
++  lo = float(np.interp(x, xs, z[i]))
++  hi = float(np.interp(x, xs, z[i + 1]))
++  return (1. - w) * lo + w * hi
++
++
++def map_pedal(accel: float, v_ego: float) -> float:
++  """the refitted inverse alone: the pedal fraction that delivers `accel` (>= 0) at `v_ego` in the table's gear mix."""
++  return _bilinear(v_ego, max(float(accel), 0.), CRUISE_MAP_V, CRUISE_MAP_ASK, CRUISE_MAP_PEDAL)
++
++
++def engine_ratio(engine_rpm, v_ego: float) -> float | None:
++  """engine rpm per m/s (the DCT gear), or None when it cannot be trusted (no rpm, crawl speed, out of range)."""
++  try:
++    rpm, v = float(engine_rpm), float(v_ego)
++  except (TypeError, ValueError):
++    return None
++  if not (np.isfinite(rpm) and np.isfinite(v)) or v < CRUISE_GEAR_V_MIN:
++    return None
++  r = rpm / v
++  return r if CRUISE_GEAR_RATIO_MIN <= r <= CRUISE_GEAR_RATIO_MAX else None
++
++
++def gear_factor(v_ego: float, pedal0: float, engine_rpm) -> float:
++  """REDUCTION-only ask factor for a gear lower than the table's mix at (v, pedal0): clip((rbar / r)^beta, G_MIN, 1).
++  1.0 when the ratio is unknown, implausible, or the gear is the mix's or higher."""
++  r = engine_ratio(engine_rpm, v_ego)
++  if r is None:
++    return 1.
++  rbar = _bilinear(v_ego, pedal0, CRUISE_MAP_V, CRUISE_GEAR_RBAR_PEDAL, CRUISE_GEAR_RBAR)
++  if not np.isfinite(rbar) or rbar <= 0. or r <= rbar:
++    return 1.
++  return float(min(max((rbar / r) ** CRUISE_GEAR_BETA, CRUISE_GEAR_G_MIN), 1.))
++
++
++def cruise_map_pedal(accel: float, v_ego: float, hold: float, engine_rpm=None) -> float:
++  """0063: the positive-ask pedal (unclipped, unblended) for ask `accel` >= 0, anchored on the selected hold `hold` at
++  ask 0 so the law meets the (unchanged) negative branch there. See the module docstring."""
++  a = max(float(accel), 0.)
++  h = float(hold)
++  g = gear_factor(v_ego, map_pedal(a, v_ego), engine_rpm)
++  if a <= CRUISE_MAP_ASK_RAMP:
++    top = max(h, map_pedal(CRUISE_MAP_ASK_RAMP * g, v_ego))
++    return h + (a / CRUISE_MAP_ASK_RAMP) * (top - h)
++  return max(h, map_pedal(a * g, v_ego))
++
++
++def cruise_delivery_ceiling(v_ego: float) -> float:
++  """the planner's positive-ask ceiling with the lane ON: what the map delivers at the 0.35 pedal cap (its gear mix,
++  kickdown included) minus CRUISE_CEIL_MARGIN; no bound (ACCEL_MAX-sized) at/below CRUISE_CEIL_V[0]."""
++  return float(np.interp(float(v_ego), CRUISE_CEIL_V, CRUISE_CEIL_A))
++
++
++def cruise_delivery_switch(path: str | None = None) -> bool:
++  """0063: the lane's switch. True only when the file at `path` (default CRUISE_DELIVERY_FILE, looked up at call time)
++  reads "1", surrounding whitespace allowed; absent, unreadable, not ASCII, empty, longer than CRUISE_DELIVERY_FILE_MAX
++  characters or any other content -> False (OFF). Never raises. Called ONCE per card start (setup_interfaces)."""
++  p = CRUISE_DELIVERY_FILE if path is None else path
++  try:
++    with open(p, encoding="ascii") as fh:
++      txt = fh.read(CRUISE_DELIVERY_FILE_MAX + 1)
++  except Exception:
++    return False
++  return len(txt) <= CRUISE_DELIVERY_FILE_MAX and txt.strip() == "1"
+diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+index 017ffb0fc64cdf52163f1a1c92d239cb687abe0f..13b796c632881a703e00e03bbea5462dd9fd26d8 100644
+--- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
++++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+@@ -30,6 +30,8 @@ from opendbc.car.can_definitions import CanData
+ from opendbc.sunnypilot.car import create_gas_interceptor_command
+ from opendbc.sunnypilot.car.hyundai.fca11_long import Fca11LongBrake, fca11_cont_coast
+ from opendbc.sunnypilot.car.hyundai.drive_mode import DRIVE_MODE_NORMAL
++from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_BLEND_HI_V, CRUISE_MAP_BLEND_LO_V, \
++  CRUISE_MAP_DRIVE_MODES, cruise_map_pedal
+ from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP
+ 
+ GAS_INTERCEPTOR_DBC = "hyundai_gas_interceptor_generated"
+@@ -443,6 +445,24 @@ def get_pedal_map_command(accel: float, v_ego: float, personality=PERSONALITY_ST
+   return float((1. - w) * deployed + w * mapped)
+ 
+ 
++def get_cruise_delivery_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: bool = False,
++                                engine_rpm=None) -> float:
++  """0063 (switch /data/cruise_delivery_map, default OFF): the refitted 2-D positive-ask map with its gear term (cruise_delivery.py),
++  anchored on this evaluation's own hold at ask 0, clipped to the personality ceiling (0.35 cap included) and blended to
++  the deployed law over CRUISE_MAP_BLEND_LO_V..HI_V: EXACTLY the deployed law at/below 8 m/s, so every launch is
++  untouched. The ask is personality-scaled like 0060's (standard = 1.0); the hold is not (physics)."""
++  deployed = get_pedal_command(accel, v_ego, personality, hold_fit)
++  w = _smoothstep((v_ego - CRUISE_MAP_BLEND_LO_V) / (CRUISE_MAP_BLEND_HI_V - CRUISE_MAP_BLEND_LO_V))
++  if w <= 0.:
++    return deployed
++  a = max(float(accel), 0.) * personality_scale(personality)
++  mapped = float(np.clip(cruise_map_pedal(a, v_ego, get_hold_command(v_ego, personality, hold_fit), engine_rpm),
++                         0., get_personality_ceiling(v_ego, personality)))
++  if w >= 1.:
++    return mapped
++  return float((1. - w) * deployed + w * mapped)
++
++
+ def get_pedal_rate_up(v_ego: float, launching: bool = False) -> float:
+   """Upward slew limit, pedal fraction per second. Not personality-scaled: the rise limit is the same for every tier
+   (personality changes where the ramp lands, not how fast it climbs).
+@@ -824,7 +844,8 @@ def get_delivery_pedal_command(accel: float, v_ego: float, personality=PERSONALI
+ # *** 0047 REVISION 3: one frame of the pedal law as a PURE function of the state it is stepped from ***
+ def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: float, accel_raw: float,
+                   v_ego: float, personality: int, delivery_on: bool, delivery_ask: float,
+-                  hand_over: bool, launching: bool, small_falls: bool, map_on: bool = False) -> float:
++                  hand_over: bool, launching: bool, small_falls: bool, map_on: bool = False,
++                  cruise_map: bool = False, engine_rpm=None) -> float:
+   """The pedal law's arithmetic for one frame, with NO state of its own: `gas_last` is the carried pedal the frame is
+   stepped from, and every former `self.gas` read is that argument.
+ 
+@@ -843,7 +864,11 @@ def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: flo
+     coast = fca11_cont_coast(v_ego)
+     pedal_target = get_hold_command(v_ego, hold_fit=hold_fit) * max(0., 1. - (-accel) / coast) if coast > 1e-3 else 0.
+     return rate_limit_pedal_command(pedal_target, gas_last, v_ego, small_falls=small_falls)
+-  if map_on and accel >= 0.:
++  if cruise_map and accel >= 0.:
++    # 0063 (cruise delivery lane): the refitted 2-D map + gear term for a positive ask; anchored on THIS evaluation's hold
++    # at ask 0, so it meets the unchanged negative branches below exactly there; the deployed law below 8 m/s
++    pedal_target = get_cruise_delivery_command(accel, v_ego, personality, hold_fit, engine_rpm)
++  elif map_on and accel >= 0.:
+     # 0060: the measured positive-ask inverse, blended to the deployed law below PEDAL_MAP_BLEND_HI_V
+     pedal_target = get_pedal_map_command(accel, v_ego, personality, hold_fit)
+   elif delivery_on:
+@@ -974,6 +999,10 @@ class GasInterceptorCarController:
+     self.fca11_brake = Fca11LongBrake(CP, CP_SP, dbc_names)
+     # 0060 runtime enable (see PedalMapRuntimeEnable): one read at build, then re-read every 2 s from the frame counter.
+     self.pedal_map_enable = PedalMapRuntimeEnable()
++    # 0063 (switch /data/cruise_delivery_map, default OFF): the refitted 2-D positive-ask map + gear term. The flag is
++    # read once at build time (CP_SP, set from the file at CarParams build: a change takes effect at the NEXT card start);
++    # OFF = not one frame of the path below changes.
++    self.cruise_map = bool(getattr(CP_SP, 'cruiseDeliveryMap', False))
+ 
+   def _coast_zero(self, accel: float, v_ego: float) -> bool:
+     """0037/M5: True -> the pedal must be at EXACTLY 0 (ENABLE=0 pass-through) because the ask is at/past the coast.
+@@ -1018,6 +1047,11 @@ class GasInterceptorCarController:
+     # N measured 37 % stronger and keeps the deployed law), never on an inactive frame, and only while the runtime
+     # enable says so (build switch or /data/pedal_map_on; the file is re-read every 2 s, not per frame).
+     map_on = bool(active and int(drive_mode or 0) in PEDAL_MAP_DRIVE_MODES) and self.pedal_map_enable.update(frame)
++    # 0063: the cruise delivery map runs only with its param, on an active frame, in the drive mode it was measured in
++    # (NORMAL); the engine rpm for its gear term comes from CarStateExt (TCU_DCT13 Cluster_Engine_RPM, None if absent).
++    # It takes precedence over 0060 in get_law_pedal. OFF: cruise_on is False and engine_rpm is never read.
++    cruise_on = bool(self.cruise_map and active and int(drive_mode or 0) in CRUISE_MAP_DRIVE_MODES)
++    engine_rpm = getattr(CS, 'engine_rpm', None) if cruise_on else None
+     # *** 185 HAND-OVER: gas must not dip at the driver -> openpilot hand-over ***
+     # Route 185 (deployed build, measured at the 100 Hz pedal frames): the rise limiter below starts every episode from
+     # 0 (the command is 0 while inactive), so the FIRST engaged frame commanded gas 0.0-1.9 % while the driver's foot
+@@ -1227,13 +1261,15 @@ class GasInterceptorCarController:
+     else:
+       self._gas_law = get_law_pedal(self._gas_law, False, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
+                                     delivery_on, self.delivery_ask, hand_over, self.gas_launching,
+-                                    small_falls=not self.gas_rise_lag, map_on=map_on)
++                                    small_falls=not self.gas_rise_lag, map_on=map_on,
++                                    cruise_map=cruise_on, engine_rpm=engine_rpm)
+       if self.hold_fit and not (map_on and CS.out.vEgo >= PEDAL_MAP_BLEND_HI_V):
+         # 0047: the fitted table only LOWERS the published pedal. Written as `fit if fit < deployed else deployed` so a
+         # NaN (a broken table) falls back to the deployed value instead of NaN-ing onto the wire.
+         fit = get_law_pedal(self.gas, True, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
+                             delivery_on, self.delivery_ask, hand_over, self.gas_launching,
+-                            small_falls=not self.gas_rise_lag, map_on=map_on)
++                            small_falls=not self.gas_rise_lag, map_on=map_on,
++                            cruise_map=cruise_on, engine_rpm=engine_rpm)
+         self.gas = fit if fit < self._gas_law else self._gas_law
+       else:
+         self.gas = self._gas_law
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_cruise_delivery_map.py b/opendbc/sunnypilot/car/hyundai/tests/test_cruise_delivery_map.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c075c4a267d69b0f04522e3a7e5003b6e42c12a
+--- /dev/null
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_cruise_delivery_map.py
+@@ -0,0 +1,699 @@
++"""0063 cruise delivery map (switch file /data/cruise_delivery_map, default OFF): tables, the law, the wiring and the
++invariants.
++
++Pure-function tests on cruise_delivery.py and gas_interceptor.get_cruise_delivery_command, then the REAL controller
++(CarInterface built through opendbc setup_interfaces with the car's as-found pedal keys, the lane's switch file in a
++private temp dir) stepped frame by frame: OFF is the deployed controller bit for bit, launches (< 8 m/s) are untouched,
++a negative ask is untouched, brake and throttle never overlap and the pedal is exactly 0 at a standstill, with the lane
++ON as well as OFF.
++"""
++import collections
++import os
++import shutil
++import tempfile
++
++import numpy as np
++import pytest
++
++from opendbc.car import DT_CTRL, structs
++from opendbc.car.car_helpers import interfaces
++from opendbc.car.hyundai.values import CAR
++from opendbc.sunnypilot.car.hyundai import cruise_delivery as cd
++from opendbc.sunnypilot.car.hyundai import gas_interceptor as gi
++from opendbc.sunnypilot.car.hyundai.carstate_ext import CarStateExt
++from opendbc.sunnypilot.car.interfaces import setup_interfaces
++
++CAR_UNDER_TEST = CAR.HYUNDAI_ELANTRA_2022_NON_SCC
++BASE_FINGERPRINT = {0x260: 8, 0x371: 8, 0x386: 8, 0x394: 8, 0x251: 8, 0x4F1: 4, 0x340: 8}
++REM = {0x701: 6}
++# the car's as-found pedal-path keys (drive 2026-12-11 initData: FCA11 brake + continuous law, delivery law, rise lag,
++# hold fit, pedal guard 1)
++DEPLOYED = {"HyundaiGasInterceptor": True, "HyundaiPedalDeliveryLaw": True, "HyundaiGasRiseLag": True,
++            "HyundaiFca11Brake": True, "HyundaiFca11AffineGain": True, "HyundaiFca11DynamicBrakes": True,
++            "HyundaiFca11PedalGuard": 1, "HyundaiPedalHoldFit": True}
++RATIOS = (None, 30., 56., 72., 88., 104., 132., 176., 258., 420., 700.)
++
++
++def _hold(v, fit=True):
++  return gi.get_hold_command(v, hold_fit=fit)
++
++
++# ---------------------------------------------------------------- tables and the pure law (cruise_delivery.py)
++
++class TestTables:
++  def test_shapes_finite_and_ranges(self):
++    V, A, P = cd.CRUISE_MAP_V, cd.CRUISE_MAP_ASK, cd.CRUISE_MAP_PEDAL
++    assert len(P) == len(V) and all(len(row) == len(A) for row in P)
++    assert all(b > a for a, b in zip(V, V[1:], strict=False)) and all(b > a for a, b in zip(A, A[1:], strict=False))
++    assert all(np.isfinite(x) and 0. <= x <= gi.MAX_INTERCEPTOR_GAS for row in P for x in row)
++    assert all(all(b >= a for a, b in zip(row, row[1:], strict=False)) for row in P), "the inverse must be monotone in the ask"
++    R, RP = cd.CRUISE_GEAR_RBAR, cd.CRUISE_GEAR_RBAR_PEDAL
++    assert len(R) == len(V) and all(len(row) == len(RP) for row in R)
++    assert all(np.isfinite(x) and 40. < x < 450. for row in R for x in row)
++    assert 0. < cd.CRUISE_GEAR_BETA <= 1. and 0.5 <= cd.CRUISE_GEAR_G_MIN < 1.
++    assert len(cd.CRUISE_CEIL_V) == len(cd.CRUISE_CEIL_A)
++    assert all(b > a for a, b in zip(cd.CRUISE_CEIL_V, cd.CRUISE_CEIL_V[1:], strict=False))
++
++  def test_map_reaches_the_cap_only_at_the_top(self):
++    # the cap is reached somewhere in every row (the top asks), never at the smallest ask node
++    for row in cd.CRUISE_MAP_PEDAL:
++      assert row[-1] == pytest.approx(gi.MAX_INTERCEPTOR_GAS)
++      assert row[cd.CRUISE_MAP_ASK.index(0.1)] < 0.3
++
++
++class TestLaw:
++  @pytest.mark.parametrize("fit", [True, False])
++  def test_monotone_in_ask_at_every_speed_and_gear(self, fit):
++    asks = np.arange(0., 3.0, 0.005)
++    for v in np.arange(8., 40.01, 0.5):
++      h = _hold(v, fit)
++      for r in RATIOS:
++        rpm = None if r is None else r * v
++        p = [cd.cruise_map_pedal(a, v, h, rpm) for a in asks]
++        assert all(b >= a - 1e-12 for a, b in zip(p, p[1:], strict=False)), (v, r)
++
++  @pytest.mark.parametrize("fit", [True, False])
++  def test_ask_zero_is_exactly_the_hold_and_the_ramp_is_continuous(self, fit):
++    for v in np.arange(8., 40.01, 0.25):
++      h = _hold(v, fit)
++      for r in RATIOS:
++        rpm = None if r is None else r * v
++        assert cd.cruise_map_pedal(0., v, h, rpm) == h
++        assert cd.cruise_map_pedal(-1.0, v, h, rpm) == h         # a negative ask is never this law's (clamped to 0)
++        lo = cd.cruise_map_pedal(cd.CRUISE_MAP_ASK_RAMP - 1e-9, v, h, rpm)
++        hi = cd.cruise_map_pedal(cd.CRUISE_MAP_ASK_RAMP + 1e-9, v, h, rpm)
++        assert abs(hi - lo) < 1e-6, (v, r)
++
++  def test_continuous_in_speed(self):
++    for a in (0.0, 0.05, 0.1, 0.3, 0.6, 1.0, 1.6, 2.2):
++      for r in (None, 72., 176., 258.):
++        prev = None
++        for v in np.arange(8., 40.0, 0.02):
++          p = cd.cruise_map_pedal(a, v, _hold(v), None if r is None else r * v)
++          if prev is not None:
++            assert abs(p - prev) < 0.004, (a, r, v)
++          prev = p
++
++  def test_never_below_the_hold(self):
++    for v in np.arange(8., 40.01, 0.5):
++      for a in np.arange(0., 2.6, 0.05):
++        for r in RATIOS:
++          assert cd.cruise_map_pedal(a, v, _hold(v), None if r is None else r * v) >= _hold(v) - 1e-12
++
++  def test_gear_factor_is_reduction_only_and_bounded(self):
++    for v in np.arange(0., 40.01, 0.5):
++      for p0 in np.arange(0., 0.36, 0.02):
++        for r in RATIOS:
++          g = cd.gear_factor(v, p0, None if r is None else r * v)
++          assert cd.CRUISE_GEAR_G_MIN <= g <= 1.
++    # no / implausible / crawl-speed rpm -> no gear term
++    for rpm in (None, float("nan"), float("inf"), "x", -5.0, 0.0):
++      assert cd.gear_factor(20., 0.2, rpm) == 1.
++    assert cd.gear_factor(4.9, 0.2, 258. * 4.9) == 1.          # below CRUISE_GEAR_V_MIN
++    assert cd.gear_factor(20., 0.2, 1000. * 20.) == 1.         # 1000 rpm per m/s: not a gear
++    # the mix's own gear or a higher one: exactly 1 (never adds pedal)
++    for v, p0 in ((11., 0.3), (22., 0.3), (30., 0.25)):
++      rbar = cd._bilinear(v, p0, cd.CRUISE_MAP_V, cd.CRUISE_GEAR_RBAR_PEDAL, cd.CRUISE_GEAR_RBAR)
++      assert cd.gear_factor(v, p0, rbar * v) == 1.
++      assert cd.gear_factor(v, p0, 0.8 * rbar * v) == 1.
++      assert cd.gear_factor(v, p0, 1.3 * rbar * v) < 1.
++
++  def test_second_gear_pull_away_band_gets_less_pedal(self):
++    # L2: the five d9 peaks were 2nd gear (~258 rpm per m/s) at 10.1-11.6 m/s, asks 1.56-1.69, pedal 0.31-0.33,
++    # delivering 2.00-2.29. The table's own high-pedal cells at 9-11 m/s are already mostly 2nd gear (rbar 238-258),
++    # so the gear term bites more where the mix holds more 3rd gear (11-12 m/s); either way the pedal is well below the
++    # deployed law's, and never above the map's mix value.
++    cut = 0.
++    for v, a in ((10.1, 1.64), (11.6, 1.66), (11.3, 1.69), (10.8, 1.56), (11.3, 1.68)):
++      h = _hold(v)
++      p_mix = cd.cruise_map_pedal(a, v, h, None)
++      p_2nd = cd.cruise_map_pedal(a, v, h, 258. * v)
++      assert p_2nd <= p_mix, (v, a, p_mix, p_2nd)
++      assert p_2nd < gi.get_pedal_command(a, v, hold_fit=True) - 0.02, "clearly less pedal than the deployed law"
++      cut += p_mix - p_2nd
++    assert cut > 0.02, "the gear term must actually bite in the 2nd-gear band"
++
++  def test_ceiling(self):
++    assert cd.cruise_delivery_ceiling(0.) == cd.cruise_delivery_ceiling(19.) == 2.0   # no bound up to 19 m/s
++    for v in np.arange(0., 60., 0.25):
++      c = cd.cruise_delivery_ceiling(v)
++      assert 0.3 <= c <= 2.0
++    # the findings' cap row: ~0.87 at 25 m/s, ~0.6 at 29-33 m/s, minus the 0.05 margin
++    assert 0.75 <= cd.cruise_delivery_ceiling(25.) <= 0.90
++    for v in (29., 31., 33.):
++      assert 0.45 <= cd.cruise_delivery_ceiling(v) <= 0.62
++    # the ceiling is deliverable inside the 0.35 cap by the map's own table (no gear term)
++    for v in np.arange(21., 35.01, 0.5):
++      assert cd.map_pedal(cd.cruise_delivery_ceiling(v), v) <= gi.MAX_INTERCEPTOR_GAS + 1e-12
++
++
++class TestBlendedCommand:
++  @pytest.mark.parametrize("pers", [0, 1, 2])
++  @pytest.mark.parametrize("fit", [True, False])
++  def test_deployed_law_at_or_below_8_mps(self, pers, fit):
++    for v in np.arange(0., 8.0001, 0.25):
++      for a in np.arange(0., 2.6, 0.05):
++        for r in (None, 258., 420.):
++          assert gi.get_cruise_delivery_command(a, v, pers, fit, None if r is None else r * v) == \
++            gi.get_pedal_command(a, v, pers, fit)
++
++  def test_mapped_and_clipped_at_or_above_10_mps(self):
++    for v in np.arange(10., 40.01, 0.5):
++      for a in np.arange(0., 2.6, 0.1):
++        want = min(max(cd.cruise_map_pedal(a, v, _hold(v), None), 0.), gi.get_personality_ceiling(v))
++        assert gi.get_cruise_delivery_command(a, v, 1, True, None) == pytest.approx(want, abs=1e-12)
++        assert gi.get_cruise_delivery_command(a, v, 1, True, None) <= gi.MAX_INTERCEPTOR_GAS
++
++  def test_negative_ask_branches_unchanged(self):
++    # get_law_pedal with the flag on and off must agree for every NEGATIVE ask, both negative branches
++    for v in np.arange(0., 40.01, 1.0):
++      for a in np.arange(-2.5, 0., 0.05):
++        for cont in (True, False):
++          for dl in (True, False):
++            kw = dict(gas_last=0.12, hold_fit=True, cont_branch=cont, accel=a, accel_raw=a, v_ego=v, personality=1,
++                      delivery_on=dl, delivery_ask=a, hand_over=False, launching=False, small_falls=False)
++            assert gi.get_law_pedal(**kw, cruise_map=True, engine_rpm=258. * v) == gi.get_law_pedal(**kw)
++
++
++# ---------------------------------------------------------------- the real controller
++
++def _switch_bytes(switch):
++  """the switch file's bytes for a test shorthand: True = "1\\n", False = "0\\n", None = no file, str/bytes verbatim."""
++  if switch is None:
++    return None
++  if isinstance(switch, bool):
++    return b"1\n" if switch else b"0\n"
++  return switch if isinstance(switch, bytes) else str(switch).encode()
++
++
++def with_switch(switch, fn):
++  """fn() with the lane's switch file (cruise_delivery.CRUISE_DELIVERY_FILE) pointed at a private temp file holding
++  `switch` (see _switch_bytes; a callable prepares the path itself), restored afterwards. The file is read ONCE, inside
++  fn, by setup_interfaces."""
++  d = tempfile.mkdtemp(prefix="l3cd-switch-")
++  path = os.path.join(d, "cruise_delivery_map")
++  if callable(switch):
++    switch(path)
++  else:
++    data = _switch_bytes(switch)
++    if data is not None:
++      with open(path, "wb") as fh:
++        fh.write(data)
++  saved = cd.CRUISE_DELIVERY_FILE
++  cd.CRUISE_DELIVERY_FILE = path
++  try:
++    return fn()
++  finally:
++    cd.CRUISE_DELIVERY_FILE = saved
++    if os.path.exists(path) and not os.path.isdir(path):
++      os.chmod(path, 0o600)
++    shutil.rmtree(d, ignore_errors=True)
++
++
++def _get_ci(switch, overrides=None):
++  fingerprint = {i: {} for i in range(8)}
++  fingerprint[0] = {**BASE_FINGERPRINT, **REM}
++  CarInterface = interfaces[CAR_UNDER_TEST]
++  CP = CarInterface.get_params(CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release=False, docs=False)
++  CP_SP = CarInterface.get_params_sp(CP, CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release_sp=False, docs=False)
++  keys = {**DEPLOYED, **(overrides or {})}
++  plist = [{k: v} for k, v in keys.items()]
++
++  def build():
++    setup_interfaces(CarInterface, CP, CP_SP, plist)
++    return CarInterface(CP, CP_SP)
++  return with_switch(switch, build)
++
++
++def _cam_frame(alive=5):
++  from opendbc.car.hyundai.hyundaican import hyundai_checksum
++  b = bytearray(8)
++
++  def setb(start, length, val):
++    for i in range(length):
++      pos = start + i
++      b[pos // 8] |= ((int(val) >> i) & 1) << (pos % 8)
++  setb(18, 2, 2)
++  setb(22, 3, 1)
++  setb(35, 4, alive)
++  setb(39, 9, 255)
++  setb(48, 8, 254)
++  b[4] |= 0x80
++  b[7] = hyundai_checksum(bytes(b[:7]))
++  return bytes(b)
++
++
++class _CS:
++  """the CarState double the controller reads (same fields as test_gas_interceptor's _Fca11CS) + engine_rpm."""
++  def __init__(self):
++    self.out = structs.CarState()
++    self.out.gearShifter = structs.CarState.GearShifter.drive
++    self.interceptor_state = 0
++    self.fca11_cam_frame = (0, _cam_frame())
++    self.fca11_now_nanos = 0
++    self.fca11_lead_closing = False
++    self.fca11_lead_drel_m = None
++    self.fca11_lead_vrel_mps = None
++    self.fca11_lead_one = None
++    self.pedal_long_engaged = True
++    self.pedal_fault_monitor = gi.PedalFaultMonitor()
++    self.engine_rpm = None
++
++  def __getattr__(self, name):
++    if name == "is_metric":
++      return False
++    raise AttributeError(name)
++
++
++class _Arm:
++  def __init__(self, cruise, overrides=None):
++    self.CI = _get_ci(cruise, overrides)
++    self.cs = _CS()
++    self._cam = _cam_frame()
++    self.frame = 0
++
++  def step(self, ask, v, vc=255., rpm=None, active=True, drive_mode=1, personality=1, gas=False, brake=False):
++    cs = self.cs
++    cs.out.vEgo = float(v)
++    cs.out.vCruise = float(vc)
++    cs.out.standstill = v < 0.01
++    cs.out.gasPressed, cs.out.brakePressed = bool(gas), bool(brake)
++    cs.engine_rpm = rpm
++    cc = structs.CarControl()
++    cc.enabled = cc.latActive = True
++    cc.longActive = bool(active)
++    cc.actuators.accel = float(ask)
++    now = int(self.frame * DT_CTRL * 1e9)
++    cs.fca11_cam_frame = (now, self._cam)          # a fresh camera frame every tick (the brake law mirrors it)
++    sends = self.CI.CC.create_gas_command(cc.as_reader(), cs, self.frame, now, int(personality), int(drive_mode))
++    self.frame += 1
++    ped = [bytes(d) for a, d, _ in sends if a == gi.REMAPPED_IDS.command_addr]
++    brk = [bytes(d) for a, d, _ in sends if a == 0x38D]
++    return dict(gas=float(self.CI.CC.gas), law=float(self.CI.CC._gas_law), ped=ped[0] if ped else None,
++                brk=brk[0] if brk else None, gas_hold=bool(self.CI.CC.fca11_brake.gas_hold),
++                sends=sorted((int(a), bytes(d), int(b)) for a, d, b in sends))
++
++
++def _brake_level(dat):
++  return None if dat is None else int(dat[1])
++
++
++def _actuating(dat):
++  """an FCA11 0x38D frame that asks the ESC for braking (FCA_CmdAct = byte2 bit4, level byte 1 > 0)."""
++  return dat is not None and (dat[2] & 0x10) != 0 and dat[1] > 0
++
++
++def _ped_live(dat):
++  return dat is not None and (((dat[0] << 8) | dat[1]) > 0) and (dat[4] >> 7) == 1
++
++
++def _random_sequence(rng, n):
++  """asks / speeds / rpm a car can produce: cruise hover, pull-aways, kickdowns, brake asks, stops, launches."""
++  out = []
++  v = float(rng.uniform(0., 33.))
++  i = 0
++  while i < n:
++    kind = rng.choice(["hover", "pull", "brake", "stop_go", "dither", "kick"])
++    L = int(rng.randint(40, 400))
++    for _ in range(L):
++      if kind == "hover":
++        a = float(rng.normal(0.0, 0.12))
++      elif kind == "pull":
++        a = float(rng.uniform(0.3, 1.95))
++      elif kind == "brake":
++        a = float(rng.uniform(-3.0, -0.3))
++      elif kind == "dither":
++        a = float(rng.choice([-0.4, -0.1, 0.0, 0.05, 0.3]))
++      elif kind == "kick":
++        a = float(rng.uniform(0.6, 1.2))
++      else:
++        a = -2.0 if v > 0.5 else float(rng.choice([-1.0, 0.0, 1.2]))
++      v = float(np.clip(v + 0.6 * a * DT_CTRL + rng.normal(0., 0.01), 0., 38.))
++      gear = 258. if (kind == "pull" and v < 12.) else (132. if kind == "kick" else
++                                                         (420. if v < 4. else 3000. / max(v, 1.)))
++      rpm = None if v < 1. else float(gear * v) if rng.rand() > 0.05 else None
++      out.append((a, v if v > 0.02 else 0., rpm))
++      i += 1
++  return out
++
++
++class TestController:
++  def test_switch_wiring(self):
++    assert _get_ci(True).CC.cruise_map is True
++    assert _get_ci(True).CP_SP.cruiseDeliveryMap is True
++    for off in (None, False, "0", 0, "junk", b"0"):
++      ci = _get_ci(off)
++      assert ci.CC.cruise_map is False and ci.CP_SP.cruiseDeliveryMap is False, off
++    assert _get_ci("1").CC.cruise_map is True and _get_ci(b"1").CC.cruise_map is True
++
++  def test_off_is_the_deployed_controller_bit_for_bit(self):
++    # no switch file (the default) and a file holding "0" build the same controller, frame for frame
++    rng = np.random.RandomState(7)
++    seq = _random_sequence(rng, 4000)
++    a, b = _Arm(None), _Arm(False)
++    for ask, v, rpm in seq:
++      ra, rb = a.step(ask, v, rpm=rpm), b.step(ask, v, rpm=rpm)
++      assert ra["sends"] == rb["sends"] and ra["gas"] == rb["gas"]
++
++  @pytest.mark.parametrize("seed", [1, 2, 3])
++  def test_launch_and_low_speed_identical(self, seed):
++    # every frame below the blend band (<= 8 m/s): ON == OFF on the wire, launches included
++    rng = np.random.RandomState(seed)
++    off, on = _Arm(False), _Arm(True)
++    v = 0.
++    for k in range(3000):
++      if k % 600 < 150:
++        a = -2.0 if v > 0 else 0.0           # stop and hold
++      else:
++        a = float(rng.uniform(0.2, 1.95))   # pull away
++      v = float(np.clip(v + a * DT_CTRL, 0., 7.99))
++      rpm = 420. * v if v < 4. else 258. * v
++      ro, rn = off.step(a, v, rpm=rpm), on.step(a, v, rpm=rpm)
++      assert ro["sends"] == rn["sends"], (k, v, a)
++
++  def test_negative_asks_identical_when_the_carried_pedal_agrees(self):
++    # from a common state (both arms at a held 0 pedal after a brake), a run of negative asks is identical at any speed
++    off, on = _Arm(False), _Arm(True)
++    for v in (12., 22., 31.):
++      for _ in range(50):
++        off.step(-2.0, v, rpm=72. * v), on.step(-2.0, v, rpm=72. * v)
++      for a in np.linspace(-1.5, -0.01, 120):
++        ro, rn = off.step(a, v, rpm=72. * v), on.step(a, v, rpm=72. * v)
++        assert ro["sends"] == rn["sends"]
++
++  @pytest.mark.parametrize("v", [9.5, 12., 15., 19., 23., 27., 31., 35.])
++  def test_controller_continuous_through_ask_zero(self, v):
++    # the published pedal just below ask 0 (the unchanged continuous negative branch) and just above it (the map) meet:
++    # the map is anchored on the SAME hold the negative branch uses (HOLD_FIT on the car), so a cruise hover that
++    # dithers across 0 sees no step. Settled at each ask so the rate limits are out of the comparison.
++    on = _Arm(True)
++    rpm = 72. * v
++    for _ in range(400):
++      on.step(-0.002, v, rpm=rpm)
++    below = on.step(-0.002, v, rpm=rpm)["gas"]
++    for _ in range(400):
++      on.step(0.002, v, rpm=rpm)
++    above = on.step(0.002, v, rpm=rpm)["gas"]
++    assert abs(above - below) * 255. < 0.5, (v, below, above)
++    assert abs(below - _hold(v)) * 255. < 0.5
++
++  @pytest.mark.parametrize("mode", [0, 2, 3, 6, 7])
++  def test_other_drive_modes_identical(self, mode):
++    rng = np.random.RandomState(11 + mode)
++    off, on = _Arm(False), _Arm(True)
++    for ask, v, rpm in _random_sequence(rng, 2000):
++      assert off.step(ask, v, rpm=rpm, drive_mode=mode)["sends"] == on.step(ask, v, rpm=rpm, drive_mode=mode)["sends"]
++
++  def test_on_changes_the_cruise_pedal(self):
++    # the lane must actually do something: at 25 m/s an ask of 0.5 commands less pedal than the deployed law
++    off, on = _Arm(False), _Arm(True)
++    for _ in range(300):
++      ro, rn = off.step(0.5, 25., rpm=56. * 25.), on.step(0.5, 25., rpm=56. * 25.)
++    assert rn["gas"] < ro["gas"] - 0.02
++    # ...and at 15 m/s an ask of 0.3 more (the deployed law under-delivers there)
++    off, on = _Arm(False), _Arm(True)
++    for _ in range(300):
++      ro, rn = off.step(0.3, 15., rpm=104. * 15.), on.step(0.3, 15., rpm=104. * 15.)
++    assert rn["gas"] > ro["gas"] + 0.01
++
++  def test_gear_term_reaches_the_published_pedal(self):
++    # the controller passes CarStateExt's engine_rpm into BOTH law evaluations: a 2nd-gear pull-away at 11.6 m/s commands
++    # less pedal than the same ask in the table's mix (no rpm), and the OFF controller never reads the rpm at all
++    a, v = 1.66, 11.6
++    no_rpm, second, off_2nd, off_none = _Arm(True), _Arm(True), _Arm(False), _Arm(False)
++    for _ in range(400):
++      r0, r2 = no_rpm.step(a, v, rpm=None), second.step(a, v, rpm=258. * v)
++      o2, o0 = off_2nd.step(a, v, rpm=258. * v), off_none.step(a, v, rpm=None)
++    assert r2["gas"] < r0["gas"] - 0.002, (r0["gas"], r2["gas"])
++    assert o2["sends"] == o0["sends"], "the OFF controller must not depend on the rpm"
++
++  @pytest.mark.parametrize("cruise", [False, True])
++  @pytest.mark.parametrize("seed", [21, 22, 23, 24])
++  def test_property_no_overlap_and_zero_at_standstill(self, cruise, seed):
++    """Every frame of random sequences through the REAL controller (FCA11 brake law live on a fresh camera frame):
++    (1) never a live pedal command and an actuating 0x38D in the same frame; (2) the pedal is exactly 0 on every frame
++    the brake law holds the throttle off; (3) exactly 0 at a standstill on a non-positive ask; (4) never above 0.35."""
++    rng = np.random.RandomState(seed)
++    arm = _Arm(cruise)
++    n_act = n_live = 0
++    for ask, v, rpm in _random_sequence(rng, 6000):
++      r = arm.step(ask, v, rpm=rpm)
++      act = _actuating(r["brk"])
++      n_act += act
++      n_live += _ped_live(r["ped"])
++      assert not (act and _ped_live(r["ped"])), "brake and throttle in one frame"
++      if r["gas_hold"]:
++        assert r["gas"] == 0.
++      if v == 0. and ask <= 0.:
++        assert r["gas"] == 0.
++      assert r["gas"] <= gi.MAX_INTERCEPTOR_GAS
++    assert n_act > 100 and n_live > 100, "the sequence must exercise both actuators"
++
++
++class _FakeParser:
++  def __init__(self):
++    self.vl_all = {"TCU_DCT13": {"Cluster_Engine_RPM": []}}
++
++
++class TestCarStateRpm:
++  def _ext(self):
++    cp_sp = structs.CarParamsSP()
++    cp_sp.cruiseDeliveryMap = True
++    return CarStateExt(structs.CarParams(), cp_sp)
++
++  def test_newest_frame_and_staleness(self):
++    ext, cp = self._ext(), _FakeParser()
++    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = [1500., 1510.]
++    assert ext.update_engine_rpm(cp) == 1510.
++    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = []
++    for _ in range(cd.ENGINE_RPM_HOLD_TICKS):
++      assert ext.update_engine_rpm(cp) == 1510.
++    assert ext.update_engine_rpm(cp) is None
++    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = [0.]          # silent bus: raw 0 is not a reading
++    assert ext.update_engine_rpm(cp) is None
++    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = [2200.]
++    assert ext.update_engine_rpm(cp) == 2200.
++
++  def test_missing_message(self):
++    ext = self._ext()
++    cp = _FakeParser()
++    cp.vl_all = {}
++    for _ in range(cd.ENGINE_RPM_HOLD_TICKS + 1):
++      ext.update_engine_rpm(cp)
++    assert ext.engine_rpm is None
++
++  def test_default_off(self):
++    assert CarStateExt(structs.CarParams(), structs.CarParamsSP()).engine_rpm is None
++
++  @pytest.mark.parametrize("flag", [False, True])
++  def test_update_reads_rpm_only_with_the_lane_on(self, flag):
++    # through CarStateExt.update_ext itself (the per-frame entry): a valid TCU_DCT13 rpm on the bus is read with the lane's
++    # flag ON and never with it OFF (the OFF car layer must not even parse the gear term's input)
++    cp_sp = structs.CarParamsSP()
++    cp_sp.enableGasInterceptor = True
++    cp_sp.cruiseDeliveryMap = flag
++    ext = CarStateExt(structs.CarParams(), cp_sp)
++    p = _AnyParser({"TCU_DCT13": {"Cluster_Engine_RPM": [2000.]}})
++    ext.update_ext(structs.CarState(), structs.CarStateSP(), collections.defaultdict(lambda: p), 1.0)
++    assert ext.engine_rpm == (2000. if flag else None)
++
++
++# ---------------------------------------------------------------- the switch file (/data/cruise_delivery_map)
++
++SWITCH_ON = (b"1", b"1\n", b" 1 \n", b"\t1\r\n", b"1" + b" " * 63)            # the last one: exactly 64 characters
++SWITCH_OFF = (b"", b"\n", b"0", b"0\n", b"2", b"11", b"1 1", b"01", b"1.0", b"true", b"on", b"yes", b"garbage\n",
++              b"\x001", b"1\x00", b"\xff1", b"1\xa0\n", b"1" + b" " * 64, b"\n" * 70 + b"1")
++
++
++def _unreadable(path):
++  with open(path, "w") as fh:
++    fh.write("1\n")
++  os.chmod(path, 0)
++
++
++def _directory(path):
++  os.makedirs(path)
++
++
++def _dangling(path):
++  os.symlink(path + ".missing", path)
++
++
++ROOT = hasattr(os, "geteuid") and os.geteuid() == 0   # root reads a chmod-000 file: that case is skipped there
++
++
++class TestSwitchFile:
++  def test_the_switch_is_the_data_file(self):
++    assert cd.CRUISE_DELIVERY_FILE == "/data/cruise_delivery_map"
++    assert cd.CRUISE_DELIVERY_FILE_MAX == 64
++
++  @pytest.mark.parametrize("data", SWITCH_ON)
++  def test_on_contents(self, tmp_path, data):
++    p = tmp_path / "cruise_delivery_map"
++    p.write_bytes(data)
++    assert cd.cruise_delivery_switch(str(p)) is True
++
++  @pytest.mark.parametrize("data", SWITCH_OFF)
++  def test_malformed_contents_are_off(self, tmp_path, data):
++    p = tmp_path / "cruise_delivery_map"
++    p.write_bytes(data)
++    assert cd.cruise_delivery_switch(str(p)) is False
++
++  @pytest.mark.parametrize("prep", [None, _directory, _dangling] + ([] if ROOT else [_unreadable]))
++  def test_absent_or_unreadable_is_off_and_never_raises(self, tmp_path, prep):
++    p = str(tmp_path / "cruise_delivery_map")
++    if prep is not None:
++      prep(p)
++    assert cd.cruise_delivery_switch(p) is False
++    assert cd.cruise_delivery_switch(str(tmp_path / "no_such_dir" / "cruise_delivery_map")) is False
++
++  def test_default_path_is_looked_up_at_call_time(self, tmp_path, monkeypatch):
++    p = tmp_path / "cruise_delivery_map"
++    p.write_text("1\n")
++    monkeypatch.setattr(cd, "CRUISE_DELIVERY_FILE", str(p))
++    assert cd.cruise_delivery_switch() is True
++    p.write_text("0\n")
++    assert cd.cruise_delivery_switch() is False
++
++  @pytest.mark.parametrize("switch", [None, False, "garbage\n", b"\xff1", b"1" + b" " * 64, _directory, _dangling] +
++                           ([] if ROOT else [_unreadable]))
++  def test_every_off_state_builds_the_off_controller(self, switch):
++    ci = _get_ci(switch)
++    assert ci.CP_SP.cruiseDeliveryMap is False and ci.CC.cruise_map is False
++
++  @pytest.mark.parametrize("switch", ["0\n", "garbage\n", b"1\xa0\n"] + ([] if ROOT else [_unreadable]))
++  def test_off_states_are_today_frame_for_frame(self, switch):
++    # every OFF file state sends exactly what NO file sends (= the deployed controller), every frame
++    rng = np.random.RandomState(11)
++    seq = _random_sequence(rng, 1500)
++    ref, arm = _Arm(None), _Arm(switch)
++    for ask, v, rpm in seq:
++      r0, r1 = ref.step(ask, v, rpm=rpm), arm.step(ask, v, rpm=rpm)
++      assert r0["sends"] == r1["sends"] and r0["gas"] == r1["gas"]
++
++  def test_the_switch_is_read_once_per_build(self, monkeypatch):
++    # setup_interfaces reads the file exactly once; with_switch removes the file right after the build, so a controller
++    # that re-read it at run time would fall back to OFF - the built controller must keep the lane ON
++    import opendbc.sunnypilot.car.interfaces as odbc_interfaces
++    calls = []
++    real = odbc_interfaces.cruise_delivery_switch
++
++    def counting(*a, **k):
++      calls.append(a)
++      return real(*a, **k)
++    monkeypatch.setattr(odbc_interfaces, "cruise_delivery_switch", counting)
++    on = _Arm(True)
++    assert len(calls) == 1
++    off = _Arm(None)
++    assert len(calls) == 2
++    for _ in range(300):
++      ro, rn = off.step(0.5, 25., rpm=56. * 25.), on.step(0.5, 25., rpm=56. * 25.)
++    assert rn["gas"] < ro["gas"] - 0.01, (ro["gas"], rn["gas"])
++    assert len(calls) == 2
++
++
++class _AnyParser:
++  """Every signal reads 0 / no frames, except the all-frames values given (enough for CarStateExt.update's reads)."""
++  def __init__(self, vl_all):
++    self.vl = collections.defaultdict(lambda: collections.defaultdict(float))
++    self.vl_all = collections.defaultdict(lambda: collections.defaultdict(list))
++    for msg, sigs in vl_all.items():
++      self.vl_all[msg].update(sigs)
++    self.captured = {}
++    self.captured_all = {}
++    self.ts_nanos = collections.defaultdict(lambda: collections.defaultdict(int))
++
++
++# ---------------------------------------------------------------- review D4: what the lane's first tests left unpinned
++# Expectations here are LITERALS (or come from a different function than the one under test), never the constant under
++# test itself, so changing a constant has to change a number written in this file.
++
++AGGRESSIVE_SCALE, RELAXED_SCALE = 0.35 / 0.30, 0.85    # personality_scale: aggressive 1.2 capped at 0.35 / 0.30
++
++
++class TestReviewGaps:
++  @pytest.mark.parametrize("v", [15., 25., 31.])
++  @pytest.mark.parametrize("ask", [0.2, 0.3])
++  def test_personality_scales_the_map_ask(self, v, ask):
++    # relaxed / aggressive ask the map for 0.85 / 1.1667 x the standard ask above the blend (0060's convention)
++    std = gi.get_cruise_delivery_command(ask, v, 1, True, None)
++    agg = gi.get_cruise_delivery_command(ask, v, 0, True, None)
++    rel = gi.get_cruise_delivery_command(ask, v, 2, True, None)
++    assert agg == pytest.approx(gi.get_cruise_delivery_command(ask * AGGRESSIVE_SCALE, v, 1, True, None), abs=1e-9)
++    assert rel == pytest.approx(gi.get_cruise_delivery_command(ask * RELAXED_SCALE, v, 1, True, None), abs=1e-9)
++    assert rel < std < agg
++
++  def test_personality_ceiling_clips_the_map_below_11_mps(self):
++    # 8-11.2 m/s: the launch ceilings differ by personality; a maxed ask publishes THAT personality's ceiling
++    # (aggressive 0.3329 / standard 0.3214 / relaxed 0.3157 at 10 m/s), never the standard one for everybody
++    for pers, want in ((0, 0.3329), (1, 0.3214), (2, 0.3157)):
++      got = gi.get_cruise_delivery_command(2.0 if pers != 2 else 2.5, 10.0, pers, True, None)
++      assert got == pytest.approx(want, abs=1e-4), (pers, got)
++      assert got == pytest.approx(gi.get_personality_ceiling(10.0, pers), abs=1e-12)
++
++  @pytest.mark.parametrize("v, w", [(8.5, 0.15625), (9.0, 0.5), (9.5, 0.84375)])
++  def test_blend_is_a_smoothstep(self, v, w):
++    # inside 8-10 m/s the command is (1 - w) * deployed + w * map with w = smoothstep((v - 8) / 2): 0.15625 at 8.5 m/s
++    # (a linear blend would be 0.25), 0.5 at 9, 0.84375 at 9.5
++    for ask in (0.2, 0.5, 0.9):
++      dep = gi.get_pedal_command(ask, v, 1, True)
++      mapped = min(max(cd.cruise_map_pedal(ask, v, gi.get_hold_command(v, 1, True), None), 0.), gi.get_personality_ceiling(v, 1))
++      assert gi.get_cruise_delivery_command(ask, v, 1, True, None) == pytest.approx((1. - w) * dep + w * mapped, abs=1e-9)
++
++  def test_ceiling_floor_clears_the_overspeed_exit(self):
++    # the largest positive ask the lane lets the planner publish must still break the car layer's latched over-speed
++    # release (exit at an ask >= OVERSPEED_EXIT_ACCEL): asserted on the REAL constants, margin today 0.512 - 0.5 = 0.012
++    assert gi.OVERSPEED_EXIT_ACCEL == 0.5
++    assert min(cd.CRUISE_CEIL_A) - gi.OVERSPEED_EXIT_ACCEL >= 0.01
++    for v in np.arange(0., 45.01, 0.25):
++      assert cd.cruise_delivery_ceiling(v) >= gi.OVERSPEED_EXIT_ACCEL + 0.01, v
++
++  @pytest.mark.parametrize("v", [29., 31., 33., 35., 40.])
++  def test_the_capped_ask_still_breaks_the_overspeed_latch(self, v):
++    # through the REAL controller: latch the over-speed release (2 m/s above the set speed, ask <= 0), then ask exactly
++    # what the lane's planner ceiling allows at this speed - the latch must let go
++    on = _Arm(True)
++    vc = (v - 2.) * 3.6
++    for _ in range(20):
++      on.step(-0.1, v, vc=vc, rpm=56. * v)
++    assert on.CI.CC.overspeed_released
++    on.step(cd.cruise_delivery_ceiling(v), v, vc=vc, rpm=56. * v)
++    assert not on.CI.CC.overspeed_released
++
++  def test_gear_factor_values(self):
++    # literal: one gear ratio 1.5x the mix delivers (1/1.5)^0.372 -> g = 0.860; 3x the mix is floored at 0.80
++    for v, p0 in ((25.0, 0.25), (15.0, 0.20)):
++      rbar = cd._bilinear(v, p0, cd.CRUISE_MAP_V, cd.CRUISE_GEAR_RBAR_PEDAL, cd.CRUISE_GEAR_RBAR)
++      assert cd.gear_factor(v, p0, 1.5 * rbar * v) == pytest.approx(0.8600, abs=5e-4)
++      assert cd.gear_factor(v, p0, 3.0 * rbar * v) == pytest.approx(0.80, abs=1e-9)
++      assert cd.gear_factor(v, p0, 4.0 * rbar * v) == pytest.approx(0.80, abs=1e-9)
++      assert cd.gear_factor(v, p0, 0.5 * rbar * v) == pytest.approx(1.0, abs=1e-12)    # a higher gear never adds
++
++  @pytest.mark.parametrize("v", [15., 25.])
++  def test_ask_ramp_ends_at_0_1(self, v):
++    # literal 0.1 m/s^2: half way up the ramp at ask 0.05, the plain map from ask 0.15 on
++    h = gi.get_hold_command(v, 1, True)
++    top = max(h, cd.map_pedal(0.1, v))
++    assert cd.cruise_map_pedal(0.05, v, h) == pytest.approx(h + 0.5 * (top - h), abs=1e-12)
++    assert cd.cruise_map_pedal(0.15, v, h) == pytest.approx(max(h, cd.map_pedal(0.15, v)), abs=1e-12)
++    assert cd.cruise_map_pedal(0.0, v, h) == pytest.approx(h, abs=1e-12)
++
++  def test_stale_rpm_is_held_exactly_ten_ticks(self):
++    cp_sp = structs.CarParamsSP()
++    cp_sp.cruiseDeliveryMap = True
++    ext, cp = CarStateExt(structs.CarParams(), cp_sp), _FakeParser()
++    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = [1800.]
++    assert ext.update_engine_rpm(cp) == 1800.
++    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = []
++    for _ in range(10):
++      assert ext.update_engine_rpm(cp) == 1800.
++    assert ext.update_engine_rpm(cp) is None
++
++  @pytest.mark.parametrize("rpm, ok", [(299., False), (300., True), (7999., True), (8000., True), (8001., False),
++                                       (9000., False), (1e9, False)])
++  def test_rpm_range_is_300_to_8000(self, rpm, ok):
++    cp_sp = structs.CarParamsSP()
++    cp_sp.cruiseDeliveryMap = True
++    ext, cp = CarStateExt(structs.CarParams(), cp_sp), _FakeParser()
++    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = [rpm]
++    assert ext.update_engine_rpm(cp) == (rpm if ok else None)
+diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
+index b1db7b1377cb261a8294fef957bb615f814f665e..273dbe271c704c9c29bb114d9f1804e35fe351c0 100644
+--- a/opendbc/sunnypilot/car/interfaces.py
++++ b/opendbc/sunnypilot/car/interfaces.py
+@@ -20,6 +20,7 @@ from opendbc.car.hyundai.values import HyundaiFlags
+ from opendbc.car.subaru.values import SubaruFlags
+ from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
+ from opendbc.car.volkswagen.values import VolkswagenFlags
++from opendbc.sunnypilot.car.hyundai.cruise_delivery import cruise_delivery_switch
+ from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
+ from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
+ from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP, HYUNDAI_FCA11_PEDAL_GUARD_GRACE, \
+@@ -234,6 +235,14 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+   # armed). Read at CarParams build time => a toggle takes effect at the NEXT ignition. OFF = byte for byte deployed.
+   if _param_truthy(params_dict.get("HyundaiGasRiseLag")):
+     CP_SP.gasRiseLag = True
++  # 0063 CRUISE DELIVERY MAP (switch FILE /data/cruise_delivery_map holding "1"; absent, unreadable or anything else =
++  # OFF - no Params key, so no libparams rebuild): the positive-ask pedal law above 8 m/s becomes the refitted 2-D
++  # (speed x ask) map with a gear (engine rpm per m/s) term, in NORMAL drive mode only; the planner reads the same flag
++  # (CarParamsSP) to force GasTrim off and to cap a positive ask at what the map delivers at the 0.35 pedal cap. It rides
++  # the pedal feature (this function only runs with the pedal armed). The file is read ONCE, here, at CarParams build
++  # (card start) => a change takes effect at the NEXT card start. OFF = byte for byte deployed (car layer and planner).
++  if cruise_delivery_switch():
++    CP_SP.cruiseDeliveryMap = True
+   # 0056 STANDSTILL CLAMP (HyundaiFca11StandstillClamp, PERSISTENT BOOL, default "0" = OFF): at a stop, raise the
+   # continuous law's standstill hold to its 30-step level at the panda's +4 per sent frame (7 -> 30 in ~0.12 s instead of
+   # ~0.7 s). Written HERE because the car layer only READS getattr(CP_SP, "fca11StandstillClamp", False) - without this

@@ -46,11 +46,11 @@ class AugmentedRoadViewCal(AugmentedRoadView):
     # Only take part in rendering / touch when a rep is genuinely pending (or briefly, "firing...").
     self._cal_consent.set_visible(lambda: self._cal_consent.is_prompting())
 
-  def _handle_mouse_press(self, _) -> None:
+  def _handle_mouse_press(self, mouse_pos) -> None:
     # A tap on the consent prompt must NOT also toggle the sidebar (the base acts on press).
     if self._cal_consent.interacting():
       return
-    super()._handle_mouse_press(_)
+    super()._handle_mouse_press(mouse_pos)
 
   def _render(self, rect) -> None:
     super()._render(rect)
@@ -58,5 +58,10 @@ class AugmentedRoadViewCal(AugmentedRoadView):
       return
     # Throttled, best-effort file poll; then render inside the camera content area (never over the
     # sidebar or the border). Pure draw calls -- never blocks.
-    self._cal_consent.update()
-    self._cal_consent.render(self._content_rect)
+    # Guarded like the 3X top overlays (AugmentedRoadViewSP._top_overlay_failed): the widget's draw AND its touch
+    # handling run inside render(), and a raise there must skip the prompt for one frame, never end the UI process.
+    try:
+      self._cal_consent.update()
+      self._cal_consent.render(self._content_rect)
+    except Exception:
+      self._top_overlay_failed("cal consent prompt")

@@ -1,6 +1,6 @@
 diff --git a/opendbc/dbc/generator/hyundai/hyundai_gas_interceptor.dbc b/opendbc/dbc/generator/hyundai/hyundai_gas_interceptor.dbc
 new file mode 100644
-index 00000000..538c54b6
+index 0000000000000000000000000000000000000000..538c54b6b3d23ee1a27c883ebe741e133d02921e
 --- /dev/null
 +++ b/opendbc/dbc/generator/hyundai/hyundai_gas_interceptor.dbc
 @@ -0,0 +1,77 @@
@@ -83,7 +83,7 @@ index 00000000..538c54b6
 +VAL_ 1793 STATE 6 "FAULT_INVALID" 5 "FAULT_TIMEOUT" 4 "FAULT_STARTUP" 3 "FAULT_SCE" 2 "FAULT_SEND" 1 "FAULT_BAD_CHECKSUM" 0 "NO_FAULT" ;
 diff --git a/opendbc/sunnypilot/car/hyundai/cal_mode.py b/opendbc/sunnypilot/car/hyundai/cal_mode.py
 new file mode 100644
-index 00000000..c5bfa3c6
+index 0000000000000000000000000000000000000000..c5bfa3c699ea8a26c1e1596b24a45096621a0df8
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/cal_mode.py
 @@ -0,0 +1,1063 @@
@@ -1152,7 +1152,7 @@ index 00000000..c5bfa3c6
 +    }
 diff --git a/opendbc/sunnypilot/car/hyundai/drive_mode.py b/opendbc/sunnypilot/car/hyundai/drive_mode.py
 new file mode 100644
-index 00000000..41126126
+index 0000000000000000000000000000000000000000..411261264216ad155b5d870bddbfab891317a5e3
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/drive_mode.py
 @@ -0,0 +1,131 @@
@@ -1289,7 +1289,7 @@ index 00000000..41126126
 +    return self._out
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_log.py b/opendbc/sunnypilot/car/hyundai/fca11_log.py
 new file mode 100644
-index 00000000..0f6b2115
+index 0000000000000000000000000000000000000000..0f6b2115749d7f6291497765d24b3b0c77c9c086
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_log.py
 @@ -0,0 +1,190 @@
@@ -1485,7 +1485,7 @@ index 00000000..0f6b2115
 +  return None if x is None else round(float(x), 3)
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 new file mode 100644
-index 00000000..8a52b156
+index 0000000000000000000000000000000000000000..8a52b1560cdca634003f795bb044d81a657ce5c2
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -0,0 +1,1974 @@
@@ -3465,7 +3465,7 @@ index 00000000..8a52b156
 +    return sends
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
 new file mode 100644
-index 00000000..f10e268f
+index 0000000000000000000000000000000000000000..f10e268f4ee9a102ce32306f7a7cf39ea33ed461
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
 @@ -0,0 +1,218 @@
@@ -3689,7 +3689,7 @@ index 00000000..f10e268f
 +    self.flush()
 diff --git a/opendbc/sunnypilot/car/hyundai/fuel_level.py b/opendbc/sunnypilot/car/hyundai/fuel_level.py
 new file mode 100644
-index 00000000..d687a140
+index 0000000000000000000000000000000000000000..d687a14002dcc8e21df2e659fe37ca73b6c4fc39
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/fuel_level.py
 @@ -0,0 +1,95 @@
@@ -3790,7 +3790,7 @@ index 00000000..d687a140
 +    return self.level if self.level is not None else 0.0
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 new file mode 100644
-index 00000000..3db97b65
+index 0000000000000000000000000000000000000000..3db97b659bceb4398057f1cbef08f0179908dc89
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -0,0 +1,400 @@
@@ -4196,7 +4196,7 @@ index 00000000..3db97b65
 +    self.fca11_brake.v3_post_send()
 diff --git a/opendbc/sunnypilot/car/hyundai/pause_resume.py b/opendbc/sunnypilot/car/hyundai/pause_resume.py
 new file mode 100644
-index 00000000..2ecf7535
+index 0000000000000000000000000000000000000000..2ecf753529cc4ba9188ca5fb7102f73c59037776
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/pause_resume.py
 @@ -0,0 +1,93 @@
@@ -4295,7 +4295,7 @@ index 00000000..2ecf7535
 +      self.cancel_press = False
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_cn7_steer_ramp.py b/opendbc/sunnypilot/car/hyundai/tests/test_cn7_steer_ramp.py
 new file mode 100644
-index 00000000..1039d743
+index 0000000000000000000000000000000000000000..1039d74334c883523871bcebf926e7e40a6851c5
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_cn7_steer_ramp.py
 @@ -0,0 +1,71 @@
@@ -4372,7 +4372,7 @@ index 00000000..1039d743
 +  assert frames == 96  # 0 -> 384 in 0.96 s (was 128 frames / 1.28 s at 3/frame)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_drive_mode.py b/opendbc/sunnypilot/car/hyundai/tests/test_drive_mode.py
 new file mode 100644
-index 00000000..565d6baa
+index 0000000000000000000000000000000000000000..565d6baaa3842a1bb34495d73bdb3b8fa2d5a491
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_drive_mode.py
 @@ -0,0 +1,245 @@
@@ -4623,7 +4623,7 @@ index 00000000..565d6baa
 +    assert ext.update_drive_mode(shim) == 0
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_cal_level.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_cal_level.py
 new file mode 100644
-index 00000000..e3cd61e0
+index 0000000000000000000000000000000000000000..e3cd61e079782bfdd062a6f90d82db407dd49f35
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_cal_level.py
 @@ -0,0 +1,232 @@
@@ -4861,7 +4861,7 @@ index 00000000..e3cd61e0
 +  unittest.main()
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 new file mode 100644
-index 00000000..c8393b33
+index 0000000000000000000000000000000000000000..c8393b331798f3cfdfbd0afa2eab8dddb2b11718
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 @@ -0,0 +1,455 @@
@@ -5322,7 +5322,7 @@ index 00000000..c8393b33
 +  unittest.main()
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel_fix.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel_fix.py
 new file mode 100644
-index 00000000..e87e88f7
+index 0000000000000000000000000000000000000000..e87e88f724ff39075d33507d68e1372ec5deb419
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel_fix.py
 @@ -0,0 +1,531 @@
@@ -5859,7 +5859,7 @@ index 00000000..e87e88f7
 +  unittest.main()
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 new file mode 100644
-index 00000000..11c7db51
+index 0000000000000000000000000000000000000000..11c7db519e046f4c55960e45a5c7a57be93684f6
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -0,0 +1,3180 @@
@@ -9045,7 +9045,7 @@ index 00000000..11c7db51
 +  unittest.main()
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
 new file mode 100644
-index 00000000..34f5fb5f
+index 0000000000000000000000000000000000000000..34f5fb5f7324e7583f41f5078db04730e565cb2e
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
 @@ -0,0 +1,728 @@
@@ -9779,7 +9779,7 @@ index 00000000..34f5fb5f
 +  b.v3_post_send()                                   # a no-op off Shadow
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shaping_param.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shaping_param.py
 new file mode 100644
-index 00000000..f59d0d1d
+index 0000000000000000000000000000000000000000..f59d0d1d6442b093ddfdb1d2177b6c5e9e0bef32
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shaping_param.py
 @@ -0,0 +1,131 @@
@@ -9916,7 +9916,7 @@ index 00000000..f59d0d1d
 +  unittest.main()
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fuel_level.py b/opendbc/sunnypilot/car/hyundai/tests/test_fuel_level.py
 new file mode 100644
-index 00000000..5206e819
+index 0000000000000000000000000000000000000000..5206e819cd7cefe5a053f383375f6f9a28345885
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fuel_level.py
 @@ -0,0 +1,156 @@
@@ -10078,7 +10078,7 @@ index 00000000..5206e819
 +    assert ext.update_fuel_level(cp) == pytest.approx(92.117, abs=0.05)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 new file mode 100644
-index 00000000..4aedf7c7
+index 0000000000000000000000000000000000000000..4aedf7c72d01cde436c04d840bbfce4df4d9df14
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 @@ -0,0 +1,1422 @@
@@ -11506,7 +11506,7 @@ index 00000000..4aedf7c7
 +      assert _get_bits(dats[-1], 8, 8) == cap == PERSONALITY_MAX_DEC[p], (p, cap)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_personality.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_personality.py
 new file mode 100644
-index 00000000..f4f65a7f
+index 0000000000000000000000000000000000000000..f4f65a7f7502b94f1b46e2a5667929fb6be15343
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_personality.py
 @@ -0,0 +1,190 @@
@@ -11702,7 +11702,7 @@ index 00000000..f4f65a7f
 +      assert abs(c[p] - ((dc[0] << 8) | dc[1])) <= 2, (p, c)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_kdmlink_telemetry.py b/opendbc/sunnypilot/car/hyundai/tests/test_kdmlink_telemetry.py
 new file mode 100644
-index 00000000..44da9c07
+index 0000000000000000000000000000000000000000..44da9c076518354170e2235e55faf56984bfe177
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_kdmlink_telemetry.py
 @@ -0,0 +1,113 @@
@@ -11821,7 +11821,7 @@ index 00000000..44da9c07
 +    assert "NMode_Engine" in pt.vl["N_MODE_4A0"]
 diff --git a/opendbc/sunnypilot/car/hyundai/wheel_consent.py b/opendbc/sunnypilot/car/hyundai/wheel_consent.py
 new file mode 100644
-index 00000000..955ee483
+index 0000000000000000000000000000000000000000..955ee4837c0428d0d7089f0302c15a5f913fa9ca
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/wheel_consent.py
 @@ -0,0 +1,179 @@

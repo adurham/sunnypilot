@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index ef73ee24..c91a0bb3 100644
+index ec76321e7182666ed1d021e51d005896966f5e2e..59b62a2a736d8411b21f7627197a56bef1c6c108 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -88,6 +88,12 @@ class CarParamsSP:
@@ -16,10 +16,10 @@ index ef73ee24..c91a0bb3 100644
    neuralNetworkLateralControl: 'CarParamsSP.NeuralNetworkLateralControl' = field(default_factory=lambda: CarParamsSP.NeuralNetworkLateralControl())
  
 diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
-index e0fcb1a0..708fd059 100644
+index fb199243dd96b91e9949636c91ad3907af363b91..f78c9513cb752ddf3dda24e9900417a54fec373d 100644
 --- a/opendbc/safety/modes/hyundai.h
 +++ b/opendbc/safety/modes/hyundai.h
-@@ -302,6 +302,45 @@ static uint32_t hyundai_fca11_long_host_hb_ts;  // ts of the previous host TX ho
+@@ -308,6 +308,45 @@ static uint32_t hyundai_fca11_long_host_hb_ts;  // ts of the previous host TX ho
  #define HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US 100000U  // 100 ms
  static uint32_t hyundai_fca11_long_host_brake_active_ts;  // last host 0x38D frame that carried actuating brake fields (0 = none)
  
@@ -65,7 +65,7 @@ index e0fcb1a0..708fd059 100644
  static void hyundai_fca11_long_reset(void) {
    hyundai_fca11_long_cut = false;
    // G9: the driver-input latch starts SET. hyundai_init also clears brake_pressed/gas_pressed, so a mid-drive
-@@ -340,6 +379,12 @@ static void hyundai_fca11_long_reset(void) {
+@@ -346,6 +385,12 @@ static void hyundai_fca11_long_reset(void) {
    hyundai_fca11_long_tx_seen = false;
    hyundai_fca11_long_ts_tx = 0U;
    hyundai_fca11_long_dec_last = -1;
@@ -78,7 +78,7 @@ index e0fcb1a0..708fd059 100644
  }
  
  // 0053: one bus-2 camera 0x38D frame through the hand-back state machine (counted in CAMERA FRAMES).
-@@ -440,8 +485,9 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+@@ -446,8 +491,9 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
      hyundai_fca11_long_driver_cut_pending = false;
    }
    // Pedal FAULT stays hard-latched for the whole arm in hyundai_fca11_long_cut (see hyundai_rx_hook): the pedal is
@@ -90,7 +90,7 @@ index e0fcb1a0..708fd059 100644
      hyundai_fca11_long_cut = true;
    }
    hyundai_fca11_long_controls_prev = controls_allowed;
-@@ -1036,6 +1082,16 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
+@@ -1038,6 +1084,16 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
        // stays truthful - this cut is belt-and-braces on top of the gas_pressed window check.
        uint8_t pedal_state = (uint8_t)((msg->data[4] >> 4) & 0xFU);
        hyundai_interceptor_pedal_fault = (pedal_state != 0U) && (pedal_state != 4U) && (pedal_state != 5U);
@@ -105,13 +105,13 @@ index e0fcb1a0..708fd059 100644
 +        hyundai_interceptor_pedal_fault_run = 0U;
 +      }
      } else {
+       // not a gas message for this platform
      }
- 
 diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
-index d100034c..b8f5d985 100644
+index 21f69e1b337b892452fc5fd848af950a28552f76..a46a38f6f5593acc3e03b3943d210bbe598f4473 100644
 --- a/opendbc/safety/modes/hyundai_common.h
 +++ b/opendbc/safety/modes/hyundai_common.h
-@@ -34,6 +34,10 @@ enum {
+@@ -28,6 +28,10 @@ enum {
    // field is uint16_t (current_safety_param_sp) so the block cannot simply move up. Upstream's bit therefore takes the
    // first free slot above it. Values are symbolic everywhere, so this is invisible to both car layers.
    HYUNDAI_PARAM_SP_CCNC = 2048,
@@ -121,8 +121,8 @@ index d100034c..b8f5d985 100644
 +  HYUNDAI_PARAM_SP_PEDAL_FAULT_FRAMES = 8192,
  };
  
- // common state
-@@ -116,6 +120,14 @@ bool hyundai_fca11_rolling_test = false;
+ // CN7 (Elantra N, non-SCC) faster steering-torque ramp: max_rate_up 4 (default HKG 3). Same 384 max, same rate-down 7,
+@@ -69,6 +73,14 @@ bool hyundai_fca11_rolling_test = false;
  extern bool hyundai_fca11_long;
  bool hyundai_fca11_long = false;
  
@@ -137,22 +137,22 @@ index d100034c..b8f5d985 100644
  // TEST-ONLY, NOT FOR ROAD USE (HYUNDAI_PARAM_SP_LKAS_PARK_TEST, bit 512). Parked steering-torque sweep: armed ONLY by the
  // steer-test runner (raw 0xdf/0xdc, openpilot stopped). While armed the ONLY transmittable message is LKAS11 (0x340),
  // and only while the car is parked (gear P or N, every wheel at standstill, inputs fresh), within a 60 s cap per arm,
-@@ -390,6 +402,10 @@ void hyundai_common_init(uint16_t param) {
-   hyundai_non_scc = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_NON_SCC);
+@@ -336,6 +348,10 @@ static void hyundai_common_init(uint16_t param) {
+   safety_setup.hyundai_non_scc = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_NON_SCC);
    hyundai_cn7_steer_ramp = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_CN7_STEER_RAMP);
-   hyundai_ccnc = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_CCNC);
+   safety_setup.hyundai_ccnc = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_CCNC);
 +  // PROPOSAL (0045): the two pedal-fault guards, only meaningful on the FCA11-long path (hyundai.h); both clear = the
 +  // deployed fail-closed rule.
 +  hyundai_fca11_pedal_grace = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_PEDAL_FAULT_GRACE);
 +  hyundai_fca11_pedal_frames_guard = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_PEDAL_FAULT_FRAMES);
  
-   hyundai_last_button_interaction = HYUNDAI_PREV_BUTTON_SAMPLES;
+   safety.hyundai_last_button_interaction = HYUNDAI_PREV_BUTTON_SAMPLES;
  
 diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
-index 090a6e1e..d237859f 100755
+index 3ea0120b0bdbf2ce0f5a4ef73dfd9d5f3b2351bf..cfafb4ed0e2fc008cf51a5ec646aa9fd60b30f98 100755
 --- a/opendbc/safety/tests/test_hyundai.py
 +++ b/opendbc/safety/tests/test_hyundai.py
-@@ -27,7 +27,7 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP, HYUNDAI_
+@@ -28,7 +28,7 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP, HYUNDAI_
    HYUNDAI_LKAS_PARK_MAX_DRIVER_TQ_NM
  from opendbc.sunnypilot.car.hyundai.pause_resume import PAUSE_RELEASE_SAMPLES as HYUNDAI_PAUSE_RELEASE_SAMPLES
  from opendbc.sunnypilot.car.hyundai.values import HYUNDAI_FCA11_CAM_BRAKE_MASK, HYUNDAI_FCA11_CAM_WARN_MASK, \
@@ -161,7 +161,7 @@ index 090a6e1e..d237859f 100755
  from opendbc.sunnypilot.car.hyundai.tests import fca11_cam_vectors as cam_vectors
  
  # a nonzero pedal command inside openpilot's cap (fraction of travel), for tests about *whether* gas may be sent
-@@ -3589,6 +3589,104 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -3568,6 +3568,104 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
      self._rx(self._wheel_msg(self.IN_WINDOW_RAW))
      self.assertFalse(self._tx(self._brake_cmd(1)))    # a resume edge does not release it
  
@@ -267,10 +267,10 @@ index 090a6e1e..d237859f 100755
      """T5 (G9b, drive-14): the SET runs BEFORE the clear, so a driver input ON the grant frame re-latches (driver
      wins that frame). The frame AFTER the input is released is CLEAN and — because the resume edge already armed
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index f18a82f7..a616c0d2 100644
+index 41c94fcdc4ecdbddaddb46a738ed81431ca22016..45c22af8bff7dc4c6f6565e4c3f617abc80ce0f7 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-@@ -48,6 +48,10 @@ class CarStateExt:
+@@ -50,6 +50,10 @@ class CarStateExt:
      # invisible to interceptor_state. This carries the all-frames verdict so the Fca11LongBrake pedal latch mirrors
      # the panda's per-frame faulting. Published on THIS object, exactly like interceptor_state / fca11_unavailable.
      self.interceptor_fault_seen = False
@@ -281,7 +281,7 @@ index f18a82f7..a616c0d2 100644
      self.pedal_fault_monitor = PedalFaultMonitor()
      # fork: FCA11 long braking (HyundaiFca11Brake) inputs the controller reads off CS: the freshest raw bus-2 camera
      # 0x38D frame (t_nanos, dat) for the byte-exact mirror, and the "now" the freshness check compares it against
-@@ -215,6 +219,15 @@ class CarStateExt:
+@@ -217,6 +221,15 @@ class CarStateExt:
        # True if any frame in the window is a fault, False when the window carried no 0x701 frame.
        state_frames = cp_gas.vl_all[sensor_msg].get("STATE", []) if sensor_msg in cp_gas.vl_all else []
        self.interceptor_fault_seen = any(int(s) not in HYUNDAI_FCA11_PEDAL_STATE_OK for s in state_frames)
@@ -298,7 +298,7 @@ index f18a82f7..a616c0d2 100644
        # fault -> immediate disengage + alert, so the driver knows openpilot no longer has throttle authority
        if self.pedal_fault_monitor.escalated:
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 4e46d9fb..eaf91723 100644
+index 4e46d9fb73c15112d7bdd0b7ba97a97360646d36..eaf91723f943e69f26d65e4385e74bc76d464fe5 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -64,7 +64,10 @@ from opendbc.car.can_definitions import CanData
@@ -387,7 +387,7 @@ index 4e46d9fb..eaf91723 100644
        self._rearm_pending = False
      # 0042 v2: SEND GATE vs ALERT. blocked_until_resume stays the DRIVER cut ONLY (0053: the camera gate is cam_brake,
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-index 00360046..653255e5 100644
+index 003600460b9b4ee9487eb626aa5f8a05eec3ae4b..653255e562a698656327b3a50fd0eb31c612b3f0 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -169,7 +169,7 @@ class _CS:
@@ -498,7 +498,7 @@ index 00360046..653255e5 100644
 +    self.assertEqual(HYUNDAI_FCA11_PEDAL_FAULT_FRAMES, fl.FCA11_PEDAL_GUARD_FRAMES)
 +    self.assertEqual(HYUNDAI_FCA11_PEDAL_FAULT_FRAMES, 3, "the doc/comment cites N = 3; change both together")
 diff --git a/opendbc/sunnypilot/car/hyundai/values.py b/opendbc/sunnypilot/car/hyundai/values.py
-index bd974247..374d671e 100644
+index bd974247f302bce255b4f8aa464532e72f0bef5c..374d671efe805e110ad5607f0a303753a6a56df4 100644
 --- a/opendbc/sunnypilot/car/hyundai/values.py
 +++ b/opendbc/sunnypilot/car/hyundai/values.py
 @@ -45,6 +45,12 @@ class HyundaiSafetyFlagsSP:
@@ -538,11 +538,11 @@ index bd974247..374d671e 100644
  HYUNDAI_LKAS_PARK_MAX_TORQUE = 384      # = CarControllerParams STEER_MAX
  HYUNDAI_LKAS_PARK_RATE_UP = 3           # = STEER_DELTA_UP
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index 0a5e55a6..d98f7d70 100644
+index a25882ee8d6a314a2ae40cc7e86cd56aa2923632..0ded063a4f2c368985bb35310a8067ffe36d2049 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
-@@ -23,7 +23,8 @@ from opendbc.car.volkswagen.values import VolkswagenFlags
- from opendbc.car.toyota.values import ToyotaSafetyFlags
+@@ -22,7 +22,8 @@ from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
+ from opendbc.car.volkswagen.values import VolkswagenFlags
  from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
  from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
 -from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
@@ -551,7 +551,7 @@ index 0a5e55a6..d98f7d70 100644
  from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
  from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
  from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
-@@ -195,6 +196,20 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -196,6 +197,20 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # Read at CarParams build time => next ignition. The panda's 0033 window is the hard bound on where it can act.
    if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11StopHoldClutch")) and not shadow:
      CP_SP.fca11StopHoldClutch = True
@@ -572,7 +572,7 @@ index 0a5e55a6..d98f7d70 100644
    # 17c DELIVERY (HyundaiPedalDeliveryLaw, PERSISTENT BOOL, default "0" = OFF): the measured-inverse law for NEGATIVE
    # accel asks (the car's pedal has a dead band the linear law is 2.5-3x too weak on, so shallow braking asks ran away
    # at +0.06..+0.13 m/s^2) plus a one-sided filter on the pedal path so the plan's 2-4 Hz ask dither cannot reach the
-@@ -225,6 +240,18 @@ def _param_truthy(raw) -> bool:
+@@ -226,6 +241,18 @@ def _param_truthy(raw) -> bool:
    return bool(raw is True or str(raw or "0").strip() == "1")
  
  

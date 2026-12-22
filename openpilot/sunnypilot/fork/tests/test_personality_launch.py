@@ -13,7 +13,6 @@ here — is that the personality itself survives the capnp / opendbc boundary, i
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.selfdrive.car.helpers import convert_carControlSP
 from opendbc.car import structs
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 
@@ -32,10 +31,13 @@ class TestCapnpPlumbing(OpenpilotTestCase):
       self.assertEqual(int(m.carControlSP.personality), int(p))
 
   def test_convert_carcontrolsp_carries_personality(self):
+    # B8 sync: upstream removed convert_carControlSP; card now hands the capnp CarControlSP READER to CI.apply, so the
+    # car layer reads the UInt8 field directly. Pin that the reader carries the int the car layer compares against.
     m = messaging.new_message('carControlSP')
     m.carControlSP.personality = int(P.aggressive)
-    sp = convert_carControlSP(m.carControlSP)
+    sp = m.carControlSP.as_reader()
     self.assertEqual(sp.personality, int(P.aggressive))
+    self.assertIsInstance(sp.personality, int)
     # opendbc dataclass default (no-arg construction, e.g. tests / other brands) is STANDARD, never aggressive
     self.assertEqual(structs.CarControlSP().personality, int(P.standard))
 
@@ -44,6 +46,9 @@ class TestCapnpPlumbing(OpenpilotTestCase):
       def __init__(self, d, seen):
         super().__init__(d)
         self.seen = {'selfdriveState': seen}  # SubMaster.seen is a per-service dict
+        # B8 sync (S5T): upstream's state_control_ext caches the radar leads per sm.recv_frame['radarState'];
+        # SubMaster.recv_frame is a per-service dict (0 until the first message, then the frame it arrived on)
+        self.recv_frame = {'radarState': 1}
 
     def make_sm(personality, seen=True):
       sd = messaging.new_message('selfdriveState').selfdriveState
@@ -52,12 +57,20 @@ class TestCapnpPlumbing(OpenpilotTestCase):
       return _SM({'selfdriveState': sd, 'radarState': rs,
                   'selfdriveStateSP': messaging.new_message('selfdriveStateSP').selfdriveStateSP}, seen)
 
+    def bare_ext():
+      # get_lead_data is a staticmethod; the only init state state_control_ext reads is the lead cache upstream's
+      # ControlsExt.__init__ sets (B8 sync, S5T): _lead_frame = -1, _leads = ({}, {})
+      inst = ControlsExt.__new__(ControlsExt)
+      inst._lead_frame = -1
+      inst._leads = ({}, {})
+      return inst
+
     for p in PERSONALITIES:
-      inst = ControlsExt.__new__(ControlsExt)  # get_lead_data is a staticmethod; no init state needed
+      inst = bare_ext()
       cc_sp = ControlsExt.state_control_ext(inst, make_sm(p))
       self.assertEqual(int(cc_sp.personality), int(p))
     # a not-yet-seen selfdriveState must NOT silently read as 0 (aggressive)
-    inst = ControlsExt.__new__(ControlsExt)
+    inst = bare_ext()
     cc_sp = ControlsExt.state_control_ext(inst, make_sm(P.aggressive, seen=False))
     self.assertEqual(int(cc_sp.personality), int(P.standard))
 

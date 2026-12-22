@@ -82,12 +82,8 @@ class TestSpeedLimitAssist(OpenpilotTestCase):
   def reset_state(self):
     self.sla.state = SpeedLimitAssistState.disabled
     self.sla.frame = -1
-    self.sla.last_op_engaged_frame = 0
-    self.sla.op_engaged = False
-    self.sla.op_engaged_prev = False
     self.sla._speed_limit = 0.
     self.sla.speed_limit_prev = 0.
-    self.sla.last_valid_speed_limit_offsetted = 0.
     self.sla._distance = 0.
     self.events_sp.clear()
 
@@ -265,7 +261,6 @@ class TestSpeedLimitAssist(OpenpilotTestCase):
 
     for state in test_states:
       self.sla.state = state
-      self.sla.op_engaged = True
 
       initial_state = state
 
@@ -540,7 +535,7 @@ class TestSpeedLimitAssistOverrideMemory(_SLAForkTestBase):
     assert self.sla.state == SpeedLimitAssistState.inactive
     # simulate OVERRIDE_MEMORY_S elapsing, then another limit change -> releases
     base = self.sla._override_ts
-    with unittest.mock.patch("openpilot.sunnypilot.selfdrive.controls.lib.speed_limit." +
+    with unittest.mock.patch("openpilot.sunnypilot.selfdrive.controls.lib.speed_limit."
                              "speed_limit_assist.time.monotonic", return_value=base + OVERRIDE_MEMORY_S + 1.0):
       self._drive(40.0, 55.0, sll_mph=55.0)
     assert not self.sla.override_memory_active

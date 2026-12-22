@@ -194,7 +194,10 @@ def replay(rows, meta):
   from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
   from openpilot.common.constants import CV
   from openpilot.selfdrive.controls.lib import longitudinal_planner as lp
-  from openpilot.selfdrive.controls.lib.accel_boost import ACCEL_BOOST_MIN_SPEED
+  # B8 sync: upstream's new AccelBoost (#39248) dropped this constant; the harness replays B6-era logs, whose boost was the
+  # OLD stock AccelBoost (10 mph speed scale), so the old value is kept here. On B8 logs the logged boost field is
+  # longitudinalPlan.deprecated.accelBoost (review tooling, stage S7).
+  ACCEL_BOOST_MIN_SPEED = 10 * CV.MPH_TO_MS
   from openpilot.sunnypilot.fork.adaptive_follow import AdaptiveFollow
   from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_T_FOLLOW
   from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
@@ -229,7 +232,8 @@ def replay(rows, meta):
     if reset:
       a_cruise = float(np.clip(r[C['a_ego']], ACCEL_MIN, ACCEL_MAX))
     v_cruise = 0. if r[C['force_decel']] else min(r[C['vtarget_sp']], min(r[C['vcruise_kph']], V_CRUISE_MAX) * CV.KPH_TO_MS)
-    a_cruise = lp.get_cruise_accel(v_cruise, v, a_cruise, lp.DT_MDL)
+    # B8 sync: new signature; a_target_prev = a_cruise reproduces the B6 (old) cruise law these logs were driven with
+    a_cruise = lp.get_cruise_accel(v_cruise, v, a_cruise, a_cruise, lp.DT_MDL)
     a_old = r[C['a_old']]
     if raw_new == raw or int(r[C['src']]) != SRC['e2e']:
       # the gate did not change e2e (the real planner is then bit-identical), or e2e already lost the old min

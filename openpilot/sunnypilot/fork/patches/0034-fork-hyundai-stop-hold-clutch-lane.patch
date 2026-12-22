@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index 4cd51521..f184ed68 100644
+index 429ac5c8b806bcfc0a5b3f861fb7dd11bae0a70a..e66d8dd639d70e79f5035f5a21c978e5def487ef 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -76,6 +76,11 @@ class CarParamsSP:
@@ -15,7 +15,7 @@ index 4cd51521..f184ed68 100644
    # (param HyundaiPedalDeliveryLaw, default OFF). Written ONLY by setup_interfaces from that param; when unset the
    # pedal law is byte-for-byte the deployed linear one (gas_interceptor.get_pedal_command is still what runs).
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 4cf7588d..a40ac9fd 100644
+index 4cf7588d774671d90ae1938fc820fdf49fb1e948..a40ac9fdda4d183a1bf53d06e860a92827d45f03 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -952,13 +952,33 @@ FCA11_CRAWL_RELEASE_ACCEL = -0.10         # m/s^2: an open episode is not releas
@@ -144,7 +144,7 @@ index 4cf7588d..a40ac9fd 100644
          sends.append(CanData(FCA11_ADDR, out, 0))
          # R7-A: the panda allows +RATE_STEP over the last ACCEPTED frame, and we only SEND on the 50 Hz
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-index 08ab077a..00360046 100644
+index 08ab077a84fb9b3fa5737fb4bd400bbd45a972dc..003600460b9b4ee9487eb626aa5f8a05eec3ae4b 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -4483,18 +4483,19 @@ def stop_and_hold_frames(dynamic, cam_dat):
@@ -178,7 +178,7 @@ index 08ab077a..00360046 100644
      cam_stop, cam_hba = fl._get_bits(self.CAM, 21, 1), fl._get_bits(self.CAM, 1, 2)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_clutch.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_clutch.py
 new file mode 100644
-index 00000000..0d4c0d4d
+index 0000000000000000000000000000000000000000..0d4c0d4d037aae454ef823f24554de822e875f2c
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_clutch.py
 @@ -0,0 +1,321 @@
@@ -504,10 +504,10 @@ index 00000000..0d4c0d4d
 +if __name__ == "__main__":
 +  unittest.main()
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index 06a74c6c..d74e8166 100644
+index b7bf96416d49cdd95856d2e3aaedfd3489fe31f2..cb3cb3093a7e8d90dedb0ce5323629c61b9d21e9 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
-@@ -189,6 +189,12 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -190,6 +190,12 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # libparams) = the deployed law plus only the three UNCONDITIONAL 18x rules. Next ignition to take effect.
    if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11DynamicBrakes")) and not shadow:
      CP_SP.fca11DynamicBrakes = True

@@ -18,6 +18,20 @@ from openpilot.system.ui.widgets.confirm_dialog import alert_dialog, ConfirmDial
 from openpilot.system.ui.widgets.list_view import text_item
 from openpilot.system.ui.widgets.scroller_tici import LineSeparator
 
+# fork (L5 D, 2026-12-12): no ENTERING Always Offroad while the car MOVES. Onroad it drops pandad to NO_OUTPUT (the relay
+# closes and every openpilot control stops at once, mid-drive); on route d7 it was tapped at 48 mph. Never blocked at a
+# standstill - stopped or parked is exactly where it is used, and an on/off cycle there is the remedy for an FCA11
+# braking-unavailable latch - and never blocked offroad or for an EXIT (Always Offroad is already offroad).
+ALWAYS_OFFROAD_MAX_V_MS = 0.5   # vEgo above this (m/s) = moving: entering Always Offroad is refused
+
+
+def always_offroad_refused_moving(entering: bool) -> bool:
+  """True when entering Always Offroad must be refused because the car is moving (onroad, vEgo > 0.5 m/s)."""
+  if not entering or ui_state.is_offroad():
+    return False
+  return float(ui_state.sm['carState'].vEgo) > ALWAYS_OFFROAD_MAX_V_MS
+
+
 offroad_time_options = {
   0: 0,
   1: 5,
@@ -149,7 +163,8 @@ class DeviceLayoutSP(DeviceLayout):
     def _do_reset(result: int):
       if result == DialogResult.CONFIRM:
         for _key in ui_state.params.all_keys():
-          ui_state.params.remove(_key)
+          if not _key.startswith("SunnylinkLocal"):
+            ui_state.params.remove(_key)
         HARDWARE.reboot()
 
     def _second_confirm(result: int):
@@ -164,6 +179,28 @@ class DeviceLayoutSP(DeviceLayout):
       confirm_text=tr("Reset"), callback=_second_confirm
     ))
 
+  def _reboot_prompt(self):
+    """fork (L5 X6, 2026-12-12): the Settings Reboot gets the Always Offroad lock (REVIEW defect 7): a reboot at speed is
+    the same all-controls-off relay transition, and it is refused while the car moves (onroad, vEgo >
+    ALWAYS_OFFROAD_MAX_V_MS) - at the tap AND at the confirm that writes DoReboot (the car may start moving while the
+    dialog is up); never at a standstill, never offroad. The engaged check keeps its place and its message."""
+    if ui_state.engaged:
+      gui_app.push_widget(alert_dialog(tr("Disengage to Reboot")))
+      return
+    if always_offroad_refused_moving(entering=True):
+      gui_app.push_widget(alert_dialog(tr("Stop the car to reboot")))
+      return
+
+    def perform_reboot(result: DialogResult):
+      if result != DialogResult.CONFIRM or ui_state.engaged:
+        return
+      if always_offroad_refused_moving(entering=True):   # L5 Y3: moving by the confirm - refused, and SAID, not silent
+        gui_app.push_widget(alert_dialog(tr("Stop the car to reboot")))
+        return
+      self._params.put_bool("DoReboot", True)
+
+    gui_app.push_widget(ConfirmDialog(tr("Are you sure you want to reboot?"), tr("Reboot"), callback=perform_reboot))
+
   @staticmethod
   def _handle_always_offroad():
     if ui_state.engaged:
@@ -171,12 +208,21 @@ class DeviceLayoutSP(DeviceLayout):
       return
 
     _offroad_mode_state = ui_state.params.get_bool("OffroadMode")
+    # L5 D: refused while moving (never at a standstill, never for an exit)
+    if always_offroad_refused_moving(entering=not _offroad_mode_state):
+      gui_app.push_widget(alert_dialog(tr("Stop the car to enter Always Offroad mode")))
+      return
     _offroad_mode_str = tr("Are you sure you want to exit Always Offroad mode?") if _offroad_mode_state else \
                         tr("Are you sure you want to enter Always Offroad mode?")
 
     def _set_always_offroad(result: int):
-      if result == DialogResult.CONFIRM and not ui_state.engaged:
-        ui_state.params.put_bool("OffroadMode", not _offroad_mode_state)
+      if result != DialogResult.CONFIRM or ui_state.engaged:
+        return
+      # L5 D: re-checked at the confirm - the car may have started moving while the dialog was up; L5 Y3: and said
+      if always_offroad_refused_moving(entering=not _offroad_mode_state):
+        gui_app.push_widget(alert_dialog(tr("Stop the car to enter Always Offroad mode")))
+        return
+      ui_state.params.put_bool("OffroadMode", not _offroad_mode_state)
 
     gui_app.push_widget(ConfirmDialog(_offroad_mode_str, tr("Confirm"), callback=lambda result: _set_always_offroad(result)))
 

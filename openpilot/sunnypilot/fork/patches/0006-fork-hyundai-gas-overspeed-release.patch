@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index eef9410d..f7f1a796 100644
+index eef9410d87e2b0128af97d8820206ff41c7b1bbf..f7f1a7966ec27f8e633bb3bc9e2676df9abf4260 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -231,6 +231,33 @@ def get_pedal_command(accel: float, v_ego: float, personality=PERSONALITY_STANDA

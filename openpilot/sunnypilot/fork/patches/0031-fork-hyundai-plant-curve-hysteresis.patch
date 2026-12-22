@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index dd30c011..c0722d76 100644
+index dd30c011b1c81bd6c72ed60f82e9cde5fef98e58..c0722d76e2edcaa99ef5959475c78142fc6b228c 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -638,6 +638,30 @@ def dec_cmd_from_plant_curve(want_extra: float) -> int:
@@ -70,7 +70,7 @@ index dd30c011..c0722d76 100644
      if target > prev:
        rate = feel_rate_lsb_per_sent(accel, prev)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plant_curve.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plant_curve.py
-index 677681a7..a17c27b9 100644
+index 677681a75f7944d409fcbc5529f3bf2a479e77e9..a17c27b904b24936d7d37ec7ad87b81f042881ad 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plant_curve.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plant_curve.py
 @@ -107,5 +107,69 @@ class TestOnPathRequestsTheCurve(unittest.TestCase):

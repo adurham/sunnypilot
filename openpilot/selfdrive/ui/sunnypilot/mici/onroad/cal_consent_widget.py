@@ -54,7 +54,7 @@ import os
 import time
 from enum import IntEnum
 
-import pyray as rl
+import raylib_nb as rl  # B8 sync: upstream moved the UI from pyray to raylib_nb (no pyray importer left upstream)
 
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -159,8 +159,7 @@ class CalConsentWidget(Widget):
     recorded and the rep stays pending/expires -- never actuates. Binds to the EXACT prompt the owner
     saw (rep_id + plan_id + seq), so a tap for an older prompt of the same rep cannot fire a newer one."""
     doc = {"rep_id": self._rep_id, "plan_id": self._plan_id, "seq": self._seq,
-           "ts": time.time(), "accept": bool(accept)}  # noqa: TID251 -- wall clock on purpose: the car layer
-    # compares this stamp against its own file-written prompt time, so it must be wall time, not monotonic
+           "ts": time.time(), "accept": bool(accept)}
     tmp = self._consent_path + ".tmp"
     try:
       os.makedirs(self.dir, exist_ok=True)
@@ -189,10 +188,11 @@ class CalConsentWidget(Widget):
   def _handle_mouse_event(self, mouse_event) -> None:
     if self._state != CalConsentState.PENDING:
       return
+    # B8: raylib_nb takes only rl.Vector2 for a point; mouse_event.pos is a MousePos (upstream wraps it the same way)
     if mouse_event.left_pressed:
-      if rl.check_collision_point_rec(mouse_event.pos, self._tap_rect()):
+      if rl.check_collision_point_rec(rl.Vector2(mouse_event.pos.x, mouse_event.pos.y), self._tap_rect()):
         self._press_target = "tap"
-      elif rl.check_collision_point_rec(mouse_event.pos, self._dismiss_rect()):
+      elif rl.check_collision_point_rec(rl.Vector2(mouse_event.pos.x, mouse_event.pos.y), self._dismiss_rect()):
         self._press_target = "dismiss"
       else:
         self._press_target = None
@@ -201,11 +201,11 @@ class CalConsentWidget(Widget):
     elif mouse_event.left_released:
       tgt = self._press_target
       self._press_target = None
-      if tgt == "tap" and rl.check_collision_point_rec(mouse_event.pos, self._tap_rect()):
+      if tgt == "tap" and rl.check_collision_point_rec(rl.Vector2(mouse_event.pos.x, mouse_event.pos.y), self._tap_rect()):
         self._write_consent(True)
         self._state = CalConsentState.FIRING
         self._firing_until = time.monotonic() + FIRING_SHOW_S
-      elif tgt == "dismiss" and rl.check_collision_point_rec(mouse_event.pos, self._dismiss_rect()):
+      elif tgt == "dismiss" and rl.check_collision_point_rec(rl.Vector2(mouse_event.pos.x, mouse_event.pos.y), self._dismiss_rect()):
         self._write_consent(False)
         self._state = CalConsentState.HIDDEN
         self._rep_id = None

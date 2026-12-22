@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 17708cab..e21771ea 100644
+index 17708caba3dc1c9452231ef70c31115da4a3c1bb..e21771ea295963f2801b777e15384cb1201cda90 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -221,7 +221,7 @@ FCA11_LOG_ENABLED = os.environ.get("FCA11_LOG_DIR", "") != "0"
@@ -55,7 +55,7 @@ index 17708cab..e21771ea 100644
            # 0029 CAL: the scripted level is a FLOOR that can only ADD braking -- never silence the
            # planner. max() with the scripted level means: planner coasting -> the cal level (the
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
-index 7eaa7b91..143999c8 100644
+index 7eaa7b91d8d736b824de361b54e56decbd51537a..143999c8f2d6284b271da56e9131c8c3d217ca71 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
 @@ -523,7 +523,10 @@ class TestShadowLogFormat:

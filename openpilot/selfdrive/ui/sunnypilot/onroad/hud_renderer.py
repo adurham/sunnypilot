@@ -4,9 +4,10 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.common.constants import CV
+from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
 from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiRenderer, DeveloperUiState, get_bottom_dev_ui_offset
 from openpilot.selfdrive.ui.sunnypilot.onroad.road_name import RoadNameRenderer
@@ -39,6 +40,7 @@ class HudRendererSP(HudRenderer):
     self.circular_alerts_renderer = CircularAlertsRenderer()
     self.speed_renderer = SpeedRenderer()
     self._torque_bar = TorqueBar(scale=3.0, always=True)
+    self._fork_errors_logged: set[str] = set()
 
     self.pcm_cruise_speed: bool = True
     self.show_icbm_status: bool = False
@@ -47,7 +49,7 @@ class HudRendererSP(HudRenderer):
     self.speed_conv: float = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
 
   def _update_state(self) -> None:
-    if ui_state.sm.recv_frame["carState"] < ui_state.started_frame:
+    if not ui_state.received_since_started("carState"):
       return
 
     if ui_state.CP_SP is not None:
@@ -57,12 +59,27 @@ class HudRendererSP(HudRenderer):
 
     super()._update_state()
     self.road_name_renderer.update()
-    self.road_type_renderer.update()
+    try:
+      self.road_type_renderer.update()
+    except Exception:
+      self._fork_element_failed("road type (update)")
     self.speed_limit_renderer.update()
     self.smart_cruise_control_renderer.update()
     self.turn_signal_controller.update()
     self.circular_alerts_renderer.update()
     self.speed_renderer.update()
+
+  def _fork_element_failed(self, element: str) -> None:
+    """Log the first failure of one fork HUD element, with its traceback; never raises. The same idiom as
+    AugmentedRoadViewSP._top_overlay_failed: the element skips that frame, is retried on the next one, and is logged once,
+    so a drawing bug in a fork addition cannot end the UI process (which would take the alerts down with it)."""
+    if element in self._fork_errors_logged:
+      return
+    self._fork_errors_logged.add(element)
+    try:
+      cloudlog.exception("3X fork HUD element failed (%s): skipped this frame, retried every frame, logged once", element)
+    except Exception:
+      pass
 
   def _get_icbm_status(self):
     if not self.pcm_cruise_speed and ui_state.sm['carControl'].enabled:
@@ -142,7 +159,13 @@ class HudRendererSP(HudRenderer):
 
     self.developer_ui.render(rect)
     self.road_name_renderer.render(rect)
-    self.road_type_renderer.render(rect)
+    try:
+      self.road_type_renderer.render(rect)
+    except Exception:
+      self._fork_element_failed("road type (render)")
+      # the interstate shield draws its banner under its own scissor: a raise inside it would leave the rest of the HUD
+      # and the alerts clipped to the banner, so restore the road view's content clip (rect is that content rect)
+      rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
     self.speed_limit_renderer.render(rect)
     self.smart_cruise_control_renderer.render(rect)
     self.turn_signal_controller.render(rect)

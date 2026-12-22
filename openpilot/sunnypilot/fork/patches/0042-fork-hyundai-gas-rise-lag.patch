@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index f184ed68..5b5f66b4 100644
+index e66d8dd639d70e79f5035f5a21c978e5def487ef..aeaccd25aa2bef46cf213ca6c99be78176682d5a 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -85,6 +85,9 @@ class CarParamsSP:
@@ -13,7 +13,7 @@ index f184ed68..5b5f66b4 100644
    neuralNetworkLateralControl: 'CarParamsSP.NeuralNetworkLateralControl' = field(default_factory=lambda: CarParamsSP.NeuralNetworkLateralControl())
  
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index b4a48570..36290701 100644
+index b4a48570d344256e7bffa3d9accf566dc82f44cf..36290701a570caa8f900432bd6c4c5a13781c79f 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -304,12 +304,17 @@ def get_pedal_reentry_rate(v_ego: float) -> float:
@@ -241,7 +241,7 @@ index b4a48570..36290701 100644
      # 50 Hz; the pedal only accepts frames whose counter is exactly previous + 1
      send_slot = frame % 2 == 0
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
-index e64b4153..b20f225b 100644
+index e64b4153031bf480f5e74b812d3e020e1a0995c7..b20f225b8c18ba244184dae19d77bbd507b9d5a7 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 @@ -2409,3 +2409,470 @@ class TestSmallFallSmoothed:
@@ -716,10 +716,10 @@ index e64b4153..b20f225b 100644
 +    CI_bypass.CC.gas_rise_lag = False
 +    assert self._wire(CI_bypass, [a for a, _ in series]) == off
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index d74e8166..0a5e55a6 100644
+index cb3cb3093a7e8d90dedb0ce5323629c61b9d21e9..a25882ee8d6a314a2ae40cc7e86cd56aa2923632 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
-@@ -203,6 +203,16 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -204,6 +204,16 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # CarParams build time => a toggle takes effect at the NEXT ignition. OFF = the deployed law, byte for byte.
    if _param_truthy(params_dict.get("HyundaiPedalDeliveryLaw")):
      CP_SP.pedalDeliveryLaw = True

@@ -32,7 +32,8 @@ from openpilot.sunnypilot.fork import drive_mode_personality as dmp
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
-from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP, TURN_ASSIST_WARNING
+from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, IOWaitSampler, LaggingLog, SelfReport, UsbKernelWatch
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -53,9 +54,18 @@ MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+# fork (2026-12-08, lane S2B-5, FORK.md row 186): the panda's safety-redundancy fault bit (log.capnp PandaState.FaultType
+# @30). getattr: a schema without it makes the check inert (logged once) instead of ending selfdrived at import.
+SAFETY_REDUNDANCY_FAULT = getattr(log.PandaState.FaultType, "safetyRedundancy", None)
+SAFETY_REDUNDANCY_MAX_LOGS = 20
 
 
 class SelfdriveD:
+  # fork (S2B-5): class-level defaults, so the check also works on an instance built without __init__ (as tests do)
+  safety_redundancy_fault = False
+  safety_redundancy_errors = 0
+  safety_redundancy_logs = 0
+
   def __init__(self, CP=None, CP_SP=None):
     self.params = Params()
 
@@ -119,6 +129,9 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    # B8 merge: upstream's chestnut_loading/chestnut_active attributes are replaced by the fork's ChestnutCache (self.chestnut,
+    # same reads: once at construction, then every params_thread batch)
+    openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
     car_recognized = self.CP.brand != 'mock'
 
@@ -141,21 +154,33 @@ class SelfdriveD:
     self.events_prev = []
     self.logged_comm_issue = None
     self.not_running_prev = None
-    self.personality = get_sanitize_int_param(
+    self.personality = self._personality_param = get_sanitize_int_param(
       "LongitudinalPersonality",
       min(log.LongitudinalPersonality.schema.enumerants.values()),
       max(log.LongitudinalPersonality.schema.enumerants.values()),
       self.params
     )
-    # fork (adurham): drive-mode-follows-personality. OFF (default) = inert = today's behavior.
+    # fork (adurham): drive-mode-follows-personality. OFF (default) = inert = today's behaviour.
     # drive_mode_result is the last mapped action, so the personality is (re)written only on a CHANGE.
     self.drive_mode_personality = dmp.read_enabled(self.params)
     self.drive_mode_result = dmp.UNKNOWN
     self.recalibrating_seen = False
+    self.startup_cruise_checked = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
     self.rk = Ratekeeper(100, print_delay_threshold=None)
+
+    # fork (2026-12-02): stall observability and the two Chestnut params reads off the 100 Hz loop.
+    # Both are write-only / read-only side state: no control decision reads them.
+    self.io_wait = IOWaitSampler()
+    # fork (2026-12-03): the victim's own scheduling counters, sampled on params_thread below,
+    # plus the last kernel USB/PD line from journald's operatingSystemLog relay (bundle3).
+    self.self_report = SelfReport(usb_watch=UsbKernelWatch())
+    self.self_report_errors = 0
+    self.params_ms = 0.0
+    self.chestnut = ChestnutCache(self.params)
+    self.lagging_log = LaggingLog(context=self.stall_context)
 
     # a dead Jetlink owner sends the drive back to the small model; it must not block engaging
     self.ignored_processes = {'mapd', jetlink_adapter.OWNER}
@@ -172,9 +197,9 @@ class SelfdriveD:
     elif self.CP.secOcRequired and not self.CP.secOcKeyAvailable:
       self.startup_event = EventName.startupNoSecOcKey
 
-    if not car_recognized:
+    set_offroad_alert("Offroad_CarUnrecognized", not car_recognized)
+    if not car_recognized and openpilot_enabled:
       self.events.add(EventName.carUnrecognized, static=True)
-      set_offroad_alert("Offroad_CarUnrecognized", True)
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
 
@@ -188,6 +213,35 @@ class SelfdriveD:
 
     self.button_state_tracker = ButtonStateTracker()
 
+  def update_safety_redundancy(self) -> bool:
+    """fork (2026-12-08, lane S2B-5, FORK.md row 186): does any panda's LATEST pandaStates sample carry the safety-redundancy
+    fault? Stateless: recomputed from the current sample on every frame (the panda latches the bit until it is reset), so it
+    holds exactly as long as the panda reports it. A missing or empty faults list reads as no fault. FAIL-CLOSED: any
+    exception reads as a fault (disengage + no entry), is counted and logged (bounded); nothing here raises into selfdrived."""
+    prev = self.safety_redundancy_fault
+    error = None
+    try:
+      if SAFETY_REDUNDANCY_FAULT is None:
+        fault = False
+      else:
+        fault = any(SAFETY_REDUNDANCY_FAULT in ps.faults for ps in self.sm['pandaStates'])
+    except Exception as e:
+      fault = True
+      error = e
+    self.safety_redundancy_fault = fault
+    try:
+      if error is not None:
+        self.safety_redundancy_errors += 1
+      first_inert = SAFETY_REDUNDANCY_FAULT is None and self.safety_redundancy_logs == 0
+      if (error is not None or fault != prev or first_inert) and self.safety_redundancy_logs < SAFETY_REDUNDANCY_MAX_LOGS:
+        self.safety_redundancy_logs += 1
+        cloudlog.event("selfdrived.safety_redundancy", present=fault, previous=prev, frame=int(self.sm.frame),
+                       schema_inert=SAFETY_REDUNDANCY_FAULT is None, errors=self.safety_redundancy_errors,
+                       exception=repr(error) if error is not None else None, error=True)
+    except Exception:
+      pass
+    return fault
+
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
 
@@ -198,7 +252,7 @@ class SelfdriveD:
       self.events.add(EventName.joystickDebug)
       self.startup_event = None
 
-    loading = self.params.get_bool("ChestnutLoading")
+    loading = self.chestnut.loading  # fork (2026-12-02): refreshed on params_thread, stale by <= 0.1 s
     if self.big_model_loading and not loading:
       self.big_model_ready_t = time.monotonic()
       self.events_sp.add(custom.OnroadEventSP.EventName.bigModelReady)
@@ -214,7 +268,7 @@ class SelfdriveD:
       if flags.no_entry:
         self.events.add(EventName.bigModelLoading)
 
-    big_active = self.params.get("ChestnutActive")
+    big_active = self.chestnut.active  # fork (2026-12-02): refreshed on params_thread, stale by <= 0.1 s
     chestnut_present = self.sm['deviceState'].chestnutPresent
     model_unavailable = big_active is True and self.sm.seen['modelV2'] and not self.sm.alive['modelV2']
     big_failed = big_active is False or model_unavailable or (self.big_model_active and not chestnut_present)
@@ -240,6 +294,12 @@ class SelfdriveD:
     if self.startup_event is not None:
       self.events.add(self.startup_event)
       self.startup_event = None
+
+    # fork (2026-12-08, lane S2B-5, FORK.md row 186): the panda's safety-redundancy fault. Checked BEFORE the initialization
+    # gate and outside the 10 s safety-mismatch mute below, so a fault the panda reports from its first sample (e.g. one
+    # latched in an earlier drive without a reboot) blocks engagement from selfdrived's first frame on.
+    if self.update_safety_redundancy():
+      self.events.add(EventName.safetyRedundancyFault)
 
     # Don't add any more events if not initialized
     if not self.initialized:
@@ -274,6 +334,9 @@ class SelfdriveD:
       if self.sm['driverMonitoringState'].lockout or self.sm['driverMonitoringState'].alwaysOnLockout:
         self.events.add(EventName.tooDistracted)
       # Alerts
+      if self.sm.updated['driverMonitoringState'] and self.sm['driverMonitoringState'].visionPolicyState.alwaysOnSleep.warning and \
+         self.sm['driverMonitoringState'].alertLevel == AlertLevel.none:
+        self.events.add(EventName.sleepWarning)
       vision_dm = self.sm['driverMonitoringState'].activePolicy == MonitoringPolicy.vision
       if self.sm['driverMonitoringState'].alertLevel == AlertLevel.one:
         self.events.add(EventName.driverDistracted1 if vision_dm else EventName.driverUnresponsive1)
@@ -292,7 +355,11 @@ class SelfdriveD:
       car_events = self.car_events.update(CS, self.CS_prev, self.sm['carControl']).to_msg()
       self.events.add_from_msg(car_events)
 
-      car_events_sp = self.car_events_sp.update(CS, self.sm['carStateSP'], self.events, self.sm['carControl'].longActive).to_msg()
+      # fork (L5, 2026-12-12): the car layer's "long engaged" is OUR main machine's previous-frame state (self.enabled:
+      # preEnabled / enabled / softDisabling / overriding - state_machine.update runs below, so this is the PRE-drop
+      # state), not carControl.longActive: that is False during a gas override, and MADS strips pcmDisable's chime, so
+      # a latch rising under the driver's foot dropped long in silence. It feeds only the fca11LongDropped takeover.
+      car_events_sp = self.car_events_sp.update(CS, self.sm['carStateSP'], self.events, self.enabled).to_msg()
       self.events_sp.add_from_msg(car_events_sp)
 
       # fork (adurham): drive-mode-follows-personality. Param OFF -> inert. ON:
@@ -314,6 +381,12 @@ class SelfdriveD:
         (CS.brakePressed and (not self.CS_prev.brakePressed or not CS.standstill)) or \
         (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
         self.events.add(EventName.pedalPressed)
+
+      # Audible alert when stock cruise was already on at startup, since openpilot will cancel it
+      if not self.startup_cruise_checked:
+        self.startup_cruise_checked = True
+        if CS.cruiseState.enabled and not self.events.contains(ET.ENABLE) and not REPLAY:
+          self.events.add(EventName.startupCruiseCanceled)
 
     # Create events for temperature, disk space, and memory
     if self.sm['deviceState'].thermalStatus >= ThermalStatus.overheated:
@@ -394,6 +467,9 @@ class SelfdriveD:
 
     # Handle lane turn
     lane_turn_direction = self.sm['modelDataV2SP'].laneTurnDirection
+    # fork (lane TA): model frames since the turn desire reached the model -> "Turn assist ending: steer" (sunnypilot events.py)
+    TURN_ASSIST_WARNING.update(1 if lane_turn_direction == TurnDirection.turnLeft else 2 if lane_turn_direction == TurnDirection.turnRight else 0,
+                               self.sm.logMonoTime['modelDataV2SP'], CS.steeringAngleDeg, CS.leftBlinker, CS.rightBlinker)
     if lane_turn_direction == TurnDirection.turnLeft:
       self.events_sp.add(custom.OnroadEventSP.EventName.laneTurnLeft)
     elif lane_turn_direction == TurnDirection.turnRight:
@@ -414,6 +490,11 @@ class SelfdriveD:
 
       if log.PandaState.FaultType.relayMalfunction in pandaState.faults:
         self.events.add(EventName.relayMalfunction)
+
+    # fork (S2B-5): while the redundancy fault is up its specific alert supersedes the generic mismatch (on (2*) the panda
+    # reports the fault bit and SILENT in the same sample); safetyRedundancyFault carries the same IMMEDIATE_DISABLE + NO_ENTRY
+    if self.safety_redundancy_fault:
+      self.events.remove(EventName.controlsMismatch)
 
     # Handle HW and system malfunctions
     # Order is very intentional here. Be careful when modifying this.
@@ -438,6 +519,10 @@ class SelfdriveD:
           self.events.add(EventName.cameraFrameRate)
     if not REPLAY and self.rk.lagging:
       self.events.add(EventName.selfdrivedLagging)
+    # fork (2026-12-02): write-only observability, never an event input
+    self.lagging_log.selfdrived(not REPLAY and self.rk.lagging,
+                                late_ms=max(0.0, -self.rk.remaining * 1000.),
+                                avg_loop_ms=self.rk.avg_dt.get_average() * 1000.)
     if self.CP.openpilotLongitudinalControl:
       if self.sm['radarState'].radarErrors.canError:
         self.events.add(EventName.canError)
@@ -529,8 +614,13 @@ class SelfdriveD:
 
     # TODO: fix simulator
     if not SIMULATION or REPLAY:
-      if self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling:
+      modeld_lagging = self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling
+      if modeld_lagging:
         self.events.add(EventName.modeldLagging)
+      # fork (2026-12-02): log the trigger inputs once per episode; write-only, no control effect
+      self.lagging_log.modeld(modeld_lagging, self.sm['modelV2'].frameDropPerc, self.sm['modelV2'].frameId,
+                              self.sm['modelV2'].modelExecutionTime * 1000., big_model_settling,
+                              self.sm.logMonoTime['modelV2'])
 
     # mute canBusMissing event if in Park, as it sometimes may trigger a false alarm with MADS in Paused state
     if CS.gearShifter == car.CarState.GearShifter.park and self.mads.enabled:
@@ -679,16 +769,54 @@ class SelfdriveD:
 
     self.CS_prev = CS
 
+  def stall_context(self) -> dict:
+    # fork (2026-12-02): context attached to a lagging-trigger log line. Read-only, cheap, no side effects.
+    # fork (2026-12-03): plus the process's own ~1 s of schedstat/delayacct/PSI/jbd2, sampled off the
+    # 100 Hz loop by params_thread.
+    return {
+      "iowaitCores": round(self.io_wait.fraction, 2),
+      "iowaitValid": self.io_wait.valid,
+      "paramsThreadMs": round(self.params_ms, 2),
+      "vEgo": round(float(self.CS_prev.vEgo), 2),
+      "enabled": bool(self.enabled),
+      "bigModel": bool(self.sm['modelV2'].big) if self.sm.seen['modelV2'] else False,
+      **self.self_report.snapshot(),
+    }
+
+  # file reads can block for 100+ ms when the disk is busy, so keep them off the 100 Hz loop
   def params_thread(self, evt):
     while not evt.is_set():
-      self.is_metric = self.params.get_bool("IsMetric")
-      self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
-      self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
-      self.personality = self.params.get("LongitudinalPersonality", return_default=True)
-      self.drive_mode_personality = dmp.read_enabled(self.params)
-
-      self.mads.read_params()
+      self._params_step()
       time.sleep(0.1)
+
+  def _params_step(self):
+    # fork (2026-12-03, C2): one full ~0.1 s batch, extracted from params_thread unchanged so a
+    # test can drive the real thread body (and so the guard below is testable without a clock).
+    t0 = time.monotonic()
+    self.is_metric = self.params.get_bool("IsMetric")
+    self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
+    self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    # B8 merge (upstream): only a CHANGE of the param overrides the live personality, so a live write (distance button,
+    # fork drive-mode-follows-personality) is never clobbered by a stale param read before its own write lands
+    personality = self.params.get("LongitudinalPersonality", return_default=True)
+    if personality != self._personality_param:
+      self.personality = self._personality_param = personality
+    self.drive_mode_personality = dmp.read_enabled(self.params)
+
+    self.mads.read_params()
+    # fork (2026-12-02): keep the Chestnut flags fresh off the 100 Hz loop, and keep a decaying max
+    # of this batch's Params latency so a stall log can say whether /data was slow at the time.
+    self.chestnut.refresh()
+    self.io_wait.sample()
+    # fork (2026-12-03, C2): the sampler is observability only - it must never kill this thread.
+    # Before this, a non-OSError read (e.g. UnicodeDecodeError on /proc/interrupts) escaped
+    # sample() and ended params_thread, so IsMetric/MADS/Chestnut stopped refreshing for the rest
+    # of the process. Counted, never re-raised, every field degrades to null.
+    try:
+      self.self_report.sample()
+    except Exception:
+      self.self_report_errors += 1
+    self.params_ms = max(self.params_ms * 0.95, (time.monotonic() - t0) * 1000.)
 
   def run(self):
     e = threading.Event()

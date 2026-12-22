@@ -18,11 +18,11 @@ import importlib
 import inspect
 import sys
 import types
-from typing import cast
 
 from opendbc.car import structs
 from openpilot.cereal import custom, messaging
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.fork import cruise_prefs as cp_mod
 
 KEYS = ("CustomAccIncrementsEnabled", "SmartCruiseControlVision", "SmartCruiseControlMap")
@@ -76,7 +76,7 @@ def run_interface_cleanup(params, openpilot_long: bool):
 def run_ui_state_constraints(params, openpilot_long: bool):
   from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP
   shim = UIStateShim(params, make_cp(openpilot_long), CPSP(pcm_cruise_speed=not openpilot_long), has_long=openpilot_long)
-  UIStateSP._enforce_constraints(cast(UIStateSP, shim))
+  UIStateSP._enforce_constraints(shim)
 
 
 CLEANUP_PATHS = {
@@ -154,7 +154,7 @@ class TestCleanupKeepsPrefs(OpenpilotTestCase):
     cp = make_cp(False)
     cp.alphaLongitudinalAvailable = False
     shim = UIStateShim(p, cp, CPSP(False), has_long=False)
-    UIStateSP._enforce_constraints(cast(UIStateSP, shim))
+    UIStateSP._enforce_constraints(shim)
     self.assertFalse(p.get_bool("AlphaLongitudinalEnabled"))
 
 
@@ -271,7 +271,7 @@ class TestUiShowsStoredValue(OpenpilotTestCase):
                       (layout.scc_m_toggle, "SmartCruiseControlMap")):
       self.assertEqual(item.action_item.get_state(), p.get_bool(key), key)  # shown == stored
       self.assertTrue(item.action_item.get_state(), key)                    # really True, not clobbered
-      self.assertFalse(item.action_item.enabled, key)                       # ... and grayed out
+      self.assertFalse(item.action_item.enabled, key)                       # ... and greyed out
     # nothing got deleted
     self.assertEqual(read_all(p), STORE)
 
@@ -306,6 +306,9 @@ def _planner_sm(long_active: bool, curve: bool = False):
   m.modelV2.orientationRate.z = rate
   m.modelV2.velocity.x = [V_EGO] * 33
   m.modelV2.position.x = [float(i) for i in range(33)]
+  # B8 sync (S5T): production modeld fills position.t with ModelConstants.T_IDXS (fill_xyzt) next to x; upstream's
+  # AccelBoost reads pos.x[-1] / pos.t[-1], and [-1] on an EMPTY capnp list raises (pycapnp ZeroDivisionError)
+  m.modelV2.position.t = [float(t) for t in ModelConstants.T_IDXS]
   m.modelV2.action.desiredAcceleration = 0.0
   s['modelV2'] = m.modelV2.as_reader()
   return s

@@ -74,8 +74,8 @@ class TestParamReachability(unittest.TestCase):
     rc, out = _run(REPO, _opendbc_root())
     self.assertEqual(0, rc, out)
     self.assertIn("HyundaiFca11AffineGain", out)       # the key is now seen AND registered
-    self.assertIn("HyundaiFca11Shadow", out)           # 0045: seen AND registered
-    self.assertIn("fca11Shadow", out)                  # 0045: read AND written (writer-lint green)
+    self.assertNotIn("fca11Shadow", out)               # 0077: retired - no reader, no writer, no feed
+    self.assertNotIn("HyundaiFca11Shadow", out)
 
   def test_fork_keys_accepted_by_the_compiled_libparams(self):
     """DYNAMIC half: the real compiled registry (the libparams_c the Params wrapper loads) accepts every fork key the
@@ -86,8 +86,6 @@ class TestParamReachability(unittest.TestCase):
     keys = sorted({k for k, *_ in _collect(REPO, _opendbc_root()) if k.startswith(CPR.FORK_KEY_PREFIXES)})
     self.assertIn("HyundaiFca11AffineGain", keys)
     self.assertIn("HyundaiFca11Brake", keys)
-    self.assertIn("HyundaiFca11Shadow", keys)          # 0045
-    self.assertIn("HyundaiFca11Shadow", CPR.FORK_KEY_PREFIXES)
     for k in keys:
       with self.subTest(key=k):
         params.check_key(k)        # raises UnknownKeyName on a key the compiled registry does not know
@@ -144,9 +142,9 @@ class TestParamReachability(unittest.TestCase):
     feeds it, so the branch that sets the CarParamsSP field is unreachable on the car and the writer lint still passes."""
     read = 'def setup(CP_SP, params_dict):\n  if params_dict.get("HyundaiFca11X"):\n    CP_SP.a = True\n'
     feed_without = 'def initialize_params(params):\n  keys = []\n  return [{k: params.get(k) for k in keys}]\n'
-    feed_with = ('def initialize_params(params):\n  keys = []\n' +
-                 '  params_list = [{k: params.get(k) for k in keys}]\n' +
-                 '  params_list.append({"HyundaiFca11X": params.get("HyundaiFca11X", return_default=True)})\n' +
+    feed_with = ('def initialize_params(params):\n  keys = []\n'
+                 '  params_list = [{k: params.get(k) for k in keys}]\n'
+                 '  params_list.append({"HyundaiFca11X": params.get("HyundaiFca11X", return_default=True)})\n'
                  '  return params_list\n')
     reg = {"HyundaiFca11X"}
     self.assertEqual(({"HyundaiFca11X"}, ["HyundaiFca11X"]), CPR._feed_gaps(read, feed_without, reg))

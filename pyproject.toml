@@ -28,11 +28,10 @@ dependencies = [
   # vendored native dependencies
   "comma-deps-capnproto",
   "comma-deps-acados",
+  "Cython",  # acados solver python bindings
   "comma-deps-ffmpeg",
   "comma-deps-zstd",
-  "comma-deps-zeromq",
   "comma-deps-json11",
-  "comma-deps-git-lfs",
   "comma-deps-gcc-arm-none-eabi",
 
   # athena
@@ -42,8 +41,10 @@ dependencies = [
   # joystickd
   "inputs",
 
+  # sunnypilot
+  "pyzmq",  # sunnypilot/system/statsd, sunnypilot/sunnylink/statsd
+
   # these should be removed
-  "pyzmq",
   "setproctitle",
   "jeepney",
   "zstandard",  # this can go once we're on Python 3.14+
@@ -71,6 +72,9 @@ testing = [
 tools = [
   "matplotlib",
 
+  # LFS uploads (lfs.py pre-push)
+  "hf-xet==1.7.0",
+
   "comma-deps-imgui",
   "comma-deps-bootstrap-icons",
   "comma-deps-libusb",
@@ -81,16 +85,12 @@ tools = [
 ]
 
 submodules = [
-  "msgq",
+  "msgq-ipc[build]",
   "opendbc",
   "pandacan",
   "rednose",
   "teleoprtc",
   "tinygrad",
-  # the jetlink submodule is a python package (jetlink_repo/pyproject.toml, name "jetlink"). openpilot's
-  # sunnypilot/jetlink_adapter and its tests `import jetlink`, so it is installed the same way as the other
-  # submodules instead of relying on the submodule path being on PYTHONPATH.
-  "jetlink",
 ]
 
 [project.urls]
@@ -99,14 +99,6 @@ Homepage = "https://github.com/commaai/openpilot"
 [dependency-groups]
 standalone = [
   "openpilot[submodules]",
-]
-# Test tooling, not a shipped dependency. `tools/op.sh test` imports every test module (tools/test_runner.py),
-# and the fork's own modules (openpilot/offload/**, openpilot/sunnypilot/fork/tests/**) import pytest at module
-# scope for pytest.raises/monkeypatch. A group is the right home: scripts/lint/check_dependencies.py budgets
-# project.dependencies + optional-dependencies (the shipped footprint), and `uv sync` installs default groups,
-# so `tools/op.sh setup` gets pytest without moving that budget.
-test = [
-  "pytest",
 ]
 
 [build-system]
@@ -118,6 +110,8 @@ packages = [
   "openpilot",
 ]
 
+dev-mode-dirs = [".", "msgq_repo"]
+
 [tool.hatch.metadata]
 allow-direct-references = true
 
@@ -126,7 +120,7 @@ quiet-level = 3
 # if you've got a short variable name that's getting flagged, add it here
 ignore-words-list = "bu,ro,te,ue,alo,hda,ois,nam,nams,ned,som,parm,setts,inout,warmup,bumb,nd,sie,preints,whit,indexIn,ws,uint,grey,deque,stdio,amin,BA,LITE,atEnd,UIs,errorString,arange,FocusIn,od,tim,relA,hist,copyable,jupyter,thead,TGE,abl,lite,ser"
 builtin = "clear,rare,informal,code,names,en-GB_to_en-US"
-skip = "*.po, uv.lock, *.onnx, *.pem, */c_generated_code/*, docs/assets/*, openpilot/tools/plotjuggler/layouts/*, openpilot/selfdrive/assets/offroad/mici_fcc.html, ./openpilot/third_party/*, ./openpilot/cereal/gen/*, openpilot/sunnypilot/fork/patches/*"
+skip = "*.po, uv.lock, *.onnx, *.pem, */c_generated_code/*, docs/assets/*, openpilot/tools/plotjuggler/layouts/*, openpilot/selfdrive/assets/offroad/mici_fcc.html, ./openpilot/third_party/*, ./openpilot/cereal/gen/*"
 
 # https://docs.astral.sh/ruff/configuration/#using-pyprojecttoml
 [tool.ruff]
@@ -139,15 +133,19 @@ lint.select = [
   "B904", "B905",
   "PLC0207",
   "TRY203", "TRY400", "TRY401", # try/excepts
-  "RUF006", "RUF008", "RUF009", "RUF061", "RUF064", "RUF100", "RUF102", "RUF103", "RUF104",
+  "RUF",
   "TID251",
-  "PLE", "PLR1704",
+  "PLE", "PLW", "PLR1704", "PLR1722",
+  "PGH", "T10", "EXE", "LOG",
+  "S113",  # requests without a timeout can hang forever
 ]
 lint.ignore = [
   "E741",
   "E402",
   "B027",
   "UP007",  # this doesn't play nice with raylib atm
+  "RUF001", "RUF005", "RUF010", "RUF012", "RUF015", "RUF046",
+  "PLW0108", "PLW0603", "PLW1510", "PLW1641", "PLW2901",
 ]
 line-length = 160
 exclude = [
@@ -160,11 +158,14 @@ lint.flake8-implicit-str-concat.allow-multiline = false
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "time.time".msg = "Use time.monotonic. time.time can skip due to its reference clock, you probably want a monotonic clock"
-"pyray.measure_text_ex".msg = "Use openpilot.system.ui.lib.text_measure"
-"pyray.is_mouse_button_pressed".msg = "This can miss events. Use Widget._handle_mouse_press"
-"pyray.is_mouse_button_released".msg = "This can miss events. Use Widget._handle_mouse_release"
-"pyray.draw_text".msg = "Use a function (such as rl.draw_font_ex) that takes font as an argument"
-"pyray.draw_texture".msg = "Use rl.draw_texture_ex for float position support"
+"raylib_nb.measure_text_ex".msg = "Use openpilot.system.ui.lib.text_measure"
+"raylib_nb.is_mouse_button_pressed".msg = "This can miss events. Use Widget._handle_mouse_press"
+"raylib_nb.is_mouse_button_released".msg = "This can miss events. Use Widget._handle_mouse_release"
+"raylib_nb.draw_text".msg = "Use a function (such as rl.draw_font_ex) that takes font as an argument"
+"raylib_nb.draw_texture".msg = "Use rl.draw_texture_ex for float position support"
+"raylib_nb.load_shader".msg = "raylib draws on the CPU, where shaders don't run. Draw with rl.cpu"
+"raylib_nb.load_shader_from_memory".msg = "raylib draws on the CPU, where shaders don't run. Draw with rl.cpu"
+"raylib_nb.load_render_texture".msg = "raylib draws on the CPU, and quickly only onto the screen"
 
 [tool.ruff.format]
 quote-style = "preserve"
@@ -172,33 +173,29 @@ quote-style = "preserve"
 [tool.ty.src]
 exclude = [
   "openpilot/third_party/",
-  # Offline harness / probe / bench scripts: not shipped, not imported by the car, and never run by CI's test
-  # runner as a test (the probe/harness entry points are invoked by hand). Everything else -- production code
-  # and the tests that do run -- is checked.
-  "openpilot/sunnypilot/fork/tests/check_e2e_gate_logs.py",   # route-log analysis harness
-  "openpilot/sunnypilot/fork/tests/test_esc_probe_0027.py",   # ESC probe script
-  "openpilot/offload/device/bench/bench_resources.py",        # bench tool
-  "openpilot/offload/mac/bench_resources_mac.py",             # bench tool
-  "openpilot/offload/models/smoke_offline.py",                # offline smoke driver
-  "openpilot/offload/models/verify_offload_guards.py",        # offline guard probe
 ]
 
-[tool.ty.rules]
-unresolved-import = "ignore"  # Cython-compiled modules (.pyx)
-unresolved-attribute = "ignore"  # many from capnp and Cython modules
+[tool.ty.analysis]
+# pycapnp is a Cython extension without stubs
+replace-imports-with-any = ["capnp", "capnp.**"]
+# optional dependencies: the sim, the webcam, and UP-only tools
+allowed-unresolved-imports = ["metadrive.**", "panda3d.**", "av", "cv2", "evdev", "ultimate_provisioning"]
+
+[tool.ty.environment]
+extra-paths = ["opendbc_repo", "tinygrad_repo", "rednose_repo", "teleoprtc_repo"]
 
 [tool.uv]
 python-preference = "only-managed"
-default-groups = ["standalone", "test"]
+default-groups = ["standalone"]
 override-dependencies = [
   "opendbc",  # panda pins opendbc from git for standalone use; always use our submodule
 ]
 
 [tool.uv.sources]
-msgq = { path = "msgq_repo", editable = true }
+# SCons owns the native build; an editable install would shadow it with a stale .so
+msgq-ipc = { path = "msgq_repo", package = false }
 opendbc = { path = "opendbc_repo", editable = true }
 pandacan = { path = "panda", editable = true }
 rednose = { path = "rednose_repo", editable = true }
 teleoprtc = { path = "teleoprtc_repo", editable = true }
 tinygrad = { path = "tinygrad_repo", editable = true }
-jetlink = { path = "jetlink_repo", editable = true }

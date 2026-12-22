@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 31ef38bf..8c51db2b 100644
+index 31ef38bfacb773290489ded82efef9ff62fd9e85..8c51db2b191f478b6ee0b19aea714917b34be356 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -707,6 +707,16 @@ def feel_anticipated_accel(accel: float, slope: float) -> float:
@@ -112,7 +112,7 @@ index 31ef38bf..8c51db2b 100644
        ep.update(frame_end=int(frame), t_wall_end=time.time(), duration_s=round((frame - ep["frame_start"]) * 0.01, 2),
                  v_end_mps=v, end_reason=(why or "release"), v3_min=(ep["v3_min"] or 0))
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
-index 44f8dd8b..947383fa 100644
+index 44f8dd8b8267a9028c0a1b883b5dbd1dfc66a55e..947383fa408051af1335d841f458b88da17cb6f2 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
 @@ -44,6 +44,14 @@ FORMAT (one JSON object per line, ``sort_keys``; every record has ``"k"`` = reco

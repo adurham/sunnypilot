@@ -14,6 +14,10 @@ appear on this car. These tests pin the big-UI swap:
 
 Runs headless (hidden raylib window); no camera, no device. Each test drives the REAL ``Widget.render`` path with
 synthetic ``MouseEvent``s, so the press/release ordering between the prompt and the base view is the production one.
+
+B8 (raylib_nb post115): frames are drawn to the SCREEN and read back with load_image_from_screen -- on post115's CPU
+renderer a RenderTexture reads back all-black in both bindings (S1E, scripts/s1e_capture_probe.py) -- and the pyray-only
+get_image_color / Font.glyphs / get_glyph_index are replaced by numpy pixels and a render comparison against '?'.
 """
 import ast
 import functools
@@ -25,11 +29,23 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import pyray as rl
+import numpy as np
+
+os.environ.setdefault("RAYLIB_BACKEND", "headless")   # boxes without a display: the desktop backend needs one
+import raylib_nb as rl  # noqa: E402  B8 sync: upstream moved the UI from pyray to raylib_nb
 
 REPO = Path(__file__).resolve().parents[4]
 MAIN = REPO / "openpilot" / "selfdrive" / "ui" / "layouts" / "main.py"
 W, H = 2160, 1080   # tici / tizi screen
+
+
+def _screen() -> np.ndarray:
+  """The current screen as top-down RGBA rows (raylib_nb: Image.to_bytes; no get_image_color in its API)."""
+  img = rl.load_image_from_screen()
+  try:
+    return np.frombuffer(img.to_bytes(img.width * img.height * 4), np.uint8).reshape(img.height, img.width, 4).copy()
+  finally:
+    rl.unload_image(img)
 
 
 class TestBigUiSwapStatic(unittest.TestCase):
@@ -54,14 +70,16 @@ class TestBigUiCalConsent(unittest.TestCase):
     from openpilot.system.ui.lib.application import gui_app
     from openpilot.selfdrive.ui.ui_state import ui_state
     cls.gui_app = gui_app
+    # the screen IS the capture target now: give the window the tici / tizi size (restored in tearDownClass)
+    cls._dims = (gui_app._width, gui_app._height, gui_app._scaled_width, gui_app._scaled_height)
+    gui_app._width, gui_app._height, gui_app._scaled_width, gui_app._scaled_height = W, H, W, H
     gui_app.init_window("cal-consent-big-ui-test")
     ui_state.update_params()   # what ui.py's loop does before the first frame (populates the SP toggles)
-    cls.target = rl.load_render_texture(W, H)
 
   @classmethod
   def tearDownClass(cls):
-    rl.unload_render_texture(cls.target)
-    cls.gui_app.close()   # close the GL window now, not at interpreter shutdown
+    cls.gui_app.close()   # close the window now, not at interpreter shutdown
+    cls.gui_app._width, cls.gui_app._height, cls.gui_app._scaled_width, cls.gui_app._scaled_height = cls._dims
     cls.prefix.__exit__(None, None, None)
 
   def setUp(self):
@@ -70,7 +88,11 @@ class TestBigUiCalConsent(unittest.TestCase):
     from openpilot.selfdrive.ui.sunnypilot.mici.onroad.cal_consent_widget import CalConsentWidget
     self.ui_state = ui_state
     self._prev_started = ui_state.started
+    self._prev_started_time = ui_state.started_time
     ui_state.started = True
+    # B8: the base alert renderer shows "Waiting to start" over the pill area once 10 s pass onroad without a
+    # selfdriveState since the start (received_since_started is strict now); stamp the transition like _update_status does
+    ui_state.started_time = time.monotonic()
     self.tmp = tempfile.TemporaryDirectory()
     self.dir = self.tmp.name
     # construct through the REAL constructor; only the widget's cal dir is redirected
@@ -86,6 +108,7 @@ class TestBigUiCalConsent(unittest.TestCase):
   def tearDown(self):
     self.gui_app._mouse_events = []
     self.ui_state.started = self._prev_started
+    self.ui_state.started_time = self._prev_started_time
     self.view.close()
     # Upstream CameraView.__del__ calls close() again, and the view stays referenced by ui_state's offroad-transition
     # callback list until interpreter shutdown -- by then the GL context is gone and rl.unload_shader() SIGABRTs
@@ -99,24 +122,23 @@ class TestBigUiCalConsent(unittest.TestCase):
     self.gui_app._mouse_events = [MouseEvent(MousePos(x, y), 0, kind == "press", kind == "release", kind == "press",
                                              time.monotonic()) for kind, x, y in events]
     self.view._cal_consent._last_poll = -1e9   # defeat the 5 Hz throttle so each frame re-reads the file
-    rl.begin_texture_mode(self.target)
+    rl.begin_drawing()
     rl.clear_background(rl.BLACK)
-    self.view.render(rl.Rectangle(0, 0, W, H))
-    rl.end_texture_mode()
-    self.gui_app._mouse_events = []
+    try:
+      self.view.render(rl.Rectangle(0, 0, W, H))
+      self._last = _screen()
+    finally:
+      rl.end_drawing()
+      self.gui_app._mouse_events = []
 
   def _pixels_in(self, r: rl.Rectangle) -> int:
-    """Count non-black-ish pixels inside rect r of the last frame (render textures are y-flipped)."""
-    img = rl.load_image_from_texture(self.target.texture)
-    try:
-      n = 0
-      for y in range(int(r.y) + 8, int(r.y + r.height) - 8, 6):
-        for x in range(int(r.x) + 8, int(r.x + r.width) - 8, 12):
-          c = rl.get_image_color(img, x, H - 1 - y)
-          n += (c.r + c.g + c.b) > 150
-      return n
-    finally:
-      rl.unload_image(img)
+    """Count non-black-ish pixels inside rect r of the last frame (same sampling grid as before; screen rows are top-down)."""
+    rgb = self._last[..., :3].astype(int)
+    n = 0
+    for y in range(int(r.y) + 8, int(r.y + r.height) - 8, 6):
+      for x in range(int(r.x) + 8, int(r.x + r.width) - 8, 12):
+        n += int(rgb[y, x].sum() > 150)
+    return n
 
   def _write_pending(self, **over):
     doc = {"pending": True, "rep_id": "r2-step-24-60", "level_lsb": 24, "level_g": 0.24, "band_kph": 60.0,
@@ -230,8 +252,24 @@ class TestBigUiCalConsent(unittest.TestCase):
     with mock.patch.object(wmod.rl, "draw_text_ex", spy):
       self._frame()
     self.assertTrue(any("CAL REP READY" in t for _, t in drawn))
-    missing = {(t, ch) for font, t in drawn for ch in t
-               if not ch.isspace() and font.glyphs[rl.get_glyph_index(font, ord(ch))].value != ord(ch)}
+
+    # raylib_nb exposes no Font.glyphs / get_glyph_index: a codepoint the font does not have is drawn as '?', so draw each
+    # character and '?' alone, same font, size and spot, and compare the pixels
+    def alone(font, text):
+      rl.begin_drawing()
+      rl.clear_background(rl.BLACK)
+      try:
+        real(font, text, rl.Vector2(20, 20), 44, 0, rl.WHITE)
+        return _screen()[0:140, 0:140, :3].copy()
+      finally:
+        rl.end_drawing()
+    missing = set()
+    for font, t in drawn:
+      question = alone(font, "?")
+      # control: the comparison must be able to see a missing glyph (U+2715 is not in Inter: it rendered as '?') and a real one
+      self.assertTrue(np.array_equal(alone(font, "\u2715"), question), "control: U+2715 should render as '?'")
+      self.assertFalse(np.array_equal(alone(font, "A"), question), "control: 'A' must not render as '?'")
+      missing |= {(t, ch) for ch in t if not ch.isspace() and ch != "?" and np.array_equal(alone(font, ch), question)}
     self.assertEqual(missing, set(), "characters with no glyph in the loaded font (render as '?')")
 
   def test_not_started_does_not_poll_or_draw(self):

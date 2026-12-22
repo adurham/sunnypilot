@@ -1,8 +1,8 @@
 diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
-index 2683d31d..090a6e1e 100755
+index 156bee0fa8967371b11a91ec0a816798df17db02..3ea0120b0bdbf2ce0f5a4ef73dfd9d5f3b2351bf 100755
 --- a/opendbc/safety/tests/test_hyundai.py
 +++ b/opendbc/safety/tests/test_hyundai.py
-@@ -2983,6 +2983,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -2962,6 +2962,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
          self._hold_ready(0, dec=8, esc=esc)
          self.assertFalse(self._tx(self._hold_cmd(8)), f"esc {esc}")
          self.assertTrue(self._tx(self._brake_cmd(8)))
@@ -10,7 +10,7 @@ index 2683d31d..090a6e1e 100755
      # the ack dropping mid-hold refuses the very next pair frame
      self._hold_ready(0, dec=8)
      self.assertTrue(self._tx(self._hold_cmd(8)))
-@@ -2993,6 +2994,33 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -2972,6 +2973,33 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
      self._rx(self._user_brake_msg(False))
      self.assertTrue(self._tx(self._hold_cmd(8)))
  
@@ -45,7 +45,7 @@ index 2683d31d..090a6e1e 100755
      self._hold_ready(0, dec=8)
      self.assertTrue(self._tx(self._hold_cmd(8)))
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_log.py b/opendbc/sunnypilot/car/hyundai/fca11_log.py
-index 16eff704..6ef0e852 100644
+index 16eff7045890f9ba52d79b98d04f4b99eb36de34..6ef0e852711f8dfd97eb0eafb73a5e64da8ac883 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_log.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_log.py
 @@ -220,7 +220,8 @@ class EpisodeLogger:
@@ -83,7 +83,7 @@ index 16eff704..6ef0e852 100644
      if rec is not None:
        self._append(rec)
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 7018b3ed..69a8d4c9 100644
+index 7018b3ed17c72bd57ef26040dfdffcf75314caf0..69a8d4c917bec6d2684659e0b6718a80ed577707 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -1846,6 +1846,8 @@ class Fca11LongBrake:
@@ -199,7 +199,7 @@ index 7018b3ed..69a8d4c9 100644
        self._on_frames = 0
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_diag.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_diag.py
 new file mode 100644
-index 00000000..b27af6d3
+index 0000000000000000000000000000000000000000..b27af6d3081d4ab3a813ab83fc435a20008bf03d
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_hold_diag.py
 @@ -0,0 +1,193 @@

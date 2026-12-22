@@ -36,7 +36,7 @@ import re
 import sys
 from pathlib import Path
 
-PREFIX_RE = re.compile(r"^(\d{4})-")
+PREFIX_RE = re.compile(r"^(\d{4}[a-z]?)-")
 
 
 def _patches(directory: Path) -> list[Path]:
@@ -64,7 +64,7 @@ def find_patch_numbers(directories: list[Path], require_numbered: bool = True) -
         continue
       prefix = m.group(1)
       if prefix in seen:
-        raise ValueError(f"DUPLICATE patch number {prefix}: " +
+        raise ValueError(f"DUPLICATE patch number {prefix}: "
                          f"{seen[prefix].name}  vs  {p.name}  (in {d})")
       seen[prefix] = p
       out.append((prefix, p))
@@ -105,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
 
   try:
     series = find_patch_numbers([args.series], require_numbered=True)
-    _held = find_patch_numbers(args.held, require_numbered=False)  # validation only, not reported
+    held = find_patch_numbers(args.held, require_numbered=False)
     panda = check_shared_number_space(args.series)
   except ValueError as e:
     print(f"::error::patch-number guard FAILED: {e}", file=sys.stderr)

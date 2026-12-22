@@ -7,6 +7,7 @@ CHESTNUT_ROM_USB_IDS = ((0x174C, 0x2464), (0x174C, 0x2463))
 CHESTNUT_USB_PRODUCT = f"custom {CHESTNUT_FW_VERSION}-CLEAN"
 USB_DEVICES_PATH = Path("/sys/bus/usb/devices")
 TYPEC_CC_ORIENTATION_PATH = Path("/sys/class/power_supply/usb/typec_cc_orientation")
+UDC_PATH = Path("/sys/class/udc")
 PRIMARY_USB_CONTROLLER = "a600000.ssusb"
 
 
@@ -38,6 +39,15 @@ def read_int(path: Path, base: int = 10) -> int:
 
 def cable_connected() -> bool:
   return read_int(TYPEC_CC_ORIENTATION_PATH) != 0
+
+
+def usb_host_connected() -> bool:
+  """Whether a USB host, e.g. a PC with adb or the UP in CI, is on the USB-C port, also while it has suspended this device.
+  A chestnut is a USB device, so then it isn't on that port."""
+  try:
+    return any(read(p) not in (None, "not attached") for p in UDC_PATH.glob("*/state"))
+  except OSError:
+    return False
 
 
 def usb_devices() -> list[Path]:
@@ -76,7 +86,9 @@ def get_usb_state() -> list[dict]:
   return devices
 
 
-def set_usb_state(device_state, devices: list[dict]) -> None:
+def set_usb_state(device_state, devices: list[dict], connected: bool | None = None) -> None:
+  """connected: the USB-C cable state as the caller last read it. hardwared passes its SensorSampler's reading so its
+  2 Hz deviceState thread never reads sysfs here (2026-12-12 fork); None reads typec_cc_orientation here, as before."""
   entries = device_state.usbState.init('devices', len(devices))
 
   chestnut_present = False
@@ -95,4 +107,4 @@ def set_usb_state(device_state, devices: list[dict]) -> None:
       chestnut_present = True
 
   device_state.chestnutPresent = chestnut_present
-  device_state.usbState.connected = cable_connected()
+  device_state.usbState.connected = cable_connected() if connected is None else connected

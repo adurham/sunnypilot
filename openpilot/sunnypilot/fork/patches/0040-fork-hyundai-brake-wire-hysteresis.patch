@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 69a8d4c9..3740cee1 100644
+index 69a8d4c917bec6d2684659e0b6718a80ed577707..3740cee158b68323b2d4498358eef2debbed9b7d 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -1120,6 +1120,29 @@ FCA11_CONT_BAND_EXIT_KPH = FCA11_SHAPE_HOLD_EXIT_KPH    # 5 km/h: the blend's ot
@@ -244,7 +244,7 @@ index 69a8d4c9..3740cee1 100644
            # braking true -> false edge: end the panda episode, owe a passive frame (the clean hand-back).
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py
 new file mode 100644
-index 00000000..9cf566b1
+index 0000000000000000000000000000000000000000..9cf566b1f5f3c5ad73b47d8f1fc297d511027857
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py
 @@ -0,0 +1,1001 @@
@@ -1251,7 +1251,7 @@ index 00000000..9cf566b1
 +  unittest.main()
 \ No newline at end of file
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py
-index 88ce4c6a..143aff5c 100644
+index 88ce4c6ae93d9cb678def2ed7479596a4d2ae4f6..143aff5c04bc7bfc3f6346a890193322ef3a056b 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py
 @@ -619,7 +619,16 @@ class TestPhantomOnTheGasWire(unittest.TestCase):
@@ -1273,7 +1273,7 @@ index 88ce4c6a..143aff5c 100644
    def _open(self):
      d = _Drive().run(200, -1.5, v=15.0, a_ego=-1.2)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py
-index eb59f8d1..947391cc 100644
+index eb59f8d1f0d3a49cf82bfe36b0e18952c6a99a0f..947391cc61aed0ca59ede1fc0e5d0ea30e2d866a 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_sub_bite_exclusion.py
 @@ -125,8 +125,15 @@ class TestSubBiteNeverRidesWithThrottle(unittest.TestCase):

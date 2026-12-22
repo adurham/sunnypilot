@@ -124,11 +124,15 @@ class TestFca11CameraHandbackEvents:
     assert ET.WARNING in EVENTS_SP[EventNameSP.fca11CameraBraking]
     assert ET.PERMANENT in EVENTS_SP[EventNameSP.fca11Divergence]
     # drive 16a (2026-10-25): the condition cleared itself 170.5 s later on the SAME ignition, so the old second line
-    # ("off until restart") over-claimed. The text must now scope the loss to the time the banner is up.
+    # ("off until restart") over-claimed and became "openpilot braking is off while this shows". L5 (2026-12-12): the
+    # latch now lasts the whole onroad session (an engagement interlock that cannot self-heal), so the second line names
+    # the only remedy. L5 X6: the ignition cycle (proven enough in the logs; the Settings Reboot is refused while MADS
+    # is paused in Park).
     unavailable = EVENTS_SP[EventNameSP.fca11Unavailable][ET.PERMANENT]
     assert isinstance(unavailable, Alert)  # a plain alert, not a callback: the text is fixed at import
-    assert unavailable.alert_text_2 == "openpilot braking is off while this shows"
-    assert "until restart" not in unavailable.alert_text_2
+    t2 = unavailable.alert_text_2.lower()
+    for word in ("stop in p", "turn the car off and on"):
+      assert word in t2, (word, t2)
 
 
 class TestFca11SuperviseStopRemoved:
@@ -254,8 +258,9 @@ class TestFca11HoldNagEvents:
     assert expired_perm.priority == Priority.HIGHEST
     assert soft.audible_alert == log.SelfdriveState.AudibleAlert.none, "60 s is the SILENT banner"
     assert loud.audible_alert == log.SelfdriveState.AudibleAlert.warningSoft
-    assert final.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediate
-    assert expired_perm.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediate
+    # B8 sync: log's warningImmediate was split; the fork keeps B6's dm_critical.wav sound = warningImmediateUser
+    assert final.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediateUser
+    assert expired_perm.audible_alert == log.SelfdriveState.AudibleAlert.warningImmediateUser
     # a real brake fault still outranks the loudest TIER (expiry is a different thing - it is not a nag)
     assert loud.priority < brake_now.priority and final.priority <= brake_now.priority
 

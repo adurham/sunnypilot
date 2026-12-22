@@ -1,0 +1,56 @@
+panda 0005: (2*) take the self-decided frame once per rx + the 1 Hz tick takes a latched redundancy fault to SILENT.
+PHASE 2 GROUP - WORKING ASSUMPTION (with opendbc 0065 + 0065a; see PHASE2.list). On top of panda 0004 (0004-panda-safety-rx-hook-before-fwd.patch).
+ (1/2) D-TX (b): can_rx() takes the self-decided frame exactly once per rx, inside the MPU window after the rx and
+       fwd hooks (opendbc safety_take_pending_tx), and sends it with can_send(skip_tx_hook) after mpu_safety_close().
+ (2/2) (2*) item 4: at the 1 Hz tick, safety_redundancy_fault + a car safety mode -> set_safety_mode(SAFETY_SILENT, 0U)
+       (the heartbeat-loss transition; PERMANENT_FAULTS stays 0U; FAULT_SAFETY_REDUNDANCY stays temporary).
+Needs opendbc 0065. Series S2C (2026-12-08): diff body byte-identical to the reviewed
+s2b2/series-proposal/panda/0005-PROPOSED-panda-safety-fault-silent-and-take-pending.patch (= git diff 276a94533cf25233078e66b6222702d59c0ae818 f7510d9ba3278f92aafbd8819597d741466ef2cb).
+Generated as: git diff --full-index 276a94533cf25233078e66b6222702d59c0ae818 2d7e3727c6f100cce78888b2c6c167870372649f
+  (panda branch sync/b8-s2c-panda; result tree 817ca71f74d53ac19faa71cd2345f56817878553; commit signed, see git log)
+
+diff --git a/board/drivers/fdcan.h b/board/drivers/fdcan.h
+index e5eb404cb78f0f30272955f45e876b6e82f3e615..5145533197c7e37a574d266620e2f7570b5ed91a 100644
+--- a/board/drivers/fdcan.h
++++ b/board/drivers/fdcan.h
+@@ -207,7 +207,18 @@ static void can_rx(uint8_t can_number) {
+     // safety-state writes, not yet enforced (MPU_SAFETY_CLOSED is privileged read/write while FAULT_MPU is temporary).
+     safety_rx_invalid += safety_rx_hook(&to_push) ? 0U : 1U;
+     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
++    // sunnypilot fork (PROPOSED, D-TX (b)): a frame the safety rules decided to send by themselves (the Hyundai
++    // gas-interceptor factory-cruise cancel) was only QUEUED, once per copy, by the rx hook above. Take it exactly ONCE
++    // per received frame, here, after the rx and fwd hooks and inside the same window (the take compares the two
++    // copies' slots and clears both, which writes the safety state); it comes back in our own storage and is sent only
++    // after the window is closed. Nothing comes back on a copy disagreement or while safety_redundancy_fault is set.
++    CANPacket_t safety_pending;
++    bool send_safety_pending = safety_take_pending_tx(&safety_pending);
+     mpu_safety_close();
++    if (send_safety_pending) {
++      can_set_checksum(&safety_pending);
++      can_send(&safety_pending, safety_pending.bus, true);
++    }
+     if (bus_fwd_num >= 0) {
+       CANPacket_t to_send;
+ 
+diff --git a/board/main.c b/board/main.c
+index cd0ee1e828cc94ba57243d516c9a565843abd7d2..b45543da414aa0b2214ff446a0949b54acf0159f 100644
+--- a/board/main.c
++++ b/board/main.c
+@@ -258,6 +258,17 @@ static void tick_handler(void) {
+       if (safety_redundancy_fault) {
+         fault_occurred(FAULT_SAFETY_REDUNDANCY);
+       }
++      // sunnypilot fork (PROPOSED (2*), D-G4): once the two safety copies have disagreed, the safety hooks already refuse
++      // every TX and the self-decided cancel frame (opendbc safety.h); here, at the 1 Hz tick, leave the car safety
++      // mode through the same transition a lost heartbeat uses: SILENT releases the relay, so the camera talks to the
++      // car directly (stock car), and the host raises its loud controlsMismatch. The flag is never cleared in firmware,
++      // so it latches until the panda resets (pandad resets it at every start): a later car-mode request in the same
++      // boot is sent back to SILENT at the next tick, with TX refused meanwhile. FAULT_SAFETY_REDUNDANCY stays a
++      // TEMPORARY fault for telemetry; never PERMANENT_FAULTS (every later set_safety_mode would be forced SILENT while
++      // pandad re-asks NO_OUTPUT at 10 Hz: a can_init_all() loop).
++      if (safety_redundancy_fault && is_car_safety_mode(safety_setup.current_safety_mode)) {
++        set_safety_mode(SAFETY_SILENT, 0U);
++      }
+       mpu_check();
+     }
+ 

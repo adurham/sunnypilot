@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index 5b5f66b4..2ba833aa 100644
+index aeaccd25aa2bef46cf213ca6c99be78176682d5a..db550feff75733ef055f9593e8ea5d34b7c5eefd 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -222,6 +222,12 @@ class CarStateSP:
@@ -16,10 +16,10 @@ index 5b5f66b4..2ba833aa 100644
    # Fca11LongBrake.on_driver_mark (the single write path of the k="m" record), carried by the controller's 1-frame
    # pattern through CarState, and raised as a 2 s alert by car_specific.py -> events.py. Coupled with custom.capnp
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 397250e0..0fa96a6f 100644
+index 00ae2357ee0b1354d77717852cc3a36c9246fa05..4aa3005aaaa66c2a395ac7408b697a02ba3bc2f7 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-@@ -298,6 +298,10 @@ class CarStateExt:
+@@ -300,6 +300,10 @@ class CarStateExt:
      ret_sp.superviseStop = bool(armed and getattr(self, "fca11_supervise_stop", False))
      ret_sp.stopComplete = bool(armed and getattr(self, "fca11_stop_complete", False))
      ret_sp.brakeNow = bool(armed and getattr(self, "fca11_brake_now", False))
@@ -31,7 +31,7 @@ index 397250e0..0fa96a6f 100644
      # controller each frame from Fca11LongBrake.mark_alert_code (same 1-frame pattern). Not gated on `armed`: the code
      # can only be non-zero when a mark was just typed, and a mark cannot be typed without the law.
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 3740cee1..2b412e11 100644
+index 3740cee158b68323b2d4498358eef2debbed9b7d..2b412e11d3d683fb204e8e41ce54035c94432c67 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -978,6 +978,94 @@ FCA11_STOP_HOLD_V_MAX_MPS = 0.2                 # m/s vEgo (0.72 km/h): margin u
@@ -293,7 +293,7 @@ index 3740cee1..2b412e11 100644
                       self.stop_hold_frames, self.stop_hold_blockers)
        self.stop_hold_blockers = {}
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 36290701..734909d9 100644
+index 36290701a570caa8f900432bd6c4c5a13781c79f..734909d94bf7abbe804c11d97f95b01d74de88c2 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -791,6 +791,12 @@ class GasInterceptorCarController:
@@ -311,7 +311,7 @@ index 36290701..734909d9 100644
      # off the pedal for a cal hold to be active (the production pedal-clear window), so this can only
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py
 new file mode 100644
-index 00000000..fd8efc32
+index 0000000000000000000000000000000000000000..fd8efc32bf23f61329f56b1aad99537880368c25
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py
 @@ -0,0 +1,1014 @@

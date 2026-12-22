@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index 2ba833aa..ef73ee24 100644
+index db550feff75733ef055f9593e8ea5d34b7c5eefd..ec76321e7182666ed1d021e51d005896966f5e2e 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -203,10 +203,19 @@ class CarStateSP:
@@ -25,10 +25,10 @@ index 2ba833aa..ef73ee24 100644
    # openpilot braking is paused and resumes on its own when the camera stops. Coupled with custom.capnp CarStateSP.
    fca11CameraBraking: bool = auto_field()
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 0fa96a6f..f18a82f7 100644
+index 4aa3005aaaa66c2a395ac7408b697a02ba3bc2f7..41c94fcdc4ecdbddaddb46a738ed81431ca22016 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-@@ -289,6 +289,9 @@ class CarStateExt:
+@@ -291,6 +291,9 @@ class CarStateExt:
      # 0030 (D1-b): surface the FCA11-long hand-back (set by the controller on the previous frame, same 1-frame pattern
      # as fca11_cal_active). Only when the feature is armed, so the field is exactly "FCA11-long is unavailable now".
      ret_sp.fca11Unavailable = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_unavailable", False))
@@ -39,7 +39,7 @@ index 0fa96a6f..f18a82f7 100644
      ret_sp.fca11CameraBraking = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_camera_braking", False))
      ret_sp.fca11Divergence = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_divergence", False))
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 2b412e11..4e46d9fb 100644
+index 2b412e11d3d683fb204e8e41ce54035c94432c67..4e46d9fb73c15112d7bdd0b7ba97a97360646d36 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -165,6 +165,16 @@ FCA11_BRAKE_NOW_CLEAR_S = 2.0
@@ -93,7 +93,7 @@ index 2b412e11..4e46d9fb 100644
      # 0040: this frame's speed (km/h); the alert state machine + logger both read it.
      v_kph_now = float(CS.out.vEgo) * 3.6
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 734909d9..1fb2e2e8 100644
+index 734909d94bf7abbe804c11d97f95b01d74de88c2..1fb2e2e810e02e17e96209d66faa7c2fa086f18f 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -785,6 +785,7 @@ class GasInterceptorCarController:

@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 55876a61..0cf73847 100644
+index 55876a6186f4494ed1283bff27bff80b1ed8eedb..0cf738478634a57da70faf108e4a12bb62a47f70 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -221,7 +221,7 @@ FCA11_LOG_ENABLED = os.environ.get("FCA11_LOG_DIR", "") != "0"
@@ -74,7 +74,7 @@ index 55876a61..0cf73847 100644
      self._last_why = _why  # 0040: this frame's gate reason -> the episode's end_reason if !ok
  
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-index 88318b2c..3bf07463 100644
+index 88318b2c354a6c220c44c499803c2ecbba25b4f4..3bf07463037fc3152b97e1c966c9f741cdfe8379 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -4554,3 +4554,47 @@ class TestNoStopHoldBitsPandaTx(unittest.TestCase):

@@ -105,7 +105,7 @@ The cruise speed handed to ``get_cruise_accel`` is replaced by an eased speed ``
   bit, no timestamp), so it has no freshness channel and it persists after the car leaves the sign. A lone stale
   >= 55 mph reading can therefore keep the gate active on a normal road while the car is > 15 mph below a
   highway-class set speed. The effect is benign by construction: the gate only SUPPRESSES easing, i.e. restores
-  exact upstream behavior; it never adds acceleration or weakens braking. A freshness guard was investigated and
+  exact upstream behaviour; it never adds acceleration or weakens braking. A freshness guard was investigated and
   rejected: it cannot be built from the signals available (no age / valid field on the message) and an
   evidence-veto version would suppress the gate on the real 134 on-ramp merge (``roadType`` reads ``urban`` at merge
   start), breaking the "never suppress a real merge" constraint. Proper remediation is upstream: add a validity /
@@ -135,7 +135,14 @@ Placement: one hook in ``LongitudinalPlannerSP.update_targets`` (return value) +
 Upstream ``longitudinal_planner.py`` / ``get_cruise_accel`` / ``cruise.py`` are untouched.
 ``fork/tests/test_setspeed_ease.py::TestUpstreamHooks`` pins ``update_targets`` / ``get_cruise_accel`` and checks the hook
 end to end through the real ``LongitudinalPlanner``.
+
+B8 cruise law (FORK.md row 182): every rule above is a bound on the cruise request ``v_ease - v_ego`` (v_ego = carState.vEgo).
+Upstream #39589 / #39127 made ``get_cruise_accel`` measure its request from the planner's PREDICTED speed
+(``v_desired_filter.x``) instead, so ``update_targets`` hands the law ``law_reference_speed(...)``: the eased speed re-expressed
+in the law's frame, whose request is exactly the ease's. The ease's own state machine (and every window edge) is unchanged.
 """
+import math
+
 import numpy as np
 
 from openpilot.cereal import log
@@ -179,7 +186,7 @@ NODATA_DEFICIT = 25 * MPH  # m/s; no map / car limit at all: merging while v_ego
 MERGE_HYST = 3 * MPH       # m/s; leave the merge only once v_ego >= ref - (deficit - this)
 MERGE_REF_HOLD_S = 0.5     # s; ref-boundary debounce: a ref that drops away must stay away this long before easing
                            # resumes (a flapping roadType / limit-valid must not toggle merging tick-to-tick). Keeping the
-                           # gate up suppresses easing = upstream behavior, the benign direction.
+                           # gate up suppresses easing = upstream behaviour, the benign direction.
 MERGE_AHEAD_DIST = 500.    # m; a highway-class map limit this close ahead counts (on-ramp onto it)
 HIGHWAY_ROAD_TYPES = ('highway', 'interstate')
 _ROAD_TYPE_NAMES = {v: k for k, v in RoadType.schema.enumerants.items()}  # int -> name
@@ -187,7 +194,7 @@ _ROAD_TYPE_NAMES = {v: k for k, v in RoadType.schema.enumerants.items()}  # int 
 
 def road_type_name(road_type) -> str:
   """liveMapDataSP.roadType arrives as a capnp enum (str() = name), classify_road_type returns the raw int, tests use
-  text. Normalize to the name; anything unrecognized -> 'unknown' (the fail-safe branch)."""
+  text. Normalize to the name; anything unrecognised -> 'unknown' (the fail-safe branch)."""
   if isinstance(road_type, int):
     return _ROAD_TYPE_NAMES.get(road_type, 'unknown')
   return str(road_type)
@@ -227,6 +234,32 @@ def discretionary_down(v_target: float, v_ego: float, v_set: float | None, drop:
   return 0. < drop <= DOWN_COAST_DROP and v_ego > v_target   # a small drop, the car still above it
 
 
+def law_reference_speed(v_ease: float, v_target: float, v_ego: float, v_law: float) -> float:
+  """The eased speed in the frame of the cruise law that consumes it (B8, FORK.md row 182).
+
+  Every rule of this module bounds the cruise REQUEST r = v_ease - v_ego, the 1/s P term B6's
+  ``get_cruise_accel(v_cruise, v_ego, ...)`` computed: the DOWN coast is r = 0, the leash r <= rate * LEASH_S, "never above
+  the target" r <= v_target - v_ego, "never a slowdown" r >= min(0, v_target - v_ego). B8's law (upstream #39589 / #39127)
+  computes v_cruise - v_law instead, v_law = ``v_desired_filter.x`` (the planner's predicted speed; ``update_targets``
+  receives it as its ``v_ego`` argument). Handing it v_ease unchanged shifts every rule by (v_ego - v_law): the coast asks
+  v_ego - v_law instead of 0 and the leash bound grows by v_ego - v_law. Handing it
+
+      out = v_law + (v_ease - v_ego)      so that      out - v_law == v_ease - v_ego == r
+
+  restores the rules exactly. On the coast v_ease IS v_ego, so (v_ease - v_ego) == 0.0 and out == v_law: the law's request
+  is exactly 0.0 (no rounding). In the UP branch (v_ease < v_target) "never above the target" also holds in the law's own
+  frame: out <= v_target, i.e. the request is min(r, v_target - v_law), never more than upstream's request with no ease.
+  Outside a window the ease returns v_target itself (pass-through / caught up / not engaged / launching / merging) and so
+  does this function: upstream's law is untouched there. A non-finite input returns v_ease unchanged (the B8 behaviour
+  before row 182: nothing here can turn a finite request into NaN)."""
+  if v_ease == v_target or not all(math.isfinite(v) for v in (v_ease, v_target, v_ego, v_law)):
+    return v_ease
+  out = v_law + (v_ease - v_ego)
+  if v_ease < v_target:
+    out = min(out, v_target)                                 # UP: never above upstream's own request (v_target - v_law)
+  return out
+
+
 def merge_reference(road_type, map_limit: float, map_limit_valid: bool, ahead_limit: float, ahead_valid: bool,
                     ahead_dist: float, car_limit: float, v_set: float) -> tuple[float, float]:
   """(reference speed, deficit) for the merge gate; (0, 0) = no merge context. All speeds m/s. See the module doc.
@@ -256,7 +289,7 @@ def merge_reference(road_type, map_limit: float, map_limit_valid: bool, ahead_li
 class MergeGate:
   """True while the car is merging onto / catching up to a highway-class speed (easing steps aside). Speed hysteresis
   (``MERGE_HYST``) plus a reference-hold debounce (``MERGE_REF_HOLD_S``) so a flapping ref cannot toggle ``merging``
-  tick-to-tick; both only ever keep the gate UP (suppress easing = upstream behavior), never down."""
+  tick-to-tick; both only ever keep the gate UP (suppress easing = upstream behaviour), never down."""
 
   def __init__(self):
     self.merging = False
@@ -269,7 +302,7 @@ class MergeGate:
   def update(self, ref: float, deficit: float, v_ego: float, dt: float = DT_MDL) -> bool:
     if ref <= 0.:
       # the highway reference dropped away: hold the gate briefly. A flapping roadType / limit-valid must not hand the
-      # target back to the ease every other tick (holding suppresses easing = upstream behavior, the benign direction).
+      # target back to the ease every other tick (holding suppresses easing = upstream behaviour, the benign direction).
       self._no_ref_t += dt
       if self._no_ref_t >= MERGE_REF_HOLD_S:
         self.merging = False
@@ -337,7 +370,7 @@ class SetSpeedEase:
         self.v_ease = None                                      # launch over: ramp from here, not from the target
 
     if self.launching or merging:
-      # shipped launch / merge behavior (raw target). After a merge the ramp's own leash hands over at
+      # shipped launch / merge behaviour (raw target). After a merge the ramp's own leash hands over at
       # v_ego + rate * LEASH_S: the request steps down to ~1.5 x rate, never to zero
       v_ease = v_target
     elif self._down_target is not None and v_ego > self._down_target:

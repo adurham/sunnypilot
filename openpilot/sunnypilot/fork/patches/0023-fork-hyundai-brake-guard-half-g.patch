@@ -1,8 +1,8 @@
 diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
-index 4902bcfe..ed954e67 100644
+index e36d731a8be789a61d6e59972b0ad2c3a9615860..8c4a5610b3bef19a799e290f19ec543da59557f7 100644
 --- a/opendbc/safety/modes/hyundai.h
 +++ b/opendbc/safety/modes/hyundai.h
-@@ -133,7 +133,7 @@ static bool hyundai_legacy = false;
+@@ -139,7 +139,7 @@ static const CanMsg HYUNDAI_TX_MSGS[] = {
  // max raw CR_VSM_DecCmd (0.01 g/LSB). Measured: 0.30 g -> 2.03 m/s^2 delivered (69%), ~= COMFORT_BRAKE. The car layer
  // requests with a 0.67 gain correction, so a -2.0 m/s^2 accel ask maps to 0.30 g here. Must equal
  // HYUNDAI_FCA11_LONG_MAX_DEC in opendbc/sunnypilot/car/hyundai/values.py (a unit test enforces this).
@@ -12,7 +12,7 @@ index 4902bcfe..ed954e67 100644
  // ~8-10 km/h, so we refused actuation there. A harvest of the owner's drives shows accepted production braking down
  // to a 12.7 km/h plateau with NOTHING lower ever sent (OUR floor stopped it before the ESC was ever asked), so the
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index e21771ea..5bb6be3d 100644
+index e21771ea295963f2801b777e15384cb1201cda90..5bb6be3dd6ea9b56a5dc9a06208ab3e4bbae1174 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -367,7 +367,7 @@ FCA11_SHAPE_HOLD_EXIT_KPH = 5.0    # 0043 v2: EXIT the band only at/above this (
@@ -111,7 +111,7 @@ index e21771ea..5bb6be3d 100644
        return feel_target_lsb(a_tgt, personality)
      return feel_gentle_target_lsb(a_tgt, personality, gain_accel=accel, gain_speed=gain_speed)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-index b57e0f2e..4545c24c 100644
+index b57e0f2e5fa7b3b353f55b71c3979176a75888e4..4545c24c07ca415c3b316c7c1349c79442a5fba6 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -81,7 +81,7 @@ class TestPureLogic(unittest.TestCase):
@@ -230,7 +230,7 @@ index b57e0f2e..4545c24c 100644
 +    self.assertEqual(30, fl.fca11_standstill_hold_lsb())
 +    self.assertLessEqual(max(fl.PERSONALITY_MAX_DEC.values()), fl.FCA11_MEAS_CEIL_LSB)
 diff --git a/opendbc/sunnypilot/car/hyundai/values.py b/opendbc/sunnypilot/car/hyundai/values.py
-index 7071d1c0..755429fd 100644
+index 7071d1c08736a4b1c623729d43bcf7297820f8af..755429fd565181efcddca0d848c15f1c9b43ea14 100644
 --- a/opendbc/sunnypilot/car/hyundai/values.py
 +++ b/opendbc/sunnypilot/car/hyundai/values.py
 @@ -64,7 +64,7 @@ HYUNDAI_FCA11_ROLL_MAX_SPEED_KPH = 35

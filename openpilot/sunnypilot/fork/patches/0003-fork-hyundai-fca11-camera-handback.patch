@@ -1,8 +1,8 @@
 diff --git a/opendbc/can/parser.py b/opendbc/can/parser.py
-index 89f842ce..56e54ccb 100644
+index 51c4a661c6b96071bd854f398a1bcd72cbb3b47f..ef88683691beb03bb10b50d6898eb0f8540b7c7a 100644
 --- a/opendbc/can/parser.py
 +++ b/opendbc/can/parser.py
-@@ -141,6 +141,9 @@ class CANParser:
+@@ -148,6 +148,9 @@ class CANParser:
      # car layer needs the raw bytes, not just the decoded signals). Empty = no cost in the hot loop.
      self.capture_addrs: set[int] = set()
      self.captured: dict[int, tuple[int, bytes]] = {}
@@ -10,9 +10,9 @@ index 89f842ce..56e54ccb 100644
 +    # camera FRAMES exactly like the panda does, so it must not see only the newest one per tick.
 +    self.captured_all: dict[int, list[tuple[int, bytes]]] = {}
  
-   def _add_message(self, name_or_addr: str | int, freq: int | None = None) -> None:
+   def _add_message(self, name_or_addr: str | int, freq: float | None = None) -> None:
      if isinstance(name_or_addr, numbers.Number):
-@@ -209,6 +212,8 @@ class CANParser:
+@@ -225,6 +228,8 @@ class CANParser:
      for addr in self.addresses:
        for k in self.vl_all[addr]:
          self.vl_all[addr][k].clear()
@@ -21,7 +21,7 @@ index 89f842ce..56e54ccb 100644
  
      updated_addrs: set[int] = set()
      for entry in strings:
-@@ -222,6 +227,7 @@ class CANParser:
+@@ -238,6 +243,7 @@ class CANParser:
          if self.capture_addrs and address in self.capture_addrs:
            # fork: keep the newest raw frame for the mirrored-address consumers (FCA11 long braking)
            self.captured[address] = (t, bytes(dat))
@@ -30,7 +30,7 @@ index 89f842ce..56e54ccb 100644
          if state is None or len(dat) > 64:
            continue
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index 4cef9eff..cfd7d484 100644
+index f7cfcbfd6f27156a02d9cee7c359ce46bf92d8cc..c77245e011768aa7f20c6df77fadd2a7226d40ec 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -186,6 +186,12 @@ class CarStateSP:
@@ -47,10 +47,10 @@ index 4cef9eff..cfd7d484 100644
    # same 1-frame pattern as fca11_unavailable) and read by the superproject (car_specific.py -> events.py). Coupled
    # with custom.capnp CarStateSP.
 diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
-index cbff8c96..4902bcfe 100644
+index 2333965f74400127f9c41b69328521fa9c662afd..e36d731a8be789a61d6e59972b0ad2c3a9615860 100644
 --- a/opendbc/safety/modes/hyundai.h
 +++ b/opendbc/safety/modes/hyundai.h
-@@ -164,6 +164,24 @@ static bool hyundai_legacy = false;
+@@ -170,6 +170,24 @@ static const CanMsg HYUNDAI_TX_MSGS[] = {
  #define HYUNDAI_FCA11_LONG_TX_STALE_US 100000U
  #define HYUNDAI_FCA11_LONG_GEAR_D 5U  // LVR12 CF_Lvr_Gear: 5 = D (same decode as the rolling window)
  
@@ -75,7 +75,7 @@ index cbff8c96..4902bcfe 100644
  // Per-arm state. Reset by every hyundai_init (each ignition / re-arm starts clean, un-cut, with no evidence yet).
  enum {
    HYUNDAI_LONG_SEEN_SPEED = 1,
-@@ -172,7 +190,7 @@ enum {
+@@ -178,7 +196,7 @@ enum {
    HYUNDAI_LONG_SEEN_GAS = 8,
    HYUNDAI_LONG_SEEN_ALL = 15,
  };
@@ -84,7 +84,7 @@ index cbff8c96..4902bcfe 100644
  static uint32_t hyundai_fca11_long_seen;    // HYUNDAI_LONG_SEEN_* bits
  static bool hyundai_fca11_long_gear_d;
  static uint32_t hyundai_fca11_long_speed_min;  // raw, slowest wheel
-@@ -180,7 +198,12 @@ static uint32_t hyundai_fca11_long_ts_speed;
+@@ -186,7 +204,12 @@ static uint32_t hyundai_fca11_long_ts_speed;
  static uint32_t hyundai_fca11_long_ts_gear;
  static uint32_t hyundai_fca11_long_ts_brake;
  static uint32_t hyundai_fca11_long_ts_gas;
@@ -98,7 +98,7 @@ index cbff8c96..4902bcfe 100644
  static bool hyundai_fca11_long_tx_seen;       // panda has transmitted an accepted 0x38D since this arm
  static uint32_t hyundai_fca11_long_ts_tx;     // ... last one at
  static int hyundai_fca11_long_dec_last;       // last ACCEPTED CR_VSM_DecCmd (rate-limit reference; -1 = none this arm)
-@@ -271,29 +294,37 @@ static void hyundai_fca11_long_reset(void) {
+@@ -277,29 +300,37 @@ static void hyundai_fca11_long_reset(void) {
    hyundai_fca11_long_ts_gear = 0U;
    hyundai_fca11_long_ts_brake = 0U;
    hyundai_fca11_long_ts_gas = 0U;
@@ -150,7 +150,7 @@ index cbff8c96..4902bcfe 100644
    }
    if (msg->bus == 0U) {
      if (msg->addr == 0x386U) {
-@@ -721,10 +752,10 @@ static bool hyundai_fwd_hook(int bus_num, int addr) {
+@@ -727,10 +758,10 @@ static bool hyundai_fwd_hook(int bus_num, int addr) {
    if (hyundai_fca11_long && (bus_num == 2) && (addr == 0x38D)) {
      // same dynamic-blocking model as the rolling test: while openpilot is braking it MIRRORS the camera's 0x38D on bus 0
      // (only the brake fields overridden), so the camera's own copy must not also reach the ESC (two FCA11 sources); the
@@ -165,7 +165,7 @@ index cbff8c96..4902bcfe 100644
              (safety_get_ts_elapsed(microsecond_timer_get(), hyundai_fca11_long_ts_tx) <= HYUNDAI_FCA11_LONG_TX_STALE_US);
    }
    if (hyundai_lkas_park_test && (bus_num == 2) && (addr == 0x340)) {
-@@ -1086,15 +1117,17 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+@@ -1089,15 +1120,17 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
        violation |= FCA_StopReq;
        violation |= CF_VSM_DecCmdAct;           // variant B: FCA_CmdAct carries the command, not DecCmdAct
        violation |= actuation ? (CF_VSM_Warn != 3) : (CF_VSM_Warn != 0);
@@ -200,11 +200,11 @@ index cbff8c96..4902bcfe 100644
  
    // BUTTONS: used for resume spamming and cruise cancellation
 diff --git a/opendbc/safety/tests/libsafety/safety.c b/opendbc/safety/tests/libsafety/safety.c
-index d32af971..4b42010e 100644
+index 0c69be7467dd06e6fff5ddec0f4b9e01fdb85acd..3c8dcf25fb28773f7df22308c7211e2e3dda357a 100644
 --- a/opendbc/safety/tests/libsafety/safety.c
 +++ b/opendbc/safety/tests/libsafety/safety.c
-@@ -396,6 +396,15 @@ int get_gas_interceptor_prev(void){
-   return gas_interceptor_prev;
+@@ -457,6 +457,15 @@ int set_safety_hooks_dirty_stack(uint16_t mode, uint16_t param){
+   return set_safety_hooks(mode, param);
  }
  
 +// 0053: the FCA11-long camera hand-back state (hyundai.h), observable by the safety tests and the lockstep test
@@ -217,13 +217,13 @@ index d32af971..4b42010e 100644
 +}
 +
  void init_tests(void){
-   safety_mode_cnt = 2U;  // avoid ignoring relay_malfunction logic
-   alternative_experience = 0;
+   SAFETY_SET(safety_mode_cnt, 2U);  // avoid ignoring relay_malfunction logic
+   safety_alternative_experience(0);
 diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
-index 73dfe243..27013a86 100755
+index 270ce06293bc9190a2cc570efa05fa2c329a241e..067b722a6fe540b5ea7aeaa97af67421e1e4ec71 100755
 --- a/opendbc/safety/tests/test_hyundai.py
 +++ b/opendbc/safety/tests/test_hyundai.py
-@@ -26,6 +26,9 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP, HYUNDAI_
+@@ -27,6 +27,9 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP, HYUNDAI_
    HYUNDAI_LKAS_PARK_RATE_DOWN, HYUNDAI_LKAS_PARK_MAX_ARM_S, HYUNDAI_LKAS_PARK_WHEEL_MAX_RAW, HYUNDAI_LKAS_PARK_MAX_ANGLE_DEG, \
    HYUNDAI_LKAS_PARK_MAX_DRIVER_TQ_NM
  from opendbc.sunnypilot.car.hyundai.pause_resume import PAUSE_RELEASE_SAMPLES as HYUNDAI_PAUSE_RELEASE_SAMPLES
@@ -233,7 +233,7 @@ index 73dfe243..27013a86 100755
  
  # a nonzero pedal command inside openpilot's cap (fraction of travel), for tests about *whether* gas may be sent
  GAS_ON = 0.1
-@@ -39,9 +42,9 @@ HYUNDAI_FCA11_LONG_TX_STALE_US = 100000
+@@ -40,9 +43,9 @@ HYUNDAI_FCA11_LONG_TX_STALE_US = 100000
  
  def _c_define(path: str, name: str) -> int:
    with open(path) as f:
@@ -245,7 +245,7 @@ index 73dfe243..27013a86 100755
  
  
  # 0038: the gas hold-off and the host-liveness watchdog, pinned to the header values
-@@ -2725,8 +2728,8 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -2704,8 +2707,8 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
      # camera owns at raw 0
      self._rearm()
      self._open_window(0)
@@ -256,7 +256,7 @@ index 73dfe243..27013a86 100755
  
    def test_floor_constant_absent_from_the_header(self):
      """0040: the floor MACRO is DELETED from safety/modes/hyundai.h (not merely unused). FALSIFIABLE CONTRAST: it is
-@@ -3071,7 +3074,9 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -3050,7 +3053,9 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
      """F6 (starvation gate): a host that looks WEDGED (keeps streaming 30 LSB every 20 ms, heartbeat fine, controls
      allowed, inputs fresh) is cut the moment the stock camera requests FCA11 mid-episode (10 s in): every host frame
      (actuating AND passive) is refused, and the camera's own 0x38D is forwarded to the ESC from that frame on."""
@@ -267,7 +267,7 @@ index 73dfe243..27013a86 100755
        with self.subTest(field=field):
          self._rearm()
          self._open_window()
-@@ -3084,6 +3089,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -3063,6 +3068,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
          for k in range(1, 251):                                      # 5 s more of the wedged host
            self.safety.set_timer(t + k * self.PERIOD_MS * 1000)
            self._feed_inputs()
@@ -275,7 +275,7 @@ index 73dfe243..27013a86 100755
            self.assertFalse(self._tx(self._brake_cmd(30)))
            self.assertFalse(self._tx(self._fca11()))
            self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x38D))
-@@ -3331,16 +3337,16 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -3310,16 +3316,16 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
      self.assertFalse(self._tx(self._brake_cmd(1)))    # still latched
  
    def test_camera_owns_survives_resume(self):
@@ -296,7 +296,7 @@ index 73dfe243..27013a86 100755
  
    def test_driver_input_on_the_grant_frame_still_cuts_then_rearms_on_release(self):
      """T5 (G9b, drive-14): the SET runs BEFORE the clear, so a driver input ON the grant frame re-latches (driver
-@@ -3424,10 +3430,10 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -3403,10 +3409,10 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
      after a camera request must NOT re-arm it (rule 4 of the G9b review)."""
      self._rearm()
      self._disengage_frame()
@@ -309,7 +309,7 @@ index 73dfe243..27013a86 100755
  
    def test_grant_within_one_period_of_reinit_with_brake_held(self):
      """T6 (post-init race, recommended by second-opinion review): a mid-drive re-init while the driver is
-@@ -3507,8 +3513,11 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -3486,8 +3492,11 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
      self.assertTrue(self._tx(self._brake_cmd(1)))
      # panda transmitted -> the camera's copy is blocked while our stream is fresh
      self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x38D))
@@ -322,7 +322,7 @@ index 73dfe243..27013a86 100755
      self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x38D))
      self._open_window()
      self.assertFalse(self._tx(self._brake_cmd(1)))
-@@ -3549,6 +3558,307 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+@@ -3528,6 +3537,307 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
          self._engage(True, True)
          self.assertFalse(self._tx(self._brake_cmd(1)))
  
@@ -631,10 +631,10 @@ index 73dfe243..27013a86 100755
  @parameterized_class(LDA_BUTTON)
  class TestHyundaiNonSCCCN7SteerRampSafety(TestHyundaiNonSCCSafety):
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 35ab457d..c0917160 100644
+index a9b1054b7b47c399e401abbecdb6ea65a0f2805a..9296404e70c6a0a239eda96d11fa3e6e5d154cce 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-@@ -54,6 +54,7 @@ class CarStateExt:
+@@ -56,6 +56,7 @@ class CarStateExt:
      # (written by the controller each frame, same pattern as pedal_long_engaged). fca11_lead_closing = a lead is
      # closing (the low-speed hand-over alert gate), also written by the controller from CarControlSP.
      self.fca11_cam_frame: tuple[int, bytes] | None = None
@@ -642,7 +642,7 @@ index 35ab457d..c0917160 100644
      self.fca11_now_nanos: int = 0
      self.fca11_lead_closing = False
      # 0029 CAL command mode: the lead's distance (the cal sequencer skips a rep when a lead is within
-@@ -67,6 +68,8 @@ class CarStateExt:
+@@ -69,6 +70,8 @@ class CarStateExt:
      # 0030 (D1-b): the FCA11-long hand-back flag (camera owns / pedal fault), written by the controller each frame
      # (same pattern as fca11_cal_active) and mirrored onto CarStateSP.fca11Unavailable for the superproject alert.
      self.fca11_unavailable = False
@@ -651,7 +651,7 @@ index 35ab457d..c0917160 100644
      # 0040: the slowest WHEEL speed (km/h) of the current frame, written by the base CarState (carstate.py) when the
      # feature is armed. The FCA11 episode logger (fca11_log.py) stores it so the post-drive log answers "what did the
      # ESC do below 12 km/h / at standstill". None = not published this frame.
-@@ -213,6 +216,8 @@ class CarStateExt:
+@@ -215,6 +218,8 @@ class CarStateExt:
          cap = can_parsers[Bus.cam].captured.get(FCA11_ADDR)
          if cap is not None:
            self.fca11_cam_frame = (cap[0], bytes(cap[1]))
@@ -660,7 +660,7 @@ index 35ab457d..c0917160 100644
  
        # Factory cruise lockout: openpilot sends no CLU11 in this mode (no CANCEL), so it must never have to fight the
        # factory cruise. The factory cruise can only engage while its MAIN is armed (EMS16 CRUISE_LAMP_M; off at every
-@@ -266,6 +271,9 @@ class CarStateExt:
+@@ -268,6 +273,9 @@ class CarStateExt:
      # 0030 (D1-b): surface the FCA11-long hand-back (set by the controller on the previous frame, same 1-frame pattern
      # as fca11_cal_active). Only when the feature is armed, so the field is exactly "FCA11-long is unavailable now".
      ret_sp.fca11Unavailable = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_unavailable", False))
@@ -671,7 +671,7 @@ index 35ab457d..c0917160 100644
      # are exactly "this alert is up right now".
      armed = bool(self.CP_SP.fca11Brake)
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 8a52b156..42535391 100644
+index 8a52b1560cdca634003f795bb044d81a657ce5c2..425353910d1c11e05943220c2b70777e6d8a2cb0 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -61,7 +61,8 @@ from opendbc.car.hyundai.hyundaican import hyundai_checksum
@@ -1138,7 +1138,7 @@ index 8a52b156..42535391 100644
          if sends:  # emitted (frame % SEND_EVERY == 0); if [] we retry next frame
            self._release_pending = False
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
-index f10e268f..44f8dd8b 100644
+index f10e268f4ee9a102ce32306f7a7cf39ea33ed461..44f8dd8b8267a9028c0a1b883b5dbd1dfc66a55e 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_shadow_log.py
 @@ -36,7 +36,8 @@ FORMAT (one JSON object per line, ``sort_keys``; every record has ``"k"`` = reco
@@ -1152,7 +1152,7 @@ index f10e268f..44f8dd8b 100644
      lead         lead_present, lead_drel_m, lead_vrel_mps, lead_vlead_mps, lead_alead_mps2 (radarState aLeadK),
                   lead_model_prob, lead_radar - see the fca11_long.py SHADOW block for the pinned conventions:
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 3db97b65..eef9410d 100644
+index 3db97b659bceb4398057f1cbef08f0179908dc89..eef9410d87e2b0128af97d8820206ff41c7b1bbf 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -327,6 +327,9 @@ class GasInterceptorCarController:
@@ -1196,7 +1196,7 @@ index 3db97b65..eef9410d 100644
        # few metres so the fast launch rate is held until the car is clearly moving, then hand back to the jerk rate
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/fca11_cam_vectors.py b/opendbc/sunnypilot/car/hyundai/tests/fca11_cam_vectors.py
 new file mode 100644
-index 00000000..575b3dd2
+index 0000000000000000000000000000000000000000..575b3dd2616d003502d99ddcc5392c3973ac0f36
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/fca11_cam_vectors.py
 @@ -0,0 +1,123 @@
@@ -1324,7 +1324,7 @@ index 00000000..575b3dd2
 +    out.append((f"recorded:{name}", dat, brk, wrn))
 +  return out
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
-index c8393b33..76b7004c 100644
+index c8393b331798f3cfdfbd0afa2eab8dddb2b11718..76b7004cab08a9a0f6db34bb1992a7f72973ab8f 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 @@ -363,12 +363,12 @@ class TestContractWithFeel(unittest.TestCase):
@@ -1373,7 +1373,7 @@ index c8393b33..76b7004c 100644
    def test_refused_echo_restarts_the_ramp_within_the_panda_onset_step(self):
      """0035 contract: a REFUSED actuating echo while braking drops our reference to 0 -> the next SENT frame is <= +RATE_STEP
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-index 11c7db51..8b3acd1d 100644
+index 11c7db519e046f4c55960e45a5c7a57be93684f6..8b3acd1d956e7ef46eb9f8219fb54b68cbcc294e 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -152,16 +152,17 @@ class TestMirrorFrame(unittest.TestCase):
@@ -1905,7 +1905,7 @@ index 11c7db51..8b3acd1d 100644
 +    self.assertFalse(b._refused_cut, "re-attributed to the camera hand-back")
 +    self.assertFalse(b.fca11_unavailable)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
-index 34f5fb5f..7eaa7b91 100644
+index 34f5fb5f7324e7583f41f5078db04730e565cb2e..7eaa7b91d8d736b824de361b54e56decbd51537a 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
 @@ -448,7 +448,11 @@ class TestShadowComputeEquivalence:
@@ -1922,7 +1922,7 @@ index 34f5fb5f..7eaa7b91 100644
  
  # ---------------------------------------------------------------------------------------------- lead fields
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
-index 4aedf7c7..068a8b17 100644
+index 4aedf7c72d01cde436c04d840bbfce4df4d9df14..068a8b17368d1b4c8be37f1e956e4f3d95862d19 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 @@ -1381,11 +1381,23 @@ class TestFca11LongControllerIntegration:
@@ -1953,7 +1953,7 @@ index 4aedf7c7..068a8b17 100644
    def test_mirror_frame_bytes(self):
      CI, CP_SP = self._ccr()
 diff --git a/opendbc/sunnypilot/car/hyundai/values.py b/opendbc/sunnypilot/car/hyundai/values.py
-index c764ef78..7071d1c0 100644
+index c764ef781a8c85868402f95ae64b09c424608306..7071d1c08736a4b1c623729d43bcf7297820f8af 100644
 --- a/opendbc/sunnypilot/car/hyundai/values.py
 +++ b/opendbc/sunnypilot/car/hyundai/values.py
 @@ -69,6 +69,16 @@ HYUNDAI_FCA11_LONG_MAX_DEC = 30

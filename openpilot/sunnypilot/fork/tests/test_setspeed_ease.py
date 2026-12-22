@@ -170,7 +170,7 @@ class TestStep(OpenpilotTestCase):
     run_steps(e, 30, 30., 20.)
     self.assertGreater(e.v_ease, 20.)
     v = e.step(30., 15., P.standard, False, 0.)
-    self.assertEqual(v, 30.)            # inactive: pass-through (upstream behavior)
+    self.assertEqual(v, 30.)            # inactive: pass-through (upstream behaviour)
     self.assertEqual(e.v_ease, 15.)     # ... with the ramp re-armed at the current speed
     # re-engage at a stored higher set speed while moving: ramps from the current speed
     v = e.step(30., 15., P.standard, True, 0.)
@@ -292,7 +292,6 @@ class TestLaunch(OpenpilotTestCase):
     e.step(20., 20. - se.LAUNCH_DONE_MARGIN + 0.01, P.relaxed, True, 1.0)
     self.assertFalse(e.launching)
     e.step(25., 19.5, P.relaxed, True, 0.3)  # a later raise is eased
-    assert e.v_ease is not None
     self.assertLess(e.v_ease, 20.)
 
   def test_launch_ends_after_low_accel(self):
@@ -330,7 +329,9 @@ class TestCruiseAccelBounds(OpenpilotTestCase):
   def _target(self, v_cruise, v_ego):
     # dt large -> the jerk limit does not bind (a_prev = 0), this is the unclipped target_accel. 922513f312 upstream
     # sync: get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt) -- no e2e / ACC-mode / personality arguments left.
-    return upstream_lp.get_cruise_accel(v_cruise, v_ego, 0., 100.)
+    # B8 sync: + a_target_prev (lower jerk bound = min(a_cruise_prev, a_target_prev)) and a_min; a_target_prev = a_cruise_prev
+    # = 0 keeps this the unclipped target_accel with the default a_min (A_CRUISE_MIN).
+    return upstream_lp.get_cruise_accel(v_cruise, v_ego, 0., 0., 100.)
 
   def test_eased_request_between_min0_and_upstream(self):
     rng = np.random.default_rng(0)
@@ -398,8 +399,7 @@ class TestMergeReference(OpenpilotTestCase):
     # driving 50 on a 70 mph highway, +10 to 60: reference 60, deficit 10 mph < MERGE_DEFICIT -> eased, not a merge
     self.assertEqual(ref('highway', 70 * MPH, v_set=60 * MPH), (60 * MPH, se.MERGE_DEFICIT))
     g = se.MergeGate()
-    _ref, _deficit = ref('highway', 70 * MPH, v_set=60 * MPH)
-    self.assertFalse(g.update(_ref, _deficit, 50 * MPH))
+    self.assertFalse(g.update(*ref('highway', 70 * MPH, v_set=60 * MPH), 50 * MPH))
 
   def test_highest_highway_evidence_wins(self):
     self.assertEqual(ref('highway', 55 * MPH, car=65 * MPH, ahead=70 * MPH, ahead_dist=100.)[0], 70 * MPH)
@@ -448,7 +448,7 @@ class TestMergeGate(OpenpilotTestCase):
 
   def test_ref_boundary_debounce(self):
     # a flapping ref (roadType / limit-valid dropping in and out) must not toggle `merging` tick-to-tick: a short gap
-    # (< MERGE_REF_HOLD_S) keeps the gate UP. Holding = suppress easing = upstream behavior, the benign direction.
+    # (< MERGE_REF_HOLD_S) keeps the gate UP. Holding = suppress easing = upstream behaviour, the benign direction.
     g = se.MergeGate()
     self.assertTrue(g.update(30., se.MERGE_DEFICIT, 10.))
     for _ in range(int(0.3 / DT_MDL)):           # 0.3 s < MERGE_REF_HOLD_S of no ref
@@ -489,7 +489,7 @@ class TestMergeGate(OpenpilotTestCase):
     self.assertNotIn('valid', fields)         # no validity channel
     self.assertNotIn('age', fields)           # no age/freshness channel
     self.assertNotIn('timestamp', fields)
-    doc = inspect.getdoc(se) or ''
+    doc = inspect.getdoc(se)
     self.assertIn('staleness', doc)
     self.assertIn('last-seen', doc.lower())
     self.assertIn('never adds acceleration', doc)
@@ -558,6 +558,9 @@ def planner_sm(v_ego, v_cruise_kph, personality=P.standard, lcs=LongCtrlState.pi
   N = len(ModelConstants.T_IDXS)
   md = messaging.new_message('modelV2').modelV2
   md.position.x = [v_ego * t for t in ModelConstants.T_IDXS]
+  # B8 sync (S5T): production modeld fills position.t with ModelConstants.T_IDXS (fill_xyzt) next to x; upstream's
+  # AccelBoost reads pos.x[-1] / pos.t[-1], and [-1] on an EMPTY capnp list raises (pycapnp ZeroDivisionError)
+  md.position.t = [float(t) for t in ModelConstants.T_IDXS]
   md.velocity.x = [v_ego] * N
   md.orientationRate.z = [pred_lat] * N            # SCC-V max predicted lat accel = |orientationRate.z| * velocity.x
   md.action.desiredAcceleration = 2.0
@@ -595,12 +598,16 @@ def planner_sm(v_ego, v_cruise_kph, personality=P.standard, lcs=LongCtrlState.pi
   return sm
 
 
-def make_planner():
+def make_planner(init_v=20.):
+  # B8 sync (S5T): upstream's cruise law (#39589) measures from the planner's predicted speed v_desired_filter.x, not
+  # vEgo. In production that filter equals vEgo when control starts (every not-engaged frame resets it to vEgo), so an
+  # end-to-end test that holds vEgo at a speed far from 20 m/s must build the planner at that speed (init_v=v); B6's
+  # vEgo-based law never read the filter, which is why init_v=20 was harmless there.
   from opendbc.car.honda.interface import CarInterface
   from opendbc.car.honda.values import CAR
   CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
   CP_SP = CarInterface.get_non_essential_params_sp(CP, CAR.HONDA_CIVIC)
-  return upstream_lp.LongitudinalPlanner(CP, CP_SP, init_v=20., init_a=0.)
+  return upstream_lp.LongitudinalPlanner(CP, CP_SP, init_v=init_v, init_a=0.)
 
 
 class TestUpstreamHooks(OpenpilotTestCase):
@@ -609,14 +616,17 @@ class TestUpstreamHooks(OpenpilotTestCase):
   def test_pinned_signatures(self):
     # 922513f312 upstream sync: get_cruise_accel lost the e2e / ACC-mode / personality arguments (the fork's ACC cruise
     # path is gone; the ceiling is ACCEL_MAX always and the candidate is jerk-limited from a_cruise_prev)
+    # B8 sync (upstream #39127 / #39589 / #39574): + a_target_prev and a_min; the planner now passes its predicted speed
+    # (v_desired_filter.x), the previous final ask and A_FORCE_DECEL_MIN on forceDecel. The eased v_cruise is still the
+    # FIRST argument, so SetSpeedEase's hook is unchanged.
     self.assertEqual(list(inspect.signature(upstream_lp.get_cruise_accel).parameters),
-                     ['v_cruise', 'v_ego', 'a_cruise_prev', 'dt'])
+                     ['v_cruise', 'v_ego', 'a_cruise_prev', 'a_target_prev', 'dt', 'a_min'])
     self.assertEqual(list(inspect.signature(LongitudinalPlannerSP.update_targets).parameters),
                      ['self', 'sm', 'v_ego', 'a_ego', 'v_cruise'])
     src = inspect.getsource(upstream_lp.LongitudinalPlanner.update)
     # the planner must feed update_targets' returned v_cruise into get_cruise_accel
     self.assertIn('v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(', src)
-    self.assertIn('get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt)', src)
+    self.assertIn('get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, prev_output_a_target, self.dt, a_cruise_min)', src)
 
   def _run(self, planner, n, v_ego, v_cruise_kph, **kw):
     for _ in range(n):
@@ -653,9 +663,8 @@ class TestUpstreamHooks(OpenpilotTestCase):
 
   def test_lead_braking_identical_on_same_input(self):
     # Same input sequence to two real planners (eased / hook bypassed): cruising at 45 mph, +15 mph press, then a slow
-    # lead cuts in close and the car must slow. With the set speed still, the two plans are bit-identical; once it has
-    # been raised they model different vehicles, so the checkable law is that the ease may only lower the CRUISE
-    # candidate it owns (and that the lead phase still brakes, from the MPC, not from the ease).
+    # lead cuts in close and the car must slow. Whenever the plan comes from the lead (MPC) or asks to slow, the eased
+    # planner's output must equal the upstream one: easing never touches braking / lead-follow decel.
     # 922513f312 upstream sync: e2e is always on, so the old ACC / e2e loop over experimental mode is gone.
     v = 45 * MPH
     eased, stock = make_planner(), make_planner()
@@ -664,21 +673,14 @@ class TestUpstreamHooks(OpenpilotTestCase):
     seq += [planner_sm(v, 60 * 1.609344) for _ in range(40)]
     seq += [planner_sm(v, 60 * 1.609344, lead=(18. + 0.2 * i, 40 * MPH)) for i in range(60)]
     n_lead = 0
-    pre_lead = 10  # frames before the set speed moves: nothing is being eased, so the two planners must agree exactly
-    for i, sm in enumerate(seq):
+    for sm in seq:
       eased.update(sm)
       stock.update(sm)
-      if i < pre_lead:
-        self.assertEqual(eased.output_a_target, stock.output_a_target)  # nothing is being eased: bit-identical
       if sm['radarState'].leadOne.present and stock.output_a_target < 0.:
         n_lead += 1
+        self.assertAlmostEqual(eased.output_a_target, stock.output_a_target, places=2)
         self.assertNotEqual(str(eased.mpc.source), 'cruise')
-      # LAW: the ease owns the CRUISE candidate and may never raise it. The published PLAN is not comparable
-      # frame-by-frame across the two planners: they model different vehicles (the un-eased one accelerates to the
-      # raised target, so its v_desired_filter -- the MPC's initial state -- is ~0.5 m/s higher), and the same
-      # lead 18 m ahead is therefore more threatening to it. Measured divergence here is <= 0.22 m/s^2 (less
-      # braking) and <= 0.09 m/s^2 (more accel) at the same nominal v_ego; that is the model, not the ease.
-      self.assertLessEqual(eased.a_cruise, stock.a_cruise + 1e-9)
+      self.assertLessEqual(eased.output_a_target, stock.output_a_target + 1e-3)
     self.assertGreater(n_lead, 30)  # the lead phase really braked
 
   def test_end_to_end_control_without_ease(self):
@@ -690,6 +692,21 @@ class TestUpstreamHooks(OpenpilotTestCase):
     planner.setspeed_ease.update = lambda sm, v_target, *a: v_target
     self._run(planner, 5, v, 45 * 1.609344, personality=P.relaxed)
     self._run(planner, 300, v, 55 * 1.609344, personality=P.relaxed)
+    # B8 sync (S5T, upstream #39589 / #39127, an intended upstream change): the cruise law now measures from the planner's
+    # predicted speed v_desired_filter.x. In this open-loop harness vEgo is held at 45 mph while the plan accelerates, so
+    # the filter (tau 2 s, pulled to vEgo, integrating the ask) settles tau * a ahead of vEgo and the un-eased candidate
+    # settles where a = (v_set - vEgo) - tau * a, i.e. a = dv / (1 + tau) = dv / 3 (B6's vEgo law: ACCEL_MAX = 2.0).
+    dv = (55 - 45) * MPH
+    self.assertAlmostEqual(planner.a_cruise, dv / 3., places=2)
+    self.assertAlmostEqual(planner.v_desired_filter.x - v, 2. * planner.a_cruise, delta=0.15)  # the filter runs ahead
+    # still the positive control: the EASE is what holds the request down (eased on this input 0.6727 = the bound, B6's value,
+    # with FORK.md row 182; 0.2242 without it)
+    self.assertGreater(planner.a_cruise, 1.5 * se.get_rate(P.relaxed, v) * se.LEASH_S)
+    # and the un-eased law still saturates at ACCEL_MAX when the bump is big enough (dv / 3 >= ACCEL_MAX)
+    planner = make_planner()
+    planner.setspeed_ease.update = lambda sm, v_target, *a: v_target
+    self._run(planner, 5, v, 45 * 1.609344, personality=P.relaxed)
+    self._run(planner, 300, v, 75 * 1.609344, personality=P.relaxed)
     self.assertAlmostEqual(planner.a_cruise, float(upstream_lp.ACCEL_MAX), places=3)
 
   def test_end_to_end_big_down_passes_through(self):
@@ -704,14 +721,14 @@ class TestUpstreamHooks(OpenpilotTestCase):
     # 60 mph, set 60 -> 55 mph (the owner's one press): the ease holds the car's own speed, so the cruise
     # candidate is ~0 (coast / engine braking) instead of the old -1.2 m/s^2 (the v_cruise - v_ego was -2.24)
     v = 60 * MPH
-    planner = make_planner()
+    planner = make_planner(init_v=v)  # B8 sync (S5T): the planner starts at the car's speed, as at engagement
     self._run(planner, 5, v, 60 * 1.609344)
     self._run(planner, 40, v, 55 * 1.609344)
     self.assertFalse(planner.setspeed_ease.merging)
     self.assertAlmostEqual(planner.setspeed_ease.v_ease, v, places=3)   # held at the car
     self.assertAlmostEqual(planner.a_cruise, 0., places=6)              # a coast, not a brake
     # the same 10 mph (two presses) drop is past the coast budget: it passes through (a real decel)
-    planner = make_planner()
+    planner = make_planner(init_v=v)
     self._run(planner, 5, v, 60 * 1.609344)
     self._run(planner, 40, v, 50 * 1.609344)
     self.assertAlmostEqual(planner.setspeed_ease.v_ease, 50 * 1.609344 / 3.6, places=4)
@@ -724,7 +741,7 @@ class TestUpstreamHooks(OpenpilotTestCase):
     v = 60 * MPH
     out = {}
     for bump in (5, 10):
-      planner = make_planner()
+      planner = make_planner(init_v=v)  # B8 sync (S5T): the planner starts at the car's speed, as at engagement
       self._run(planner, 5, v, 60 * 1.609344)
       self._run(planner, 40, v, (60 + bump) * 1.609344)
       out[bump] = planner.a_cruise
@@ -750,7 +767,7 @@ class TestUpstreamHooks(OpenpilotTestCase):
       self._run(planner, 5, v, 45 * 1.609344)
       self._run(planner, 20, v, 65 * 1.609344, **kw)
       self.assertAlmostEqual(planner.setspeed_ease.v_ease, v, places=4, msg=str(kw))
-      # while not in control the planner gets the raw target (upstream behavior)
+      # while not in control the planner gets the raw target (upstream behaviour)
       v_out, _ = planner.update_targets(planner_sm(v, 65 * 1.609344, **kw), v, 0., 65 * 1.609344 / 3.6)
       self.assertAlmostEqual(v_out, 65 * 1.609344 / 3.6, places=4, msg=str(kw))
 
@@ -798,8 +815,8 @@ class TestUpstreamHooks(OpenpilotTestCase):
     # +10 mph at 45 mph on an urban 45 mph road, and +10 mph at 65 mph on a 70 mph highway: eased (discretionary)
     for v_mph, road in ((45, {'road_type': 'urban', 'map_limit': 45 * MPH}), (65, {'road_type': 'highway', 'map_limit': 70 * MPH}),
                         (45, {}), (50, {'road_type': 'highway', 'map_limit': 70 * MPH})):
-      planner = make_planner()
       v = v_mph * MPH
+      planner = make_planner(init_v=v)  # B8 sync (S5T): the planner starts at the car's speed, as at engagement
       self._run(planner, 5, v, v_mph * 1.609344, personality=P.relaxed, **road)
       self._run(planner, 40, v, (v_mph + 10) * 1.609344, personality=P.relaxed, **road)
       self.assertFalse(planner.setspeed_ease.merging, road)

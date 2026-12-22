@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index bf468242..dd30c011 100644
+index bf46824249e66c2a68665fa60c7d016b1a051cc3..dd30c011b1c81bd6c72ed60f82e9cde5fef98e58 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -365,6 +365,30 @@ FCA11_SHAPE_JERK_BAND = (0.5, 1.0)
@@ -114,7 +114,7 @@ index bf468242..dd30c011 100644
      prev = self._shape_acc
      if (not in_hold_band) and (not hard) and self._shape_sent_n < FCA11_SHAPE_ONSET_HOLD_SENT:
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-index 9eff4981..08ab077a 100644
+index 9eff4981181ab3d378fa9cffc94e68cd1ed98290..08ab077a84fb9b3fa5737fb4bd400bbd45a972dc 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -2388,15 +2388,19 @@ class Test0041AffineGain(unittest.TestCase):
@@ -159,7 +159,7 @@ index 9eff4981..08ab077a 100644
      self.assertEqual(6, max(mover))
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_gate.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_gate.py
 new file mode 100644
-index 00000000..de47df3a
+index 0000000000000000000000000000000000000000..de47df3a1ec89f3e49daf1549209c0ae7eb4deaf
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_stop_gate.py
 @@ -0,0 +1,172 @@

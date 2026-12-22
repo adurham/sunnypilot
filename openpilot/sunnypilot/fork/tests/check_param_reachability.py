@@ -47,31 +47,34 @@ import sys
 FORK_KEY_PREFIXES = ("HyundaiFca11", "HyundaiGasInterceptor", "DriveModePersonality",
                      "HyundaiLongitudinalMode",  # 0046: the master selector; not under any Hyundai* prefix used here
                      "HyundaiFca11Shaping",      # 0046: named explicitly even though HyundaiFca11 covers it
-                     "HyundaiFca11Shadow",   # 0045: named explicitly (also covered by HyundaiFca11) so a prefix edit can't drop it
                      "StopApproachCommit",   # 17c lane C: a whole key, not a prefix; without this the compiled-libparams guard
                                              #          never checks it and a stale libparams_c.so would silently disable the feature
+                     "MinGapBrakeFloor",     # 2026-11-19: low-speed minimum-gap brake floor (fork/min_gap_floor.py) - a whole
+                                             #          key outside every prefix; a stale libparams_c.so must fail this guard
                      "AdaptiveFollowDistance",  # same class of miss (a fork key outside every Hyundai* prefix), covered now
+                     "ConfidenceMeter",      # 3X confidence dot (2026-11-20): a whole key outside every prefix. The UI
+                                             #          builds Settings > Display at startup and reads it there, so a
+                                             #          stale libparams_c.so raises UnknownKeyName and the UI cannot start;
+                                             #          naming it puts it under the compiled-libparams guard
                      "HyundaiPedalDeliveryLaw",  # 17c delivery: inside Hyundai*, but named so a prefix edit cannot drop it
-                     "HyundaiGasRiseLag")  # 0042-Z rise-lag: named for the same reason (a fork key that must stay registered)
+                     "HyundaiGasRiseLag",  # 0042-Z rise-lag: named for the same reason (a fork key that must stay registered)
+                     "HyundaiPedalHoldFit")  # 0047 hold-fit: same reason (inside the pedal family, but named so a prefix edit cannot drop it)
 
 # CarParamsSP fields that are read but intentionally never written by the fork's wiring. Keep minimal; reason each.
 WRITER_ALLOWLIST: dict[str, str] = {}
 
 # FCA11_* env names that are OPERATIONAL DIRECTORIES (where to write logs / read the cal plan), not feature flags.
 ENV_ALLOWLIST = {
-  "FCA11_LOG_DIR": "operational dir: the per-episode logger output dir ('0' disables I/O in tests); not a behavior flag",
+  "FCA11_LOG_DIR": "operational dir: the per-episode logger output dir ('0' disables I/O in tests); not a behaviour flag",
   "FCA11_CAL_DIR": ("operational dir: the cal-plan dir ('0' disables the sequencer in tests); the cal mode itself is " +
-                    "file-gated under the HyundaiFca11Brake kill switch; not a behavior flag"),
+                    "file-gated under the HyundaiFca11Brake kill switch; not a behaviour flag"),
   "FCA11_VALIDITY_CSV": ("operational input path of the OFFLINE cal-runner CLI (fork/fca11_cal_runner.py --status): where " +
-                         "the rep-validity analysis CSV lives; not in the actuation path, not a behavior flag"),
+                         "the rep-validity analysis CSV lives; not in the actuation path, not a behaviour flag"),
 }
 # (file suffix, function) -> {env name: reason}: a read whose ONLY purpose is to REFUSE a removed override.
 ENV_GUARD_ALLOWLIST = {
   ("opendbc/sunnypilot/car/hyundai/fca11_long.py", "_refuse_affine_env"): {
     "FCA11_AFFINE": "refusal guard (0044): raises RuntimeError when the removed override is set; never enables anything",
-  },
-  ("opendbc/sunnypilot/car/hyundai/fca11_long.py", "_refuse_shadow_env"): {
-    "FCA11_SHADOW": "refusal guard (0045): raises RuntimeError when FCA11_SHADOW is set; Shadow is param-only",
   },
 }
 
@@ -396,9 +399,9 @@ def _feed_lint(rc: int, tree: str, opendbc: str, registry: set[str]) -> int:
   read, missing = _feed_gaps(read_src, feed_src, registry)
   for k in missing:
     lines = [i + 1 for i, ln in enumerate(read_src.splitlines()) if f'params_dict.get("{k}")' in ln]
-    print(f"FAIL feed-lint: opendbc setup_interfaces READS params key {k!r} from params_dict at " +
-          f"opendbc/sunnypilot/car/interfaces.py:{lines}, but initialize_params() never feeds it -- its branch is " +
-          "unreachable on the car (default OFF for the whole ignition)")
+    print(f"FAIL feed-lint: opendbc setup_interfaces READS params key {k!r} from params_dict at "
+          f"opendbc/sunnypilot/car/interfaces.py:{lines}, but initialize_params() never feeds it -- its branch is "
+          f"unreachable on the car (default OFF for the whole ignition)")
   tag = "ok  " if not missing else "FAIL"
   print(f"{tag} feed-lint: {len(read)} param key(s) read out of params_dict; not fed by initialize_params(): {missing}")
   return 1 if missing else rc

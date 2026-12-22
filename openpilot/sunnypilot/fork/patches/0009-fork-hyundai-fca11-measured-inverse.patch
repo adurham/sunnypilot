@@ -1,5 +1,5 @@
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 8c51db2b..c0b67237 100644
+index 8c51db2b191f478b6ee0b19aea714917b34be356..c0b67237a5302bb244e956ffecb0e3b3fbb80320 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -444,6 +444,158 @@ def _refuse_affine_env() -> None:

@@ -337,15 +337,22 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
 
     preCapAccel @5 :Float32;     # min(MPC, cruise, e2e) BEFORE the cap -- the ask the cap scales
     preCapSource @6 :Candidate;  # the candidate that set preCapAccel
-    postCapAccel @7 :Float32;    # preCapAccel after the cap (== preCapAccel when no cap / a non-positive ask)
+    postCapAccel @7 :Float32;    # the NoClose cap's OUTPUT: preCapAccel after the cap (== preCapAccel when no cap / a
+                                 # non-positive ask). NOT the published request: it is taken BEFORE every stage that runs
+                                 # after the cap -- any optional later stage, the standstill-launch hold, the
+                                 # ACCEL_MIN/MAX clip -- so on a frame where one of them changes the ask it differs from
+                                 # the same frame's longitudinalPlan.aTarget, which is the final ask.
 
     factor @8 :Float32 = 1;      # dwelled cap factor actually applied, in [0, 1] (1 = no cap)
     rawFactor @9 :Float32 = 1;   # this frame's un-dwelled factor (before the min-window)
     dwellFrames @10 :UInt8;      # frames of the release-dwell window currently occupied (0 = window flushed)
 
-    closingSpeed @11 :Float32;   # m/s, the estimate the cap used: max(filteredClosing, rawMeanClosing)
-    filteredClosing @12 :Float32;  # m/s, the 3-state Kalman filter's gap rate (> 0 = the gap is shrinking)
-    rawMeanClosing @13 :Float32;   # m/s, mean of (vEgo - vLead) over the last RAW_MEAN_S (~1 s) envelope
+    closingSpeed @11 :Float32;   # m/s, the estimate the cap used: max(filteredClosing, rawMeanClosing); 0 while the cap
+                                 # is OFF or no lead is tracked (the three closing fields are reset, not the filter's state)
+    filteredClosing @12 :Float32;  # m/s, the 3-state Kalman filter's gap rate (> 0 = the gap is shrinking); 0 while the
+                                   # cap is OFF or no lead is tracked, even though the filter itself keeps running
+    rawMeanClosing @13 :Float32;   # m/s, mean of (vEgo - vLead) over the last RAW_MEAN_S (~1 s), logged whether or not it
+                                   # fed closingSpeed; 0 while the cap is OFF or no lead is tracked, or the envelope is empty
     vRelBias @14 :Float32;       # m/s, the filter's vRel bias state (vision vRel is biased for seconds at a time)
     filterValid @15 :Bool;       # the filter has a live track
     filterCoasting @16 :Bool;    # bridging a short lead dropout (<= HOLD_FRAMES)
@@ -356,6 +363,53 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     e2eGate @20 :Bool;           # far-lead e2e gate state this frame
     e2eGated @21 :Float32;       # e2e candidate after gate + turn limit (m/s^2)
     e2eFinal @22 :Float32;       # e2e candidate after AccelBoost + stop commitment -- what entered the min()
+  }
+
+  gasTrim @9 :GasTrim;   # RETIRED 2026-12-21: the planner gas trim (fork/gas_trim.py) is gone and nothing writes this struct any
+                         # more. Kept because a capnp schema is append-only: logs from 2026-11-28 .. 2026-12-21 still decode, new logs
+                         # carry the defaults (enabled / keyKnown False, askPreTrim / askPostTrim 0 = NOT the ask). DO NOT REUSE @9.
+
+  struct GasTrim {   # RETIRED with gasTrim @9; the field notes below describe the logs that carry it
+    # fork (lane-zeroask 2026-11-27): the gas-side integral trim's own state, so an offline review can separate the
+    # planner's ask from what the trim added. WITHOUT askPreTrim the published ask already contains the trim and the
+    # delivered/asked ratio reads near baseline by construction, which would make the whole trial look like a no-op.
+    enabled @0 :Bool;          # GasTrim param as read this frame
+    keyKnown @1 :Bool;         # the libparams knows the key (False = a stale build, feature forced OFF)
+    abEnabled @2 :Bool;        # GasTrimAB: the arm alternates every AB_BLOCK_FRAMES
+    armWanted @3 :UInt8;       # 1 = this block is a TRIM arm
+    armEffective @4 :UInt8;    # 1 = the trim was actually applied on this frame
+    askPreTrim @5 :Float32;    # the ask handed to the trim (after the cap and the standstill launch stage)
+    askPostTrim @6 :Float32;   # the ask the trim published (== askPreTrim whenever it stood down)
+    trimState @7 :Float32;     # the integrator state, clamped to [0, TRIM_MAX]
+    trimApplied @8 :Float32;   # the ramped-in part actually added this frame
+    capFactor @9 :Float32 = 1; # the no_close factor; < 1 freezes the trim (the cap owns the ask)
+  }
+
+  # fork (lane launch-style 2026-12-21; switch FILE /data/launch_style_on, read once at plannerd start, default OFF):
+  # the launch floor's per-frame state (openpilot/sunnypilot/fork/launch_style.py). SENDER plannerd. APPENDED at ordinal
+  # 10: nothing renumbered. `latched` is relayed by controlsd into carControlSP.launchStyle for the car layer's launch
+  # pedal ceiling; everything else is log-only. With the switch OFF: enabled/latched False, state 0, floor 0, and the
+  # candidate values (raw / pre-floor e2e / MPC / cruise) still filled from what the planner computed anyway.
+  # NOTE: lane/l4-arrive-latched-2026-12-12 (unlanded) also appends @10 (arriveStop); whichever lands second renumbers.
+  launchStyle @10 :LaunchStyle;
+
+  struct LaunchStyle {
+    enabled @0 :Bool;          # the switch file was present at plannerd start and no error has latched the feature off
+    state @1 :UInt8;           # 0 idle, 1 active (the schedule), 2 tail (the scheduled fade)
+    latched @2 :Bool;          # state != idle: what controlsd relays to the car layer
+    tau @3 :Float32;           # s since the arm (the standstill debounce's release frame)
+    rawAccel @4 :Float32;      # modelV2.action.desiredAcceleration this frame (the RAW model ask every abort reads)
+    rawPeak @5 :Float32;       # its peak since the arm
+    e2ePreFloor @6 :Float32;   # the e2e candidate after gate / turn limit / AccelBoost (the floor's input)
+    floor @7 :Float32;         # the floor this frame (0 when idle)
+    e2eOut @8 :Float32;        # max(e2ePreFloor, floor): handed to the stop commitment and the min()
+    mpcAccel @9 :Float32;      # the MPC candidate (not logged anywhere else when it is not the min)
+    cruiseAccel @10 :Float32;  # the cruise candidate
+    planV4 @11 :Float32;       # the model's planned speed at 4 s (intent; NaN when not evaluated)
+    planVEnd @12 :Float32;     # ... at its horizon end
+    exitReason @13 :UInt8;     # the last end / abort reason (codes: launch_style.EXIT_REASONS), held until the next arm
+    arms @14 :UInt16;          # arms since plannerd start
+    failed @15 :Bool;          # an exception latched the feature OFF for this drive
   }
 }
 
@@ -421,6 +475,10 @@ struct OnroadEventSP @0xda96579883444c35 {
     fca11HoldNagLoud @39;  # fork (0043): hold countdown 2/4 - audible and CONTINUOUS from 90 s (soundd loops warningSoft)
     fca11HoldExpired @40;  # fork (0043): hold countdown 4/4 - 120 s: the brakes ARE released (PERMANENT + NO_ENTRY until brake)
     fca11HoldNagFinal @41;  # fork (0043): hold countdown 3/4 - warningImmediate at 110 s ("brakes release in 10 s")
+    fca11LongDropped @42;  # fork (L5): the FCA11 braking-unavailable latch dropped an ENGAGED longitudinal - long-only takeover
+    fca11EngageRefused @43;  # fork (L5): an engage request refused while FCA11 braking is unavailable (the reason + what to do)
+    fca11UnavailableReminder @44;  # fork (L5): the braking-unavailable banner re-announced when the car leaves Park
+    curveSpeedTooFast @45;  # fork (lane L1): CurveSpeedPreview - even braking at its cap the curve ahead projects > 2.8 m/s^2
   }
 }
 
@@ -432,7 +490,9 @@ struct CarParamsSP @0x80ae746ee2596b11 {
   enableGasInterceptor @5 :Bool;
   fca11Brake @6 :Bool;  # fork: production FCA11 longitudinal braking toggle (HyundaiFca11Brake), default OFF
   fca11AffineGain @7 :Bool;  # fork (0041): affine-gain law opt-in (HyundaiFca11AffineGain, default OFF); mirrors opendbc CarParamsSP
-  fca11Shadow @8 :Bool;  # fork (0045): FCA11 SHADOW log-only mode (HyundaiFca11Shadow, default OFF); never sends; mirrors opendbc CarParamsSP
+  fca11Shadow @8 :Bool;  # RETIRED 2026-12-21 (patch 0077): the FCA11 SHADOW log-only mode is gone (no param, no reader, no writer, no field in
+                         # the opendbc CarParamsSP dataclass). The slot stays because a capnp schema is append-only: old logs still decode,
+                         # new logs carry False. DO NOT REUSE @8 or the name.
   fca11DynamicBrakes @10 :Bool;  # fork (18x): dynamic brakes - every episode ramps in from 1 LSB (jerk-limited rise), rate-limited decrease, soft release ramp, k="b" trace (HyundaiFca11DynamicBrakes, default OFF); mirrors opendbc CarParamsSP
   fca11StopHoldClutch @11 :Bool;  # RETIRED 2026-11-10 (patch 0044): the stop-hold PAIR lane is gone from the host (no param, no
                                   # reader, no writer, no field in the opendbc CarParamsSP dataclass). The slot is kept because a capnp
@@ -441,6 +501,10 @@ struct CarParamsSP @0x80ae746ee2596b11 {
   pedalDeliveryLaw @9 :Bool;  # fork (17c): measured-inverse pedal law for negative asks + pedal-path ask filter (HyundaiPedalDeliveryLaw, default OFF); mirrors opendbc CarParamsSP
   gasRiseLag @12 :Bool;  # fork (0042-Z): rise-only first-order lag on the accel ask ahead of the pedal law (HyundaiGasRiseLag, default OFF); mirrors opendbc CarParamsSP
   fca11PedalGuard @13 :UInt8;  # PROPOSAL (0045): pedal-fault guard mode (param HyundaiFca11PedalGuard, INT, default 0 = deployed). Bitfield 1 = grace window after hyundai_init, 2 = N consecutive fault frames; mirrors opendbc CarParamsSP and the panda safetyParam bits 4096/8192
+  fca11StandstillClamp @14 :Bool;  # fork (0056, TEST SETTING): FCA11 standstill clamp - the stopped hold reaches its 30 steps at the panda's +4 per sent frame (param HyundaiFca11StandstillClamp, default OFF); mirrors opendbc CarParamsSP. Also the A/B arm marker in every rlog
+  pedalHoldFit @15 :Bool;  # fork (0047): the pedal law's MEASURED low/mid-speed hold table (param HyundaiPedalHoldFit, default OFF); identical to the deployed hold at 0 m/s and at 20 m/s and up; mirrors opendbc CarParamsSP
+  fca11StrongHold @16 :UInt8;  # fork (0057, TEST SETTING): "Stronger Hold At Stops" - 0 off / 1 on (a held stop may rise from 30 to 40 steps at a real standstill) / 2 the parked staircase test 32-46 (param HyundaiFca11StrongHold, INT, default 0); mirrors opendbc CarParamsSP. Also the arm marker in every rlog
+  cruiseDeliveryMap @17 :Bool;  # fork (0063): refitted 2-D cruise pedal map + gear term, planner 0.35-cap accel ceiling (switch file /data/cruise_delivery_map, default OFF; set once at CarParams build, so the logged value says whether the lane was active); mirrors opendbc CarParamsSP
 
   neuralNetworkLateralControl @2 :NeuralNetworkLateralControl;
 
@@ -470,6 +534,11 @@ struct CarControlSP @0xa5cd762cd951a455 {
   # CarStateSP.driveMode. The Hyundai pedal DELIVERY law is only valid in the mode it was measured in (NORMAL), so the
   # car layer gates the measured inverse on this value instead of applying it blindly in ECO/SPORT.
   driveMode @6 :UInt8;
+  # fork (lane launch-style 2026-12-21): the planner's launch latch (longitudinalPlanSP.launchStyle.latched), relayed by
+  # controlsd only while that message is alive and valid (else False). RECEIVER: the Hyundai pedal law's launch ceiling
+  # (opendbc .../hyundai/launch_style.py, with its own file sample and hard timeout). Always False with the switch OFF.
+  # NOTE: lane/l4-arrive-latched-2026-12-12 (unlanded) also appends @7 (stopIntent); whichever lands second renumbers.
+  launchStyle @7 :Bool;
 
   struct Param {
     key @0 :Text;
@@ -577,6 +646,19 @@ struct CarStateSP @0xb86e6369214c01c8 {
                                  # 1 = pedal-fault latch, 2 = echo-confirmed refusal wall, 3 = both; 0 = not unavailable.
                                  # Written at the SAME site as fca11Unavailable; observability only, it changes no
                                  # byte on the wire.
+  fca11LatchReason @23 :UInt8;   # fork (L5 C): WHICH branch raised fca11Unavailable (fca11_long FCA11_LATCH_REASON_*):
+                                 # 1 pedal STATE fault (deployed any-frame rule), 2 pedal fault through a 0045 guard,
+                                 # 3 echo-confirmed refusal wall, 4 0053 probation, 5 restored in a restarted card; on
+                                 # the clear 0x20 (camera hand-back) / 0x40 (healed: accepted actuating echo) /
+                                 # 0x80 (requalified: the L5 panda re-arm ACK) is OR-ed in. Written at the edges only and
+                                 # kept in between; 0 = never latched. Observability only.
+  fca11LatchDetail @24 :UInt16;  # fork (L5 C): the frame data behind it: pedal = STATE nibble << 8 | fault frames (or
+                                 # the trailing run with a guard); refusal wall / probation = refused echoes; restored
+                                 # = the stored cut source. Observability only.
+  fca11DriverThrottle @25 :Bool; # fork (0074 v2, D5): TRANSIENT - the driver's light throttle withheld openpilot
+                                 # braking within the last 0.5 s (driver_throttle.py; only with the
+                                 # /data/fca11_driver_throttle switch on, default OFF). car_specific.py raises the
+                                 # existing fca11CameraBraking event for it with its own text (no new event ordinal).
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {
