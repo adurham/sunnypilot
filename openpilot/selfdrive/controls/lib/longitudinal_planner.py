@@ -175,7 +175,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
     self.dt = dt
-    self.accel_boost = AccelBoost()  # upstream's personality boost (#39248); LongitudinalPlannerSP.update may swap in AccelBoostSP
+    self.accel_boost = AccelBoost()  # upstream's personality boost (#39248); sunnypilot's AccelBoostSP is gone (#2124)
     self.curve_speed = CurveSpeed(dt)  # upstream; LongitudinalPlannerSP swaps in NoCurveSpeed while SCC-V is on
     # fork (FORK.md row 180): upstream's model-lead-forecast MPC path is OPT-IN, read once here. OFF (default) = the MPC gets
     # modelV2=None = the radar-only lead estimate the car has always had (fork/lead_forecast.py)
@@ -407,7 +407,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, prev_output_a_target, self.dt, a_cruise_min)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
-    # the boost: LongitudinalPlannerSP.update picks the law (sunnypilot's AccelBoostSP while its param is on, else upstream's)
+    # upstream's boost. It comes AFTER the turn limit above and is not cut in curves while SCC-V is on (curve_offset is 0.0
+    # then), so in a turn the ask can pass that limit by the boost's own size (FORK.md row 208)
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
     # fork (lane launch-style, 2026-12-21): the launch floor on the e2e candidate - after the far-lead gate, the turn limit
     # and AccelBoost, BEFORE the stop commitment, the min() and NoClose (so the MPC, a stop commitment and the cap still
