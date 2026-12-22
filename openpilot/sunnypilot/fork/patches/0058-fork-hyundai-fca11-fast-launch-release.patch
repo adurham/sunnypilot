@@ -1,11 +1,10 @@
-0058 fork hyundai: FCA11 fast launch release (fca11_long.py) + its test (FORK row 158's code)
-Converted by lane SYNC-CONS-S1 (2026-12-21) from car-lineage range e68ea5eb7b21576ae38302060c0a96044e138669..ed931ac30e85d90615274b83290738d3d28ad665 (dev line of 4b119c7638),
-generated as `git diff e68ea5eb7b:opendbc_repo ed931ac30e:opendbc_repo -- opendbc/`. Commits in the range touching opendbc_repo/:
-  ed931ac30e sunnypilot prebuilt (fork + fast FCA11 launch release ON)
-This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
+0058 fork hyundai: FCA11 fast launch release (fca11_long.py) + its test
+Converted by lane SYNC-S2A (2026-12-07) from car-lineage commit ed931ac30e85d90615274b83290738d3d28ad665 (parent e68ea5eb7b21576ae38302060c0a96044e138669):
+  sunnypilot prebuilt (fork + fast FCA11 launch release ON)
+This edit existed only as a direct edit of the prebuilt's opendbc_repo/ (no patch file); see F-SYNC-ASSESS D1.
 
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index b4512360de..1595324a78 100644
+index b4512360debf209168c1e8f738e0fd1a48f0bb78..1595324a78631f15548ae7f465f701384e12d8d8 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -1520,6 +1520,14 @@ FCA11_DYN_STANDSTILL_DECREASE_LSB_PER_SENT = (FCA11_STANDSTILL_HOLD_LSB /
@@ -163,7 +162,7 @@ index b4512360de..1595324a78 100644
          # and the panda's rate reference follows the decaying command down. A re-ask during the ramp does NOT reset the
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_fast_launch_release.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_fast_launch_release.py
 new file mode 100644
-index 0000000000..6626e7e63a
+index 0000000000000000000000000000000000000000..6626e7e63a0dc034d4273ca27a34a3a19e11e7b4
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_fast_launch_release.py
 @@ -0,0 +1,200 @@

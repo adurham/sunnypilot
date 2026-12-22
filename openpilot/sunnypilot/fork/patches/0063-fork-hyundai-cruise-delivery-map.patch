@@ -9,7 +9,7 @@ generated as `git diff ab738604d2:opendbc_repo bd0fea7bc3:opendbc_repo -- opendb
 This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
 
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index b7a2d272b6..bb022af7cc 100644
+index 6eb9b88ff764d32627f136110bf025dbdfd14279..186a75b68f7e4a1ce1239742d42682dc6fdbc6ed 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -107,6 +107,13 @@ class CarParamsSP:
@@ -27,7 +27,7 @@ index b7a2d272b6..bb022af7cc 100644
    neuralNetworkLateralControl: 'CarParamsSP.NeuralNetworkLateralControl' = field(default_factory=lambda: CarParamsSP.NeuralNetworkLateralControl())
  
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 6352b995f9..0f9f6b9c09 100644
+index 6fe472fe3ce5cb11826c4f091451a0ad5108de71..7baef3290514d6280086fdcf81d47a942c666703 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -15,6 +15,7 @@ from opendbc.car.hyundai.values import HyundaiFlags, CAR
@@ -38,7 +38,7 @@ index 6352b995f9..0f9f6b9c09 100644
  from opendbc.sunnypilot.car.hyundai.fuel_level import FUEL_MSG, FUEL_SIGNAL, FuelLevelTracker
  from opendbc.sunnypilot.car.hyundai.fca11_long import FCA11_ADDR
  from opendbc.sunnypilot.car.hyundai.pause_resume import PauseResumeTracker
-@@ -66,6 +67,12 @@ class CarStateExt:
+@@ -68,6 +69,12 @@ class CarStateExt:
      # 18x (b): the driveline's creep torque (TCU_DCT13 0x162 Clutch_Driving_Tq, Nm). None = no frame this tick (or no
      # such message on this platform). Read by the level trace (fca11_long._log_dyn_send) and never by the law itself.
      self.fca11_clutch_tq_nm: float | None = None
@@ -51,7 +51,7 @@ index 6352b995f9..0f9f6b9c09 100644
      # 0029 CAL command mode: the lead's distance (the cal sequencer skips a rep when a lead is within
      # plan.conditions.min_lead_m), and the cal-hold flag the controller publishes so the gas
      # neutralization below reads it. Both are inert (False / None) unless cal mode is running.
-@@ -129,6 +136,20 @@ class CarStateExt:
+@@ -131,6 +138,20 @@ class CarStateExt:
      frames = cp.vl_all[FUEL_MSG].get(FUEL_SIGNAL, []) if FUEL_MSG in cp.vl_all else []
      return self.fuel_level_tracker.update(frames)
  
@@ -72,7 +72,7 @@ index 6352b995f9..0f9f6b9c09 100644
    def update_telemetry(self, ret_sp, cp) -> None:
      """0048: KDMLink-derived telemetry off the C-CAN parser (messages folded in by patch 0046;
      subscribed explicitly in carstate.get_can_parsers). Plain last-value reads - the parser holds each
-@@ -256,6 +277,8 @@ class CarStateExt:
+@@ -258,6 +279,8 @@ class CarStateExt:
          tq_frames = cp.vl_all["TCU_DCT13"].get("Clutch_Driving_Tq", []) if "TCU_DCT13" in cp.vl_all else []
          tq = float(tq_frames[-1]) if tq_frames else None
          self.fca11_clutch_tq_nm = tq if (tq is not None and -100.0 <= tq <= 100.0) else None
@@ -83,7 +83,7 @@ index 6352b995f9..0f9f6b9c09 100644
        # factory cruise. The factory cruise can only engage while its MAIN is armed (EMS16 CRUISE_LAMP_M; off at every
 diff --git a/opendbc/sunnypilot/car/hyundai/cruise_delivery.py b/opendbc/sunnypilot/car/hyundai/cruise_delivery.py
 new file mode 100644
-index 0000000000..a4e9f30ed7
+index 0000000000000000000000000000000000000000..a4e9f30ed785dfe51df79d1b57b21188861328e8
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/cruise_delivery.py
 @@ -0,0 +1,181 @@
@@ -269,7 +269,7 @@ index 0000000000..a4e9f30ed7
 +    return False
 +  return len(txt) <= CRUISE_DELIVERY_FILE_MAX and txt.strip() == "1"
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 017ffb0fc6..13b796c632 100644
+index 017ffb0fc64cdf52163f1a1c92d239cb687abe0f..13b796c632881a703e00e03bbea5462dd9fd26d8 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -30,6 +30,8 @@ from opendbc.car.can_definitions import CanData
@@ -372,7 +372,7 @@ index 017ffb0fc6..13b796c632 100644
          self.gas = self._gas_law
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_cruise_delivery_map.py b/opendbc/sunnypilot/car/hyundai/tests/test_cruise_delivery_map.py
 new file mode 100644
-index 0000000000..5509d65154
+index 0000000000000000000000000000000000000000..0c075c4a267d69b0f04522e3a7e5003b6e42c12a
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_cruise_delivery_map.py
 @@ -0,0 +1,699 @@
@@ -865,14 +865,14 @@ index 0000000000..5509d65154
 +
 +  @pytest.mark.parametrize("flag", [False, True])
 +  def test_update_reads_rpm_only_with_the_lane_on(self, flag):
-+    # through CarStateExt.update itself (the per-frame entry): a valid TCU_DCT13 rpm on the bus is read with the lane's
++    # through CarStateExt.update_ext itself (the per-frame entry): a valid TCU_DCT13 rpm on the bus is read with the lane's
 +    # flag ON and never with it OFF (the OFF car layer must not even parse the gear term's input)
 +    cp_sp = structs.CarParamsSP()
 +    cp_sp.enableGasInterceptor = True
 +    cp_sp.cruiseDeliveryMap = flag
 +    ext = CarStateExt(structs.CarParams(), cp_sp)
 +    p = _AnyParser({"TCU_DCT13": {"Cluster_Engine_RPM": [2000.]}})
-+    ext.update(structs.CarState(), structs.CarStateSP(), collections.defaultdict(lambda: p), 1.0)
++    ext.update_ext(structs.CarState(), structs.CarStateSP(), collections.defaultdict(lambda: p), 1.0)
 +    assert ext.engine_rpm == (2000. if flag else None)
 +
 +
@@ -1076,18 +1076,18 @@ index 0000000000..5509d65154
 +    cp.vl_all["TCU_DCT13"]["Cluster_Engine_RPM"] = [rpm]
 +    assert ext.update_engine_rpm(cp) == (rpm if ok else None)
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index bdd2b70807..25de3ab5e4 100644
+index b1db7b1377cb261a8294fef957bb615f814f665e..273dbe271c704c9c29bb114d9f1804e35fe351c0 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
-@@ -21,6 +21,7 @@ from opendbc.car.subaru.values import SubaruFlags
- from opendbc.car.toyota.values import ToyotaFlags
+@@ -20,6 +20,7 @@ from opendbc.car.hyundai.values import HyundaiFlags
+ from opendbc.car.subaru.values import SubaruFlags
+ from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
  from opendbc.car.volkswagen.values import VolkswagenFlags
- from opendbc.car.toyota.values import ToyotaSafetyFlags
 +from opendbc.sunnypilot.car.hyundai.cruise_delivery import cruise_delivery_switch
  from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
  from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
  from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP, HYUNDAI_FCA11_PEDAL_GUARD_GRACE, \
-@@ -233,6 +234,14 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -234,6 +235,14 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # armed). Read at CarParams build time => a toggle takes effect at the NEXT ignition. OFF = byte for byte deployed.
    if _param_truthy(params_dict.get("HyundaiGasRiseLag")):
      CP_SP.gasRiseLag = True

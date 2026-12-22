@@ -1,19 +1,19 @@
 diff --git a/opendbc/can/parser.py b/opendbc/can/parser.py
-index f55d12c4e1..89f842ce58 100644
+index 15eb94edc5a7c9388821a9a9e18a3bb85e94efc2..51c4a661c6b96071bd854f398a1bcd72cbb3b47f 100644
 --- a/opendbc/can/parser.py
 +++ b/opendbc/can/parser.py
-@@ -137,6 +137,10 @@ class CANParser:
-     self.can_invalid_cnt: int = CAN_INVALID_CNT
+@@ -144,6 +144,10 @@ class CANParser:
      self.last_nonempty_nanos: int = 0
      self._last_update_nanos: int = 0
+     self._last_invalid_log_nanos: int | None = None
 +    # fork: opt-in raw-frame capture (hyundai FCA11 long braking mirrors the camera's 0x38D byte-for-byte, so the
 +    # car layer needs the raw bytes, not just the decoded signals). Empty = no cost in the hot loop.
 +    self.capture_addrs: set[int] = set()
 +    self.captured: dict[int, tuple[int, bytes]] = {}
  
-   def _add_message(self, name_or_addr: str | int, freq: int | None = None) -> None:
+   def _add_message(self, name_or_addr: str | int, freq: float | None = None) -> None:
      if isinstance(name_or_addr, numbers.Number):
-@@ -215,6 +219,9 @@ class CANParser:
+@@ -231,6 +235,9 @@ class CANParser:
          if src != self.bus:
            continue
          bus_empty = False
@@ -24,7 +24,7 @@ index f55d12c4e1..89f842ce58 100644
          if state is None or len(dat) > 64:
            continue
 diff --git a/opendbc/car/hyundai/carcontroller.py b/opendbc/car/hyundai/carcontroller.py
-index 54b3d91e68..981a30b1cd 100644
+index 8a34e062323d06ae6eefcfb13daade7bea0bb413..486a40d8baf531ba34179f6510ed0da67a9cfb07 100644
 --- a/opendbc/car/hyundai/carcontroller.py
 +++ b/opendbc/car/hyundai/carcontroller.py
 @@ -10,6 +10,7 @@ from opendbc.car.interfaces import CarControllerBase
@@ -93,7 +93,7 @@ index 54b3d91e68..981a30b1cd 100644
 +      CS.pedal_long_engaged = CC.enabled
 +
      # Intelligent Cruise Button Management
-     can_sends.extend(IntelligentCruiseButtonManagementInterface.update(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame, self.CAN))
+     can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame, self.CAN))
  
 @@ -164,6 +184,9 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
                                                self.lkas_icon))
@@ -129,7 +129,7 @@ index 54b3d91e68..981a30b1cd 100644
  
      return can_sends
 diff --git a/opendbc/car/hyundai/carstate.py b/opendbc/car/hyundai/carstate.py
-index ed76996cd3..bbfc0f4a5e 100644
+index 3758d672c36dce457cb7fab84e5e6b9d600c3dbe..64c4ec62a85d82dcfb9ad68935a183481c29513f 100644
 --- a/opendbc/car/hyundai/carstate.py
 +++ b/opendbc/car/hyundai/carstate.py
 @@ -10,7 +10,10 @@ from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarContr
@@ -204,7 +204,7 @@ index ed76996cd3..bbfc0f4a5e 100644
 +      parsers[Bus.cam].capture_addrs.add(FCA11_ADDR)
 +    return parsers
 diff --git a/opendbc/car/hyundai/interface.py b/opendbc/car/hyundai/interface.py
-index a0dd8e2747..9a15a37700 100644
+index 03e0515515986bb67f7513c5d5a1a24a561677c4..02a38ae33f320de5a5985119b4c41fe00db94d3d 100644
 --- a/opendbc/car/hyundai/interface.py
 +++ b/opendbc/car/hyundai/interface.py
 @@ -2,13 +2,14 @@ from opendbc.car import Bus, get_safety_config, structs, uds
@@ -245,7 +245,7 @@ index a0dd8e2747..9a15a37700 100644
    @staticmethod
    def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
      ret.brand = "hyundai"
-@@ -226,6 +242,22 @@ class CarInterface(CarInterfaceBase):
+@@ -232,6 +248,22 @@ class CarInterface(CarInterfaceBase):
        stock_cp.pcmCruise = True
        ret.safetyParam |= HyundaiSafetyFlagsSP.NON_SCC
  
@@ -268,7 +268,7 @@ index a0dd8e2747..9a15a37700 100644
      # untested non-SCC platforms, need user validations
      if stock_cp.carFingerprint in (CAR.HYUNDAI_BAYON_1ST_GEN_NON_SCC, CAR.KIA_FORTE_2021_NON_SCC,
                                     CAR.KIA_SELTOS_2023_NON_SCC, CAR.GENESIS_G70_2021_NON_SCC):
-@@ -248,8 +280,9 @@ class CarInterface(CarInterfaceBase):
+@@ -254,8 +286,9 @@ class CarInterface(CarInterfaceBase):
      if communication_control is None:
        communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, 0x80 | uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX, uds.MESSAGE_TYPE.NORMAL])
  
@@ -281,7 +281,7 @@ index a0dd8e2747..9a15a37700 100644
        if CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG.value:
          addr, bus = 0x730, CanBus(CP).ECAN
 diff --git a/opendbc/car/hyundai/values.py b/opendbc/car/hyundai/values.py
-index a68e66ecbb..ecf223e380 100644
+index 01c7c62351b7f103345b7d7bd92bd3bd11fff7ff..e490c5d9407bf167f1d87fcde76d0e4bd912316c 100644
 --- a/opendbc/car/hyundai/values.py
 +++ b/opendbc/car/hyundai/values.py
 @@ -56,6 +56,13 @@ class CarControllerParams:
@@ -299,11 +299,11 @@ index a68e66ecbb..ecf223e380 100644
  class HyundaiSafetyFlags(IntFlag):
    EV_GAS = 1
 diff --git a/opendbc/car/interfaces.py b/opendbc/car/interfaces.py
-index 30b7253718..6144cd8e1f 100644
+index 35591eb3fac7fcdfa0add49e872921fb93ecf993..18af6ce838ac7e8857519adacf4bb0c616318b5e 100644
 --- a/opendbc/car/interfaces.py
 +++ b/opendbc/car/interfaces.py
-@@ -96,6 +96,33 @@ class RadarInterfaceBase(ABC):
-     return None
+@@ -111,6 +111,33 @@ class RadarInterfaceBase(ABC):
+     raise NotImplementedError
  
  
 +def collect_fca11_echoes(can_packets) -> list[tuple[int, bytes]]:
@@ -336,7 +336,7 @@ index 30b7253718..6144cd8e1f 100644
  class CarInterfaceBase(ABC, CarInterfaceBaseSP):
    CarState: type['CarStateBase']
    CarController: type['CarControllerBase']
-@@ -259,6 +286,12 @@ class CarInterfaceBase(ABC, CarInterfaceBaseSP):
+@@ -274,6 +301,12 @@ class CarInterfaceBase(ABC, CarInterfaceBaseSP):
      tune.torque.steeringAngleDeadzoneDeg = steering_angle_deadzone_deg
  
    def update(self, can_packets: list[tuple[int, list[CanData]]]) -> tuple[structs.CarState, structs.CarStateSP]:
@@ -350,7 +350,7 @@ index 30b7253718..6144cd8e1f 100644
      for cp in self.can_parsers.values():
        if cp is not None:
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index 61657042be..4cef9effd5 100644
+index 9ab4b699db0339161cb583ec3b8acb286d290fb4..f7cfcbfd6f27156a02d9cee7c359ce46bf92d8cc 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -62,6 +62,15 @@ class CarParamsSP:
@@ -421,7 +421,7 @@ index 61657042be..4cef9effd5 100644
 +  nModeELSD: int = auto_field()         # 0 Normal / 1 Sport / 2 Sport+
 +  nModeSteering: int = auto_field()     # 0 Comfort / 1 Normal / 2 Sport
 diff --git a/opendbc/dbc/generator/hyundai/hyundai_can.dbc b/opendbc/dbc/generator/hyundai/hyundai_can.dbc
-index b147f22f0c..b9f35ffba6 100644
+index 067dacd28cbf284771e9fe1ef6afe3db2455dbf5..db1fe1123e3b4c4c2bb4716793ae08d8b8ad1c1b 100644
 --- a/opendbc/dbc/generator/hyundai/hyundai_can.dbc
 +++ b/opendbc/dbc/generator/hyundai/hyundai_can.dbc
 @@ -1370,10 +1370,12 @@ BO_ 1292 CLU13: 8 CLU
@@ -437,7 +437,7 @@ index b147f22f0c..b9f35ffba6 100644
   SG_ CF_Clu_IsaMainSW : 43|1@1+ (1.0,0.0) [0.0|1.0] ""  EMS
   SG_ CF_Clu_LdwsLkasSW : 56|1@1+ (1.0,0.0) [0.0|1.0] ""  LDWS_LKAS
   SG_ CF_Clu_AltLStatus : 59|1@1+ (1.0,0.0) [0.0|1.0] ""  BCM,DATC,EMS
-@@ -1673,15 +1675,47 @@ BO_ 683 ESCC: 8 XXX
+@@ -1676,6 +1678,34 @@ BO_ 683 ESCC: 8 XXX
   SG_ ACC_ObjDist : 33|11@1+ (0.1,0) [0|204.7] "m" ABS,ESC
   SG_ CR_VSM_DecCmd_FCA11 : 56|8@1+ (0.01,0) [0|2.55] "g" ESC
  
@@ -472,9 +472,10 @@ index b147f22f0c..b9f35ffba6 100644
  CM_ "BO_ E_EMS11: All (plug-in) hybrids use this gas signal: CR_Vcu_AccPedDep_Pos, and all EVs use the Accel_Pedal_Pos signal. See hyundai/values.py for a specific car list";
  CM_ 145 "Contains signal with accelerator pedal press. Used by fuel cell hydrogen-powered (FCEV) cars such as the 2021 Hyundai Nexo.";
  CM_ 512 "Contains signal with gear shifter. Used by fuel cell hydrogen-powered (FCEV) cars such as the 2021 Hyundai Nexo.";
- CM_ SG_ 871 CF_Lvr_IsgState "Idle Stop and Go";
- CM_ SG_ 1056 SCCInfoDisplay "Goes to 1 for a second while transitioning from Cruise Control to No Message";
- CM_ SG_ 1348 SpeedLim_Nav_Clu "Speed limit displayed on Nav, Cluster and HUD";
+@@ -1685,9 +1715,13 @@ CM_ SG_ 1348 SpeedLim_Nav_Clu "Speed limit displayed on Nav, Cluster and HUD";
+ CM_ SG_ 882 EV_MOTOR_TORQUE "EV Drive motor torque, negative when regen braking, falls to zero or pos when friction only is braking. Raw units. Hybrids use these bits for SLC_SET_SPEED";
+ CM_ SG_ 1426 EV_MOTOR_POWER "EV Drive motor power, negative when regen braking. Matches the Drivetrain kW on the infotainment's Electricity Use page, scale provisional";
+ CM_ SG_ 1429 EV_BATTERY_POWER "EV Battery power, negative when regen is charging it. Raw units";
 +CM_ SG_ 1292 CF_Clu_DriveMode "Current drive mode: 1 Normal, 2 Eco, 3 Sport, 6 N Custom, 7 N. Bits 44-47 were undefined; decode from route 00000147 (car-features/0x4a0-decode.md).";
 +CM_ SG_ 1292 CF_Clu_EcoDriveInf "On CN7 (Elantra N) this low nibble carries the N Custom slot (0 not N Custom, 1 slot 1, 2 slot 2) when CF_Clu_DriveMode=6.";
 +CM_ SG_ 897 CF_Mdps_CurrMode "MDPS steering mode: 0 Normal, 1 Sport, 3 N. Corroborates the CLU13 drive mode; NOT an alive counter (that is CF_Mdps_AliveCnt).";
@@ -485,7 +486,7 @@ index b147f22f0c..b9f35ffba6 100644
  VAL_ 871 CF_Lvr_IsgState 0 "enabled" 1 "activated" 2 "unknown" 3 "disabled";
  VAL_ 871 CF_Lvr_Gear 12 "T" 4 "S" 5 "D" 8 "S" 6 "N" 7 "R" 0 "P";
  VAL_ 882 Elect_Gear_Shifter 4 "S" 5 "D" 8 "S" 6 "N" 7 "R" 0 "P";
-@@ -1696,3 +1730,31 @@ VAL_ 1157 LFA_SysWarning 0 "no_message" 1 "switching_to_hda" 2 "switching_to_scc
+@@ -1702,3 +1736,31 @@ VAL_ 1157 LFA_SysWarning 0 "no_message" 1 "switching_to_hda" 2 "switching_to_scc
  VAL_ 1157 LFA_Icon_State 0 "no_wheel" 1 "white_wheel" 2 "green_wheel" 3 "green_wheel_blink";
  VAL_ 1157 HDA_SysWarning 0 "no_message" 1 "driving_convenience_systems_cancelled" 2 "highway_drive_assist_system_cancelled";
  VAL_ 1322 CF_Clu_Gear 1 "P" 2 "R" 4 "N" 8 "D";
@@ -518,10 +519,10 @@ index b147f22f0c..b9f35ffba6 100644
 +VAL_ 1184 NMode_eLSD 0 "Normal" 1 "Sport" 2 "Sport+" 3 "unset/default";
 +VAL_ 1184 NMode_Steering 0 "Comfort" 1 "Normal" 2 "Sport" 3 "unset/default";
 diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
-index 51a21abe25..cbff8c9648 100644
+index 59ba3a96c38460a699ca310f4e3fd79e72e9025b..2333965f74400127f9c41b69328521fa9c662afd 100644
 --- a/opendbc/safety/modes/hyundai.h
 +++ b/opendbc/safety/modes/hyundai.h
-@@ -64,52 +64,803 @@ const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
+@@ -72,50 +72,801 @@ static const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
  #define HYUNDAI_NON_SCC_EV_ADDR_CHECK \
    {.msg = {{0x592U, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
  
@@ -540,8 +541,6 @@ index 51a21abe25..cbff8c9648 100644
  static const CanMsg HYUNDAI_TX_MSGS[] = {
    HYUNDAI_COMMON_TX_MSGS(0)
  };
- 
- static bool hyundai_legacy = false;
  
 +// Must equal HYUNDAI_GAS_INTERCEPTOR_THRESHOLD in opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +// (a unit test enforces this). Raw GAS_SENSOR units = average of the pedal's two 12-bit ADC tracks of the DRIVER's pedal.
@@ -1340,7 +1339,7 @@ index 51a21abe25..cbff8c9648 100644
      // count the bits
      for (int i = 0; i < 8; i++) {
        uint8_t b = msg->data[i];
-@@ -127,11 +878,11 @@ static uint32_t hyundai_compute_checksum(const CANPacket_t *msg) {
+@@ -130,11 +881,11 @@ static uint32_t hyundai_compute_checksum(const CANPacket_t *msg) {
      // sum of nibbles
      for (int i = 0; i < 8; i++) {
        if ((msg->addr == 0x394U) && (i == 7)) {
@@ -1354,57 +1353,54 @@ index 51a21abe25..cbff8c9648 100644
        }
        chksum += (b % 16U) + (b / 16U);
      }
-@@ -142,75 +893,137 @@ static uint32_t hyundai_compute_checksum(const CANPacket_t *msg) {
+@@ -145,75 +896,137 @@ static uint32_t hyundai_compute_checksum(const CANPacket_t *msg) {
  }
  
  static void hyundai_rx_hook(const CANPacket_t *msg) {
 +
    // SCC12 is on bus 2 for camera-based SCC cars, bus 0 on all others
--  if (msg_matches(msg, 0x421U, hyundai_camera_scc ? 2U : 0U)) {
+-  if (!safety_setup.hyundai_longitudinal && msg_matches(msg, 0x421U, safety_setup.hyundai_camera_scc ? 2U : 0U)) {
 -    // 2 bits: 13-14
--    int cruise_engaged = (GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U;
+-    bool cruise_engaged = ((GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U) != 0U;
 -    hyundai_common_cruise_state_check(cruise_engaged);
-+  if (msg->addr == 0x421U) {
-+    if (((msg->bus == 0U) && !hyundai_camera_scc) || ((msg->bus == 2U) && hyundai_camera_scc)) {
++  if (!safety_setup.hyundai_longitudinal && (msg->addr == 0x421U)) {
++    if (((msg->bus == 0U) && !safety_setup.hyundai_camera_scc) || ((msg->bus == 2U) && safety_setup.hyundai_camera_scc)) {
 +      // 2 bits: 13-14
-+      int cruise_engaged = (GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U;
++      bool cruise_engaged = ((GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U) != 0U;
 +      hyundai_common_cruise_state_check(cruise_engaged);
 +    }
    }
  
--  if (msg_matches(msg, 0x420U, hyundai_camera_scc ? 2U : 0U)) {
--    if (!hyundai_longitudinal) {
--      acc_main_on = GET_BIT(msg, 0U);
-+  if (msg->addr == 0x420U) {
-+    if (((msg->bus == 0U) && !hyundai_camera_scc) || ((msg->bus == 2U) && hyundai_camera_scc)) {
-+      if (!hyundai_longitudinal) {
-+        acc_main_on = GET_BIT(msg, 0U);
-+      }
-     }
+-  if (!safety_setup.hyundai_longitudinal && msg_matches(msg, 0x420U, safety_setup.hyundai_camera_scc ? 2U : 0U)) {
+-    safety.acc_main_on = GET_BIT(msg, 0U);
++  if (!safety_setup.hyundai_longitudinal && (msg->addr == 0x420U)) {
++    if (((msg->bus == 0U) && !safety_setup.hyundai_camera_scc) || ((msg->bus == 2U) && safety_setup.hyundai_camera_scc)) {
++      safety.acc_main_on = GET_BIT(msg, 0U);
++    }
    }
  
 -  if (msg_matches(msg, 0x251U, 0U)) {
--    int torque_driver_new = (GET_BYTES_LE(msg, 0, 2) & 0x7ffU) - 1024U;
+-    int torque_driver_new = from_offset(GET_BYTES_LE(msg, 0, 2) & 0x7ffU, 1024);
 -    // update array of samples
--    update_sample(&torque_driver, torque_driver_new);
+-    update_sample(&safety.torque_driver, torque_driver_new);
 -  }
 +  if (msg->bus == 0U) {
 +    if (msg->addr == 0x251U) {
-+      int torque_driver_new = (GET_BYTES_LE(msg, 0, 2) & 0x7ffU) - 1024U;
++      int torque_driver_new = from_offset(GET_BYTES_LE(msg, 0, 2) & 0x7ffU, 1024);
 +      // update array of samples
-+      update_sample(&torque_driver, torque_driver_new);
++      update_sample(&safety.torque_driver, torque_driver_new);
 +    }
  
 -  if (msg_matches(msg, 0x391U, 0U)) {
--    mads_button_press = GET_BIT(msg, 4U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+-    safety.mads_button_press = GET_BIT(msg, 4U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
 -  }
 +    if (msg->addr == 0x391U) {
-+      mads_button_press = GET_BIT(msg, 4U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
++      safety.mads_button_press = GET_BIT(msg, 4U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
 +    }
  
 -  // ACC steering wheel buttons
 -  if (msg_matches(msg, 0x4F1U, 0U)) {
--    int cruise_button = msg->data[0] & 0x7U;
+-    uint8_t cruise_button = msg->data[0] & 0x7U;
 -    bool main_button = GET_BIT(msg, 3U);
 -    hyundai_common_cruise_buttons_check(cruise_button, main_button);
 -  }
@@ -1414,31 +1410,34 @@ index 51a21abe25..cbff8c9648 100644
 +        // timed factory-cruise cancel: the bus is idle right after this cluster frame (hyundai_common.h)
 +        hyundai_fc_cancel_cluster_frame(msg);
 +      }
-+      int cruise_button = msg->data[0] & 0x7U;
++      uint8_t cruise_button = msg->data[0] & 0x7U;
 +      bool main_button = GET_BIT(msg, 3U);
 +      hyundai_common_cruise_buttons_check(cruise_button, main_button);
 +    }
  
 -  // gas press, different for EV, hybrid, and ICE models
--  if (msg_matches(msg, 0x371U, 0U) && hyundai_ev_gas_signal) {
--    gas_pressed = (((msg->data[4] & 0x7FU) << 1) | (msg->data[3] >> 7)) != 0U;
--  } else if (msg_matches(msg, 0x371U, 0U) && hyundai_hybrid_gas_signal) {
--    gas_pressed = msg->data[7] != 0U;
--  } else if (msg_matches(msg, 0x91U, 0U) && hyundai_fcev_gas_signal) {
--    gas_pressed = msg->data[6] != 0U;
--  } else if (msg_matches(msg, 0x260U, 0U) && !hyundai_ev_gas_signal && !hyundai_hybrid_gas_signal) {
--    gas_pressed = (msg->data[7] >> 6) != 0U;
+-  if (msg_matches(msg, 0x371U, 0U) && safety_setup.hyundai_ev_gas_signal) {
+-    // Accel_Pedal_Pos: bit 7 of byte 3 and bits 0-6 of byte 4
+-    safety.gas_pressed = ((msg->data[3] >> 7) | (msg->data[4] & 0x7FU)) != 0U;
+-  } else if (msg_matches(msg, 0x371U, 0U) && safety_setup.hyundai_hybrid_gas_signal) {
+-    safety.gas_pressed = msg->data[7] != 0U;
+-  } else if (safety_setup.hyundai_fcev_gas_signal && msg_matches(msg, 0x91U, 0U)) {
+-    safety.gas_pressed = msg->data[6] != 0U;
+-  } else if (msg_matches(msg, 0x260U, 0U) && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
+-    safety.gas_pressed = (msg->data[7] >> 6) != 0U;
 -  } else {
+-    // not a gas message for this platform
 -  }
 +    // gas press, different for EV, hybrid, and ICE models
-+    if ((msg->addr == 0x371U) && hyundai_ev_gas_signal) {
-+      gas_pressed = (((msg->data[4] & 0x7FU) << 1) | (msg->data[3] >> 7)) != 0U;
-+    } else if ((msg->addr == 0x371U) && hyundai_hybrid_gas_signal) {
-+      gas_pressed = msg->data[7] != 0U;
-+    } else if ((msg->addr == 0x91U) && hyundai_fcev_gas_signal) {
-+      gas_pressed = msg->data[6] != 0U;
-+    } else if ((msg->addr == 0x260U) && !hyundai_ev_gas_signal && !hyundai_hybrid_gas_signal && !hyundai_gas_interceptor) {
-+      gas_pressed = (msg->data[7] >> 6) != 0U;
++    if ((msg->addr == 0x371U) && safety_setup.hyundai_ev_gas_signal) {
++      // Accel_Pedal_Pos: bit 7 of byte 3 and bits 0-6 of byte 4
++      safety.gas_pressed = ((msg->data[3] >> 7) | (msg->data[4] & 0x7FU)) != 0U;
++    } else if ((msg->addr == 0x371U) && safety_setup.hyundai_hybrid_gas_signal) {
++      safety.gas_pressed = msg->data[7] != 0U;
++    } else if (safety_setup.hyundai_fcev_gas_signal && (msg->addr == 0x91U)) {
++      safety.gas_pressed = msg->data[6] != 0U;
++    } else if ((msg->addr == 0x260U) && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal && !hyundai_gas_interceptor) {
++      safety.gas_pressed = (msg->data[7] >> 6) != 0U;
 +    } else if (hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_sensor_addr())) {
 +      // gas interceptor replaces EMS16 CF_Ems_AclAct as the gas source: the pedal sits between the driver's pedal and the
 +      // ECU, so the ECU's view of the pedal (EMS16) includes openpilot's command, while 0x201 is the driver's input only.
@@ -1459,37 +1458,38 @@ index 51a21abe25..cbff8c9648 100644
 +      uint8_t pedal_state = (uint8_t)((msg->data[4] >> 4) & 0xFU);
 +      hyundai_interceptor_pedal_fault = (pedal_state != 0U) && (pedal_state != 4U) && (pedal_state != 5U);
 +    } else {
-+    }
-+
-+    // sample wheel speed, averaging opposite corners
-+    if (msg->addr == 0x386U) {
-+      uint32_t front_left_speed = GET_BYTES_LE(msg, 0, 2) & 0x3FFFU;
-+      uint32_t rear_right_speed = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
-+      vehicle_moving = (front_left_speed > HYUNDAI_STANDSTILL_THRSLD) || (rear_right_speed > HYUNDAI_STANDSTILL_THRSLD);
++      // not a gas message for this platform
 +    }
  
 -  // sample wheel speed, averaging opposite corners
 -  if (msg_matches(msg, 0x386U, 0U)) {
 -    uint32_t front_left_speed = GET_BYTES_LE(msg, 0, 2) & 0x3FFFU;
 -    uint32_t rear_right_speed = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
--    vehicle_moving = (front_left_speed > HYUNDAI_STANDSTILL_THRSLD) || (rear_right_speed > HYUNDAI_STANDSTILL_THRSLD);
+-    safety.vehicle_moving = (front_left_speed > HYUNDAI_STANDSTILL_THRSLD) || (rear_right_speed > HYUNDAI_STANDSTILL_THRSLD);
++    // sample wheel speed, averaging opposite corners
++    if (msg->addr == 0x386U) {
++      uint32_t front_left_speed = GET_BYTES_LE(msg, 0, 2) & 0x3FFFU;
++      uint32_t rear_right_speed = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
++      safety.vehicle_moving = (front_left_speed > HYUNDAI_STANDSTILL_THRSLD) || (rear_right_speed > HYUNDAI_STANDSTILL_THRSLD);
++    }
++
 +    if (msg->addr == 0x394U) {
-+      brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
++      safety.brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
 +    }
 +
 +    if (msg->addr == 0x592U) {
-+      acc_main_on = GET_BIT(msg, 34U);
++      safety.acc_main_on = GET_BIT(msg, 34U);
 +      bool cruise_engaged = GET_BIT(msg, 35U);
 +      hyundai_common_cruise_state_check(cruise_engaged);
 +    }
 +
 +    if (msg->addr == 0x595U) {
-+      acc_main_on = GET_BIT(msg, 50U);
++      safety.acc_main_on = GET_BIT(msg, 50U);
 +      bool cruise_engaged = GET_BIT(msg, 51U);
 +      hyundai_common_cruise_state_check(cruise_engaged);
 +    }
 +
-+    if ((msg->addr == 0x260U) && hyundai_non_scc && !hyundai_ev_gas_signal && !hyundai_hybrid_gas_signal) {
++    if ((msg->addr == 0x260U) && safety_setup.hyundai_non_scc && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
 +      if (hyundai_gas_interceptor) {
 +        // CRUISE_LAMP_M = factory cruise MAIN armed. Pedal-long does not use it as its main switch. Instead it is a
 +        // lockout: the factory cruise can only engage while armed. openpilot itself never sends CLU11 in this mode.
@@ -1505,7 +1505,7 @@ index 51a21abe25..cbff8c9648 100644
 +        // edges (lateral request / exit) agree between panda and openpilot. Arming MAIN never affects lateral.
 +        acc_main_on = true;
 +      } else {
-+        acc_main_on = GET_BIT(msg, 25U);
++        safety.acc_main_on = GET_BIT(msg, 25U);
 +      }
 +      bool cruise_engaged = GET_BIT(msg, 26U);
 +      hyundai_common_cruise_state_check(cruise_engaged);
@@ -1513,13 +1513,13 @@ index 51a21abe25..cbff8c9648 100644
    }
  
 -  if (msg_matches(msg, 0x394U, 0U)) {
--    brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
+-    safety.brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
 +  if (hyundai_gas_interceptor) {
 +    hyundai_gas_interceptor_pedal_check();
    }
  
 -  if (msg_matches(msg, 0x592U, 0U)) {
--    acc_main_on = GET_BIT(msg, 34U);
+-    safety.acc_main_on = GET_BIT(msg, 34U);
 -    bool cruise_engaged = GET_BIT(msg, 35U);
 -    hyundai_common_cruise_state_check(cruise_engaged);
 +  if (hyundai_fca11_rolling_test) {
@@ -1527,15 +1527,15 @@ index 51a21abe25..cbff8c9648 100644
    }
  
 -  if (msg_matches(msg, 0x595U, 0U)) {
--    acc_main_on = GET_BIT(msg, 50U);
+-    safety.acc_main_on = GET_BIT(msg, 50U);
 -    bool cruise_engaged = GET_BIT(msg, 51U);
 -    hyundai_common_cruise_state_check(cruise_engaged);
 +  if (hyundai_fca11_long) {
 +    hyundai_fca11_long_rx(msg);
    }
  
--  if (msg_matches(msg, 0x260U, 0U) && hyundai_non_scc && !hyundai_ev_gas_signal && !hyundai_hybrid_gas_signal) {
--    acc_main_on = GET_BIT(msg, 25U);
+-  if (msg_matches(msg, 0x260U, 0U) && safety_setup.hyundai_non_scc && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
+-    safety.acc_main_on = GET_BIT(msg, 25U);
 -    bool cruise_engaged = GET_BIT(msg, 26U);
 -    hyundai_common_cruise_state_check(cruise_engaged);
 +  if (hyundai_lkas_park_test) {
@@ -1543,7 +1543,7 @@ index 51a21abe25..cbff8c9648 100644
    }
  
    hyundai_common_reset_acc_main_on_mismatches();
-@@ -220,17 +1033,153 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+@@ -223,17 +1036,153 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
    const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS = HYUNDAI_LIMITS(384, 3, 7);
    const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT = HYUNDAI_LIMITS(270, 2, 3);
    const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT_2 = HYUNDAI_LIMITS(170, 2, 3);
@@ -1566,11 +1566,11 @@ index 51a21abe25..cbff8c9648 100644
 +
    // FCA11: Block any potential actuation
    if (msg->addr == 0x38DU) {
-     int CR_VSM_DecCmd = msg->data[1];
+     uint8_t CR_VSM_DecCmd = msg->data[1];
      bool FCA_CmdAct = GET_BIT(msg, 20U);
      bool CF_VSM_DecCmdAct = GET_BIT(msg, 31U);
  
--    if ((CR_VSM_DecCmd != 0) || FCA_CmdAct || CF_VSM_DecCmdAct) {
+-    if ((CR_VSM_DecCmd != 0U) || FCA_CmdAct || CF_VSM_DecCmdAct) {
 -      tx = false;
 +    if (hyundai_fca11_long) {
 +      // PRODUCTION FCA11 long braking (bit 256, on top of the gas interceptor). Openpilot is ENGAGED: every frame
@@ -1645,7 +1645,7 @@ index 51a21abe25..cbff8c9648 100644
 +        tx = false;
 +      }
 +    } else if (!hyundai_fca11_brake_test) {
-+      if ((CR_VSM_DecCmd != 0) || FCA_CmdAct || CF_VSM_DecCmdAct) {
++      if ((CR_VSM_DecCmd != 0U) || FCA_CmdAct || CF_VSM_DecCmdAct) {
 +        tx = false;
 +      }
 +    } else {
@@ -1700,15 +1700,15 @@ index 51a21abe25..cbff8c9648 100644
    }
  
 @@ -268,22 +1217,55 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
-     int desired_torque = ((GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7ffU) - 1024U;
+     int desired_torque = from_offset((GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7ffU, 1024);
      bool steer_req = GET_BIT(msg, 27U);
  
 +    const bool cn7_ramp = hyundai_cn7_steer_ramp && hyundai_non_scc;
-     const TorqueSteeringLimits limits = hyundai_alt_limits_2 ? HYUNDAI_STEERING_LIMITS_ALT_2 :
--                                        hyundai_alt_limits ? HYUNDAI_STEERING_LIMITS_ALT : HYUNDAI_STEERING_LIMITS;
+     const TorqueSteeringLimits limits = safety_setup.hyundai_alt_limits_2 ? HYUNDAI_STEERING_LIMITS_ALT_2 :
+-                                        safety_setup.hyundai_alt_limits ? HYUNDAI_STEERING_LIMITS_ALT : HYUNDAI_STEERING_LIMITS;
 -
 -    if (steer_torque_cmd_checks(desired_torque, steer_req, limits)) {
-+                                        hyundai_alt_limits ? HYUNDAI_STEERING_LIMITS_ALT :
++                                        safety_setup.hyundai_alt_limits ? HYUNDAI_STEERING_LIMITS_ALT :
 +                                        cn7_ramp ? HYUNDAI_STEERING_LIMITS_CN7_RAMP : HYUNDAI_STEERING_LIMITS;
 +
 +    if (hyundai_lkas_park_test) {
@@ -1733,14 +1733,14 @@ index 51a21abe25..cbff8c9648 100644
 +  // dialect's command id is in the TX allowlist; the other one is already rejected before this hook.
 +  if (hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_command_addr())) {
 +    if (longitudinal_interceptor_checks(msg)) {
-+      tx = false;
-+    }
+       tx = false;
+     }
 +    // magnitude: either track above the openpilot cap is never allowed (a zero / clear frame is always within it)
 +    uint16_t gas_a = (uint16_t)((uint16_t)msg->data[0] << 8U) | (uint16_t)msg->data[1];
 +    uint16_t gas_b = (uint16_t)((uint16_t)msg->data[2] << 8U) | (uint16_t)msg->data[3];
 +    if ((gas_a > HYUNDAI_GAS_INTERCEPTOR_MAX_GAS_A) || (gas_b > HYUNDAI_GAS_INTERCEPTOR_MAX_GAS_B)) {
-       tx = false;
-     }
++      tx = false;
++    }
 +    // 0038 throttle exclusivity (FCA11 long only): while the host is commanding ACTUATING brake fields, strip
 +    // throttle pass-through for this frame. A non-zero GAS_COMMAND within the brake window is refused; a zero
 +    // (clear) frame is always accepted, and this clause never touches 0x38D - so braking authority is UNCHANGED, it
@@ -1756,8 +1756,8 @@ index 51a21abe25..cbff8c9648 100644
    // BUTTONS: used for resume spamming and cruise cancellation
 +  // (gas interceptor: CLU11 is not in the TX allowlist at all, so openpilot/USB can never send one; the only CLU11 in
 +  // this mode is panda's own timed CANCEL, built and policed in hyundai_common.h, which does not pass through here)
-   if ((msg->addr == 0x4F1U) && !hyundai_longitudinal) {
-     int button = msg->data[0] & 0x7U;
+   if ((msg->addr == 0x4F1U) && !safety_setup.hyundai_longitudinal) {
+     uint8_t button = msg->data[0] & 0x7U;
  
 @@ -301,9 +1283,9 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
  static safety_config hyundai_init(uint16_t param) {
@@ -1842,22 +1842,22 @@ index 51a21abe25..cbff8c9648 100644
 +  };
 +
    hyundai_common_init(param);
-   hyundai_legacy = false;
+   safety_setup.hyundai_legacy = false;
 +  hyundai_fca11_rolling_reset();
 +  hyundai_fca11_long_reset();
 +  hyundai_lkas_park_reset();
  
    safety_config ret;
-   if (hyundai_longitudinal) {
-@@ -364,6 +1414,7 @@ static safety_config hyundai_init(uint16_t param) {
+   if (safety_setup.hyundai_longitudinal) {
+@@ -368,6 +1418,7 @@ static safety_config hyundai_init(uint16_t param) {
      } else {
        SET_TX_MSGS(HYUNDAI_LONG_TX_MSGS, ret);
      }
 +
-   } else if (hyundai_camera_scc) {
-     static RxCheck hyundai_cam_scc_rx_checks[] = {
-       HYUNDAI_COMMON_RX_CHECKS(false)
-@@ -433,8 +1484,149 @@ static safety_config hyundai_init(uint16_t param) {
+   } else if (safety_setup.hyundai_camera_scc) {
+     static const RxCheck hyundai_cam_scc_rx_checks[] = {
+       HYUNDAI_COMMON_RX_CHECKS
+@@ -448,8 +1499,149 @@ static safety_config hyundai_init(uint16_t param) {
        HYUNDAI_LDA_BUTTON_ADDR_CHECK
      };
  
@@ -1943,7 +1943,7 @@ index 51a21abe25..cbff8c9648 100644
 +    };
 +
      SET_TX_MSGS(HYUNDAI_TX_MSGS, ret);
--    if (hyundai_fcev_gas_signal) {
+-    if (safety_setup.hyundai_fcev_gas_signal) {
 +    if (hyundai_lkas_park_test) {  // hyundai_common_init: non-SCC ICE only, no longitudinal, no pedal, no FCA11 bits
 +      SET_TX_MSGS(HYUNDAI_LKAS_PARK_TX_MSGS, ret);
 +      if (hyundai_has_lda_button) {
@@ -2004,24 +2004,24 @@ index 51a21abe25..cbff8c9648 100644
 +      } else {
 +        SET_RX_CHECKS(hyundai_non_scc_interceptor_addr_checks, ret);
 +      }
-+    } else if (hyundai_fcev_gas_signal) {
-       if (hyundai_has_lda_button) {
++    } else if (safety_setup.hyundai_fcev_gas_signal) {
+       if (safety_setup.hyundai_has_lda_button) {
          SET_RX_CHECKS(hyundai_fcev_lda_button_rx_checks, ret);
        } else {
-@@ -482,6 +1674,12 @@ static safety_config hyundai_legacy_init(uint16_t param) {
+@@ -498,6 +1690,12 @@ static safety_config hyundai_legacy_init(uint16_t param) {
    hyundai_common_init(param);
-   hyundai_legacy = true;
-   hyundai_longitudinal = false;
+   safety_setup.hyundai_legacy = true;
+   safety_setup.hyundai_longitudinal = false;
 +  hyundai_gas_interceptor = false;
 +  hyundai_gas_interceptor_remapped = false;
 +  hyundai_fca11_brake_test = false;
 +  hyundai_fca11_rolling_test = false;
 +  hyundai_fca11_long = false;
 +  hyundai_lkas_park_test = false;
-   hyundai_camera_scc = false;
+   safety_setup.hyundai_camera_scc = false;
    return BUILD_SAFETY_CFG(hyundai_legacy_rx_checks, HYUNDAI_TX_MSGS);
  }
-@@ -490,6 +1688,7 @@ const safety_hooks hyundai_hooks = {
+@@ -506,6 +1704,7 @@ static const safety_hooks hyundai_hooks = {
    .init = hyundai_init,
    .rx = hyundai_rx_hook,
    .tx = hyundai_tx_hook,
@@ -2030,10 +2030,10 @@ index 51a21abe25..cbff8c9648 100644
    .get_checksum = hyundai_get_checksum,
    .compute_checksum = hyundai_compute_checksum,
 diff --git a/opendbc/safety/modes/hyundai_canfd.h b/opendbc/safety/modes/hyundai_canfd.h
-index 5e0aa1f5c2..8bea8214bc 100644
+index 1c1ebf8e91028888f8aa36ee1151e2ecb54a8bd2..e630562a070a0b9e65ed74df1f95c4033378f9b1 100644
 --- a/opendbc/safety/modes/hyundai_canfd.h
 +++ b/opendbc/safety/modes/hyundai_canfd.h
-@@ -281,6 +281,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
+@@ -280,6 +280,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
      {0x160, 0, 16, .check_relay = (longitudinal)}, /* ADRV_0x160 */ \
  
    hyundai_common_init(param);
@@ -2044,13 +2044,13 @@ index 5e0aa1f5c2..8bea8214bc 100644
 +  hyundai_fca11_long = false;  // FCA11 long braking is CAN (non-SCC ICE + pedal) only
 +  hyundai_lkas_park_test = false;  // parked LKAS11 sweep is CAN (non-SCC ICE) only
  
-   gen_crc_lookup_table_16(0x1021, hyundai_canfd_crc_lut);
-   hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
+   safety_setup.hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
+   safety_setup.hyundai_canfd_lka_steer_msg_alt = GET_FLAG(param, HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT);
 diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
-index 792014e31a..c953cbb302 100644
+index bdd8fe6b03671e5ede473f97e51cab3965efcb7b..21f69e1b337b892452fc5fd848af950a28552f76 100644
 --- a/opendbc/safety/modes/hyundai_common.h
 +++ b/opendbc/safety/modes/hyundai_common.h
-@@ -22,7 +22,18 @@ enum {
+@@ -16,9 +16,303 @@ enum {
    HYUNDAI_PARAM_SP_LONGITUDINAL_MAIN_CRUISE_TOGGLEABLE = 2,
    HYUNDAI_PARAM_SP_HAS_LDA_BUTTON = 4,
    HYUNDAI_PARAM_SP_NON_SCC = 8,
@@ -2068,11 +2068,6 @@ index 792014e31a..c953cbb302 100644
 +  // first free slot above it. Values are symbolic everywhere, so this is invisible to both car layers.
 +  HYUNDAI_PARAM_SP_CCNC = 2048,
  };
- 
- // common state
-@@ -66,6 +77,280 @@ bool hyundai_non_scc = false;
- extern bool hyundai_ccnc;
- bool hyundai_ccnc = false;
  
 +// CN7 (Elantra N, non-SCC) faster steering-torque ramp: max_rate_up 4 (default HKG 3). Same 384 max, same rate-down 7,
 +// same max_rt_delta 112 / 250 ms (4 x 25 frames = 100 < 112, so 4 is the largest rate the real-time check permits).
@@ -2348,13 +2343,6 @@ index 792014e31a..c953cbb302 100644
 +  }
 +}
 +
- static uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
- 
- static bool main_button_prev;
-@@ -73,6 +358,15 @@ static bool acc_main_on_prev;
- static bool acc_main_on_tx;
- static uint32_t acc_main_on_mismatches;
- 
 +// Gas interceptor: called on every RX message (hyundai_rx_hook), so a brake press is caught even when it falls
 +// between two CLU11 samples. Brake during a pause/resume press (or its release debounce) cancels that resume.
 +// FCA11 long (bit 256) ALSO uses this: a pedal fault means the pedal is in passthrough (driver's pedal straight
@@ -2364,30 +2352,30 @@ index 792014e31a..c953cbb302 100644
 +extern bool hyundai_interceptor_pedal_fault;
 +bool hyundai_interceptor_pedal_fault = false;
 +
- void hyundai_common_init(uint16_t param) {
+ static void hyundai_common_init(uint16_t param) {
    const uint16_t HYUNDAI_PARAM_EV_GAS = 1;
    const uint16_t HYUNDAI_PARAM_HYBRID_GAS = 2;
-@@ -94,11 +388,17 @@ void hyundai_common_init(uint16_t param) {
-   hyundai_longitudinal_main_cruise_toggleable = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_LONGITUDINAL_MAIN_CRUISE_TOGGLEABLE);
-   hyundai_has_lda_button = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_HAS_LDA_BUTTON);
-   hyundai_non_scc = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_NON_SCC);
+@@ -40,11 +334,17 @@ static void hyundai_common_init(uint16_t param) {
+   safety_setup.hyundai_longitudinal_main_cruise_toggleable = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_LONGITUDINAL_MAIN_CRUISE_TOGGLEABLE);
+   safety_setup.hyundai_has_lda_button = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_HAS_LDA_BUTTON);
+   safety_setup.hyundai_non_scc = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_NON_SCC);
 +  hyundai_cn7_steer_ramp = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_CN7_STEER_RAMP);
-   hyundai_ccnc = GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_CCNC);
+   safety_setup.hyundai_ccnc = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_CCNC);
  
-   hyundai_last_button_interaction = HYUNDAI_PREV_BUTTON_SAMPLES;
+   safety.hyundai_last_button_interaction = HYUNDAI_PREV_BUTTON_SAMPLES;
  
-   main_button_prev = false;
+   safety.hyundai_main_button_prev = false;
 +  hyundai_factory_main_on = false;
 +  hyundai_pause_armed = false;
 +  hyundai_pause_released_cnt = HYUNDAI_PAUSE_RELEASE_SAMPLES;
 +  hyundai_fc_cancel_reset();
 +  hyundai_interceptor_pedal_fault = false;
-   acc_main_on_prev = false;
-   acc_main_on_tx = false;
-   acc_main_on_mismatches = 0U;
-@@ -109,6 +409,43 @@ void hyundai_common_init(uint16_t param) {
+   safety.hyundai_acc_main_on_prev = false;
+   safety.hyundai_acc_main_on_tx = false;
+   safety.hyundai_acc_main_on_mismatches = 0U;
+@@ -55,6 +355,43 @@ static void hyundai_common_init(uint16_t param) {
  #else
-   hyundai_longitudinal = false;
+   safety_setup.hyundai_longitudinal = false;
  #endif
 +
 +  // Pedal-long and the FCA11 brake test are only defined for non-SCC ICE cars (EMS16 gas/cruise signals, no SCC ECU to
@@ -2428,29 +2416,33 @@ index 792014e31a..c953cbb302 100644
 +                       GET_FLAG(current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_LONG);
  }
  
- void hyundai_common_cruise_state_check(const bool cruise_engaged) {
-@@ -116,7 +453,8 @@ void hyundai_common_cruise_state_check(const bool cruise_engaged) {
+ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
+@@ -62,14 +399,59 @@ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
    // so keep track of user button presses to deny engagement if no interaction
  
    // enter controls on rising edge of ACC and recent user button press, exit controls when ACC off
--  if (!hyundai_longitudinal) {
+-  if (cruise_engaged && !safety.cruise_engaged_prev && (safety.hyundai_last_button_interaction < HYUNDAI_PREV_BUTTON_SAMPLES)) {
+-    enter_controls();
 +  // (openpilot-managed longitudinal, incl. gas interceptor, uses the buttons instead: see hyundai_common_cruise_buttons_check)
-+  if (!(hyundai_longitudinal || hyundai_gas_interceptor)) {
-     if (cruise_engaged && !cruise_engaged_prev && (hyundai_last_button_interaction < HYUNDAI_PREV_BUTTON_SAMPLES)) {
-       controls_allowed = true;
-     }
-@@ -125,6 +463,48 @@ void hyundai_common_cruise_state_check(const bool cruise_engaged) {
-       controls_allowed = false;
-     }
-     cruise_engaged_prev = cruise_engaged;
++  if (!(safety_setup.hyundai_longitudinal || hyundai_gas_interceptor)) {
++    if (cruise_engaged && !safety.cruise_engaged_prev && (safety.hyundai_last_button_interaction < HYUNDAI_PREV_BUTTON_SAMPLES)) {
++      enter_controls();
++    }
++
++    if (!cruise_engaged) {
++      exit_controls();
++    }
++    safety.cruise_engaged_prev = cruise_engaged;
 +  } else if (hyundai_gas_interceptor) {
 +    // The factory (non-adaptive) cruise never grants controls here; it is locked out via its MAIN lamp instead
 +    // (hyundai_factory_main_on, hyundai.h). Tracked for visibility only: openpilot sends no CLU11 in this mode.
-+    cruise_engaged_prev = cruise_engaged;
++    safety.cruise_engaged_prev = cruise_engaged;
 +  } else {
-+  }
+   }
 +}
-+
+ 
+-  if (!cruise_engaged) {
+-    exit_controls();
 +// Gas interceptor: called on every RX message (hyundai_rx_hook), so a brake press is caught even when it falls
 +// between two CLU11 samples. Brake during a pause/resume press (or its release debounce) cancels that resume.
 +// FCA11 long (bit 256) also reads hyundai_interceptor_pedal_fault (defined above, before hyundai_common_init).
@@ -2486,48 +2478,63 @@ index 792014e31a..c953cbb302 100644
 +  if (brake_pressed) {
 +    hyundai_pause_armed = false;
    }
+-  safety.cruise_engaged_prev = cruise_engaged;
  }
  
-@@ -135,12 +515,17 @@ void hyundai_common_cruise_buttons_check(const int cruise_button, const bool mai
-     hyundai_last_button_interaction = SAFETY_MIN(hyundai_last_button_interaction + 1U, HYUNDAI_PREV_BUTTON_SAMPLES);
+ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, const bool main_button) {
+@@ -79,12 +461,23 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
+     safety.hyundai_last_button_interaction = safety_min_uint8(safety.hyundai_last_button_interaction + 1U, HYUNDAI_PREV_BUTTON_SAMPLES);
    }
  
--  if (hyundai_longitudinal) {
+-  if (safety_setup.hyundai_longitudinal) {
 -    // enter controls on falling edge of resume or set
--    bool set = (cruise_button != HYUNDAI_BTN_SET) && (cruise_button_prev == HYUNDAI_BTN_SET);
--    bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (cruise_button_prev == HYUNDAI_BTN_RESUME);
+-    bool set = (cruise_button != HYUNDAI_BTN_SET) && (safety.cruise_button_prev == HYUNDAI_BTN_SET);
+-    bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (safety.cruise_button_prev == HYUNDAI_BTN_RESUME);
 -    if (set || res) {
--      controls_allowed = true;
-+  if (hyundai_longitudinal || hyundai_gas_interceptor) {
+-      enter_controls();
++  if (safety_setup.hyundai_longitudinal || hyundai_gas_interceptor) {
 +    if (hyundai_gas_interceptor) {
 +      // pedal mode: the pause/resume release is the only grant; up/down (RES/SET) edges never grant (buttons-v3)
 +      hyundai_gas_interceptor_pause_button_check(cruise_button);
 +    } else {
 +      // enter controls on falling edge of resume or set
-+      bool set = (cruise_button != HYUNDAI_BTN_SET) && (cruise_button_prev == HYUNDAI_BTN_SET);
-+      bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (cruise_button_prev == HYUNDAI_BTN_RESUME);
++      bool set = (cruise_button != HYUNDAI_BTN_SET) && (safety.cruise_button_prev == HYUNDAI_BTN_SET);
++      bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (safety.cruise_button_prev == HYUNDAI_BTN_RESUME);
 +      if (set || res) {
-+        controls_allowed = true;
++        enter_controls();
++      }
++
++      // (upstream #4102, moved into the SCC-replacement branch because the fork scopes set/res here: in pedal mode
++      // the grant is the pause/resume release, see hyundai_gas_interceptor_pause_button_check)
++      if (set || res) {
++        safety.heartbeat_engaged_mismatches = 0U;
 +      }
      }
  
      // exit controls on cancel press
-@@ -149,7 +534,9 @@ void hyundai_common_cruise_buttons_check(const int cruise_button, const bool mai
+@@ -93,14 +486,12 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
      }
  
      // toggle main cruise state on rising edge of main cruise button
--    if (main_button && !main_button_prev && hyundai_longitudinal_main_cruise_toggleable) {
+-    if (main_button && !safety.hyundai_main_button_prev && safety_setup.hyundai_longitudinal_main_cruise_toggleable) {
 +    // not for the gas interceptor: on non-SCC cars acc_main_on stays sourced from the factory cruise main lamp
 +    // (EMS16 CRUISE_LAMP_M), matching what sunnypilot reports as cruiseState.available, so there is a single writer
-+    if (main_button && !main_button_prev && hyundai_longitudinal_main_cruise_toggleable && !hyundai_gas_interceptor) {
-       acc_main_on = !acc_main_on;
++    if (main_button && !safety.hyundai_main_button_prev && safety_setup.hyundai_longitudinal_main_cruise_toggleable && !hyundai_gas_interceptor) {
+       safety.acc_main_on = !safety.acc_main_on;
      }
  
+-    if (set || res) {
+-      safety.heartbeat_engaged_mismatches = 0U;
+-    }
+-
+     safety.cruise_button_prev = cruise_button;
+     safety.hyundai_main_button_prev = main_button;
+   }
 diff --git a/opendbc/safety/tests/common.py b/opendbc/safety/tests/common.py
-index 37b855b752..67e241d2cc 100644
+index cb090881e482b78a6b6a2d0d2bb0ee5daa459601..b29ee26010d5138d6052ca2b0bfa06cc9e38d4c5 100644
 --- a/opendbc/safety/tests/common.py
 +++ b/opendbc/safety/tests/common.py
-@@ -995,8 +995,10 @@ class SafetyTest(SafetyTestBase):
+@@ -1144,8 +1144,10 @@ class SafetyTest(SafetyTestBase):
                continue
              if {attr, current_test}.issubset({'TestHyundaiLongitudinalSafety', 'TestHyundaiLongitudinalSafetyCameraSCC', 'TestHyundaiSafetyFCEVLong'}):
                continue
@@ -2540,10 +2547,10 @@ index 37b855b752..67e241d2cc 100644
                continue
              volkswagen_shared = ('TestVolkswagenMqb', 'TestVolkswagenMlb', 'TestVolkswagenMeb')
 diff --git a/opendbc/safety/tests/libsafety/safety.c b/opendbc/safety/tests/libsafety/safety.c
-index 4266125b1e..458ccee0c2 100644
+index baf3eec9fe35fea82552026ecdea22f4615f8e6a..0c69be7467dd06e6fff5ddec0f4b9e01fdb85acd 100644
 --- a/opendbc/safety/tests/libsafety/safety.c
 +++ b/opendbc/safety/tests/libsafety/safety.c
-@@ -13,6 +13,57 @@ uint32_t microsecond_timer_get(void) {
+@@ -31,6 +31,57 @@ uint32_t microsecond_timer_get(void) {
  #include "opendbc/safety/safety.h"
  #include "opendbc/safety/ignition.h"
  
@@ -2599,18 +2606,18 @@ index 4266125b1e..458ccee0c2 100644
 +}
 +
  bool safety_config_valid() {
-   if (current_safety_config.rx_checks_len <= 0) {
+   if (safety_setup.current_safety_config.rx_checks_len <= 0) {
      printf("missing RX checks\n");
-@@ -357,4 +408,7 @@ void init_tests(void){
-   mads_button_press = MADS_BUTTON_UNAVAILABLE;
-   heartbeat_engaged_mads = false;
-   heartbeat_engaged_mads_mismatches = 0U;
+@@ -428,4 +479,7 @@ void init_tests(void){
+   SAFETY_SET(mads_button_press, MADS_BUTTON_UNAVAILABLE);
+   safety_heartbeat_mads(false);
+   SAFETY_SET(heartbeat_engaged_mads_mismatches, 0U);
 +
 +  heartbeat_engaged = false;
 +  test_tx_log_len = 0;
  }
 diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
-index 61ead447a3..73dfe243f8 100755
+index 9ba3743888a8308791c2c06792d016951417138e..270ce06293bc9190a2cc570efa05fa2c329a241e 100755
 --- a/opendbc/safety/tests/test_hyundai.py
 +++ b/opendbc/safety/tests/test_hyundai.py
 @@ -1,6 +1,8 @@
@@ -2622,11 +2629,10 @@ index 61ead447a3..73dfe243f8 100755
  import unittest
  
  from opendbc.car.hyundai.values import HyundaiSafetyFlags
-@@ -8,9 +10,61 @@ from opendbc.car.structs import CarParams
- import opendbc.safety.tests.common as common
+@@ -9,8 +11,61 @@ import opendbc.safety.tests.common as common
+ import opendbc.safety.tests.hyundai_common as hyundai_common
  from opendbc.safety.tests.libsafety import libsafety_py
  from opendbc.safety.tests.common import CANPackerSafety
--from opendbc.safety.tests.hyundai_common import HyundaiButtonBase, HyundaiLongitudinalBase
 +from opendbc.safety.tests.gas_interceptor_common import GasInterceptorSafetyTest
 +from opendbc.safety.tests.hyundai_common import Buttons, HyundaiButtonBase, HyundaiLongitudinalBase
  
@@ -2686,8 +2692,8 @@ index 61ead447a3..73dfe243f8 100755
  
  # LDA button availability
  LDA_BUTTON = [
-@@ -109,6 +163,24 @@ class TestHyundaiSafety(HyundaiButtonBase, common.CarSafetyTest, common.DriverTo
-     self.__class__.cnt_button += 1
+@@ -72,6 +127,24 @@ class TestHyundaiSafety(hyundai_common.HyundaiButtonBase, common.CarSafetyTest,
+     values = {"CF_Clu_CruiseSwState": buttons, "CF_Clu_CruiseSwMain": main_button}
      return self.packer.make_can_msg_safety("CLU11", bus, values)
  
 +  def test_fc_cancel_never_outside_pedal_mode(self):
@@ -2709,13 +2715,12 @@ index 61ead447a3..73dfe243f8 100755
 +    self.assertEqual(0, fc_cancel_episode(self.safety, self._rx, ems16, clu_raw, self._user_brake_msg))
 +
    def _user_gas_msg(self, gas):
-     values = {"CF_Ems_AclAct": gas, "AliveCounter": self.cnt_gas % 4}
-     self.__class__.cnt_gas += 1
-@@ -372,6 +444,23 @@ class TestHyundaiLongitudinalSafety(HyundaiLongitudinalBase, TestHyundaiSafety):
-     self.assertFalse(self._tx(self._accel_msg(0, aeb_req=True)))
-     self.assertFalse(self._tx(self._accel_msg(0, aeb_decel=1.0)))
-     self.assertFalse(self._tx(self._accel_msg(0, aeb_stop_req=True)))
-+
+     values = {"CF_Ems_AclAct": gas}
+     return self.packer.make_can_msg_safety("EMS16", 0, values)
+@@ -352,6 +425,21 @@ class TestHyundaiLongitudinalSafety(hyundai_common.HyundaiLongitudinalBase, Test
+     self.assertFalse(self._tx(self._accel_msg(0, accel_value=5.0)))
+     self.assertFalse(self._tx(self._accel_msg(5.0, accel_value=0)))
+ 
 +  def test_fca11_rule_pinned(self):
 +    # Pins TODAY's FCA11 rule (outside the FCA11 brake test): only CR_VSM_DecCmd / FCA_CmdAct / CF_VSM_DecCmdAct are
 +    # blocked; prefill, HBA and StopReq alone pass. FCA11_BRAKE_TEST must not change any of it here: it is ignored
@@ -2731,11 +2736,10 @@ index 61ead447a3..73dfe243f8 100755
 +        self.assertFalse(self._tx(self._fca11_msg(vsm_aeb_req=True)))
 +        self.assertFalse(self._tx(self._fca11_msg(fca_aeb_req=True)))
 +
-+
- class TestHyundaiLongitudinalSafetyCameraSCC(HyundaiLongitudinalBase, TestHyundaiSafety):
-   SAFETY_PARAM = HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.CAMERA_SCC
  
-@@ -507,37 +596,3689 @@ class TestHyundaiNonSCCSafety(TestHyundaiSafety):
+ class TestHyundaiLongitudinalSafetyCameraSCC(hyundai_common.HyundaiLongitudinalBase, TestHyundaiSafety):
+   SAFETY_PARAM = HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.CAMERA_SCC
+@@ -487,37 +575,3689 @@ class TestHyundaiNonSCCSafety(TestHyundaiSafety):
      # Make sure we can re-gain longitudinal actuation
      self._rx(self._user_gas_msg(0, self.safety.get_controls_allowed()))
      self.assertTrue(self.safety.get_longitudinal_allowed())
@@ -2775,14 +2779,15 @@ index 61ead447a3..73dfe243f8 100755
    def setUpClass(cls):
 -    if cls.__name__ == "TestHyundaiNonSCCSafety_HEV_EV":
 +    if cls.__name__ == "TestHyundaiNonSCCGasInterceptorSafety":
-       cls.safety = None
++      cls.safety = None
        raise unittest.SkipTest
  
    def setUp(self):
      self.packer = CANPackerSafety("hyundai_can_generated")
 +    self.pedal_packer = CANPackerSafety(GAS_INTERCEPTOR_DBC)
      self.safety = libsafety_py.libsafety
--    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | self.SAFETY_PARAM_SP)
+-    self._safety_param_sp = HyundaiSafetyFlagsSP.NON_SCC | self.SAFETY_PARAM_SP
+-    self.safety.set_current_safety_param_sp(self._safety_param_sp)
 -    self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, self.SAFETY_PARAM)
 +    self.safety.set_current_safety_param_sp(self._pedal_sp())
 +    self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
@@ -5825,13 +5830,13 @@ index 61ead447a3..73dfe243f8 100755
 +  @classmethod
 +  def setUpClass(cls):
 +    if cls.__name__ == "TestHyundaiNonSCCSafety_HEV_EV":
-+      cls.safety = None
 +      raise unittest.SkipTest
 +
 +  def setUp(self):
 +    self.packer = CANPackerSafety("hyundai_can_generated")
 +    self.safety = libsafety_py.libsafety
-+    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | self.SAFETY_PARAM_SP)
++    self._safety_param_sp = HyundaiSafetyFlagsSP.NON_SCC | self.SAFETY_PARAM_SP
++    self.safety.set_current_safety_param_sp(self._safety_param_sp)
 +    self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, self.SAFETY_PARAM)
 +    self.safety.init_tests()
 +
@@ -5845,7 +5850,7 @@ index 61ead447a3..73dfe243f8 100755
 +
 +  def _user_gas_msg(self, gas):
 +    values = {self.GAS_MSG[1]: gas}
-+    return self.packer.make_can_msg_safety(self.GAS_MSG[0], 0, values, fix_checksum=checksum)
++    return self.packer.make_can_msg_safety(self.GAS_MSG[0], 0, values)
 +
 +
 +@parameterized_class(LDA_BUTTON)
@@ -6438,11 +6443,11 @@ index 61ead447a3..73dfe243f8 100755
  
 -  def _user_gas_msg(self, gas):
 -    values = {self.GAS_MSG[1]: gas}
--    return self.packer.make_can_msg_safety(self.GAS_MSG[0], 0, values, fix_checksum=checksum)
+-    return self.packer.make_can_msg_safety(self.GAS_MSG[0], 0, values)
  if __name__ == "__main__":
    unittest.main()
 diff --git a/opendbc/sunnypilot/car/__init__.py b/opendbc/sunnypilot/car/__init__.py
-index 2fbf863f3a..0b8e6d14b1 100644
+index 2fbf863f3ad0c3977a1af98ccd677b449a251855..0b8e6d14b1e8af5420adf1a210915e503adf3bd9 100644
 --- a/opendbc/sunnypilot/car/__init__.py
 +++ b/opendbc/sunnypilot/car/__init__.py
 @@ -20,8 +20,8 @@ def crc8_pedal(data):
@@ -6469,7 +6474,7 @@ index 2fbf863f3a..0b8e6d14b1 100644
 -  return packer.make_can_msg("GAS_COMMAND", 0, values)
 +  return packer.make_can_msg(msg_name, 0, values)
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 5cc8c0014c..35ab457d76 100644
+index 33315112ad282225ce03df7354913d4cb1378203..a9b1054b7b47c399e401abbecdb6ea65a0f2805a 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -7,11 +7,25 @@ See the LICENSE.md file in the root directory for more details.
@@ -6499,7 +6504,7 @@ index 5cc8c0014c..35ab457d76 100644
  
  
  class CarStateExt:
-@@ -24,6 +38,94 @@ class CarStateExt:
+@@ -26,6 +40,94 @@ class CarStateExt:
      self.msg_162 = {}
      self.mdps = {}
      self.cruise_buttons_msg = {}
@@ -6594,7 +6599,7 @@ index 5cc8c0014c..35ab457d76 100644
  
    def update_speed_limit(self, cp, cp_cam) -> float:
      speed_limit = 0
-@@ -81,7 +183,136 @@ class CarStateExt:
+@@ -83,7 +185,136 @@ class CarStateExt:
          ret.stockFcw = aeb_warning and not aeb_braking
          ret.stockAeb = aeb_warning and aeb_braking
  
@@ -6732,7 +6737,7 @@ index 5cc8c0014c..35ab457d76 100644
    def update_canfd_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser],
                         speed_factor: float) -> None:
 diff --git a/opendbc/sunnypilot/car/hyundai/values.py b/opendbc/sunnypilot/car/hyundai/values.py
-index 45a38e86d1..c764ef781a 100644
+index 45a38e86d1742d1d5d92354209369081c09c2e78..c764ef781a8c85868402f95ae64b09c424608306 100644
 --- a/opendbc/sunnypilot/car/hyundai/values.py
 +++ b/opendbc/sunnypilot/car/hyundai/values.py
 @@ -14,7 +14,83 @@ class HyundaiSafetyFlagsSP:
@@ -6832,11 +6837,11 @@ index 45a38e86d1..c764ef781a 100644
 +  # ccNC (upstream b5e8fe58) sits above the fork's two capability bits for the same reason as HyundaiSafetyFlagsSP.CCNC.
 +  CCNC = 2 ** 13
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index 0ed15d0872..f752d3f33f 100644
+index c093528a7f3137e9431ef1c115f782465f8be2c1..c8e396e5ba1029a0f5299834a2abd4ae90474a52 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
-@@ -23,7 +23,7 @@ from opendbc.car.volkswagen.values import VolkswagenFlags
- from opendbc.car.toyota.values import ToyotaSafetyFlags
+@@ -22,7 +22,7 @@ from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
+ from opendbc.car.volkswagen.values import VolkswagenFlags
  from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
  from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
 -from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
@@ -6844,7 +6849,7 @@ index 0ed15d0872..f752d3f33f 100644
  from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
  from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
  from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
-@@ -112,6 +112,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
+@@ -113,6 +113,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
  
    params_dict = {k: v for param in params_list for k, v in param.items()}
  
@@ -6852,7 +6857,7 @@ index 0ed15d0872..f752d3f33f 100644
    _initialize_custom_longitudinal_tuning(CI, CP, CP_SP, params_dict)
    _initialize_coop_steering(CP, CP_SP, params_dict)
    _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
-@@ -120,6 +121,97 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
+@@ -121,6 +122,97 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
    _initialize_toyota(CP, CP_SP, params_dict)
  
  

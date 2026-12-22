@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index d5bec360..2bcd93d9 100644
+index 79b667fc561d41d64351263ccf8d1ed337672893..9e552aca8493d7f41074913779e32285284bd72e 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -83,6 +83,10 @@ class CarParamsSP:
@@ -14,7 +14,7 @@ index d5bec360..2bcd93d9 100644
    # Bitfield: 1 = a fault observed within HYUNDAI_FCA11_PEDAL_FAULT_GRACE_US of hyundai_init does not latch,
    # 2 = latch only after HYUNDAI_FCA11_PEDAL_FAULT_FRAMES consecutive fault frames; 0 = the deployed rule (any frame
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 1fb2e2e8..c701fe41 100644
+index 1fb2e2e810e02e17e96209d66faa7c2fa086f18f..c701fe4166494f047b8adc487bd64ccc2d1fda5a 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -148,6 +148,74 @@ HOLD_SPEED_OFFSET_HIGHWAY_V = [0.34, 0.43, 0.49, 0.56]                 # m/s^2 e
@@ -455,7 +455,7 @@ index 1fb2e2e8..c701fe41 100644
      # 185 HAND-OVER: remember whether this frame was active, so the NEXT frame can tell an engagement's first frame.
      # Set on every call (including the inactive frames that reset the episode), after all command paths above.
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
-index b20f225b..89f770af 100644
+index b20f225b8c18ba244184dae19d77bbd507b9d5a7..89f770afaf367a5c05243f1b4adb584cc2072a9c 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
 @@ -2876,3 +2876,625 @@ class TestGasRiseLag42:
@@ -1085,10 +1085,10 @@ index b20f225b..89f770af 100644
 +    assert checked == 300 and total > 20000, (checked, total)
 +    assert clears > 100, clears        # not vacuous: the fault-clear schedule really fired on both modes' runs
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index d35896de..e745a692 100644
+index 569206b75461c7e44a447e37ef05d6cff5d68698..31c06877926939033925e88220fdf67faed37940 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
-@@ -212,6 +212,17 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -213,6 +213,17 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # CarParams build time => a toggle takes effect at the NEXT ignition. OFF = the deployed law, byte for byte.
    if _param_truthy(params_dict.get("HyundaiPedalDeliveryLaw")):
      CP_SP.pedalDeliveryLaw = True

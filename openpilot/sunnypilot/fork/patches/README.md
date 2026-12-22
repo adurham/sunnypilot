@@ -1,32 +1,45 @@
 # opendbc fork patch series (`openpilot/sunnypilot/fork/patches/`)
 
-Applied in `LC_ALL=C` filename order on the pinned opendbc checkout by the build / CI. Numeric prefixes are
-unique across this directory and `panda/`; a letter suffix (`0060a`, `0061a`, `0065a`) is legal and sorts after
-its parent number. `check_patch_numbers.py` is the guard.
+Applied in `LC_ALL=C` filename order on the pinned opendbc checkout (`git ls-tree HEAD opendbc_repo`, currently
+`4cae2ae05b`) by the build / CI. Every file applies with plain `git apply` and with `patch -p1 --fuzz=0`, without offsets.
+Numeric prefixes are unique across this directory and `panda/`; a letter suffix (`0060a`, `0061a`) is legal and
+sorts after its parent number. `check_patch_numbers.py` is the guard.
+
+The gitlink stays on upstream's commit. Never pin a branch that already carries the series: the build would apply it twice.
 
 ## Numbering map (code tags in the source -> files)
 
 | number | file | content / code tag |
 |---|---|---|
-| 0001-0057, 0059 | `0001-fork-hyundai-shared-file-edits.patch` ... `0059-fork-hyundai-launch-ceiling-opening.patch` | the fork's original opendbc series on `c0e74738` (0059 = launch ceiling opening, SHIPPED OFF; **not** main's `0059-fork-hyundai-optional-telemetry-ignore-alive.patch`, which is a different patch) |
+| 0001-0057, 0059 | `0001-fork-hyundai-shared-file-edits.patch` ... `0059-fork-hyundai-launch-ceiling-opening.patch` | the fork's original opendbc series (0059 = launch ceiling opening, SHIPPED OFF; **not** main's `0059-fork-hyundai-optional-telemetry-ignore-alive.patch`, which is a different patch) |
 | 0004 | `panda/0004-panda-safety-rx-hook-before-fwd.patch` | panda safety RX-before-forward hook (panda submodule) |
-| 0058 | `0058-fork-hyundai-fca11-fast-launch-release.patch` | fast FCA11 launch release; code tag 0058 (FORK row 158's code); = B8's 0058 |
-| 0060 | `0060-fork-hyundai-pedal-map.patch` | measured positive-ask pedal map, switch `PEDAL_MAP_FIT_ENABLED`, shipped OFF; = B8's 0060 |
-| 0060a | `0060a-fork-hyundai-pedal-map-runtime-enable.patch` | runtime enable for 0060 via `/data/pedal_map_on`; = B8's 0060a; `PedalMapRuntimeEnable` is the base class 0075 subclasses |
-| 0060b | `0060b-fork-hyundai-pedal-map-hold-clamp-below-blend.patch` | keep the fitted-hold clamp below the blend when 0060 is ON; = B8's 0060b |
-| 0061a | `0061a-fork-hyundai-fca11-l5-latch.patch` | L5 latch (rows 192/193/195): braking-unavailable engagement interlock, reason code, proof-heal; the code tag **L5** names this file. Suffix only: 0061 is B8-only |
+| 0058 | `0058-fork-hyundai-fca11-fast-launch-release.patch` | fast FCA11 launch release; code tag 0058 (FORK row 158's code) |
+| 0060 | `0060-fork-hyundai-pedal-map.patch` | measured positive-ask pedal map, switch `PEDAL_MAP_FIT_ENABLED`, shipped OFF |
+| 0060a | `0060a-fork-hyundai-pedal-map-runtime-enable.patch` | runtime enable for 0060 via `/data/pedal_map_on`; `PedalMapRuntimeEnable` is the base class 0075 subclasses |
+| 0060b | `0060b-fork-hyundai-pedal-map-hold-clamp-below-blend.patch` | keep the fitted-hold clamp below the blend when 0060 is ON |
+| 0061a | `0061a-fork-hyundai-fca11-l5-latch.patch` | L5 latch (rows 192/193/195): braking-unavailable engagement interlock, reason code, proof-heal; the code tag **L5** names this file. Suffix only: 0061 was December's |
 | 0063 | `0063-fork-hyundai-cruise-delivery-map.patch` | cruise delivery map (row 197); switch file `/data/cruise_delivery_map`; code tag 0063 = file number |
 | 0070 | `0070-fork-hyundai-fca11-engage-standstill-floor.patch` | engage-at-standstill hold floor (row 196); code tag 0070 = file number |
 | 0074 | `0074-fork-hyundai-fca11-f3v2-driver-throttle.patch` | F3 v2 driver-throttle overlap + A1 (row 202); switch file `/data/fca11_driver_throttle`; code tag 0074 = file number |
-| 0075 | `0075-fork-hyundai-launch-lag-bypass.patch` | launch rise-lag bypass (row 173; `/data/launch_lag_bypass_on`); 919 added lines equal B8's 0062 |
+| 0075 | `0075-fork-hyundai-launch-lag-bypass.patch` | launch rise-lag bypass (row 173; `/data/launch_lag_bypass_on`) |
 | 0076 | `0076-fork-hyundai-launch-style.patch` | launch style car half (row 203; `/data/launch_style_on`) |
 | 0077 | `0077-fork-hyundai-retire-fca11-shadow-mode.patch` | RETIRE patch: removes the FCA11 Shadow mode (row 72, code tag 0045) and the idle records only it wrote (row 90); lands with its superproject half |
 
-## Never reuse (B8-only / retired / reserved)
+## Never reuse (taken elsewhere / retired / reserved)
 
-- **0061**, **0062**, 0064, 0065, 0065a, 0066, 0068, 0069: B8 (`sync1-2026-12-07` series) only. 0064-0069 are the
-  reviewed safety port set (S4); 0061/0062 are never reused (0062's text = 0075).
-- 0078, 0079: reserved for the D3-gated RETIRE patches (0059+0060*, StrongHold writer); 0081: the row-173 standalone
-  file input folded into launch style. All three are prepared on `lane/sync-cons-s2-d3`, not in this series.
-- 0080: reserved for main's `0059-fork-hyundai-optional-telemetry-ignore-alive.patch` if D6 carries it.
+- **0061**, **0062**: December's series only (`wsSTOP/upstream-sync-2026-12-07/s4/series-r6`). 0061 = creep no-drop floor, not
+  carried; 0062's text is 0075 here.
+- 0064 to 0069 and `panda/0067`: the safety port (FORK row 187), a commit of its own on this lane. **Until those files are here, the fork's
+  safety code does not compile against this pin: do not build from this state.**
+- 0078, 0079, 0081: the RETIRE patches for 0059 + 0060*, for the StrongHold writer, and for row 173's own switch file. They wait
+  on `lane/sync-cons-s2-d3` until the launch-style drives are scored.
+- 0080: main's `0059-fork-hyundai-optional-telemetry-ignore-alive.patch`. **Not carried:** with it the car layer no longer
+  notices when one of five messages disappears from the bus.
 - Numbers are scanned on every ref and worktree on the box before a new file is added (`LC_ALL=C` order matters).
+
+## Moving to a new opendbc pin
+
+Merge each patch against its own exact pre-image, in order, and regenerate only the files whose context moved. Then:
+apply all files to a fresh copy of the pin, compare the result with the merge, build libsafety, run every
+`opendbc/safety/tests` file and the car tests, and check fork code for names upstream renamed (a clean text merge cannot
+show those).

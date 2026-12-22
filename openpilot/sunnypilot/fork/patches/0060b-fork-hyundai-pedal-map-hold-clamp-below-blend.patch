@@ -1,11 +1,10 @@
-0060b fork hyundai: keep the fitted-hold clamp below the blend when the pedal map is on (P2 review finding)
-Converted by lane SYNC-CONS-S1 (2026-12-21) from car-lineage range 590fd14bb47033bf6b74691820c4cf29dcf78121..5ce577c555fd007ae8ef63c713c766930ec0b2dd (dev line of 4b119c7638),
-generated as `git diff 590fd14bb4:opendbc_repo 5ce577c555:opendbc_repo -- opendbc/`. Commits in the range touching opendbc_repo/:
-  5ce577c555 opendbc 0060b: keep the fitted-hold clamp below the blend when the pedal map is on (P2 review finding)
-This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
+0060b fork hyundai: keep the fitted-hold clamp below the blend when the pedal map is on + test
+Converted by lane SYNC-S2A (2026-12-07) from car-lineage commit 5ce577c555fd007ae8ef63c713c766930ec0b2dd (parent 590fd14bb47033bf6b74691820c4cf29dcf78121):
+  opendbc 0060b: keep the fitted-hold clamp below the blend when the pedal map is on (P2 review finding)
+This edit existed only as a direct edit of the prebuilt's opendbc_repo/ (no patch file); see F-SYNC-ASSESS D1.
 
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index d1805301bb..b3a652b405 100644
+index d1805301bb3a8d17bd14e3d6982b729b60e61523..b3a652b40587ceb6342240e8b0992f0db86fff53 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -1219,7 +1219,7 @@ class GasInterceptorCarController:
@@ -18,7 +17,7 @@ index d1805301bb..b3a652b405 100644
          # NaN (a broken table) falls back to the deployed value instead of NaN-ing onto the wire.
          fit = get_law_pedal(self.gas, True, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py b/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
-index 0a398150e0..9c6f518b6f 100644
+index 0a398150e0a426b7eb44a41885395573deb47f2d..9c6f518b6fe6acd1d5254bb5e2b764ca677ac0e2 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
 @@ -188,3 +188,20 @@ def test_file_arms_the_map_through_the_controller(tmp_path):

@@ -1,11 +1,10 @@
-0060 fork hyundai: measured positive-ask pedal map (code switch PEDAL_MAP_FIT_ENABLED, shipped OFF)
-Converted by lane SYNC-CONS-S1 (2026-12-21) from car-lineage range eaf404515cd4a305b15c6fbcccfb6693ff7f4cec..66525032b89454083c1d4c84a1975cde2540a1df (dev line of 4b119c7638),
-generated as `git diff eaf404515c:opendbc_repo 66525032b8:opendbc_repo -- opendbc/`. Commits in the range touching opendbc_repo/:
-  66525032b8 opendbc 0060: measured positive-ask pedal map (code switch, shipped OFF)
-This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
+0060 fork hyundai: measured positive-ask pedal map (code switch, shipped OFF) + test
+Converted by lane SYNC-S2A (2026-12-07) from car-lineage commit 66525032b89454083c1d4c84a1975cde2540a1df (parent eaf404515cd4a305b15c6fbcccfb6693ff7f4cec):
+  opendbc 0060: measured positive-ask pedal map (code switch, shipped OFF)
+This edit existed only as a direct edit of the prebuilt's opendbc_repo/ (no patch file); see F-SYNC-ASSESS D1.
 
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index f32da2c08f..83d9a06ec5 100644
+index f32da2c08f20076e4b21077ec9e0fb8eeaf00587..83d9a06ec525aa629acc9beb7c1390ddf038c585 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -329,6 +329,62 @@ def get_hold_command(v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: b
@@ -121,7 +120,7 @@ index f32da2c08f..83d9a06ec5 100644
          self.gas = self._gas_law
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py b/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
 new file mode 100644
-index 0000000000..f8590d512d
+index 0000000000000000000000000000000000000000..f8590d512d54b390ad887d6d08609220c5390fcb
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
 @@ -0,0 +1,88 @@

@@ -1,5 +1,5 @@
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index 221ca174..faf13d1a 100644
+index c41a85c0818882604471e3f7315ec8631fadae8d..e9f801db952dddfd6e8cf8ee0185a93433854163 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -99,6 +99,14 @@ class CarParamsSP:
@@ -18,7 +18,7 @@ index 221ca174..faf13d1a 100644
    neuralNetworkLateralControl: 'CarParamsSP.NeuralNetworkLateralControl' = field(default_factory=lambda: CarParamsSP.NeuralNetworkLateralControl())
  
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 6d041c2a..b4512360 100644
+index 6d041c2a5e927f82532e4feff902b598a75eff66..b4512360debf209168c1e8f738e0fd1a48f0bb78 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -1274,6 +1274,90 @@ FCA11_SS_CLAMP_STEP_LSB = HYUNDAI_FCA11_LONG_RATE_STEP   # +4 per SENT frame: th
@@ -568,7 +568,7 @@ index 6d041c2a..b4512360 100644
  
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_strong_hold.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_strong_hold.py
 new file mode 100644
-index 00000000..b4dd445c
+index 0000000000000000000000000000000000000000..b4dd445c3158f636961583e1efce85e2baad8e69
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_strong_hold.py
 @@ -0,0 +1,808 @@
@@ -1381,10 +1381,10 @@ index 00000000..b4dd445c
 +if __name__ == "__main__":
 +  unittest.main()
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index f790678f..bdd2b708 100644
+index 4e05d7257536b8ac0ed9eab7023be1c5fc1d4946..b1db7b1377cb261a8294fef957bb615f814f665e 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
-@@ -242,6 +242,17 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -243,6 +243,17 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # is inert. Read at CarParams build time => a toggle takes effect at the NEXT ignition. OFF = byte for byte deployed.
    if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11StandstillClamp")) and not shadow:
      CP_SP.fca11StandstillClamp = True

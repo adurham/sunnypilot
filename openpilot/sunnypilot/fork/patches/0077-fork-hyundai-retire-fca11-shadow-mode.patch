@@ -16,7 +16,7 @@ Must land together with the superproject half: fork/min_gap_floor.py called shad
 read "no car layer" and switch the min-gap floor off.
 
 diff --git a/opendbc/car/hyundai/carcontroller.py b/opendbc/car/hyundai/carcontroller.py
-index 0c629cd363..1604d70050 100644
+index ce16fe55ec230ca515779c4a10bca2f440eeb9a8..3e61f09cd928bade651c1db69dd8f248fb02b5ec 100644
 --- a/opendbc/car/hyundai/carcontroller.py
 +++ b/opendbc/car/hyundai/carcontroller.py
 @@ -115,8 +115,9 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
@@ -32,7 +32,7 @@ index 0c629cd363..1604d70050 100644
      CS.fca11_lead_one = CC_SP.leadOne if CC_SP.leadOne.status else None
  
 diff --git a/opendbc/car/hyundai/carstate.py b/opendbc/car/hyundai/carstate.py
-index add8f6d9e6..d7ff87286d 100644
+index 95de9e64982c69386e035c39b97df1372cb11908..8902ddc1b9c3b5d362961eaa20aae441bec3f207 100644
 --- a/opendbc/car/hyundai/carstate.py
 +++ b/opendbc/car/hyundai/carstate.py
 @@ -382,7 +382,7 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
@@ -45,7 +45,7 @@ index add8f6d9e6..d7ff87286d 100644
        # freshest RAW frame (not just decoded signals). Opt-in; empty set = zero cost in the hot loop.
        parsers[Bus.cam].capture_addrs.add(FCA11_ADDR)
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index 7d1be22c36..a751f8d2c2 100644
+index a9abbd7fddb775637183c6ef6d66c421f8c6806d..9bacc87ccbae8eb66687a84136adf43e8f39445f 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -67,10 +67,6 @@ class CarParamsSP:
@@ -60,10 +60,10 @@ index 7d1be22c36..a751f8d2c2 100644
    # read ONCE by the car layer (getattr, so every un-wired CP_SP - old builds, test doubles - is OFF). ON = gentle 1 LSB
    # onset, a decrease limit, a soft release ramp and the k="b" level trace, all on the FEEL path only. OFF = the deployed
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index d081f3c820..d411387e4c 100644
+index 3418602d4fe66ab8b89669e9e46382a0655a1af9..0eaf488ad3dd9644afae4475d3cd8fc452767fb9 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-@@ -78,7 +78,7 @@ class CarStateExt:
+@@ -80,7 +80,7 @@ class CarStateExt:
      # plan.conditions.min_lead_m), and the cal-hold flag the controller publishes so the gas
      # neutralization below reads it. Both are inert (False / None) unless cal mode is running.
      self.fca11_lead_drel_m: float | None = None
@@ -72,7 +72,7 @@ index d081f3c820..d411387e4c 100644
      self.fca11_lead_vrel_mps: float | None = None
      self.fca11_lead_one = None
      self.fca11_cal_active = False
-@@ -275,7 +275,7 @@ class CarStateExt:
+@@ -277,7 +277,7 @@ class CarStateExt:
  
        # fork: FCA11 long braking — keep the freshest raw bus-2 camera 0x38D frame for the byte-exact mirror. The bus-2
        # parser has capture_addrs={0x38D} when the toggle is on (get_can_parsers); empty set otherwise = no hot-loop cost.
@@ -82,7 +82,7 @@ index d081f3c820..d411387e4c 100644
          if cap is not None:
            self.fca11_cam_frame = (cap[0], bytes(cap[1]))
 diff --git a/opendbc/sunnypilot/car/hyundai/driver_throttle.py b/opendbc/sunnypilot/car/hyundai/driver_throttle.py
-index 582ba34cb0..cb960ab4da 100644
+index 582ba34cb0e10a42f1f3e55fa4ca6193047febe1..cb960ab4daaefa7c71065f784d391bf8bc60c943 100644
 --- a/opendbc/sunnypilot/car/hyundai/driver_throttle.py
 +++ b/opendbc/sunnypilot/car/hyundai/driver_throttle.py
 @@ -204,7 +204,7 @@ class Ems16AclAct:
@@ -95,7 +95,7 @@ index 582ba34cb0..cb960ab4da 100644
      return DriverThrottleGate(FCA11_DT_OFF)
    mode = fca11_dt_read_mode(path)
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 4e799deaaf..f8898d4089 100644
+index 4e799deaaff8e324f6fa90b44b80a2997672c478..f8898d4089dfbab3f493ba4791e552322278778f 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -1785,41 +1785,14 @@ def feel_anticipated_accel(accel: float, slope: float) -> float:
@@ -712,7 +712,7 @@ index 4e799deaaf..f8898d4089 100644
      if self.sh_mode == FCA11_SH_MODE_PROBE:
        # 0057 mode 2: the fastest speed of the ignition, on EVERY frame (engaged or not), so a staircase can never start
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index c79e4ef223..32bfb974d4 100644
+index c79e4ef223928ff853d3594e942d445383eab1b4..32bfb974d4c2972986c4812a75a6556c483c2f73 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -1578,9 +1578,3 @@ class GasInterceptorCarController:
@@ -726,7 +726,7 @@ index c79e4ef223..32bfb974d4 100644
 -    Shadow; never raises (Fca11LongBrake.v3_post_send catches + logs every V3 failure)."""
 -    self.fca11_brake.v3_post_send()
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_driver_throttle.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_driver_throttle.py
-index aff224182b..afa94e911e 100644
+index aff224182b9b2ccd9245a5534f288c2d32112b63..afa94e911e06d0c02bf5e852f6acfb6a4b8cd6ab 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_driver_throttle.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_driver_throttle.py
 @@ -11,7 +11,7 @@ frame the host sends is offered to the panda's own TX hook and a refused frame i
@@ -785,7 +785,7 @@ index aff224182b..afa94e911e 100644
  
  # ---------------------------------------------------------------------------------------------------------------- (c)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_engage_standstill_hold.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_engage_standstill_hold.py
-index dafbb0832b..7fda3de4ce 100644
+index dafbb0832b5aeb9762c9ea1cb3e7a53f98bd748c..7fda3de4ce1a3fc616d019dbe63a0a7f5161f063 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_engage_standstill_hold.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_engage_standstill_hold.py
 @@ -317,7 +317,6 @@ class TestWiring(unittest.TestCase):
@@ -808,7 +808,7 @@ index dafbb0832b..7fda3de4ce 100644
    def test_each_ended_engagement_is_logged_with_its_numbers(self):
      with unittest.mock.patch.object(fl.carlog, "info") as info:
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
-index a324335113..f3d7f9ba26 100644
+index a324335113168fe642383652dd28647d60a7870c..f3d7f9ba26888ccc7d9483d9abd9639e2cb83b45 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_feel.py
 @@ -143,20 +143,6 @@ class TestFeelScope(unittest.TestCase):
@@ -833,7 +833,7 @@ index a324335113..f3d7f9ba26 100644
      """FCA11_FEEL_ENABLED False must reproduce the pre-0049 law - pinned against the deployed sequence shape."""
      b = _brake(False)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py
-index dd99a86ce5..a9ea6df808 100644
+index dd99a86ce573f2c10ebec9d666b32855364e8714..a9ea6df80864c35729619da51468d32b2ba90d78 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py
 @@ -70,22 +70,18 @@ def _cp_sp(fca11=True):
@@ -892,7 +892,7 @@ index dd99a86ce5..a9ea6df808 100644
      _assert_brake_only(bo)         # feel True; affine/cont_law False
      # the two arms really are different laws, not a relabelled struct
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
-index 50e117107d..d377c29e25 100644
+index 50e117107dcf91edab9000016717446c61c9a22a..d377c29e250988e438dc395204bd85580ef503cc 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
 @@ -133,7 +133,7 @@ def _brake_guard(guard):
@@ -906,7 +906,7 @@ index 50e117107d..d377c29e25 100644
  
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_lead_forwarding.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_lead_forwarding.py
 new file mode 100644
-index 0000000000..be2dd6beb5
+index 0000000000000000000000000000000000000000..be2dd6beb5ee899422ea8b47035d1448b93c6228
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_lead_forwarding.py
 @@ -0,0 +1,75 @@
@@ -986,7 +986,7 @@ index 0000000000..be2dd6beb5
 +  _step(ci, 1, gone)                                                         # a stale distance must not go on braking the car
 +  assert _no_lead(ci.CS)
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py
-index 9a78dfcc26..b2dda9306b 100644
+index 9a78dfcc26a7d3e6115bb767301219d5f3f81e1e..b2dda9306b24fde55bb76a2b53a3b0f674bc841e 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_plateau.py
 @@ -164,28 +164,6 @@ class TestPlateauEpisodeRecord(unittest.TestCase):
@@ -1020,7 +1020,7 @@ index 9a78dfcc26..b2dda9306b 100644
    """A 3 s urgent 26 LSB hold at 20 m/s, then the 600-frame identity scenario from test_fca11_long; returns raw frames."""
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
 deleted file mode 100644
-index 143999c8f2..0000000000
+index 143999c8f2d6284b271da56e9131c8c3d217ca71..0000000000000000000000000000000000000000
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow.py
 +++ /dev/null
 @@ -1,735 +0,0 @@
@@ -1761,7 +1761,7 @@ index 143999c8f2..0000000000
 -  b.v3_post_send()                                   # a no-op off Shadow
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow_log.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow_log.py
 new file mode 100644
-index 0000000000..de06cb90af
+index 0000000000000000000000000000000000000000..de06cb90afa79fb1b625a8658a7b7eb35daf26c6
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_shadow_log.py
 @@ -0,0 +1,147 @@
@@ -1913,7 +1913,7 @@ index 0000000000..de06cb90af
 +    w.flush()
 +    assert w.n_records == n and not any(r.get("i") == 999 for r in self._part(d))
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_standstill_clamp.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_standstill_clamp.py
-index 6672deeeee..4ab967887f 100644
+index 6672deeeeeff0e2094c31e30eada1c7a9e42aefe..4ab967887f5d1b961a4a3387df635467390702e6 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_standstill_clamp.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_standstill_clamp.py
 @@ -4,7 +4,7 @@ At a stop the continuous law's standstill hold reaches its 30 steps at the panda
@@ -1945,7 +1945,7 @@ index 6672deeeee..4ab967887f 100644
  
  # ---------------------------------------------------------------------------------------------------------------------
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_strong_hold.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_strong_hold.py
-index eb05530d4d..6cb433b8ed 100644
+index eb05530d4df4c1e0952428bf76a88006cf9e02c6..6cb433b8ed69fb8eba5b0009cd5cab3fa6471244 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_strong_hold.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_strong_hold.py
 @@ -6,7 +6,7 @@ gate, so one lost frame in the climb can never make the next one a refused +8).
@@ -1976,10 +1976,10 @@ index eb05530d4d..6cb433b8ed 100644
  
  # ---------------------------------------------------------------------------------------------------------------------
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index 25de3ab5e4..4280627506 100644
+index 273dbe271c704c9c29bb114d9f1804e35fe351c0..636388e712c985e9055f7c80ad96a6ca15b78907 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
-@@ -156,16 +156,6 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -157,16 +157,6 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # pedal feature armed; leaves safetyParam bit 256 (FCA11_LONG) clear otherwise, so the panda TX path is byte-for-byte
    # today's. A NEW key can be unreadable on a stale libparams (missing key -> get() returns None): treat anything but a
    # clean "1" as OFF (never raise, never default ON).
@@ -1996,7 +1996,7 @@ index 25de3ab5e4..4280627506 100644
    fca11_raw = params_dict.get("HyundaiFca11Brake")
    # Params.get() returns a python bool for a BOOL key (openpilot/common/params.py CPP_2_PYTHON), while the raw libparams
    # value is the string "1"/"0" -- accept both. Anything else (key missing on a stale libparams -> None, or junk) is OFF.
-@@ -180,7 +170,7 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -181,7 +171,7 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # stale libparams, junk - is OFF, never raises). The DEPENDENCY is enforced in the car layer, not only in the UI: a
    # persisted ON with FCA11 Braking off is INERT (the shaping law shapes FCA11 braking; without it there is nothing to
    # shape). Read at CarParams build time => a toggle takes effect at the NEXT ignition.
@@ -2005,7 +2005,7 @@ index 25de3ab5e4..4280627506 100644
      CP_SP.fca11AffineGain = True
  
    # 18x: the DYNAMIC-RELEASE build (HyundaiFca11DynamicBrakes, PERSISTENT BOOL, default "0" = OFF): gentle 1 LSB onset,
-@@ -189,16 +179,16 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -190,16 +180,16 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # (the 0043/0044 class the reachability guard exists for). Same truthy parser, same dependency: the dynamic release
    # shapes FCA11 braking, so it is inert without HyundaiFca11Brake. OFF (the default, and every CP_SP built by an older
    # libparams) = the deployed law plus only the three UNCONDITIONAL 18x rules. Next ignition to take effect.
@@ -2026,7 +2026,7 @@ index 25de3ab5e4..4280627506 100644
      guard = _param_int(params_dict.get("HyundaiFca11PedalGuard")) & HYUNDAI_FCA11_PEDAL_GUARD_MASK
      CP_SP.fca11PedalGuard = guard
      if guard & HYUNDAI_FCA11_PEDAL_GUARD_GRACE:
-@@ -246,20 +236,20 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
+@@ -247,20 +237,20 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
    # continuous law's standstill hold to its 30-step level at the panda's +4 per sent frame (7 -> 30 in ~0.12 s instead of
    # ~0.7 s). Written HERE because the car layer only READS getattr(CP_SP, "fca11StandstillClamp", False) - without this
    # writer the key would be a no-op (the 0043/0044 unreachable-key class). Same truthy parser and the same dependency as

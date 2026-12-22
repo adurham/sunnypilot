@@ -1,11 +1,10 @@
-0060a fork hyundai: runtime enable for the pedal map (file flag /data/pedal_map_on, no libparams rebuild)
-Converted by lane SYNC-CONS-S1 (2026-12-21) from car-lineage range 66525032b89454083c1d4c84a1975cde2540a1df..590fd14bb47033bf6b74691820c4cf29dcf78121 (dev line of 4b119c7638),
-generated as `git diff 66525032b8:opendbc_repo 590fd14bb4:opendbc_repo -- opendbc/`. Commits in the range touching opendbc_repo/:
-  590fd14bb4 opendbc 0060a: runtime enable for the pedal map (file flag, no libparams rebuild)
-This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
+0060a fork hyundai: runtime enable for the pedal map (file flag) + test
+Converted by lane SYNC-S2A (2026-12-07) from car-lineage commit 590fd14bb47033bf6b74691820c4cf29dcf78121 (parent 66525032b89454083c1d4c84a1975cde2540a1df):
+  opendbc 0060a: runtime enable for the pedal map (file flag, no libparams rebuild)
+This edit existed only as a direct edit of the prebuilt's opendbc_repo/ (no patch file); see F-SYNC-ASSESS D1.
 
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 83d9a06ec5..d1805301bb 100644
+index 83d9a06ec525aa629acc9beb7c1390ddf038c585..d1805301bb3a8d17bd14e3d6982b729b60e61523 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -19,6 +19,7 @@ Driver-supervisory contract (this module drives the pedal only - it never comman
@@ -102,7 +101,7 @@ index 83d9a06ec5..d1805301bb 100644
      # Route 185 (deployed build, measured at the 100 Hz pedal frames): the rise limiter below starts every episode from
      # 0 (the command is 0 while inactive), so the FIRST engaged frame commanded gas 0.0-1.9 % while the driver's foot
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py b/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
-index f8590d512d..0a398150e0 100644
+index f8590d512d54b390ad887d6d08609220c5390fcb..0a398150e0a426b7eb44a41885395573deb47f2d 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_pedal_map_0060.py
 @@ -5,6 +5,7 @@ wsSTOP/pedalmap/replay_pedalmap.py is what proves the OFF path bit-identical on

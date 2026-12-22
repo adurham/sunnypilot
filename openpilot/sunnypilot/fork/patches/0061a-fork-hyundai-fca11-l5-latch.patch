@@ -12,7 +12,7 @@ generated as `git diff a618cf7b2c:opendbc_repo ab738604d2:opendbc_repo -- opendb
 This edit existed only as a direct edit of the prebuilt opendbc_repo/ (no patch file); this file re-encodes it unchanged.
 
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index faf13d1a7e..b7a2d272b6 100644
+index e9f801db952dddfd6e8cf8ee0185a93433854163..6eb9b88ff764d32627f136110bf025dbdfd14279 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -235,6 +235,11 @@ class CarStateSP:
@@ -28,10 +28,10 @@ index faf13d1a7e..b7a2d272b6 100644
    # openpilot braking is paused and resumes on its own when the camera stops. Coupled with custom.capnp CarStateSP.
    fca11CameraBraking: bool = auto_field()
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index a616c0d29a..6352b995f9 100644
+index 45c22af8bff7dc4c6f6565e4c3f617abc80ce0f7..6fe472fe3ce5cb11826c4f091451a0ad5108de71 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-@@ -52,6 +52,8 @@ class CarStateExt:
+@@ -54,6 +54,8 @@ class CarStateExt:
      # The pedal-fault guards read this instead of the any-frame flag: a fault frame the post-init grace suppressed then
      # cannot latch later on a stale 1 s window, while a persisting fault keeps the run alive at the window's end.
      self.interceptor_fault_run = 0
@@ -40,7 +40,7 @@ index a616c0d29a..6352b995f9 100644
      self.pedal_fault_monitor = PedalFaultMonitor()
      # fork: FCA11 long braking (HyundaiFca11Brake) inputs the controller reads off CS: the freshest raw bus-2 camera
      # 0x38D frame (t_nanos, dat) for the byte-exact mirror, and the "now" the freshness check compares it against
-@@ -219,6 +221,11 @@ class CarStateExt:
+@@ -221,6 +223,11 @@ class CarStateExt:
        # True if any frame in the window is a fault, False when the window carried no 0x701 frame.
        state_frames = cp_gas.vl_all[sensor_msg].get("STATE", []) if sensor_msg in cp_gas.vl_all else []
        self.interceptor_fault_seen = any(int(s) not in HYUNDAI_FCA11_PEDAL_STATE_OK for s in state_frames)
@@ -52,7 +52,7 @@ index a616c0d29a..6352b995f9 100644
        # 0045 (PROPOSAL): the TRAILING consecutive fault run (newest first), the evidence the pedal-fault guards read.
        # A persisting fault ends the window in a fault state, so the run grows tick after tick; a recovered pedal ends it
        # at 0. Cheap: the window is ~50 frames and the loop stops at the first accepted state.
-@@ -305,6 +312,10 @@ class CarStateExt:
+@@ -307,6 +314,10 @@ class CarStateExt:
      # 0044: WHY it is unavailable (bitfield 1 pedal / 2 refusal wall / 3 both), same armed gate and same 1-frame
      # pattern. Observability only - read from a qlog; nothing consumes it.
      ret_sp.fca11CutSource = int(getattr(self, "fca11_cut_source", 0)) if bool(self.CP_SP.fca11Brake) else 0
@@ -64,7 +64,7 @@ index a616c0d29a..6352b995f9 100644
      ret_sp.fca11CameraBraking = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_camera_braking", False))
      ret_sp.fca11Divergence = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_divergence", False))
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 1595324a78..50f1194c87 100644
+index 1595324a78631f15548ae7f465f701384e12d8d8..50f1194c878d55a4aa8f2f9b1cfed07b36a2f907 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -59,6 +59,7 @@ from collections import deque
@@ -378,7 +378,7 @@ index 1595324a78..50f1194c87 100644
      # 0040: this frame's speed (km/h); the alert state machine + logger both read it.
      v_kph_now = float(CS.out.vEgo) * 3.6
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index b3a652b405..017ffb0fc6 100644
+index b3a652b40587ceb6342240e8b0992f0db86fff53..017ffb0fc64cdf52163f1a1c92d239cb687abe0f 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 @@ -1097,6 +1097,8 @@ class GasInterceptorCarController:
@@ -408,7 +408,7 @@ index b3a652b405..017ffb0fc6 100644
        # 0042-Z: the pedal law below consumes the (optionally) lagged ask; ALL THREE latch decisions (over-speed release
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
 new file mode 100644
-index 0000000000..50e117107d
+index 0000000000000000000000000000000000000000..50e117107dcf91edab9000016717446c61c9a22a
 --- /dev/null
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
 @@ -0,0 +1,803 @@
@@ -1216,7 +1216,7 @@ index 0000000000..50e117107d
 +if __name__ == "__main__":
 +  unittest.main()
 diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
-index 9fcbb81bf9..c74e92b5a3 100644
+index 9fcbb81bf949f6744a48ecdd857dc1d1be642087..c74e92b5a3becaef27b7abd20ba8fa1f58e8d6a7 100644
 --- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
 @@ -3075,14 +3075,19 @@ class TestFca11PedalCutLatch(_RefusalBrakeMixin, unittest.TestCase):
