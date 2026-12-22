@@ -7,11 +7,13 @@ import queue
 import threading
 import time
 import types
+from pathlib import Path
 from typing import Any, cast
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import usb as hw_usb
 from openpilot.common.hardware.base import ThermalConfig
+from openpilot.common.hardware.comma import hardware as comma_hardware
 from openpilot.common.hardware.comma.hardware import HardwareComma
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
@@ -216,6 +218,8 @@ class FakeCommaSysfs:
     mocker.patch.object(hw, "get_thermal_config", lambda: self.config)
     mocker.patch.object(hw, "get_som_power_draw", types.MethodType(HardwareComma.get_som_power_draw, hw))
     mocker.patch.object(hw, "get_current_power_draw", types.MethodType(HardwareComma.get_current_power_draw, hw))
+    # since the 7875c7bb3a sync the INA231's directory is looked up by its driver's name (hwmon numbers depend on probe order)
+    mocker.patch.object(comma_hardware, "hwmon", lambda name: Path(INA231).parent if name == "ina231" else None)
 
   def set_temps(self, c: float) -> None:
     with self._lock:
