@@ -1,5 +1,5 @@
 diff --git a/opendbc/can/parser.py b/opendbc/can/parser.py
-index 15eb94edc5a7c9388821a9a9e18a3bb85e94efc2..51c4a661c6b96071bd854f398a1bcd72cbb3b47f 100644
+index 15eb94ed..51c4a661 100644
 --- a/opendbc/can/parser.py
 +++ b/opendbc/can/parser.py
 @@ -144,6 +144,10 @@ class CANParser:
@@ -24,7 +24,7 @@ index 15eb94edc5a7c9388821a9a9e18a3bb85e94efc2..51c4a661c6b96071bd854f398a1bcd72
          if state is None or len(dat) > 64:
            continue
 diff --git a/opendbc/car/hyundai/carcontroller.py b/opendbc/car/hyundai/carcontroller.py
-index 8a34e062323d06ae6eefcfb13daade7bea0bb413..486a40d8baf531ba34179f6510ed0da67a9cfb07 100644
+index 8a34e062..486a40d8 100644
 --- a/opendbc/car/hyundai/carcontroller.py
 +++ b/opendbc/car/hyundai/carcontroller.py
 @@ -10,6 +10,7 @@ from opendbc.car.interfaces import CarControllerBase
@@ -129,7 +129,7 @@ index 8a34e062323d06ae6eefcfb13daade7bea0bb413..486a40d8baf531ba34179f6510ed0da6
  
      return can_sends
 diff --git a/opendbc/car/hyundai/carstate.py b/opendbc/car/hyundai/carstate.py
-index 3758d672c36dce457cb7fab84e5e6b9d600c3dbe..64c4ec62a85d82dcfb9ad68935a183481c29513f 100644
+index 3758d672..64c4ec62 100644
 --- a/opendbc/car/hyundai/carstate.py
 +++ b/opendbc/car/hyundai/carstate.py
 @@ -10,7 +10,10 @@ from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarContr
@@ -204,7 +204,7 @@ index 3758d672c36dce457cb7fab84e5e6b9d600c3dbe..64c4ec62a85d82dcfb9ad68935a18348
 +      parsers[Bus.cam].capture_addrs.add(FCA11_ADDR)
 +    return parsers
 diff --git a/opendbc/car/hyundai/interface.py b/opendbc/car/hyundai/interface.py
-index 03e0515515986bb67f7513c5d5a1a24a561677c4..02a38ae33f320de5a5985119b4c41fe00db94d3d 100644
+index 2b16d497..64523c91 100644
 --- a/opendbc/car/hyundai/interface.py
 +++ b/opendbc/car/hyundai/interface.py
 @@ -2,13 +2,14 @@ from opendbc.car import Bus, get_safety_config, structs, uds
@@ -245,7 +245,7 @@ index 03e0515515986bb67f7513c5d5a1a24a561677c4..02a38ae33f320de5a5985119b4c41fe0
    @staticmethod
    def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
      ret.brand = "hyundai"
-@@ -232,6 +248,22 @@ class CarInterface(CarInterfaceBase):
+@@ -240,6 +256,22 @@ class CarInterface(CarInterfaceBase):
        stock_cp.pcmCruise = True
        ret.safetyParam |= HyundaiSafetyFlagsSP.NON_SCC
  
@@ -268,7 +268,7 @@ index 03e0515515986bb67f7513c5d5a1a24a561677c4..02a38ae33f320de5a5985119b4c41fe0
      # untested non-SCC platforms, need user validations
      if stock_cp.carFingerprint in (CAR.HYUNDAI_BAYON_1ST_GEN_NON_SCC, CAR.KIA_FORTE_2021_NON_SCC,
                                     CAR.KIA_SELTOS_2023_NON_SCC, CAR.GENESIS_G70_2021_NON_SCC):
-@@ -254,8 +286,9 @@ class CarInterface(CarInterfaceBase):
+@@ -262,8 +294,9 @@ class CarInterface(CarInterfaceBase):
      if communication_control is None:
        communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, 0x80 | uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX, uds.MESSAGE_TYPE.NORMAL])
  
@@ -281,7 +281,7 @@ index 03e0515515986bb67f7513c5d5a1a24a561677c4..02a38ae33f320de5a5985119b4c41fe0
        if CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG.value:
          addr, bus = 0x730, CanBus(CP).ECAN
 diff --git a/opendbc/car/hyundai/values.py b/opendbc/car/hyundai/values.py
-index 01c7c62351b7f103345b7d7bd92bd3bd11fff7ff..e490c5d9407bf167f1d87fcde76d0e4bd912316c 100644
+index 02af9069..06bf29a7 100644
 --- a/opendbc/car/hyundai/values.py
 +++ b/opendbc/car/hyundai/values.py
 @@ -56,6 +56,13 @@ class CarControllerParams:
@@ -299,7 +299,7 @@ index 01c7c62351b7f103345b7d7bd92bd3bd11fff7ff..e490c5d9407bf167f1d87fcde76d0e4b
  class HyundaiSafetyFlags(IntFlag):
    EV_GAS = 1
 diff --git a/opendbc/car/interfaces.py b/opendbc/car/interfaces.py
-index 35591eb3fac7fcdfa0add49e872921fb93ecf993..18af6ce838ac7e8857519adacf4bb0c616318b5e 100644
+index 35591eb3..18af6ce8 100644
 --- a/opendbc/car/interfaces.py
 +++ b/opendbc/car/interfaces.py
 @@ -111,6 +111,33 @@ class RadarInterfaceBase(ABC):
@@ -350,7 +350,7 @@ index 35591eb3fac7fcdfa0add49e872921fb93ecf993..18af6ce838ac7e8857519adacf4bb0c6
      for cp in self.can_parsers.values():
        if cp is not None:
 diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
-index 9ab4b699db0339161cb583ec3b8acb286d290fb4..f7cfcbfd6f27156a02d9cee7c359ce46bf92d8cc 100644
+index 9ab4b699..f7cfcbfd 100644
 --- a/opendbc/car/structs.py
 +++ b/opendbc/car/structs.py
 @@ -62,6 +62,15 @@ class CarParamsSP:
@@ -421,7 +421,7 @@ index 9ab4b699db0339161cb583ec3b8acb286d290fb4..f7cfcbfd6f27156a02d9cee7c359ce46
 +  nModeELSD: int = auto_field()         # 0 Normal / 1 Sport / 2 Sport+
 +  nModeSteering: int = auto_field()     # 0 Comfort / 1 Normal / 2 Sport
 diff --git a/opendbc/dbc/generator/hyundai/hyundai_can.dbc b/opendbc/dbc/generator/hyundai/hyundai_can.dbc
-index 067dacd28cbf284771e9fe1ef6afe3db2455dbf5..db1fe1123e3b4c4c2bb4716793ae08d8b8ad1c1b 100644
+index 067dacd2..db1fe112 100644
 --- a/opendbc/dbc/generator/hyundai/hyundai_can.dbc
 +++ b/opendbc/dbc/generator/hyundai/hyundai_can.dbc
 @@ -1370,10 +1370,12 @@ BO_ 1292 CLU13: 8 CLU
@@ -519,7 +519,7 @@ index 067dacd28cbf284771e9fe1ef6afe3db2455dbf5..db1fe1123e3b4c4c2bb4716793ae08d8
 +VAL_ 1184 NMode_eLSD 0 "Normal" 1 "Sport" 2 "Sport+" 3 "unset/default";
 +VAL_ 1184 NMode_Steering 0 "Comfort" 1 "Normal" 2 "Sport" 3 "unset/default";
 diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
-index 59ba3a96c38460a699ca310f4e3fd79e72e9025b..2333965f74400127f9c41b69328521fa9c662afd 100644
+index 59ba3a96..2333965f 100644
 --- a/opendbc/safety/modes/hyundai.h
 +++ b/opendbc/safety/modes/hyundai.h
 @@ -72,50 +72,801 @@ static const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
@@ -2030,7 +2030,7 @@ index 59ba3a96c38460a699ca310f4e3fd79e72e9025b..2333965f74400127f9c41b69328521fa
    .get_checksum = hyundai_get_checksum,
    .compute_checksum = hyundai_compute_checksum,
 diff --git a/opendbc/safety/modes/hyundai_canfd.h b/opendbc/safety/modes/hyundai_canfd.h
-index 1c1ebf8e91028888f8aa36ee1151e2ecb54a8bd2..e630562a070a0b9e65ed74df1f95c4033378f9b1 100644
+index 1c1ebf8e..e630562a 100644
 --- a/opendbc/safety/modes/hyundai_canfd.h
 +++ b/opendbc/safety/modes/hyundai_canfd.h
 @@ -280,6 +280,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
@@ -2047,7 +2047,7 @@ index 1c1ebf8e91028888f8aa36ee1151e2ecb54a8bd2..e630562a070a0b9e65ed74df1f95c403
    safety_setup.hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
    safety_setup.hyundai_canfd_lka_steer_msg_alt = GET_FLAG(param, HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT);
 diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
-index bdd8fe6b03671e5ede473f97e51cab3965efcb7b..21f69e1b337b892452fc5fd848af950a28552f76 100644
+index bdd8fe6b..21f69e1b 100644
 --- a/opendbc/safety/modes/hyundai_common.h
 +++ b/opendbc/safety/modes/hyundai_common.h
 @@ -16,9 +16,303 @@ enum {
@@ -2531,7 +2531,7 @@ index bdd8fe6b03671e5ede473f97e51cab3965efcb7b..21f69e1b337b892452fc5fd848af950a
      safety.hyundai_main_button_prev = main_button;
    }
 diff --git a/opendbc/safety/tests/common.py b/opendbc/safety/tests/common.py
-index cb090881e482b78a6b6a2d0d2bb0ee5daa459601..b29ee26010d5138d6052ca2b0bfa06cc9e38d4c5 100644
+index cb090881..b29ee260 100644
 --- a/opendbc/safety/tests/common.py
 +++ b/opendbc/safety/tests/common.py
 @@ -1144,8 +1144,10 @@ class SafetyTest(SafetyTestBase):
@@ -2547,7 +2547,7 @@ index cb090881e482b78a6b6a2d0d2bb0ee5daa459601..b29ee26010d5138d6052ca2b0bfa06cc
                continue
              volkswagen_shared = ('TestVolkswagenMqb', 'TestVolkswagenMlb', 'TestVolkswagenMeb')
 diff --git a/opendbc/safety/tests/libsafety/safety.c b/opendbc/safety/tests/libsafety/safety.c
-index baf3eec9fe35fea82552026ecdea22f4615f8e6a..0c69be7467dd06e6fff5ddec0f4b9e01fdb85acd 100644
+index baf3eec9..0c69be74 100644
 --- a/opendbc/safety/tests/libsafety/safety.c
 +++ b/opendbc/safety/tests/libsafety/safety.c
 @@ -31,6 +31,57 @@ uint32_t microsecond_timer_get(void) {
@@ -2617,7 +2617,7 @@ index baf3eec9fe35fea82552026ecdea22f4615f8e6a..0c69be7467dd06e6fff5ddec0f4b9e01
 +  test_tx_log_len = 0;
  }
 diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
-index 9ba3743888a8308791c2c06792d016951417138e..270ce06293bc9190a2cc570efa05fa2c329a241e 100755
+index 9ba37438..270ce062 100755
 --- a/opendbc/safety/tests/test_hyundai.py
 +++ b/opendbc/safety/tests/test_hyundai.py
 @@ -1,6 +1,8 @@
@@ -6447,7 +6447,7 @@ index 9ba3743888a8308791c2c06792d016951417138e..270ce06293bc9190a2cc570efa05fa2c
  if __name__ == "__main__":
    unittest.main()
 diff --git a/opendbc/sunnypilot/car/__init__.py b/opendbc/sunnypilot/car/__init__.py
-index 2fbf863f3ad0c3977a1af98ccd677b449a251855..0b8e6d14b1e8af5420adf1a210915e503adf3bd9 100644
+index 2fbf863f..0b8e6d14 100644
 --- a/opendbc/sunnypilot/car/__init__.py
 +++ b/opendbc/sunnypilot/car/__init__.py
 @@ -20,8 +20,8 @@ def crc8_pedal(data):
@@ -6474,7 +6474,7 @@ index 2fbf863f3ad0c3977a1af98ccd677b449a251855..0b8e6d14b1e8af5420adf1a210915e50
 -  return packer.make_can_msg("GAS_COMMAND", 0, values)
 +  return packer.make_can_msg(msg_name, 0, values)
 diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
-index 33315112ad282225ce03df7354913d4cb1378203..a9b1054b7b47c399e401abbecdb6ea65a0f2805a 100644
+index 33315112..a9b1054b 100644
 --- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 +++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
 @@ -7,11 +7,25 @@ See the LICENSE.md file in the root directory for more details.
@@ -6737,7 +6737,7 @@ index 33315112ad282225ce03df7354913d4cb1378203..a9b1054b7b47c399e401abbecdb6ea65
    def update_canfd_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser],
                         speed_factor: float) -> None:
 diff --git a/opendbc/sunnypilot/car/hyundai/values.py b/opendbc/sunnypilot/car/hyundai/values.py
-index 45a38e86d1742d1d5d92354209369081c09c2e78..c764ef781a8c85868402f95ae64b09c424608306 100644
+index 45a38e86..c764ef78 100644
 --- a/opendbc/sunnypilot/car/hyundai/values.py
 +++ b/opendbc/sunnypilot/car/hyundai/values.py
 @@ -14,7 +14,83 @@ class HyundaiSafetyFlagsSP:
@@ -6837,7 +6837,7 @@ index 45a38e86d1742d1d5d92354209369081c09c2e78..c764ef781a8c85868402f95ae64b09c4
 +  # ccNC (upstream b5e8fe58) sits above the fork's two capability bits for the same reason as HyundaiSafetyFlagsSP.CCNC.
 +  CCNC = 2 ** 13
 diff --git a/opendbc/sunnypilot/car/interfaces.py b/opendbc/sunnypilot/car/interfaces.py
-index c093528a7f3137e9431ef1c115f782465f8be2c1..c8e396e5ba1029a0f5299834a2abd4ae90474a52 100644
+index c093528a..c8e396e5 100644
 --- a/opendbc/sunnypilot/car/interfaces.py
 +++ b/opendbc/sunnypilot/car/interfaces.py
 @@ -22,7 +22,7 @@ from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
