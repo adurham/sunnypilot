@@ -64,6 +64,7 @@ from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.hyundai import cal_mode, driver_mark
 from opendbc.sunnypilot.car.hyundai.driver_throttle import fca11_dt_gate   # 0074: the driver's light throttle (F3)
+from opendbc.sunnypilot.car.hyundai.stop_firmup import fca11_stop_firmup   # 0082: a firm level before the wheels stop
 from opendbc.sunnypilot.car.hyundai.values import (HYUNDAI_FCA11_LONG_MAX_DEC, HYUNDAI_FCA11_LONG_RATE_STEP,
                                                    HYUNDAI_FCA11_PEDAL_STATE_OK, HYUNDAI_FCA11_CAM_BRAKE_MASK,
                                                    HYUNDAI_FCA11_CAM_WARN_MASK, HYUNDAI_FCA11_CAM_QUIET_FRAMES,
@@ -2252,6 +2253,9 @@ class Fca11LongBrake:
         carlog.info(f"fca11 0070 engage-hold floor {mode}: build switch {FCA11_EH_ENABLED}, {kill}")
       except Exception:  # a log line can never affect the brake
         pass
+    # 0082: the STOP FIRM-UP (stop_firmup.py). Default OFF: None, and every line below is today's. Its switch FILE is read here,
+    # once per controller build; only ever on the continuous-law instance.
+    self.fu = fca11_stop_firmup(bool(self.cont_law), fca11_cont_brake_need)
     self._track_trim = 0.0               # 0035: integral trim (LSB), episode-local
     self._track_hist = deque(maxlen=FCA11_TRACK_LAG_SENT + 1)   # 0035: need per sent frame (the 0.3 s lag line)
     self._track_ceil_hi = False          # 0035 F2: latched raised (30 LSB) ceiling - hysteresis, never re-cut per frame
@@ -3183,6 +3187,8 @@ class Fca11LongBrake:
       if self._eh_starved:             # D15: the engagement ended with the floor waiting for an echo that never came
         self._eh_starved = False
         self._eh_log_noecho()
+    if getattr(self, "fu", None) is not None:
+      self.fu.reset()                  # 0082: the same three events end a firm-up and disarm it
 
   def _track_reset(self) -> None:
     """0035: a fresh tracking episode - no trim, no need history, no latched ceiling.
@@ -4970,6 +4976,8 @@ class Fca11LongBrake:
       self._sh_watch(CS, accel)   # 0057: the same, for the strong hold
     if self.eh_on:
       self._eh_watch(CS, accel)   # 0070: the same, for the engage-at-standstill hold floor
+    if self.fu is not None:
+      self.fu.watch(self, CS, accel, frame)   # 0082: the same, for the stop firm-up
     ok, _why = self.fca11_ok(CS, frame)
     self._last_why = _why  # 0040: this frame's gate reason -> the episode's end_reason if !ok
 
@@ -5077,7 +5085,10 @@ class Fca11LongBrake:
     # the frame, and cal (a scripted test hold) is untouched.
     cont_dec = 0
     if self.cont_law and not cal_on:
-      cont_dec = self._cont_level(accel, v_kph_now, CS, frame, personality) if ok else 0
+      if self.fu is None:
+        cont_dec = self._cont_level(accel, v_kph_now, CS, frame, personality) if ok else 0
+      else:   # 0082: the outermost floor; it calls _cont_level itself, exactly as above
+        cont_dec = self.fu.level(self, accel, v_kph_now, CS, frame, personality) if ok else self.fu.veto()
       want_brake = bool(cont_dec > 0)
     # 0035: the G7 budget-edge stop and the 3 s cooldown hold-off that used to sit here are DELETED with the
     # panda's budget/cooldown. The only things that end a brake are the planner/cal release above and the `ok`
