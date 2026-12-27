@@ -30,6 +30,7 @@ from openpilot.sunnypilot.fork.curve_speed import CurveSpeedPreview
 from openpilot.sunnypilot.fork.launch_style import LaunchStyle, LaunchInputs, nearest_lead_d, plan_speed_at, PLAN_T4, \
   EXIT_REASONS, IDLE as LS_IDLE
 from openpilot.sunnypilot.fork.lead_forecast import lead_forecast_enabled
+from openpilot.sunnypilot.fork.nolead_stop_hold import NoLeadStopHold
 
 DRIVER_GO_BUTTONS = ('resumeCruise', 'accelCruise')  # fork (lane G1): RES / SET+ = "go" (selfdrive/car/cruise.py:220)
 # fork (0063, review D2): LOG-ONLY telemetry of the cruise-delivery ceiling binding (cloudlog, no message field). An
@@ -204,6 +205,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._ls_fill_err_logged = False
     self._ls_eng_open = False   # an engagement at standstill is being confirmed (10 go frames, consult amendment 4)
     self._ls_eng_go = 0
+    # fork (lane fault2, 2026-12-27): a stop with no car ahead is given up only when the model's own ask says go, not when its stop
+    # flag flickers (fork/nolead_stop_hold.py; FILE switch /data/nolead_stop_hold_on, read once here, default OFF)
+    self.nolead_stop_hold = NoLeadStopHold()
     # fork (2026-11-19): LOG-ONLY planner telemetry, published on longitudinalPlanSP.noClose (custom.capnp) every frame.
     # Written in update() and read only by publish_fork_plan_log(); no control path reads them, so they cannot change
     # the ask. The offline reviews had to rebuild these from longitudinalPlan.speeds/accels + modelV2.
@@ -476,11 +480,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.standstill_launch.in_driver_go = _driver_go  # call below keeps the shipped 6 positional args). gas / brake: the
     self.standstill_launch.in_gas = _gas              # go-ahead survives the reset its own gas press causes, a brake
     self.standstill_launch.in_brake = _blinker and bool(_cs.brakePressed)  # takes it back (sign-off 8 SF2)
-    _ls_held_before = self.standstill_launch.held   # fork (lane launch-style): the debounce's state before this frame
+    # fork (lane launch-style): the debounce's state before this frame; (lane fault2) a stop the filter below held past the
+    # debounce was held too, so its release can arm the launch floor like the debounce's own (always False with the switch OFF)
+    _ls_held_before = self.standstill_launch.held or self.nolead_stop_hold.holding
     held_stop, output_a_target = self.standstill_launch.update(should_stop_ask, output_a_target,
                                                                sm['carState'].standstill, not reset_state,
                                                                finite_or_none(v_ego),
                                                                model_plan_travel(sm['modelV2'].position.x))
+    # fork (lane fault2): the no-lead stop hold, an output filter behind both holds above: it only ever turns a published go into the
+    # same hold. OFF (no /data/nolead_stop_hold_on at plannerd start): not evaluated, no message field read, same objects.
+    if self.nolead_stop_hold.enabled:
+      held_stop, output_a_target = self._nolead_stop_hold_step(sm, should_stop_ask, held_stop, output_a_target, v_ego, not reset_state)
     # published as the hold decided it, PAST upstream's StopHold and not through it. All three candidates can only ask for a stop
     # below 0.3 m/s (drive_helpers.should_stop, the model's own flag), and there this hold already confirms a release for
     # longer (10 / 16 frames against 2). Behind it, StopHold would only publish every confirmed launch one frame (50 ms) later, and
@@ -530,6 +540,24 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     pm.send('longitudinalPlan', plan_send)
 
     self.publish_longitudinal_plan_sp(sm, pm)
+
+  def _nolead_stop_hold_step(self, sm, stop_ask, out_stop, out_a, v_ego, active):
+    """fork (lane fault2): read this frame's inputs and step the no-lead stop hold (fork/nolead_stop_hold.py). Called only with the
+    feature ON. Any exception publishes what the shipped holds decided and turns the feature OFF for the drive."""
+    try:
+      cs, md, rs = sm['carState'], sm['modelV2'], sm['radarState']
+      return self.nolead_stop_hold.update(bool(stop_ask), out_stop, out_a, bool(active), finite_or_none(v_ego),
+                                          finite_or_none(md.action.desiredAcceleration), model_plan_travel(md.position.x),
+                                          nearest_lead_d(rs.leadOne, rs.leadTwo), bool(cs.gasPressed), bool(cs.brakePressed),
+                                          bool(self.standstill_launch.go_consent))
+    except Exception as e:
+      self.nolead_stop_hold.fail()
+      try:
+        cloudlog.error("fork: no-lead stop hold switched OFF for this drive after an error (%s); the plan is unaffected",
+                       type(e).__name__, exc_info=e)
+      except Exception:
+        pass
+      return out_stop, out_a
 
   def _launch_style_floor(self, sm, e2e, v_ego, steer_deg, mpc, cruise, active):
     """fork (lane launch-style): read this frame's inputs and step the latch's floor (fork/launch_style.py). Called only
