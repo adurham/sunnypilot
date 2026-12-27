@@ -30,6 +30,7 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0075 | `0075-fork-hyundai-launch-lag-bypass.patch` | launch rise-lag bypass (row 173; `/data/launch_lag_bypass_on`) |
 | 0076 | `0076-fork-hyundai-launch-style.patch` | launch style car half (row 203; `/data/launch_style_on`) |
 | 0077 | `0077-fork-hyundai-retire-fca11-shadow-mode.patch` | RETIRE patch: removes the FCA11 Shadow mode (row 72, code tag 0045) and the idle records only it wrote (row 90); lands with its superproject half |
+| 0082 | `0082-fork-hyundai-fca11-stop-firmup.patch` | stop firm-up: a firm level before the wheels stop (row 210); switch file `/data/fca11_stop_firmup`; code tag 0082 = file number |
 
 ## Never reuse (taken elsewhere / retired / reserved)
 
