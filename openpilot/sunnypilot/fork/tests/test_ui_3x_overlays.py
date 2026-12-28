@@ -108,8 +108,8 @@ class _GuiStub:
 class TestStoppedCircle(unittest.TestCase):
   """The standstill timer is upstream sunnypilot's STOPPED circle again (owner, 2026-12-11). The REAL
   CircularAlertsRenderer runs here: update() once per rendered frame (HudRendererSP calls it once per frame) and
-  render() with pyray's draw calls recorded. These pin upstream's behaviour, including the part the fork's pill
-  existed for: the circle is hidden while ANY selfdrive alert is up, and the fork's one change to it, the blip grace."""
+  render() with pyray's draw calls recorded. These pin the circle's behaviour: it hides while a FULL screen alert is up
+  (small/mid alerts draw it, fork 2026-12-28), and the fork's one change to upstream's clock, the blip grace."""
 
   FPS = 20   # the comma 3X (tizi) renders the onroad UI at 20 fps (application._DEFAULT_FPS)
 
@@ -172,17 +172,24 @@ class TestStoppedCircle(unittest.TestCase):
     self.run_frames(self.FPS)
     self.assertEqual(self.render(), ["STOPPED", "61:01"])
 
-  def test_the_circle_is_hidden_while_any_selfdrive_alert_is_up(self):
-    """Upstream's gate (`_allow_e2e_alerts` needs selfdriveState.alertSize == none). During an engaged FCA11 hold an alert
-    is up from the dead stop to the end, so the circle is hidden for most of an openpilot hold: the reason the fork's
-    pill existed. The owner chose upstream's behaviour anyway (2026-12-11). The clock keeps running while it is hidden."""
-    for size in ("small", "mid", "full"):
+  def test_the_timer_draws_under_a_small_or_mid_alert_and_hides_under_a_full_one(self):
+    """Fork 2026-12-28 (owner: "Stop timer is missing", at a stop on West 61st Ave): upstream's gate
+    (`_allow_e2e_alerts` needs selfdriveState.alertSize == none) hid the STOPPED circle for the whole FCA11 hold,
+    because the hold's small alert ("stop complete - hold brake pedal") is up from the dead stop to the end. Now the
+    timer draws under small/mid alerts (their box sits at the bottom, below the circle) and stays hidden under a full
+    alert. The clock keeps running while hidden."""
+    for size in ("small", "mid"):
       with self.subTest(alert=size):
         self.circle = self.mod.CircularAlertsRenderer()
         self.run_frames(10 * self.FPS, alert=size)
-        self.assertEqual((self.render(), self.rl.calls), ([], []), "nothing of the circle draws while an alert is up")
-        self.run_frames(self.FPS // 2)                    # the alert clears, the car still standing
+        self.assertEqual(self.render(), ["STOPPED", "0:10"], "the timer draws under a small/mid alert")
+        self.run_frames(self.FPS // 2)
         self.assertEqual(self.render(), ["STOPPED", "0:10"])
+    self.circle = self.mod.CircularAlertsRenderer()
+    self.run_frames(10 * self.FPS, alert="full")
+    self.assertEqual((self.render(), self.rl.calls), ([], []), "a full alert covers the screen: nothing draws")
+    self.run_frames(self.FPS // 2)
+    self.assertEqual(self.render(), ["STOPPED", "0:10"])
 
   def test_the_standstill_timer_setting_off_draws_no_timer(self):
     self.ui_state.standstill_timer = False

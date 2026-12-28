@@ -91,8 +91,19 @@ class CircularAlertsRenderer:
         self._standstill_elapsed_time = 0.0
 
   def render(self, rect: rl.Rectangle) -> None:
-    if not self._allow_e2e_alerts or (self._e2e_alert_display_timer <= 0 and not (ui_state.standstill_timer and self._is_standstill)):
+    # fork (2026-12-28, owner: "Stop timer is missing" at a stop-complete hold): upstream gated the whole circle on
+    # alertSize == none, and the FCA11 hold's persistent small alert ("stop complete - hold brake pedal") is up for the
+    # entire stop, so the STOPPED clock was hidden exactly where the owner wanted it. The timer now draws while no FULL
+    # alert covers the screen (small/mid alerts sit in the bottom box, below the circle); the e2e alerts (GREEN LIGHT /
+    # LEAD DEPARTING) keep upstream's stricter alertSize == none gate.
+    alert_size = ui_state.sm['selfdriveState'].alertSize
+    timer_visible = (ui_state.standstill_timer and self._is_standstill and
+                     alert_size != log.SelfdriveState.AlertSize.full and
+                     ui_state.received_since_started('driverStateV2'))
+    e2e_visible = self._allow_e2e_alerts and self._e2e_alert_display_timer > 0
+    if not (e2e_visible or timer_visible):
       return
+    show_timer = timer_visible and not e2e_visible
 
     e2e_alert_size = 250
     dev_ui_width_adjustment = 180 if ui_state.developer_ui in (DeveloperUiState.RIGHT, DeveloperUiState.BOTH) else 100
@@ -107,7 +118,7 @@ class CircularAlertsRenderer:
     is_pulsing = (self._e2e_alert_frame % gui_app.target_fps) < (gui_app.target_fps / 2.5)
 
     # Standstill Timer (STOPPED) should be static white
-    if self._e2e_alert_display_timer == 0 and ui_state.standstill_timer and self._is_standstill:
+    if show_timer:
       frame_color = rl.Color(255, 255, 255, 75)
     else:
       frame_color = rl.Color(255, 255, 255, 75) if is_pulsing else rl.Color(0, 255, 0, 75)
@@ -118,7 +129,7 @@ class CircularAlertsRenderer:
     rl.draw_ring(center, e2e_alert_size - 7.5, e2e_alert_size + 7.5, 0, 360, 0, frame_color)
 
     # Draw Image
-    if self._alert_img and self._e2e_alert_display_timer > 0:
+    if self._alert_img and e2e_visible:
       img_x = center.x - self._alert_img.width / 2
       img_y = center.y - self._alert_img.height / 2
       rl.draw_texture_ex(self._alert_img, rl.Vector2(img_x, img_y), 0.0, 1.0, rl.WHITE)
@@ -137,7 +148,7 @@ class CircularAlertsRenderer:
     # Draw lines upwards from bottom
     current_y = bottom_y - (len(lines) * text_size * FONT_SCALE)
 
-    if self._e2e_alert_display_timer == 0 and ui_state.standstill_timer and self._is_standstill:
+    if show_timer:
       # Standstill Timer Text
       alert_alt_text = "STOPPED"
       top_text_size = 80
