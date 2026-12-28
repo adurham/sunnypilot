@@ -28,6 +28,13 @@ What it checks (production code only -- ``tests/`` dirs and ``test_*.py`` are sk
     car/**).  Intentionally default-only fields go in WRITER_ALLOWLIST with a reason.
 (c) ENV-OVERRIDE BAN.  No ``os.environ`` / ``os.getenv`` read of an ``FCA11_*`` name in production code, except the
     operational directories in ENV_ALLOWLIST and the named refusal guard in ENV_GUARD_ALLOWLIST.
+(e) WRAPPER-REGISTRY LINT.  A module that reads params through ``ParamsWorker(<allow-list>)`` (hardwared does, via
+    ``HARDWARED_PARAM_READS``) raises ``KeyError: param <K> not registered with ParamsWorker`` on the FIRST read of a
+    key missing from that fork-owned list.  An upstream sync that adds ``params.get("<K>")`` inside such a module
+    merges cleanly (the list is fork-only text, no conflict) and the daemon dies on its first loop with no crash log:
+    2026-12-28, ``CompletedTrainingVersionSP`` killed ``hardware_thread``, ``deviceState`` went silent and the car sat
+    on the main screen with ``IsOffroad=1`` for a whole drive.  Every string-literal key read through a ``ParamsWorker``
+    variable must be in the read list passed to its constructor (literal, or a module-level tuple/list constant).
 
 Usage
 -----
@@ -367,7 +374,148 @@ def run(tree: str, opendbc: str | None = None, verbose: bool = False) -> int:
   # while every logged input was satisfied. So: every param key opendbc's setup_interfaces READS out of params_dict must be
   # one of the keys the runtime FEEDS into it.
   rc = _feed_lint(rc, tree, opendbc, registry)
+
+  # (e) wrapper-registry lint
+  rc = _wrapper_lint(rc, tree)
   print(f"scanned {len(files)} production file(s); registry {len(registry)} keys; CarParamsSP {len(sp_fields)} fields")
+  return rc
+
+
+WRAPPER_READ_ATTRS = ("get", "get_bool")
+
+
+def _str_seq(node) -> set[str] | None:
+  """A tuple/list/set of string constants, or None if the node is anything else."""
+  if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+    return None
+  out: set[str] = set()
+  for el in node.elts:
+    if not (isinstance(el, ast.Constant) and isinstance(el.value, str)):
+      return None
+    out.add(el.value)
+  return out
+
+
+def wrapper_registry_gaps(rel: str, path: str):
+  """(read_list, read_keys, unresolved) for the ParamsWorker constructions in one file, or None when the file has none.
+
+  read_list: union of the allow-lists passed to ParamsWorker(...); read_keys: every string-literal key read through a
+  variable bound to such a construction (``<var>.get("<K>")`` / ``<var>.get_bool("<K>")``); unresolved: one message per
+  construction whose allow-list is not a literal or module-level constant string sequence (the guard cannot verify it).
+  """
+  try:
+    with open(path, "rb") as fh:
+      data = fh.read()
+  except OSError as e:
+    return set(), set(), [f"cannot read: {e}"]
+  if b"ParamsWorker" not in data:
+    return None
+  try:
+    src = data.decode("utf-8")
+  except UnicodeDecodeError as e:
+    return set(), set(), [f"cannot decode as utf-8: {e}"]
+  try:
+    tree = ast.parse(src)
+  except SyntaxError as e:
+    return set(), set(), [f"parse error: {e}"]
+
+  consts: dict[str, set[str]] = {}
+  for node in tree.body:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+      seq = _str_seq(node.value)
+      if seq is not None:
+        consts[node.targets[0].id] = seq
+
+  read_list: set[str] = set()
+  vars_: set[str] = set()
+  unresolved: list[str] = []
+  calls = []
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Call):
+      fn = node.func
+      name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else None)
+      if name == "ParamsWorker":
+        calls.append(node)
+  if not calls:
+    return None
+  # variable names bound to a ParamsWorker(...) call
+  for node in ast.walk(tree):
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+      val = node.value
+      if isinstance(val, ast.Call) and id(val) in {id(c) for c in calls}:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for t in targets:
+          if isinstance(t, ast.Name):
+            vars_.add(t.id)
+  for call in calls:
+    spec = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "read_keys"), None)
+    if spec is None:
+      unresolved.append(f"line {call.lineno}: ParamsWorker(...) has no read_keys argument")
+      continue
+    seq = _str_seq(spec)
+    if seq is None and isinstance(spec, ast.Name):
+      seq = consts.get(spec.id)
+    if seq is None:
+      unresolved.append(f"line {call.lineno}: read list {ast.unparse(spec)} is not a literal/module-constant string sequence")
+      continue
+    read_list |= seq
+
+  read_keys: set[str] = set()
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+      continue
+    if node.func.attr not in WRAPPER_READ_ATTRS or not isinstance(node.func.value, ast.Name):
+      continue
+    if node.func.value.id not in vars_:
+      continue
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+      read_keys.add(node.args[0].value)
+  return read_list, read_keys, unresolved
+
+
+def _wrapper_lint(rc: int, tree: str) -> int:
+  """(e) WRAPPER-REGISTRY LINT: every literal param key read through a ParamsWorker must be in its allow-list."""
+  root = os.path.join(tree, "openpilot")
+  if not os.path.isdir(root):
+    print(f"ERROR wrapper-lint: missing {root}")
+    return 2
+  bad = False
+  modules: list[str] = []
+  n_reads = 0
+  for d, dirs, fs in os.walk(root):
+    dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
+    for f in sorted(fs):
+      if not f.endswith(".py"):
+        continue
+      ap = os.path.join(d, f)
+      rel = os.path.relpath(ap, tree).replace(os.sep, "/")
+      if _is_test_path(rel):
+        continue
+      res = wrapper_registry_gaps(rel, ap)
+      if res is None:
+        continue
+      read_list, read_keys, unresolved = res
+      modules.append(rel)
+      n_reads += len(read_keys)
+      for msg in unresolved:
+        bad = True
+        rc = 1
+        print(f"FAIL wrapper-lint: {rel}: {msg} -- cannot verify its ParamsWorker allow-list")
+      for k in sorted(read_keys - read_list):
+        bad = True
+        rc = 1
+        print(f"FAIL wrapper-lint: {rel} reads param {k!r} via ParamsWorker but it is not in its read_keys list")
+        print(f"     KeyError 'param {k} not registered with ParamsWorker' kills the daemon on its FIRST loop")
+  if not modules:
+    # A minimal fixture tree has no ParamsWorker module. Say so - never print an ok line; the repo-tree test asserts
+    # this lint RUNS on the real tree, so the guard cannot go quiet by accident.
+    print("skip wrapper-lint: found 0 ParamsWorker module(s) under openpilot/")
+    return rc
+  if n_reads == 0:
+    print("FAIL wrapper-lint: found 0 literal param reads through a ParamsWorker -- the scanner cannot see the reads")
+    return 1
+  tag = "ok  " if not bad else "FAIL"
+  print(f"{tag} wrapper-lint: {len(modules)} ParamsWorker module(s) {modules}, {n_reads} literal read key(s)")
   return rc
 
 

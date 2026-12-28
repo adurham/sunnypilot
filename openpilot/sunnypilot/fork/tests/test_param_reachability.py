@@ -157,6 +157,76 @@ class TestParamReachability(unittest.TestCase):
     self.assertIn("ok   feed-lint", out)
     self.assertNotIn("skip feed-lint", out)
 
+  def test_wrapper_lint_catches_a_key_missing_from_its_read_list(self):
+    """2026-12-28 incident, exactly: an upstream sync added ``params.get("CompletedTrainingVersionSP")`` to hardwared,
+    the key was missing from the fork-only HARDWARED_PARAM_READS tuple, the hunk merged clean and every earlier lint was
+    green -- the KeyError killed hardware_thread on its first loop and the car never reported itself started."""
+    hw = """HARDWARED_PARAM_READS = ("HasAcceptedTerms", "CompletedTrainingVersion")
+def hardware_thread():
+  params = ParamsWorker(HARDWARED_PARAM_READS, probes={"big_model": lambda: True})
+  ok = params.get("HasAcceptedTerms")
+  done = params.get("CompletedTrainingVersionSP")
+"""
+    with tempfile.TemporaryDirectory() as d:
+      t = _mini_tree(Path(d), ["HyundaiFca11X"], _IFACE_OK, _READER_OK)
+      hwd = t / "openpilot" / "system" / "hardware"
+      hwd.mkdir(parents=True)
+      (hwd / "hardwared.py").write_text(hw, encoding="utf-8")
+      rc, out = _run(t, t)
+      self.assertEqual(1, rc, out)
+      self.assertIn("FAIL wrapper-lint", out)
+      self.assertIn("CompletedTrainingVersionSP", out)
+      self.assertIn("openpilot/system/hardware/hardwared.py", out)
+
+  def test_wrapper_lint_passes_when_the_read_list_covers_the_reads(self):
+    hw = """HARDWARED_PARAM_READS = ("HasAcceptedTerms", "CompletedTrainingVersionSP")
+def hardware_thread():
+  params = ParamsWorker(HARDWARED_PARAM_READS)
+  ok = params.get("HasAcceptedTerms")
+  done = params.get("CompletedTrainingVersionSP")
+"""
+    with tempfile.TemporaryDirectory() as d:
+      t = _mini_tree(Path(d), ["HyundaiFca11X"], _IFACE_OK, _READER_OK)
+      hwd = t / "openpilot" / "system" / "hardware"
+      hwd.mkdir(parents=True)
+      (hwd / "hardwared.py").write_text(hw, encoding="utf-8")
+      rc, out = _run(t, t)
+      self.assertEqual(0, rc, out)
+      self.assertIn("ok   wrapper-lint: 1 ParamsWorker module(s)", out)
+
+  def test_wrapper_lint_refuses_a_list_it_cannot_resolve(self):
+    """The guard must fail CLOSED on a construction whose allow-list it cannot read (computed list, function arg)."""
+    hw = """def hardware_thread(keys):
+  params = ParamsWorker(get_keys(keys))
+  ok = params.get("HasAcceptedTerms")
+"""
+    with tempfile.TemporaryDirectory() as d:
+      t = _mini_tree(Path(d), ["HyundaiFca11X"], _IFACE_OK, _READER_OK)
+      hwd = t / "openpilot" / "system" / "hardware"
+      hwd.mkdir(parents=True)
+      (hwd / "hardwared.py").write_text(hw, encoding="utf-8")
+      rc, out = _run(t, t)
+      self.assertEqual(1, rc, out)
+      self.assertIn("FAIL wrapper-lint", out)
+      self.assertIn("cannot verify its ParamsWorker allow-list", out)
+
+  def test_wrapper_lint_cannot_go_blind_on_a_tree_without_the_module(self):
+    """Vacuity guard: a tree with zero ParamsWorker modules prints skip, never an ok line; the repo-tree test asserts
+    this lint RUNS on the real tree so the guard cannot go quiet by accident."""
+    with tempfile.TemporaryDirectory() as d:
+      t = _mini_tree(Path(d), ["HyundaiFca11X"], _IFACE_OK, _READER_OK)
+      rc, out = _run(t, t)
+      self.assertEqual(0, rc, out)
+      self.assertIn("skip wrapper-lint: found 0 ParamsWorker module(s)", out)
+      self.assertNotIn("ok   wrapper-lint", out)
+
+  def test_repo_tree_wrapper_lint_runs_and_passes(self):
+    rc, out = _run(REPO, _opendbc_root())
+    self.assertEqual(0, rc, out)
+    self.assertNotIn("skip wrapper-lint", out)
+    self.assertIn("ok   wrapper-lint: 1 ParamsWorker module(s)", out)
+    self.assertIn("openpilot/system/hardware/hardwared.py", out)
+
   def test_cli_exit_codes(self):
     with tempfile.TemporaryDirectory() as d:
       self.assertEqual(2, CPR.main(["--tree", d]))
