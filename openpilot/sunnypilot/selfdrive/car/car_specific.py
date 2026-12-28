@@ -61,8 +61,10 @@ class CarSpecificEventsSP:
 
         # fork (0040): the two driver-facing FCA11 braking alerts, raised from CarStateSP (the opendbc half,
         # CarStateExt).
-        #   fca11StopComplete  - steady YELLOW at/near a stop while still holding (an explicit hand-off, NOT a cap:
-        #                        the command keeps flowing; it tells the driver to put a foot on the brake).
+        #   fca11StopComplete  - the steady YELLOW "stop complete - hold brake pedal" hand-off banner is PULLED (owner,
+        #                        2026-12-28: "Enough that I think we can pull the hold brake pedal message"). The event is
+        #                        now raised ONLY with a turn blinker on, where the same banner says how to go
+        #                        ("Blinker on: press gas to go"); the silent 60 s countdown tiers still cover long holds.
         #   fca11BrakeNow      - persistent RED on ESC non-response or hold-lost; clears only on driver brake.
         # "supervise stop" (steady yellow while braking below 15 km/h) was DELETED on the owner's instruction
         # (drive 16a review, 2026-10-25): it was 12 banners in a 10-minute drive and told him nothing he did not
@@ -120,7 +122,7 @@ class CarSpecificEventsSP:
             events_sp.add(EventNameSP.fca11HoldNagLoud)
           elif nag == 1:
             events_sp.add(EventNameSP.fca11HoldNagSoft)
-          elif CS_SP.stopComplete:
+          elif CS_SP.stopComplete and (getattr(CS, "leftBlinker", False) or getattr(CS, "rightBlinker", False)):
             events_sp.add(EventNameSP.fca11StopComplete)
 
         # fork (adurham), patch 0030: FCA11-long is unavailable for the rest of this ignition (the panda has
