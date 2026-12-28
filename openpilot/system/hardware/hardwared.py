@@ -71,7 +71,7 @@ SENSOR_STALE_REMIND_S = 60.  # while anything stays stale, the stale line repeat
 HARDWARED_PARAM_READS = (
   "OnroadCycleRequested", "ChestnutLoading", "ChestnutActive",
   "Offroad_ConnectivityNeeded", "DisableUpdates", "SnoozeUpdate", "Offroad_ExcessiveActuation", "DoUninstall",
-  "HasAcceptedTerms", "HasAcceptedTermsSP", "CompletedTrainingVersion", "IsDriverViewEnabled", "OffroadMode",
+  "HasAcceptedTerms", "HasAcceptedTermsSP", "CompletedTrainingVersion", "CompletedTrainingVersionSP", "IsDriverViewEnabled", "OffroadMode",
   "LastAthenaPingTime",
   # PowerMonitoring (__init__, should_shutdown)
   "CarBatteryCapacity", "MaxTimeOffroad", "DisablePowerDown", "ForcePowerDown",
