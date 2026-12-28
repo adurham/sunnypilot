@@ -151,7 +151,8 @@ class TestFca11SuperviseStopRemoved:
     CP_SP = SimpleNamespace(enableGasInterceptor=True, fca11Brake=True)
     CS_SP = SimpleNamespace(brakeNow=False, stopComplete=stop_complete, superviseStop=True,
                             fca11Unavailable=False, fca11CameraBraking=False, fca11Divergence=False)
-    CS = SimpleNamespace(vEgo=5., buttonEvents=[], cruiseState=SimpleNamespace(nonAdaptive=False))
+    CS = SimpleNamespace(vEgo=5., buttonEvents=[], cruiseState=SimpleNamespace(nonAdaptive=False),
+                         leftBlinker=False, rightBlinker=False)
     return CarSpecificEventsSP(CP, CP_SP).update(CS, CS_SP, Events(), True)
 
   def test_supervise_stop_raises_no_fca11_event(self):
@@ -159,8 +160,24 @@ class TestFca11SuperviseStopRemoved:
     assert not any(ev.has(e) for e in self.FCA11_EVENTS)
     assert len(ev) == 0  # nothing at all in this state: no buttons, nonAdaptive False
 
-  def test_stop_complete_still_raised_with_supervise_stop_set(self):
+  def test_stop_complete_raises_nothing_without_a_blinker(self):
+    # fork (2026-12-28, owner: "we can pull the hold brake pedal message"): the steady "stop complete - hold brake
+    # pedal" banner is PULLED. stopComplete with no blinker raises no event at all.
     ev = self._run(stop_complete=True)
+    assert not ev.has(EventNameSP.fca11StopComplete)
+    assert len(ev) == 0
+    assert not ev.has(EventNameSP.fca11BrakeNow)
+
+  def test_stop_complete_still_raises_the_blinker_banner(self):
+    # the blinker-hold banner ("Blinker on: press gas to go") is still raised: stopComplete with a blinker on.
+    CP = SimpleNamespace(brand='hyundai', carFingerprint='HYUNDAI_ELANTRA_2021', minEnableSpeed=-1.,
+                         openpilotLongitudinalControl=True)
+    CP_SP = SimpleNamespace(enableGasInterceptor=True, fca11Brake=True)
+    CS_SP = SimpleNamespace(brakeNow=False, stopComplete=True, superviseStop=False,
+                            fca11Unavailable=False, fca11CameraBraking=False, fca11Divergence=False)
+    CS = SimpleNamespace(vEgo=0., buttonEvents=[], cruiseState=SimpleNamespace(nonAdaptive=False),
+                         leftBlinker=True, rightBlinker=False)
+    ev = CarSpecificEventsSP(CP, CP_SP).update(CS, CS_SP, Events(), True)
     assert ev.has(EventNameSP.fca11StopComplete)
     assert not ev.has(EventNameSP.fca11BrakeNow)
 
@@ -178,13 +195,14 @@ class TestFca11HoldNagEvents:
   control disengages and the brakes release; lateral (MADS) stays engaged by design - and it refuses a longitudinal
   re-engage until the driver brakes. The state-machine proof is in tests/test_fca11_hold_countdown.py."""
 
-  def _run(self, hold_nag=0, brake_now=False, stop_complete=False, armed=True, button_enable=False):
+  def _run(self, hold_nag=0, brake_now=False, stop_complete=False, armed=True, button_enable=False, blinker=False):
     CP = SimpleNamespace(brand='hyundai', carFingerprint='HYUNDAI_ELANTRA_2021', minEnableSpeed=-1.,
                          openpilotLongitudinalControl=True)
     CP_SP = SimpleNamespace(enableGasInterceptor=True, fca11Brake=armed)
     CS_SP = SimpleNamespace(brakeNow=brake_now, stopComplete=stop_complete, superviseStop=False, holdNag=hold_nag,
                             fca11Unavailable=False, fca11CameraBraking=False, fca11Divergence=False)
-    CS = SimpleNamespace(vEgo=0., buttonEvents=[], cruiseState=SimpleNamespace(nonAdaptive=False))
+    CS = SimpleNamespace(vEgo=0., buttonEvents=[], cruiseState=SimpleNamespace(nonAdaptive=False),
+                         leftBlinker=blinker, rightBlinker=False)
     events = Events()
     if button_enable:
       events.add(EventName.buttonEnable)
@@ -232,8 +250,9 @@ class TestFca11HoldNagEvents:
     assert not ev_sp.has(EventNameSP.fca11HoldExpired)
     assert not events.has(EventName.pcmDisable)
     assert events.has(EventName.buttonEnable), "with the latch clear the engage is allowed again"
-    # below the soft threshold nothing changes: the existing hand-off banner is still the one that shows
-    assert self._run(hold_nag=0, stop_complete=True)[1].has(EventNameSP.fca11StopComplete)
+    # without a blinker the hand-off banner is pulled (2026-12-28); with a blinker the go-instruction still shows
+    assert not self._run(hold_nag=0, stop_complete=True)[1].has(EventNameSP.fca11StopComplete)
+    assert self._run(hold_nag=0, stop_complete=True, blinker=True)[1].has(EventNameSP.fca11StopComplete)
 
   def test_nothing_when_the_feature_is_off(self):
     for nag in (0, 1, 2, 3, 4):
