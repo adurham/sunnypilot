@@ -11,9 +11,9 @@ its cable is on an adapter whose cable network is up.
 Here, this fork's hook lines as modeld and hardwared call them (jetlink_adapter.prepare, attach, state, handed_over,
 reason, status, should_run), over this fork's adapter and the vendored jetlink, on the car's files under a temporary
 directory and JetlinkLink 2 in a temporary params store:
-- prepare(False) is yes; attach() builds the joining model over modeld's small model; with the switch file absent (the
-  shipped default) the phone's large model runs in SHADOW: every frame modeld publishes is the small model's, the state
-  is 'joining' throughout, handed_over() is true once (the shadow's swap);
+- prepare(False) is yes; attach() builds the joining model over modeld's small model; the phone's large model runs in
+  SHADOW: every frame modeld publishes is the small model's, the state is 'joining' throughout, handed_over() is true once
+  (the shadow's swap), and the snapshot the Big Model page reads says it may not drive;
 - each of the car's Ethernet facts taken away is a no, with today's line word for word where the owner says nothing of
   Ethernet and the adapter's reason where it does; hardwared's alert says the adapter's reason;
 - with the gadget's ep0 there the gadget answers as before and nothing of Ethernet is read;
@@ -50,10 +50,10 @@ CAR_RECORD = {'pid': 4425, 'mode': 'ios', 'link': 'cable', 'medium': 'eth', 'eth
 CAR_NET = 'ok 192.168.60.1 eth0'
 # modeld's one line on the car; today's answer wherever the owner says nothing of Ethernet
 NOT_SET_UP = 'jetlink: no usable gadget (not set up), staying on the small model'
-# the phone's hello over the adapter, and why the drive gate keeps its model in shadow with the switch file absent
+# the phone's hello over the adapter, and why the drive gate keeps its model in shadow
 ETH_HELLO = {'kind': 'cable', 'medium': 'eth', 'eth_mbps': 2500, 'eth_driver': 'r8152'}
-SHADOW_WHY = "the phone's cable is a USB Ethernet adapter (eth0 on r8152 on the USB-C port) and the fork's Ethernet drive switch (ethernet_drive) is off"
-# the in-control pattern of the sunnypilot sims (test_ethernet_drive.TestTheShadowSim)
+SHADOW_WHY = "the phone's cable is a USB Ethernet adapter (eth0 on r8152 on the USB-C port), and over one the phone cannot prove who it is yet"
+# the in-control pattern of the sunnypilot sims (test_ethernet_drive.TestTheGateInTheJoiningModel)
 IN_CONTROL = [False] * 5 + [True] * 50 + [False] * 50 + [True] * 20 + [False] * 20
 
 # the comma's files jetlink reads or writes, each pointed under the test's directory (jetlink's own
@@ -103,10 +103,8 @@ class TheCar(unittest.TestCase):
                  mock.patch.object(linkdiag, 'PROC', self.root / 'proc'),
                  mock.patch.object(linkdiag, 'GADGET_FUNCTIONS', self.root / 'configfs' / 'jetlink' / 'functions')]
     patchers += [mock.patch.object(port, name, self.root / f) for name, f in PORT_FILES.items()]
-    # this fork's switches and stores, never the machine's
-    patchers += [mock.patch.object(jetlink_adapter, 'ETHERNET_DRIVE_FLAG', self.root / 'jetlink_ethernet_drive_on'),
-                 mock.patch.object(jetlink_adapter, 'BUMPLESS_FLAG', self.root / 'jetlink_bumpless_on'),
-                 mock.patch.dict('os.environ', {'PARAMS_ROOT': str(self.root / 'params'), 'OPENPILOT_PREFIX': 'd',
+    # this fork's stores, never the machine's
+    patchers += [mock.patch.dict('os.environ', {'PARAMS_ROOT': str(self.root / 'params'), 'OPENPILOT_PREFIX': 'd',
                                                 'HOME': str(self.root / 'home'),
                                                 'JETLINK_MARKS_FILE': str(self.root / 'marks.jsonl')}),
                  # cloudlog's face, kept; and what the car's state has no part in: a chestnut (read off the port's
@@ -179,6 +177,7 @@ class TestModeldJoinsTheCarsCable(TheCar):
     self.assertIsNone(jetlink_adapter.reason())
     s = jetlink_adapter.status()
     self.assertEqual((s.reason, s.reason_code, s.present, s.transport), (None, None, True, 'iOS over Ethernet (192.168.60.5)'))
+    self.assertTrue(s.shadow, 'the page must say it will not drive before there is a link to ask the gate of')
 
   def test_attach_builds_the_joining_model_and_the_phone_runs_in_shadow(self):
     phone = SimpleNamespace(link=dict(ETH_HELLO), t=SimpleNamespace(sock=FakeSock(('192.168.60.1', 5599), ('192.168.60.5', 50123))),
@@ -240,6 +239,14 @@ class TestModeldJoinsTheCarsCable(TheCar):
     self.assertEqual(big.calls, len(IN_CONTROL) - joining.SMALL_WARMUP_FRAMES, 'the shadow did not run every frame')
     self.assertEqual(model._shadowing, SHADOW_WHY)
     self.assertTrue(self.log.has('the large model runs in shadow and will not drive'), self.log.lines())
+    model._record.set()
+    deadline = time.monotonic() + 5
+    while not (snapshot := jetlink_adapter.status()).running and time.monotonic() < deadline:
+      time.sleep(0.01)
+    self.assertEqual((snapshot.running, snapshot.active, snapshot.shadow), ('joining', False, True))
+    # and by the model's own word: the gate takes a cable it cannot name for an adapter's, and the owner's record names none then
+    self.the_car(record={**CAR_RECORD, 'medium': 'usb', 'eth': None})
+    self.assertTrue(jetlink_adapter.status().shadow, 'the page would say the big model is about to take over')
 
   def test_each_fact_taken_away_is_no_and_says_why(self):
     down = gadget.ETHERNET_DOWN

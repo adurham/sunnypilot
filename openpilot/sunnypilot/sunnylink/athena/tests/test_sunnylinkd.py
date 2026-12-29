@@ -4,6 +4,9 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import base64
+import gzip
+import json
 import re
 from pathlib import Path
 
@@ -97,6 +100,27 @@ class TestSunnylinkdMethods(OpenpilotTestCase):
     sunnylinkd.saveParams(dict.fromkeys(keys, "MQ=="))
 
     assert [p[0] for p in self.saved_params] == []
+
+  def test_saveParams_refuses_the_phone_as_big_model(self):
+    """fork (G40): JetlinkLink follows the Big Model pick, so what blocks the one blocks the other, in every slot a pick can come from
+    (manager's start copies the other two into the big one). The web page's own writes there, an empty slot for Default, still land."""
+    phone = {"ref": "jetlink-phone", "runner": "jetlink", "minimumSelectorVersion": 21}
+    slots = [k for k in registered_keys() if k.startswith("ModelManager_ActiveBundle")]
+    assert len(slots) == 3
+
+    def sent(bundle, compression):
+      raw = json.dumps(bundle).encode()
+      return base64.b64encode(gzip.compress(raw) if compression else raw).decode()
+
+    for compression in (False, True):
+      for bundle in (phone, {**phone, "ref": "jetlink-computer"}, {**phone, "ref": ["not a ref"]}):
+        sunnylinkd.saveParams({**dict.fromkeys(slots, sent(bundle, compression)), "SpeedLimitOffset": "5"}, compression)
+        assert [p[0] for p in self.saved_params] == ["SpeedLimitOffset"], bundle
+        self.saved_params.clear()
+      for bundle in ({}, {"ref": "ADM", "runner": "tinygrad"}):
+        sunnylinkd.saveParams(dict.fromkeys(slots, sent(bundle, compression)), compression)
+        assert sorted(p[0] for p in self.saved_params) == sorted(slots), bundle
+        self.saved_params.clear()
 
   def test_blocked_params_are_registered(self):
     """fork: a name that is not a key (a typo, or a key params_keys.h has dropped) protects nothing."""

@@ -10,6 +10,8 @@ import time
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
+from openpilot.sunnypilot import jetlink_adapter
+from openpilot.sunnypilot.jetlink_adapter import pick as jetlink_pick
 from openpilot.sunnypilot.models.fetcher import get_cached_bundles
 from openpilot.sunnypilot.models.helpers import get_active_source, get_selected_bundle, resolve_bundle_by_ref
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL, DEFAULT_MODEL
@@ -46,8 +48,17 @@ def default_model_name(source: str) -> str:
   return f"{default_model(source)} (Default)"
 
 
+def link_state() -> str | None:
+  """fork (G40): how the big model does on the phone, one of jetlink_pick.STATES; None unless it is picked to run there."""
+  if jetlink_pick.picked(ui_state.params) is None:
+    return None
+  return jetlink_pick.state(ui_state.jetlink, ui_state.started, ui_state.received_since_started("modelV2"))
+
+
 def big_model_state() -> str | None:
-  """'failed' | 'loading' | None, from the same state the icons render."""
+  """'failed' | 'loading' | None, from the same state the icons render, or from the link's for a model on the phone."""
+  if (link := link_state()) is not None:
+    return link if link in ('failed', 'loading') else None
   return {ChestnutState.UNCOMPILED: 'failed',
           ChestnutState.FAILED: 'failed',
           ChestnutState.LOADING: 'loading'}.get(ui_state.chestnut_state)
@@ -56,15 +67,17 @@ def big_model_state() -> str | None:
 def carrying_model() -> tuple[str | None, str | None, str | None]:
   """(source, internal name, display name) of what actually drives. Runner-matched:
   when a Default big cannot carry, stock modeld runs the Default small, never the
-  small slot's pick; a custom big has no automatic fallback yet -> (None, None, None)."""
-  source = active_source()
+  small slot's pick; a custom big has no automatic fallback yet -> (None, None, None).
+  A big model on the phone (fork, G40) joins and leaves mid-drive, and the small slot's pick drives whenever it does not."""
+  link = link_state()
+  source = "chestnut" if link == 'driving' else active_source()
   if source == "chestnut":
     bundle = get_selected_bundle(ui_state.params, "chestnut")
     if bundle:
       return "chestnut", bundle.internalName, bundle.displayName
     name = default_model_name("chestnut")
     return "chestnut", name, name
-  if ui_state.chestnut_present:
+  if ui_state.chestnut_present and link is None:
     if get_selected_bundle(ui_state.params, "chestnut") is None:
       name = default_model_name("qcom")
       return "qcom", name, name
@@ -74,6 +87,15 @@ def carrying_model() -> tuple[str | None, str | None, str | None]:
     return "qcom", bundle.internalName, bundle.displayName
   name = default_model_name("qcom")
   return "qcom", name, name
+
+
+def pick_link(ref: str) -> None:
+  """fork (G40): the big model on the phone, picked on either page. A chestnut's model still downloading would take the
+  pick's place when it finishes, so it is called off."""
+  if resolve_bundle_by_ref(ui_state.params.get("ModelManager_DownloadRef"), {"chestnut": bundles_for_source("chestnut")}):
+    ui_state.params.remove("ModelManager_DownloadRef")
+  jetlink_pick.pick(ui_state.params, ref)
+  ui_state.jetlink = jetlink_adapter.status()  # now, not at the params thread's next look: without one the page says it failed
 
 
 def queued_name(current_ref) -> str | None:
@@ -91,7 +113,7 @@ def model_info() -> tuple[str, str, str]:
   Names come from the params slots, never modelManagerSP.activeBundle — the
   manager republishes a tick after a chestnut change, so the stale bundle
   would flash the wrong model."""
-  source = active_source()
+  source = "chestnut" if link_state() == 'driving' else active_source()
   other = "qcom" if source == "chestnut" else "chestnut"
   active_bundle = get_selected_bundle(ui_state.params, source)
   other_bundle = get_selected_bundle(ui_state.params, other)

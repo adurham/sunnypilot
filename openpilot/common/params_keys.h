@@ -222,8 +222,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ModelManager_ModelsCache_Chestnut", {PERSISTENT | BACKUP, JSON}},
 
     // Jetlink (runs the large driving model on an iPhone/Mac/Jetson over USB; see sunnypilot/jetlink_adapter).
-    // JetlinkLink is the setting: 0 off (the default: every Jetlink hook answers as if absent), 1 USB host
-    // (Jetson/PC/Mac), 2 iOS (iPhone/iPad). JetlinkSpec must survive a reboot or every drive rebuilds the model.
+    // JetlinkLink follows the Big Model pick (jetlink_adapter/pick.py): 0 off (the default: every Jetlink hook answers as if
+    // absent), 1 USB host (Jetson/PC/Mac), 2 iOS (iPhone/iPad). JetlinkSpec must survive a reboot or every drive rebuilds the model.
     {"JetlinkLink", {PERSISTENT | BACKUP, INT, "0"}},
     {"JetlinkProgress", {CLEAR_ON_MANAGER_START, JSON}},
     {"JetlinkSpec", {PERSISTENT, JSON}},

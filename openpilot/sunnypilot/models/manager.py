@@ -20,6 +20,8 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
 
 from openpilot.cereal import messaging, custom
+from openpilot.sunnypilot import jetlink_adapter
+from openpilot.sunnypilot.jetlink_adapter import pick as jetlink_pick
 from openpilot.sunnypilot.models.fetcher import ModelFetcher
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
@@ -464,18 +466,22 @@ class ModelManagerSP:
     while True:
       try:
         self.sm.update(0)
-        self.chestnut_present = self.sm['deviceState'].chestnutPresent
+        # fork (G40): with the big model picked to run on the phone a chestnut on the port is not what this device runs
+        self.chestnut_present = self.sm['deviceState'].chestnutPresent and not jetlink_adapter.link_on()
         self.source_models = {source: self.model_fetcher.get_bundles_for_source(source) for source in ModelFetcher.MODEL_SOURCES}
         self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]
         validate_active_bundles(self.params, self.source_models)
         self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
 
-        if get_selected_bundle(self.params, "chestnut") is not None and get_selected_bundle(self.params, "qcom") is None:
+        # fork (G40): the phone's model joins either modeld, so it needs no custom small one beside it as a chestnut's does
+        if get_selected_bundle(self.params, "chestnut") is not None and get_selected_bundle(self.params, "qcom") is None and \
+           jetlink_pick.picked(self.params) is None:
           if self.params.get("ModelManager_DownloadRef") is None:
             from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
             self.params.put("ModelManager_DownloadRef", DEFAULT_MODEL_REF)
 
         self._process_download_requests()
+        jetlink_pick.follow(self.params)  # after the downloads: one that finishes is a pick too
 
         if self.params.get("ModelManager_ClearCache"):
           self.clear_model_cache()

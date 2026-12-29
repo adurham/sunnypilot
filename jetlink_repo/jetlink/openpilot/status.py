@@ -253,6 +253,7 @@ class Runtime(NamedTuple):
   active: bool = False            # the big model drives modeld's frames now
   sha256: str | None = None       # and which model it is, while it does
   checkpoint: str | None = None
+  shadow: bool = False            # it runs beside the small model and may not drive (link.drive_gate)
 
 
 def runtime() -> Runtime:
@@ -272,7 +273,7 @@ def runtime() -> Runtime:
     def text(key: str, shown: bool = True) -> str | None:
       value = record.get(key)
       return value if shown and isinstance(value, str) else None
-    return Runtime(text('state'), active, text('sha256', active), text('checkpoint', active))
+    return Runtime(text('state'), active, text('sha256', active), text('checkpoint', active), bool(record.get('shadow')))
   except (TypeError, KeyError):
     return Runtime()
 
@@ -302,6 +303,7 @@ class Status(NamedTuple):
   active: bool = False          # the big model drives modeld's frames now, by the same record
   running_sha256: str | None = None      # the model it drives with, while active
   running_checkpoint: str | None = None
+  shadow: bool = False          # over this link the big model may only run beside the small one (link.drive_gate)
 
   @property
   def runnable(self) -> bool:
@@ -442,6 +444,9 @@ def read(parts, mode: str) -> Status:
     active=live_model.active,
     running_sha256=live_model.sha256,
     running_checkpoint=live_model.checkpoint,
+    # what the gate says of the cable before modeld has a link to ask it of: a
+    # USB Ethernet adapter's, by the owner's record, is the one it never opens
+    shadow=enabled and (live_model.shadow or (live or {}).get('medium') == 'eth'),
   )
 
 

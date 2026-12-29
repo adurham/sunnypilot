@@ -290,20 +290,53 @@ def _listen() -> socket.socket:
 
 def newest_dial(srv: socket.socket) -> socket.socket | None:
   """Every dial waiting on the non-blocking listener `srv`, the newest kept
-  and the others closed: the app may have restarted behind an older one.
-  None with nobody waiting. The dial comes back blocking, as a transport
-  wants it."""
+  and the others closed: the app may have restarted behind an older one. One
+  that did not come over the cable is closed and never kept. None with nobody
+  waiting. The dial comes back blocking, as a transport wants it."""
   conn = None
   while True:
     try:
-      newer, _ = srv.accept()
+      newer, address = srv.accept()
     except (BlockingIOError, InterruptedError):
       break
+    if not over_the_cable(newer):
+      _close(newer)
+      _say_refused(address)
+      continue
     _close(conn)
     conn = newer
   if conn is not None:
     conn.setblocking(True)
   return conn
+
+
+def over_the_cable(conn: socket.socket) -> bool:
+  """Did this dial come over the cable: is its far end on the network of the
+  address it dialed (jetlink-root.sh's COMMA_PREFIX, a /24)?
+
+  CABLE_ADDR is the cable's netdev's, but Linux answers for it on every
+  netdev, so a machine on the car's Wi-Fi with a route to it reaches the
+  listener as well, and nothing a phone says proves who it is. Such a machine
+  has its own network's address. One that borrows an address of the cable's
+  never finishes the handshake: the kernel's answer goes out on the cable."""
+  try:
+    ours, theirs = conn.getsockname()[0], conn.getpeername()[0]
+    return socket.inet_aton(ours)[:3] == socket.inet_aton(theirs)[:3]
+  except OSError:
+    return False   # gone already, or no address to go by
+
+
+# anything on the Wi-Fi can dial as often as it likes: said at most this often
+REFUSED_LOG_PERIOD = 60.0
+_refused_said_at = float('-inf')
+
+
+def _say_refused(address) -> None:
+  global _refused_said_at
+  now = time.monotonic()
+  if now - _refused_said_at >= REFUSED_LOG_PERIOD:
+    _refused_said_at = now
+    gadget.log.warning("jetlink: refused a dial from %s: it did not come over the phone's cable", address[0])
 
 
 class CableListener:

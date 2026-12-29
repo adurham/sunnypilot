@@ -9,11 +9,12 @@ import time
 import raylib_nb as rl
 
 from openpilot.cereal import custom
+from openpilot.sunnypilot.jetlink_adapter import pick as jetlink_pick
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle, resolve_bundle_by_ref
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.ui_state import device, ui_state
-from openpilot.selfdrive.ui.sunnypilot.model_info import (big_model_state, bundles_for_source, carrying_model, default_model_name,
-                                                           model_cache_size_mb, queued_name, refresh_in_progress, refresh_model_list)
+from openpilot.selfdrive.ui.sunnypilot.model_info import (big_model_state, bundles_for_source, carrying_model, default_model_name, link_state,
+                                                           model_cache_size_mb, pick_link, queued_name, refresh_in_progress, refresh_model_list)
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import DialogResult, Widget
@@ -213,6 +214,8 @@ class ModelsLayout(Widget):
     """The failover story for the Model Status row. One-way big -> small, and the
     fallback is runner-matched: a Default big can only fall back to the Default
     small (stock modeld), a custom big has no automatic fallback yet."""
+    if (link := link_state()) is not None:
+      return self._link_note(link)
     if not ui_state.chestnut_present:
       return ""
     big_bundle = get_selected_bundle(ui_state.params, "chestnut")
@@ -231,6 +234,21 @@ class ModelsLayout(Widget):
     if big_is_default:
       return tr("{} will drive. If it fails during a drive, {} takes over until the next drive.").format(big_name, fallback_name)
     return tr("{} will drive when the chestnut is ready.").format(big_name)
+
+  @staticmethod
+  def _link_note(state: str) -> str:
+    """The same story for a big model on the phone (fork, G40): the small slot's pick, whatever it is, drives until the
+    phone's takes over, and again whenever that one leaves."""
+    small = get_selected_bundle(ui_state.params, "qcom")
+    return {
+      'failed': tr("Big model unavailable, {} is driving until the next drive."),
+      'loading': tr("{} drives until the big model is ready."),
+      'absent': tr("Nothing is connected to run the big model. {} drives until it is."),
+      'ready': tr("The big model takes over during the drive, once openpilot and MADS are both off. {} drives until then."),
+      'waiting': tr("The big model is ready. It takes over once openpilot and MADS are both off. {} drives until then."),
+      'driving': tr("The big model is driving. If it fails, {} takes over."),
+      'shadow': tr("Over a USB Ethernet adapter the big model runs but may not drive, so {} drives. Connect the phone straight to the comma."),
+    }[state].format(small.internalName if small else default_model_name("qcom"))
 
   @staticmethod
   def _download_row_state(progresses, name: str) -> dict:
@@ -269,6 +287,10 @@ class ModelsLayout(Widget):
     if selected_ref == "Default":
       if self._selection_source in ACTIVE_BUNDLE_KEYS:
         ui_state.params.remove(ACTIVE_BUNDLE_KEYS[self._selection_source])
+        jetlink_pick.follow(ui_state.params)
+      return
+    if selected_ref in jetlink_pick.NAMES:
+      pick_link(selected_ref)
       return
     if selected_bundle := self._resolve_selected_bundle(selected_ref):
       ui_state.params.put("ModelManager_DownloadRef", selected_bundle.ref)
@@ -311,9 +333,13 @@ class ModelsLayout(Widget):
 
   def _source_folders(self, favorites, source):
     bundles = bundles_for_source(source)
-    if not bundles:
+    # fork (G40): the phone is one more big model to pick, and needs no model list for it. A computer on the link is listed
+    # only while it is the pick: it was turned on by hand, and is not offered
+    on_link = [ref for ref in jetlink_pick.NAMES if ref in (jetlink_pick.PHONE, self._slot_active_ref(source))] if source == "chestnut" else []
+    if not bundles and not on_link:
       return []
-    folders_list = [TreeFolder("", [TreeNode("Default", {'display_name': default_model_name(source)})])]
+    folders_list = [TreeFolder("", [TreeNode("Default", {'display_name': default_model_name(source)})] +
+                                   [TreeNode(ref, {'display_name': tr(jetlink_pick.NAMES[ref])}) for ref in on_link])]
     folders_list.extend(self._get_folders(favorites, bundles))
     return folders_list
 

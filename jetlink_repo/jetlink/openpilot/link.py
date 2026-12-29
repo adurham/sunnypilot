@@ -215,29 +215,24 @@ def no_carrier() -> str:
     return ''
 
 
-def drive_gate(parts, client) -> str | None:
+def drive_gate(client) -> str | None:
   """Why the large model may not drive over `client`'s link, or None when it
   may: the joining model's drive gate (JoiningModelState `shadow`).
 
   Asked once per link, on the join thread, when the link is ready, and the
-  answer holds for the link's life: the fork's switch read here is not read
-  again, so a switch turned off takes effect at the next link, and a large
-  model already driving over Ethernet drives on until its link ends or it
-  hands back (JoiningModelState._may_not_drive).
+  answer holds for the link's life (JoiningModelState._may_not_drive).
 
   Fails closed on a phone's cable. A link is the cable when its own socket is
   on the cable network (on_the_cable), or its hello said a cable or Ethernet;
-  it drives without the fork's yes only when the comma says it is the
-  gadget's (cable_carrier: the owner's live record says the gadget and no
-  USB Ethernet adapter is on the port) and its hello did not say Ethernet.
-  Anything else, an adapter on the port, a record that is missing, stale or
-  says another medium, a read that fails, is taken for a USB Ethernet
-  adapter, which drives only with the fork's yes: the adapter's
-  ethernet_drive() answering True when it has the member
-  (interface.ModelSide), else its param on (Settings.ethernet_drive); without
-  it the large model runs in shadow. Every other link (the gadget's
-  FunctionFS, a LAN) drives as before and nothing is read for it. Files only;
-  a member that raises raises, which the joining model takes for a no."""
+  it drives only when the comma says it is the gadget's (cable_carrier: the
+  owner's live record says the gadget and no USB Ethernet adapter is on the
+  port) and its hello did not say Ethernet. Anything else, an adapter on the
+  port, a record that is missing, stale or says another medium, a read that
+  fails, is taken for a USB Ethernet adapter, where the large model runs in
+  shadow. Nothing switches that off: an adapter is an ordinary network that
+  anything can be at the end of, so it drives there once the phone proves who
+  it is, which no phone app can do yet. Every other link (the gadget's
+  FunctionFS, a LAN) drives as before and nothing is read for it. Files only."""
   said = getattr(client, 'link', None)
   said = said if isinstance(said, dict) else {}
   if not (on_the_cable(client) or said.get('kind') == 'cable' or said.get('medium') == 'eth'):
@@ -251,16 +246,7 @@ def drive_gate(parts, client) -> str | None:
     what = f"the phone's cable is a USB Ethernet adapter ({how})"
   else:
     what = f"what carries the phone's cable is not known ({how}), so it is taken for a USB Ethernet adapter"
-  ask = getattr(parts.op, 'ethernet_drive', None)
-  if ask is not None:
-    # the adapter's own switch decides, and the param is not read
-    if ask() is True:
-      return None
-    return f"{what} and the fork's Ethernet drive switch (ethernet_drive) is off"
-  if parts.settings.ethernet_drive():
-    return None
-  key = parts.op.keys.ethernet_drive
-  return f"{what} and {key or 'the Ethernet drive param'} is off"
+  return f"{what}, and over one the phone cannot prove who it is yet"
 
 
 class Link:
