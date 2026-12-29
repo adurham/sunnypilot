@@ -27,8 +27,8 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0067 | `panda/0067-panda-safety-fault-silent-and-take-pending.patch` | row 187: panda half of 0065 (panda submodule) |
 | 0070 | `0070-fork-hyundai-fca11-engage-standstill-floor.patch` | engage-at-standstill hold floor (row 196); code tag 0070 = file number |
 | 0074 | `0074-fork-hyundai-fca11-f3v2-driver-throttle.patch` | F3 v2 driver-throttle overlap + A1 (row 202); switch file `/data/fca11_driver_throttle`; code tag 0074 = file number |
-| 0075 | `0075-fork-hyundai-launch-lag-bypass.patch` | launch rise-lag bypass (row 173; `/data/launch_lag_bypass_on`) |
-| 0076 | `0076-fork-hyundai-launch-style.patch` | launch style car half (row 203; `/data/launch_style_on`) |
+| 0075 | `0075-fork-hyundai-launch-lag-bypass.patch` | launch rise-lag bypass (row 173; its switch file went with 0100) |
+| 0076 | `0076-fork-hyundai-launch-style.patch` | launch style car half (row 203; its switch file went with 0100) |
 | 0077 | `0077-fork-hyundai-retire-fca11-shadow-mode.patch` | RETIRE patch: removes the FCA11 Shadow mode (row 72, code tag 0045) and the idle records only it wrote (row 90); lands with its superproject half |
 | 0078 | `0078-fork-hyundai-retire-launch-ceiling-and-pedal-map.patch` | RETIRE patch: removes 0059, 0060, 0060a, 0060b (row 206) |
 | 0082 | `0082-fork-hyundai-fca11-stop-firmup.patch` | stop firm-up: a firm level before the wheels stop (row 210); switch file `/data/fca11_stop_firmup`; code tag 0082 = file number |
@@ -47,6 +47,8 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0096 | `0096-fork-hyundai-panda-off-press-stays-off.patch` | SAFETY C: a pause press made while engaged stays off until the next resume (row 218); code tag 0096 = file number |
 | 0097 | `0097-fork-hyundai-panda-boot-steering-ramp-clock-gas-tracks.patch` | SAFETY C: no steering permission at boot, a clock on the brake ramp, both gas tracks gated (row 218); code tag 0097 = file number |
 | 0098 | `0098-fork-hyundai-panda-followup.patch` | SAFETY C + car layer follow-up to 0095-0097: ramp debt cleared on rx, pause tracker resets off_frames on a resume grant (row 218); code tag 0098 = file number |
+| 0100 | `0100-fork-hyundai-launch-by-personality.patch` | FOLD patch: the launch ramp (0039), fast release (0058), lag bypass (0075) and launch ceiling (0076) are one table by personality; no switch files, no code switch (row 225); lands with its superproject half |
+| 0101 | `0101-fork-hyundai-panda-no-throttle-without-brakes.patch` | SAFETY C: panda refuses non-zero GAS_COMMAND while the FCA11 driver cut or pedal-fault cut holds our brakes off (review H1 panda backstop); row 218 |
 
 **0092-0098 change the panda's safety code: one firmware build, one reflash.** They were cut in this order and tested as a set, so take all
 seven or none.
