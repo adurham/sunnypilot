@@ -23,7 +23,9 @@ class LaneTurnController:
     self.lane_turn_value = float(self.params.get("LaneTurnValue", return_default=True)) * CV.MPH_TO_MS
     self.param_read_counter = 0
     self.enabled = self.params.get_bool("LaneTurnDesire")
+    # fork: LaneTurnDesire's lower speed bound, LaneTurnValue is the upper one (turn_desire_gate.py)
     self.turn_gate = TurnDesireGate(TurnDirection.none)
+    self.turn_asked = False  # the blinker asks for a turn; turn_direction is the turn the model may have now
 
   def read_params(self):
     self.enabled = self.params.get_bool("LaneTurnDesire")
@@ -35,7 +37,8 @@ class LaneTurnController:
       self.read_params()
     self.param_read_counter += 1
 
-  def update_lane_turn(self, blindspot_left: bool, blindspot_right: bool, left_blinker: bool, right_blinker: bool, v_ego: float) -> None:
+  def update_lane_turn(self, blindspot_left: bool, blindspot_right: bool, left_blinker: bool, right_blinker: bool, v_ego: float,
+                       standstill: bool | None = None, plan_v=None) -> None:
     if left_blinker and not right_blinker and v_ego < self.lane_turn_value and not blindspot_left:
       self.turn_direction = TurnDirection.turnLeft
     elif right_blinker and not left_blinker and v_ego < self.lane_turn_value and not blindspot_right:
@@ -43,15 +46,15 @@ class LaneTurnController:
     else:
       self.turn_direction = TurnDirection.none
 
+    # fork: with the car's standstill flag (DesireHelper), a turn asked for at a stop or while the model plans one is held back and
+    # given to the model once, when the car is under way. Without it this is upstream's rule: LaneTurnValue alone.
+    self.turn_asked = self.enabled and self.turn_direction != TurnDirection.none
+    if not self.enabled:
+      self.turn_gate.reset()
+    elif standstill is not None:
+      self.turn_direction = self.turn_gate.update(self.turn_direction, standstill, v_ego, plan_v, left_blinker or right_blinker)
+
   def get_turn_direction(self):
     if not self.enabled:
       return TurnDirection.none
     return self.turn_direction
-
-  def gate_turn_direction(self, turn_direction, standstill: bool, v_ego: float, plan_v, blinker: bool):
-    """Lane TA: the turn direction the model may have this frame (turn_direction, or none while the gate defers it).
-    turn_direction is get_turn_direction(). With LaneTurnDesire off the gate is reset and not run: none, as B5."""
-    if not self.enabled:
-      self.turn_gate.reset()
-      return TurnDirection.none
-    return self.turn_gate.update(turn_direction, standstill, v_ego, plan_v, blinker)

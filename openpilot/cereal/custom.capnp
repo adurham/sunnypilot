@@ -385,16 +385,16 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     capFactor @9 :Float32 = 1; # the no_close factor; < 1 freezes the trim (the cap owns the ask)
   }
 
-  # fork (lane launch-style 2026-12-21; switch FILE /data/launch_style_on, read once at plannerd start, default OFF):
-  # the launch floor's per-frame state (openpilot/sunnypilot/fork/launch_style.py). SENDER plannerd. APPENDED at ordinal
-  # 10: nothing renumbered. `latched` is relayed by controlsd into carControlSP.launchStyle for the car layer's launch
-  # pedal ceiling; everything else is log-only. With the switch OFF: enabled/latched False, state 0, floor 0, and the
+  # fork (lane launch-style 2026-12-21; since 2026-12-29 keyed on LongitudinalPersonality alone, before that on the file
+  # /data/launch_style_on): the launch floor's per-frame state (openpilot/sunnypilot/fork/launch_style.py). SENDER plannerd.
+  # APPENDED at ordinal 10: nothing renumbered. `latched` is relayed by controlsd into carControlSP.launchStyle for the car
+  # layer's launch pedal ceiling; everything else is log-only. While idle: latched False, state 0, floor 0, and the
   # candidate values (raw / pre-floor e2e / MPC / cruise) still filled from what the planner computed anyway.
   # NOTE: lane/l4-arrive-latched-2026-12-12 (unlanded) also appends @10 (arriveStop); whichever lands second renumbers.
   launchStyle @10 :LaunchStyle;
 
   struct LaunchStyle {
-    enabled @0 :Bool;          # the switch file was present at plannerd start and no error has latched the feature off
+    enabled @0 :Bool;          # no error has latched the feature off (logs before 2026-12-29: and the switch file was there)
     state @1 :UInt8;           # 0 idle, 1 active (the schedule), 2 tail (the scheduled fade)
     latched @2 :Bool;          # state != idle: what controlsd relays to the car layer
     tau @3 :Float32;           # s since the arm (the standstill debounce's release frame)
@@ -539,7 +539,7 @@ struct CarControlSP @0xa5cd762cd951a455 {
   driveMode @6 :UInt8;
   # fork (lane launch-style 2026-12-21): the planner's launch latch (longitudinalPlanSP.launchStyle.latched), relayed by
   # controlsd only while that message is alive and valid (else False). RECEIVER: the Hyundai pedal law's launch ceiling
-  # (opendbc .../hyundai/launch_style.py, with its own file sample and hard timeout). Always False with the switch OFF.
+  # (opendbc .../hyundai/launch_style.py, with its own hard timeout).
   # NOTE: lane/l4-arrive-latched-2026-12-12 (unlanded) also appends @7 (stopIntent); whichever lands second renumbers.
   launchStyle @7 :Bool;
 

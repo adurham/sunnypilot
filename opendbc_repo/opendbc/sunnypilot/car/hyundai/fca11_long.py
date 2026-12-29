@@ -63,6 +63,7 @@ from opendbc.car import structs
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.can_definitions import CanData
+from opendbc.sunnypilot.car.hyundai.launch_style import get_launch
 from opendbc.sunnypilot.car.hyundai.stop_firmup import fca11_stop_firmup   # 0082: a firm level before the wheels stop
 from opendbc.sunnypilot.car.hyundai.values import (HYUNDAI_FCA11_LONG_MAX_DEC, HYUNDAI_FCA11_LONG_RATE_STEP,
                                                    HYUNDAI_FCA11_PEDAL_STATE_OK, HYUNDAI_FCA11_CAM_BRAKE_MASK,
@@ -330,8 +331,7 @@ FCA11_CRAWL_MIN_LSB = 7                   # LSB: first level with an unambiguous
 # to buy is not needed: the FCA11 decel hold alone holds the car at 30 LSB for 103.1 s (measured, FORK row 142).
 # FORK.md row 143 carries the reasoning and the evidence; do not re-open this without a new measurement that the TCU
 # reads 0x38D at all (it does not: 0x421/0x081/0x490 never appear in 2,690 segments).
-# The PANDA side (safety/modes/hyundai.h HYUNDAI_FCA11_LONG_STOP_HOLD_* window) is deliberately untouched: with no
-# host frame carrying the pair it is unreachable, and removing it would cost a firmware rebuild for no wire change.
+# The PANDA side went too, with the next reflash (0093): it refuses HBACmd, BeltCmd and StopReq from openpilot everywhere.
 
 # *** 0043-CD: STANDSTILL HOLD COUNTDOWN v2 + RELEASE ON EXPIRY (owner decision, 2026-11-06) ***
 # Owner's words: "move it to 2 mins / a silent banner after 1 min / an audio alert after 1:30 / release the
@@ -868,13 +868,13 @@ FCA11_GAS_WINDOW_HOLD_FRAMES = 10          # controller frames at 100 Hz
 #     resumption, and it can never be felt because a refused frame resumes nothing.
 FCA11_WIRE_WINDOW_FRAMES = 11
 
-# *** FAST LAUNCH RELEASE (code switch, ENABLED in this shipped patch): from a standstill hold on a positive planner ask, release to <= 3 LSB at the panda rate ***
+# *** FAST LAUNCH RELEASE (0058): from a standstill hold on a positive planner ask, release to <= 3 LSB at the panda rate ***
 # On a positive plan ask from a stop (a launch), drop the FCA11 request to <= 3 LSB at the panda's own per-frame rate
-# (HYUNDAI_FCA11_LONG_RATE_STEP, +4 LSB per sent frame) instead of walking the ~0.5 s comfort ramp. OFF keeps the comfort
-# ramp byte-for-byte. The rule applies ONLY to a release that starts from a standstill/stop-band hold while the planner is
+# (HYUNDAI_FCA11_LONG_RATE_STEP, +4 LSB per sent frame) instead of walking the ~0.5 s comfort ramp. A value per personality,
+# on for all three (launch_style.LAUNCH_BY_PERSONALITY, 0100; it was a code switch, shipped ON); off = the comfort ramp
+# byte-for-byte. The rule applies ONLY to a release that starts from a standstill/stop-band hold while the planner is
 # asking to move forward (accel > 0). Untouched: hold at a stop, negative asks, driver taps, camera braking, the emergency
-# path, the throttle-exclusion window, and the launch-overlap feature (which stays OFF).
-FCA11_FAST_LAUNCH_RELEASE_ENABLED = True  # shipped ON in patch 0058
+# path and the throttle-exclusion window.
 
 
 # LEAD FIELDS (carcontroller.py forwards them every controller frame from CarControlSP.leadOne = radarState.leadOne):
@@ -2143,9 +2143,9 @@ class Fca11LongBrake:
     target = max(0.0, min(float(FCA11_CONT_CEIL_LSB), target))
     # FAST LAUNCH RELEASE: on a positive planner ask from a standstill hold, drop the hold at the panda's own per-frame
     # rate (HYUNDAI_FCA11_LONG_RATE_STEP) until the level is <= 3 LSB. The caller's ok/withhold/brake_now gates already
-    # excluded driver taps, camera braking and the emergency path. The rule is OFF by default; OFF leaves every number below
-    # byte-identical.
-    launch_release = bool(FCA11_FAST_LAUNCH_RELEASE_ENABLED and float(accel_ask) > 0.0 and standstill and prev > 3.0)
+    # excluded driver taps, camera braking and the emergency path. For a personality without it every number below is the
+    # comfort ramp's.
+    launch_release = bool(float(accel_ask) > 0.0 and standstill and prev > 3.0 and get_launch(personality).fast_release)
     # 0040-nz (lane N): a CORRECTION term must refine a level, never END an episode. The trim is a feedback term on the
     # level, so while a level is on the wire it may lower it to the weakest actuating step (1 LSB) but not to 0 as long
     # as the UNTRIMMED demand is still asking for the pads: an untrimmed demand of >= 0.5 LSB is exactly what
@@ -2198,7 +2198,7 @@ class Fca11LongBrake:
     prev_wire = int(self._cont_q_last)
     dec = fca11_cont_qhyst(new_acc, self._cont_q_bus)
     # FAST LAUNCH RELEASE: the down-step clamp is the comfort-ramp limit (3 LSB / sent frame); during a launch release we
-    # drop at the panda's own +4 rate instead, so the clamp must allow a 4-LSB step. OFF path is unchanged.
+    # drop at the panda's own +4 rate instead, so the clamp must allow a 4-LSB step.
     down_step = int(HYUNDAI_FCA11_LONG_RATE_STEP) if launch_release else int(FCA11_CONT_DOWN_STEP_LSB)
     dec = max(dec, prev_wire - down_step)
     # 0056: while the standstill clamp is engaged the wire carries the clamp's level, so the law's own panda-gate

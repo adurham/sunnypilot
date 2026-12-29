@@ -29,6 +29,9 @@ ICMB_UNAVAILABLE_LONG_UNAVAILABLE = tr_noop("sunnypilot Longitudinal Control is 
 ACC_ENABLED_DESCRIPTION = tr_noop("Enable custom Short & Long press increments for cruise speed increase/decrease.")
 ACC_NOLONG_DESCRIPTION = tr_noop("This feature can only be used with sunnypilot longitudinal control enabled.")
 ACC_PCMCRUISE_DISABLED_DESCRIPTION = tr_noop("This feature is not supported on this platform due to vehicle limitations.")
+# fork: the set-speed easing runs on this setting (fork/setspeed_ease.py presses_are_steps)
+ACC_SHORT_PRESS_DESCRIPTION = tr_noop("Above 1, the car eases into the set speed: it speeds up to it gently, and coasts instead of braking " +
+                                      "when you lower it by up to 5 mph (8 km/h). At 1, it reacts right away.")
 ONROAD_ONLY_DESCRIPTION = tr_noop("Start the vehicle to check vehicle compatibility.")
 
 
@@ -66,6 +69,7 @@ class CruiseLayout(Widget):
 
     self.custom_acc_short_increment = option_item_sp(
       title=tr("Short Press Increment"),
+      description=lambda: tr(ACC_SHORT_PRESS_DESCRIPTION),
       param="CustomAccShortPressIncrement",
       min_value=1, max_value=10, value_change_step=1,
       inline=True)

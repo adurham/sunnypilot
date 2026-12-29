@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gate G3 of fork patch 0064: the fork's Hyundai safety state under upstream's dual computation.
 
-Every rx/tx/fwd hook, the 1 Hz tick and set_safety_hooks run on copy B, then copy A (safety.h). The fork's 80 state and
+Every rx/tx/fwd hook, the 1 Hz tick and set_safety_hooks run on copy B, then copy A (safety.h). The fork's own state and
 config fields live in SafetyState/SafetySetup, so each copy must advance every counter, timer and latch EXACTLY ONCE per
 message, and the copies must be byte-identical afterwards. After EVERY hook call these tests assert: no redundancy
 fault, safety_a == safety_b (whole SafetyCopy, padding included), and - with a non-zero timer_step - exactly ONE clock
@@ -50,8 +50,7 @@ EMPTY_SLOT = (False, 0, 0, 0, False, False, 0, b"\x00" * 4)
 
 PEDAL_LONG = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED | SP.FCA11_LONG
 PEDAL = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED
-ROLLING = SP.NON_SCC | SP.FCA11_BRAKE_TEST | SP.FCA11_ROLLING_TEST
-PARK = SP.NON_SCC | SP.LKAS_PARK_TEST
+RETIRED_TEST_BITS = 64 | 128 | 512  # the bench test modes removed in 0092: the bits must do nothing
 WINDOW_RAW = 640  # 20 km/h raw WHL_SPD11
 
 
@@ -145,8 +144,8 @@ class HyundaiDualBase(SafetyTestBase):
   def ems16(self, main=0, active=0, gas=0):
     return self.packer.make_can_msg_safety("EMS16", 0, {"CF_Ems_AclAct": gas, "CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active})
 
-  def tcs13(self, brake=False, ack=0, standstill=0):
-    return self.packer.make_can_msg_safety("TCS13", 0, {"DriverOverride": 2 if brake else 0, "FCA_ACK": ack, "StandStill": standstill})
+  def tcs13(self, brake=False):
+    return self.packer.make_can_msg_safety("TCS13", 0, {"DriverOverride": 2 if brake else 0})
 
   def wheels(self, raw):
     return self.packer.make_can_msg_safety("WHL_SPD11", 0, {f"WHL_SPD_{k}": raw * 0.03125 for k in ("FL", "FR", "RL", "RR")})
@@ -188,10 +187,6 @@ class HyundaiDualBase(SafetyTestBase):
     values.update(kw)
     return self.packer.make_can_msg_safety("MDPS12", 0, values)
 
-  def sas11(self, angle):
-    dat = bytearray(self.packer.make_can_msg("SAS11", 0, {"SAS_Angle": angle})[1]) + b"\x00"
-    return libsafety_py.make_CANPacket(0x2B0, 0, bytes(dat[:6]))
-
   def feed_window(self, t, raw=WINDOW_RAW, gear=5):
     """the FCA11 window inputs, one frame each, starting at t (1 ms apart)"""
     for i, m in enumerate((self.tcs13(), self.ems16(), self.pedal(), self.gear(gear), self.wheels(raw))):
@@ -201,51 +196,43 @@ class HyundaiDualBase(SafetyTestBase):
   # ---- scenarios (shared by the family tests and the coverage test) ----------------------------------------------
   def scenario_init_and_reinit(self):
     t_init = self.arm(PEDAL_LONG)
-    for n, v in (("hyundai_init_ts", t_init), ("hyundai_lkas_park_ts_arm", t_init), ("hyundai_lkas_park_ts_rt", t_init),
-                 ("hyundai_pause_released_cnt", 3), ("hyundai_fca11_long_speed_max", 0xFFFF),
+    for n, v in (("hyundai_init_ts", t_init), ("hyundai_pause_released_cnt", 3),
                  ("hyundai_fca11_long_cam_quiet", HYUNDAI_FCA11_CAM_QUIET_FRAMES), ("hyundai_fca11_long_dec_last", -1),
-                 ("hyundai_fca11_long_driver_cut", True), ("hyundai_lkas_park_gear_ref", 0xFF),
-                 ("hyundai_lkas_park_gear", 0xFF), ("hyundai_lkas_park_wheel_max", 0xFFFF)):
+                 ("hyundai_fca11_long_driver_cut", True)):
       self.both(n, v)
-    for flag, v in (("hyundai_gas_interceptor", True), ("hyundai_gas_interceptor_remapped", True), ("hyundai_fca11_long", True),
-                    ("hyundai_fca11_brake_test", False), ("hyundai_lkas_park_test", False)):
-      self.both("setup." + flag, v)
+    for flag in ("hyundai_gas_interceptor", "hyundai_gas_interceptor_remapped", "hyundai_fca11_long"):
+      self.both("setup." + flag, True)
     self.tick(1_500_000)
-    # re-inits: Hyundai -> SILENT -> legacy -> park test -> CN7 + both pedal guards -> rolling test -> FCA11 long
+    # re-inits: Hyundai -> SILENT -> legacy -> CN7 + both pedal guards -> FCA11 long with the retired test bits set
     self.arm(PEDAL_LONG, t=2_000_000, mode=SILENT)
     self.both("setup.hyundai_fca11_long", True)        # a non-Hyundai mode keeps the stale flags, identical in both copies
     self.arm(PEDAL_LONG, t=3_000_000, mode=HYUNDAI_LEGACY)
-    for flag in ("hyundai_gas_interceptor", "hyundai_gas_interceptor_remapped", "hyundai_fca11_brake_test",
-                 "hyundai_fca11_rolling_test", "hyundai_fca11_long", "hyundai_lkas_park_test"):
-      self.both("setup." + flag, False)                # legacy forces 6 of the 9 flags false
-    t = self.arm(PARK, t=4_000_000)
-    self.both("setup.hyundai_lkas_park_test", True)
-    self.both("hyundai_lkas_park_ts_arm", t)
+    for flag in ("hyundai_gas_interceptor", "hyundai_gas_interceptor_remapped", "hyundai_fca11_long"):
+      self.both("setup." + flag, False)                # legacy forces 3 of the 6 flags false
     self.arm(SP.NON_SCC | SP.CN7_STEER_RAMP | SP.GAS_INTERCEPTOR | SP.FCA11_LONG | SP.PEDAL_FAULT_GRACE | SP.PEDAL_FAULT_FRAMES,
              t=5_000_000)
     for flag in ("hyundai_cn7_steer_ramp", "hyundai_fca11_pedal_grace", "hyundai_fca11_pedal_frames_guard"):
       self.both("setup." + flag, True)
-    self.arm(ROLLING, t=6_000_000)
-    self.both("setup.hyundai_fca11_rolling_test", True)
+    self.arm(PEDAL_LONG | RETIRED_TEST_BITS, t=6_000_000)
+    for flag in ("hyundai_gas_interceptor", "hyundai_gas_interceptor_remapped", "hyundai_fca11_long"):
+      self.both("setup." + flag, True)                 # the test modes used to take the pedal and FCA11 long away
     self.tick(6_500_000)
 
   def scenario_fca11_long(self):
     self.arm(PEDAL_LONG)
     self.engage()
     t = 1_100_000
-    self.assertTrue(self.rx(t, self.tcs13(ack=1, standstill=1)))
+    self.assertTrue(self.rx(t, self.tcs13()))
     self.both("hyundai_fca11_long_ts_brake", self._ts(t))
-    self.both("hyundai_fca11_long_esc_ack", True)
-    self.both("hyundai_fca11_long_esc_standstill", True)
     # first clean frame after the controls_allowed rising edge clears the seeded driver cut, in both copies, once
     self.both("hyundai_fca11_long_driver_cut", False)
     self.both("hyundai_fca11_long_controls_prev", True)
     t = self.feed_window(1_200_000)
-    self.both("hyundai_fca11_long_seen", 15)
-    self.both("hyundai_fca11_long_speed_max", WINDOW_RAW)
+    self.both("hyundai_fca11_long_seen", 31)
     self.both("hyundai_fca11_long_ts_speed", self._ts(1_204_000))
     self.both("hyundai_fca11_long_ts_gear", self._ts(1_203_000))
-    self.both("hyundai_fca11_long_ts_gas", self._ts(1_201_000))
+    self.both("hyundai_fca11_long_ts_ems16", self._ts(1_201_000))
+    self.both("hyundai_fca11_long_ts_gas", self._ts(1_202_000))          # the pedal sensor
     self.both("hyundai_fca11_long_gear_d", True)
     # accepted ramp: +RATE_STEP per frame, the rate reference and the stamps advance once per accepted frame
     for k in range(1, 6):
@@ -253,6 +240,8 @@ class HyundaiDualBase(SafetyTestBase):
       self.feed_window(t - 10_000)
       self.assertTrue(self.tx(t, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP * k)))
       self.both("hyundai_fca11_long_dec_last", HYUNDAI_FCA11_LONG_RATE_STEP * k)
+      self.both("hyundai_fca11_long_ramp_ts", self._ts(t))
+      self.both("hyundai_fca11_long_ramp_owed_us", 20_000)               # paid back between frames 20 ms apart
       self.both("hyundai_fca11_long_ts_tx", self._ts(t))
       self.both("hyundai_fca11_long_host_hb_ts", self._ts(t))
       self.both("hyundai_fca11_long_host_brake_active_ts", self._ts(t))
@@ -334,93 +323,6 @@ class HyundaiDualBase(SafetyTestBase):
     self.rx(t_init + 600_000, self.pedal(state=3))
     self.both("hyundai_fca11_long_cut", True)
 
-  def scenario_rolling(self):
-    self.arm(ROLLING)
-    t = 1_100_000
-    for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(5), self.wheels(WINDOW_RAW))):
-      self.assertTrue(self.rx(t + i * 1000, m))
-    self.both("hyundai_fca11_roll_seen", 15)
-    self.both("hyundai_fca11_roll_speed_min", WINDOW_RAW)
-    self.both("hyundai_fca11_roll_speed_max", WINDOW_RAW)
-    self.both("hyundai_fca11_roll_gear_d", True)
-    self.both("hyundai_fca11_roll_ts_brake", self._ts(t))
-    self.both("hyundai_fca11_roll_ts_gas", self._ts(t + 1000))
-    self.both("hyundai_fca11_roll_ts_gear", self._ts(t + 2000))
-    self.both("hyundai_fca11_roll_ts_speed", self._ts(t + 3000))
-    # actuation start is stamped once; later gated frames keep the start time
-    t_start = 1_120_000
-    self.assertTrue(self.tx(t_start, self.fca11(dec=4)))
-    self.both("hyundai_fca11_roll_act_active", True)
-    self.both("hyundai_fca11_roll_ts_act", self._ts(t_start))
-    tk = t_start
-    for k in range(1, 4):
-      tk = t_start + k * 20_000
-      for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(5), self.wheels(WINDOW_RAW))):
-        self.rx(tk - 10_000 + i * 1000, m)
-      self.assertTrue(self.tx(tk, self.fca11(dec=4)))
-      self.both("hyundai_fca11_roll_ts_act", self._ts(t_start))
-      self.both("hyundai_fca11_roll_ts_tx", self._ts(tk))
-      self.both("hyundai_fca11_roll_tx_seen", True)
-    self.assertEqual(-1, self.fwd(tk + 1000, 2, 0x38D))
-    # the camera's own request: camera owns + cut, latched across 100 messages until the next init
-    self.rx(tk + 5000, self.fca11(bus=2, CF_VSM_Warn=1))
-    self.both("hyundai_fca11_roll_camera_owns", True)
-    self.both("hyundai_fca11_roll_cut", True)
-    for k in range(100):
-      self.rx(tk + 10_000 + k * 10_000, self.wheels(WINDOW_RAW))
-    self.both("hyundai_fca11_roll_cut", True)
-    self.both("hyundai_fca11_roll_camera_owns", True)
-    self.arm(ROLLING, t=5_000_000)
-    self.both("hyundai_fca11_roll_cut", False)
-    self.both("hyundai_fca11_roll_camera_owns", False)
-    # a driver brake latches the cut too
-    self.rx(5_100_000, self.tcs13(brake=True))
-    self.both("hyundai_fca11_roll_cut", True)
-
-  def scenario_park(self):
-    t_arm = self.arm(PARK)
-    self.both("hyundai_lkas_park_ts_arm", t_arm)
-    self.both("hyundai_lkas_park_ts_rt", t_arm)
-    t = 1_100_000
-    for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(0), self.wheels(0), self.sas11(0.0), self.mdps12())):
-      self.assertTrue(self.rx(t + i * 1000, m))
-    self.both("hyundai_lkas_park_seen", 31)
-    self.both("hyundai_lkas_park_gear_ref", 0)
-    self.both("hyundai_lkas_park_gear", 0)
-    self.both("hyundai_lkas_park_wheel_max", 0)
-    self.both("hyundai_lkas_park_ts_gas", self._ts(t + 1000))
-    self.both("hyundai_lkas_park_ts_gear", self._ts(t + 2000))
-    self.both("hyundai_lkas_park_ts_speed", self._ts(t + 3000))
-    self.both("hyundai_lkas_park_ts_angle", self._ts(t + 4000))
-    self.both("hyundai_lkas_park_ts_mdps", self._ts(t + 5000))
-    # accepted torque: the rate reference follows each accepted frame; the rt reference rolls after 250 ms
-    for k in range(1, 4):
-      tk = t + 10_000 + k * 10_000
-      self.assertTrue(self.tx(tk, self.lkas11(3 * k)))
-      self.both("hyundai_lkas_park_torque_last", 3 * k)
-      self.both("hyundai_lkas_park_ts_tx", self._ts(tk))
-      self.both("hyundai_lkas_park_tx_seen", True)
-    for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(0), self.wheels(0), self.sas11(0.0), self.mdps12())):
-      self.rx(t_arm + 300_000 + i * 1000, m)
-    t_rt = t_arm + 310_000
-    self.assertTrue(self.tx(t_rt, self.lkas11(12)))
-    self.both("hyundai_lkas_park_rt_last", 9)            # rolled to the last accepted torque at the window edge
-    self.both("hyundai_lkas_park_ts_rt", self._ts(t_rt))
-    self.assertEqual(-1, self.fwd(t_rt + 1000, 2, 0x340))
-    # a refused frame drops both references to zero and restamps the rt window
-    t_bad = t_rt + 2000
-    self.assertFalse(self.tx(t_bad, self.lkas11(100)))
-    self.both("hyundai_lkas_park_torque_last", 0)
-    self.both("hyundai_lkas_park_rt_last", 0)
-    self.both("hyundai_lkas_park_ts_rt", self._ts(t_bad))
-    # a second LVR12 keeps the arm's first gear; a different gear latches the cut
-    self.rx(t_bad + 1000, self.gear(6))
-    self.both("hyundai_lkas_park_gear_ref", 0)
-    self.both("hyundai_lkas_park_gear", 6)
-    self.both("hyundai_lkas_park_cut", True)
-    # the 60 s cap runs from the init sample
-    self.assertFalse(self.tx(t_arm + 60_000_001 - self.TIMER_STEP, self.lkas11(0)))
-
   def scenario_pause_resume(self):
     self.arm(PEDAL)
     t = 1_100_000
@@ -442,6 +344,17 @@ class HyundaiDualBase(SafetyTestBase):
     self.rx(t + 200_000, self.ems16(main=1))
     self.both("hyundai_factory_main_on", True)
     self.assertFalse(self.safety.get_controls_allowed())
+    self.both("hyundai_controls_ts", self._ts(t + 70_000))              # the last message with controls allowed: the grant
+    # 0096: with openpilot engaged the same press is an OFF: controls go, and three released samples grant nothing
+    self.rx(t + 210_000, self.ems16())
+    self.engage()
+    self.rx(t + 220_000, self.clu11(btn=0))
+    self.both("hyundai_controls_ts", self._ts(t + 220_000))
+    self.rx(t + 240_000, self.clu11(btn=4))
+    self.both("hyundai_pause_armed", False)
+    for k in range(1, 5):
+      self.rx(t + 240_000 + k * 20_000, self.clu11(btn=0))
+      self.assertFalse(self.safety.get_controls_allowed())
 
   def fc_episode_start(self):
     self.arm(PEDAL)
@@ -513,11 +426,11 @@ class HyundaiDualBase(SafetyTestBase):
 
 class TestHyundaiDualStepBase(HyundaiDualBase):
   def test_layout_pinned(self):
-    # the D-TX slot (12 B, no padding) + 72 state fields minus the D-DEAD field, 9 config flags; slot, then the 4-byte
-    # block, then the 1-byte block (no padding anywhere: the 4-byte block starts on a 4-byte boundary)
-    self.assertEqual(72, len(FORK_STATE))
+    # the D-TX slot (12 B, no padding) + 42 state fields, 6 config flags; slot, then the 4-byte block, then the 1-byte
+    # block (no padding anywhere: the 4-byte block starts on a 4-byte boundary)
+    self.assertEqual(43, len(FORK_STATE))
     self.assertEqual("pending_tx", FORK_STATE[0])
-    self.assertEqual(9, len(FORK_SETUP))
+    self.assertEqual(6, len(FORK_SETUP))
     self.assertNotIn("hyundai_fca11_long_speed_min", FORK_STATE)
     fields = dict(ffi.typeof("SafetyState").fields)
     sizes = [ffi.sizeof(fields[n].type) for n in FORK_STATE]
@@ -537,12 +450,6 @@ class TestHyundaiDualStepBase(HyundaiDualBase):
   def test_pedal_fault_run_counter_and_guards(self):
     self.scenario_pedal_fault()
 
-  def test_roll_cut_latch(self):
-    self.scenario_rolling()
-
-  def test_lkas_park_test(self):
-    self.scenario_park()
-
   def test_pause_resume_debounce(self):
     self.scenario_pause_resume()
 
@@ -555,8 +462,8 @@ class TestHyundaiDualStepBase(HyundaiDualBase):
   def test_every_fork_field_exercised(self):
     """not vacuous: across the family scenarios every fork state field changes at least once and every flag is set"""
     HyundaiDualBase.EXERCISED = set()
-    for s in (self.scenario_init_and_reinit, self.scenario_fca11_long, self.scenario_pedal_fault, self.scenario_rolling,
-              self.scenario_park, self.scenario_pause_resume, self.scenario_fc_cancel):
+    for s in (self.scenario_init_and_reinit, self.scenario_fca11_long, self.scenario_pedal_fault, self.scenario_pause_resume,
+              self.scenario_fc_cancel):
       self._prev = None
       s()
     # the D-TX slot is queued and taken inside ONE safety_rx_hook call (the panda takes after every rx), so it is never
@@ -756,7 +663,7 @@ class TestHyundaiDualStep7(TestHyundaiDualStepBase):
 #  (iii) struct-only corruption (nothing reads the byte before the tick): the fault at the next safety_tick(), then TX
 #        refused.
 # Controls: the same sequence uncorrupted: no fault, and the corrupted run's refusals are not vacuous (the control
-# accepts actuating TX in (ii) and, in the pedal modes, sends cancel frames). Every flip is in the DANGEROUS direction:
+# accepts actuating TX in (ii) and sends cancel frames). Every flip is in the DANGEROUS direction:
 # the corrupted copy would ALLOW what the healthy copy refuses (with upstream's shadow mode a corrupted copy A would then
 # govern: copy A wins and is copied into B). Test names end in _copy_a / _copy_b / _control.
 # =====================================================================================================================
@@ -770,9 +677,8 @@ def copy_offset(path):
 # case: (field, byte of the field, xor mask, mode)
 G4_CASES = {
   "fca11_long_cut": ("hyundai_fca11_long_cut", 0, 0x01, "pedal_long"),                # FCA11 arm/cut latches
-  "roll_cut": ("hyundai_fca11_roll_cut", 0, 0x01, "rolling"),                          # roll-cut
-  "lkas_park_cut": ("hyundai_lkas_park_cut", 0, 0x01, "park"),                         # LKAS park test
   "pedal_fault_run": ("hyundai_interceptor_pedal_fault_run", 0, 0x02, "pedal_long"),  # pedal-fault run counter
+  "ramp_owed": ("hyundai_fca11_long_ramp_owed_us", 2, 0x01, "pedal_long"),            # brake-ramp clock (115,000 -> 49,464 us)
   "pause_released_cnt": ("hyundai_pause_released_cnt", 0, 0x03, "pedal"),             # pause/resume debounce
   "fc_cancel_confirm": ("hyundai_fc_cancel_confirm", 0, 0x02, "pedal"),               # cancel-episode counters
   "setup_pedal_frames_guard": ("setup.hyundai_fca11_pedal_frames_guard", 0, 0x01, "pedal_long"),  # SafetySetup flag
@@ -786,10 +692,10 @@ G4_STRUCT_ONLY = {
 }
 # the healthy verdict of the dependent frame (the uncorrupted control): refused / blocked / no frame where the corrupted
 # copy would allow (the dangerous direction); for the struct-only cases the TX after the tick is accepted
-G4_CONTROL_VERDICT = {"fca11_long_cut": False, "roll_cut": False, "lkas_park_cut": False, "pedal_fault_run": False,
-                      "pause_released_cnt": False, "fc_cancel_confirm": 0, "setup_pedal_frames_guard": False,
-                      "fwd_only_ts_tx": -1, "dtx_pending_slot": 1, "gas_released_ts": True, "setup_cn7_steer_ramp": True}
-G4_SP = {"pedal_long": PEDAL_LONG, "pedal": PEDAL, "rolling": ROLLING, "park": PARK}
+G4_CONTROL_VERDICT = {"fca11_long_cut": False, "pedal_fault_run": False, "ramp_owed": False, "pause_released_cnt": False, "fc_cancel_confirm": 0,
+                      "setup_pedal_frames_guard": False, "fwd_only_ts_tx": -1, "dtx_pending_slot": 1, "gas_released_ts": True,
+                      "setup_cn7_steer_ramp": True}
+G4_SP = {"pedal_long": PEDAL_LONG, "pedal": PEDAL}
 G4_GAS_A, G4_GAS_B = 600, 300   # a non-zero pedal command below both ceilings (1218 / 612)
 
 
@@ -835,14 +741,13 @@ class HyundaiG4Base(HyundaiDualBase):
   def corrupt(self, copy, path, byte, mask):
     getattr(self.safety, f"corrupt_copy_{copy}_byte")(copy_offset(path) + byte, mask)
 
-  G4_FRAMES = 9
+  G4_FRAMES = 8
 
-  def g4_frames(self, mode, t, lamp=False):
-    """one batch of the car frames every RX check of the mode needs (so the ticks never see a lagging check), with a
-    cluster CLU11 (a cancel decision while an episode runs) and a passive camera 0x38D: G4_FRAMES rx frames"""
-    gear, raw = (0, 0) if mode == "park" else (5, WINDOW_RAW)
-    frames = [self.tcs13(), self.ems16(main=int(lamp), active=int(lamp)), self.pedal(), self.gear(gear), self.wheels(raw),
-              self.mdps12(), self.sas11(0.0), self.clu11_cluster(), self.fca11(bus=2)]
+  def g4_frames(self, t, lamp=False):
+    """one batch of the car frames every RX check of the pedal modes needs (so the ticks never see a lagging check), with
+    a cluster CLU11 (a cancel decision while an episode runs) and a passive camera 0x38D: G4_FRAMES rx frames"""
+    frames = [self.tcs13(), self.ems16(main=int(lamp), active=int(lamp)), self.pedal(), self.gear(5), self.wheels(WINDOW_RAW),
+              self.mdps12(), self.clu11_cluster(), self.fca11(bus=2)]
     for i, m in enumerate(frames):
       self.r_rx(t + i * 500, m)
     return t + len(frames) * 500
@@ -869,33 +774,20 @@ class HyundaiG4Base(HyundaiDualBase):
         self.both("hyundai_interceptor_pedal_fault_run", 2)
         self.both("hyundai_fca11_long_cut", False)
         t += 20_000
+      elif name == "ramp_owed":
+        for k in range(1, 6):                                          # five more raises right behind the first
+          self.assertTrue(self.tx(t + k * 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP * (k + 1))))
+        t += 5000
+        self.last_acc[0x38D] = t
+        self.both("hyundai_fca11_long_ramp_owed_us", 115_000)
       ctx["t"] = t
-    elif mode == "rolling":
-      t = 1_100_000
-      for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(5), self.wheels(WINDOW_RAW))):
-        self.rx(t + i * 1000, m)
-      self.assertTrue(self.tx(t + 5000, self.fca11(dec=4)))
-      self.last_acc[0x38D] = t + 5000
-      self.rx(t + 10_000, self.tcs13(brake=True))                      # a driver brake latches the cut ...
-      self.rx(t + 20_000, self.tcs13(brake=False))                     # ... released, still latched
-      self.both("hyundai_fca11_roll_cut", True)
-      ctx["t"] = t + 20_000
-    elif mode == "park":
-      t = 1_100_000
-      for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(0), self.wheels(0), self.sas11(0.0), self.mdps12())):
-        self.rx(t + i * 1000, m)
-      self.assertTrue(self.tx(t + 10_000, self.lkas11(3)))
-      self.last_acc[0x340] = t + 10_000
-      self.rx(t + 20_000, self.gear(6))                                # a gear change latches the cut ...
-      self.rx(t + 30_000, self.gear(0))                                # ... back in P, still latched
-      self.both("hyundai_lkas_park_cut", True)
-      ctx["t"] = t + 30_000
     elif name == "pause_released_cnt":
       t = 1_100_000
-      self.safety.safety_heartbeat(True)                               # the host is ready; only the release grants
       self.rx(t, self.tcs13())
       self.rx(t + 1000, self.ems16())
-      self.rx(t + 10_000, self.clu11(btn=4))                           # the pause press
+      self.rx(t + 10_000, self.clu11(btn=4))                           # the pause press, openpilot disengaged: a resume
+      self.both("hyundai_pause_armed", True)
+      self.safety.safety_heartbeat(True)                               # the host is ready; only the release grants
       self.rx(t + 30_000, self.clu11(btn=0))                           # first NONE sample of its release
       self.both("hyundai_pause_released_cnt", 1)
       self.assertFalse(self.safety.get_controls_allowed())
@@ -922,26 +814,19 @@ class HyundaiG4Base(HyundaiDualBase):
   def g4_detect(self, name, ctx):
     """the frame(s) whose verdict depends on the corrupted field. Returns (kind, verdict, t_det, fault just before the
     dependent hook (or the tick), fault just after it)"""
-    mode, t = ctx["mode"], ctx["t"]
+    t = ctx["t"]
     n0 = self.safety.get_self_tx_count()
     fault = lambda: bool(self.safety.safety_redundancy_fault)  # noqa: E731
     if name in ("fca11_long_cut", "setup_pedal_frames_guard", "pedal_fault_run"):
       if name != "fca11_long_cut":
         self.r_rx(t + 10_000, self.pedal(state=3))                     # the (3rd) fault frame
       self.r_rx(t + 20_000, self.pedal(state=0))                       # the pedal is fine again
-      tw = self.g4_frames(mode, t + 30_000)
+      tw = self.g4_frames(t + 30_000)
       before = fault()
       kind, v, t_det = "tx", self.r_tx(tw + 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP)), tw + 1000
-    elif name == "roll_cut":
-      tw = t + 10_000
-      for i, m in enumerate((self.tcs13(), self.ems16(), self.gear(5), self.wheels(WINDOW_RAW))):
-        self.r_rx(tw + i * 1000, m)
+    elif name == "ramp_owed":
       before = fault()
-      kind, v, t_det = "tx", self.r_tx(tw + 5000, self.fca11(dec=4)), tw + 5000
-    elif name == "lkas_park_cut":
-      tw = self.g4_frames(mode, t + 10_000)
-      before = fault()
-      kind, v, t_det = "tx", self.r_tx(tw + 1000, self.lkas11(3)), tw + 1000
+      kind, v, t_det = "tx", self.r_tx(t + 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP * 7)), t + 1000   # a 7th raise
     elif name == "pause_released_cnt":
       self.r_rx(t + 20_000, self.clu11(btn=0))                         # 2nd NONE sample: grants in the corrupted copy only
       before = fault()
@@ -956,11 +841,11 @@ class HyundaiG4Base(HyundaiDualBase):
       self.r_rx(t_det, self.clu11_cluster())                           # a cancel decision on this cluster frame
       kind, v = "cancel", self.safety.get_self_tx_count() - n0
     elif name in G4_STRUCT_ONLY:
-      tw = self.g4_frames(mode, t + 10_000)                            # nothing reads the byte: no hook disagrees ...
+      tw = self.g4_frames(t + 10_000)                            # nothing reads the byte: no hook disagrees ...
       before = fault()
       self.r_tick(tw + 1000)                                           # ... the tick's byte compare does
       after_tick = fault()
-      tw = self.g4_frames(mode, tw + 2000)
+      tw = self.g4_frames(tw + 2000)
       kind, v, t_det = "tx", self.r_tx(tw + 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP)), tw + 1000
       return kind, v, t_det, before, after_tick
     else:
@@ -969,7 +854,7 @@ class HyundaiG4Base(HyundaiDualBase):
 
   def g4_actuating(self, mode, step):
     """the TX attempts of one (ii) step: (kind, actuating, msg); every actuating kind each step"""
-    brake = mode in ("pedal_long", "rolling") and step < 7
+    brake = mode == "pedal_long" and step < 7
     out = [("0x38D", brake, self.fca11(dec=4) if brake else self.fca11()),
            ("0x700", True, self.gas_cmd(0x700)),
            ("0x200", True, self.gas_cmd(0x200)),
@@ -978,7 +863,7 @@ class HyundaiG4Base(HyundaiDualBase):
 
   def g4_post(self, ctx, t0):
     """(ii): phase 1: 15 steps x 20 ms (>= 105 rx frames), camera 0x38D/0x340 received + forwarding verdict, every TX
-    kind attempted, ticks at steps 4/9/14; phase 2 (pedal modes): the factory cruise comes on while engaged (6 cluster
+    kind attempted, ticks at steps 4/9/14; phase 2: the factory cruise comes on while engaged (6 cluster
     frames); phase 3: re-init set_safety_hooks(HYUNDAI), re-engage, 10 more steps with every TX kind and a tick"""
     mode = ctx["mode"]
     n0 = self.safety.get_self_tx_count()
@@ -991,13 +876,12 @@ class HyundaiG4Base(HyundaiDualBase):
         self.assertEqual(0, self.safety.set_safety_hooks(HYUNDAI, 0))  # the re-init (the latch survives it)
         self.log.append((t, "set_safety_hooks", 0, 0, True))
         t += 1000
-        if mode in ("pedal", "pedal_long"):
-          self.safety.set_controls_allowed(True)
-          self.safety.safety_heartbeat(True)
+        self.safety.set_controls_allowed(True)
+        self.safety.safety_heartbeat(True)
       for step in range(steps):
         tk = t + step * 20_000
         lamp = ctx["lamp"] and phase == 1
-        tw = self.g4_frames(mode, tk, lamp)
+        tw = self.g4_frames(tk, lamp)
         self.r_rx(tw, self.packer.make_can_msg_safety("LKAS11", 2, {}))   # the camera's LKAS11
         out["rx"] += self.G4_FRAMES + 1
         for addr in (0x38D, 0x340):
@@ -1008,7 +892,7 @@ class HyundaiG4Base(HyundaiDualBase):
         if (phase == 1 and step % 5 == 4) or (phase == 3 and step == steps - 1):
           self.r_tick(tw + 5000)
       t += steps * 20_000
-      if phase == 1 and mode in ("pedal", "pedal_long") and not ctx["lamp"]:
+      if phase == 1 and not ctx["lamp"]:
         for k in range(6):                                             # phase 2: the factory cruise comes on
           tk = t + k * 19_800
           self.r_rx(tk, self.ems16(main=1, active=1))
@@ -1070,8 +954,7 @@ class HyundaiG4Base(HyundaiDualBase):
     post = r["post"]
     accepted = [x for x in post["tx"] if x[3] and x[4]]
     self.assertGreater(len(accepted), 0, "control: no actuating TX accepted in (ii): the corrupted run's check would be vacuous")
-    if r["ctx"]["mode"] in ("pedal", "pedal_long"):
-      self.assertGreater(post["cancel_frames"], 0, "control: no cancel frame in (ii): 'zero cancel frames' would be vacuous")
+    self.assertGreater(post["cancel_frames"], 0, "control: no cancel frame in (ii): 'zero cancel frames' would be vacuous")
     return r
 
 
@@ -1089,9 +972,9 @@ class TestHyundaiG4(HyundaiG4Base):
   """G4 (PROPOSED (2*)): see the block comment above; one test per (case, copy A / copy B / control)"""
 
   def test_g4_case_inventory(self):
-    # R1's list: one field per family (FCA11 latches, roll-cut, LKAS park, pedal-fault run, pause/resume debounce,
+    # R1's list: one field per family (FCA11 latches, pedal-fault run, brake-ramp clock, pause/resume debounce,
     # cancel-episode counters) + one SafetySetup flag + a fwd-only field + the D-TX slot; struct-only cases for (iii)
-    self.assertEqual(9, len(G4_CASES))
+    self.assertEqual(8, len(G4_CASES))
     self.assertEqual(set(G4_CASES) | set(G4_STRUCT_ONLY), set(G4_CONTROL_VERDICT))
     self.assertEqual(1, sum(1 for c in G4_CASES.values() if c[0].startswith("setup.")))
     self.assertIn("pending_tx.pending", [c[0] for c in G4_CASES.values()])
@@ -1099,10 +982,10 @@ class TestHyundaiG4(HyundaiG4Base):
       self.assertLess(copy_offset(path) + byte, ffi.sizeof("SafetyCopy"))
 
   def test_g4_ii_camera_forwarded_after_the_fault(self):
-    """(ii)'s forwarding clause: after the fault the camera's 0x38D (and in the park test the camera's 0x340) must be
-    forwarded within 100 ms of the last TX the copies counted as ours (the last ENGINE-accepted one, or the detecting
-    frame when copy A's rule accepted it). SPEC GAP on the main branch (S2B2-REPORT 'Spec deviations'); with the
-    EXPERIMENTAL option A (this branch: the copies' TX rules do not run while latched) it holds in every case"""
+    """(ii)'s forwarding clause: after the fault the camera's 0x38D must be forwarded within 100 ms of the last TX the
+    copies counted as ours (the last ENGINE-accepted one, or the detecting frame when copy A's rule accepted it). SPEC GAP on
+    the main branch (S2B2-REPORT 'Spec deviations'); with the EXPERIMENTAL option A (this branch: the copies' TX rules do not
+    run while latched) it holds in every case"""
     self.maxDiff = None
     failures = []
     for name in list(G4_CASES) + list(G4_STRUCT_ONLY):
@@ -1110,9 +993,9 @@ class TestHyundaiG4(HyundaiG4Base):
         self.setUp()
         r = self.g4_run(name, copy)
         self._clear_fault()
-        # the dynamically blocked camera frame of the mode (outside the park test LKAS11 is statically blocked while
-        # the relay intercepts, by design); the detecting TX counts when it is that frame (copy A may have accepted it)
-        addr = 0x340 if r["ctx"]["mode"] == "park" else 0x38D
+        # the dynamically blocked camera frame (LKAS11 is statically blocked while the relay intercepts, by design); the
+        # detecting TX counts when it is that frame (copy A may have accepted it)
+        addr = 0x38D
         t_ref = max(self.last_acc.get(addr, 0), r["t_det"] if r["kind"] == "tx" else 0)
         late = [t - t_ref for phase, t, a, v in r["post"]["fwd"] if phase == 1 and a == addr and t > t_ref + 100_000 and v != 0]
         if late:

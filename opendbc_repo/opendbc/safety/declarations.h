@@ -396,14 +396,16 @@ typedef struct {
   uint32_t hyundai_fc_ems16_ts;                     // time of the latest bus-0 EMS16 (lamp freshness)
   // FCA11-long arm (hyundai.h)
   uint32_t hyundai_fca11_long_seen;                 // HYUNDAI_LONG_SEEN_* bits
-  uint32_t hyundai_fca11_long_speed_max;            // raw, FASTEST wheel (stop-hold walking-pace bound)
   uint32_t hyundai_fca11_long_ts_speed;
   uint32_t hyundai_fca11_long_ts_gear;
   uint32_t hyundai_fca11_long_ts_brake;
-  uint32_t hyundai_fca11_long_ts_gas;
+  uint32_t hyundai_fca11_long_ts_gas;               // the pedal sensor (0x201 / 0x701)
+  uint32_t hyundai_fca11_long_ts_ems16;             // EMS16 (factory-cruise lamps)
   uint32_t hyundai_fca11_long_cam_quiet;            // non-braking camera 0x38D frames, saturating at HYUNDAI_FCA11_CAM_QUIET_FRAMES
   uint32_t hyundai_fca11_long_ts_tx;                // time of the last accepted 0x38D
   int hyundai_fca11_long_dec_last;                  // last ACCEPTED CR_VSM_DecCmd (rate-limit reference; -1 = none this arm)
+  uint32_t hyundai_fca11_long_ramp_ts;              // time of the last accepted raise
+  uint32_t hyundai_fca11_long_ramp_owed_us;         // raise time owed right after it (0097, one camera period per raise)
   uint32_t hyundai_fca11_long_gas_released_ts;      // time of the last gas release edge
   uint32_t hyundai_fca11_long_host_hb_ts;           // time of the previous host TX hook call (0 = none yet this arm)
   uint32_t hyundai_fca11_long_host_brake_active_ts; // last host 0x38D with actuating brake fields (0 = none)
@@ -411,35 +413,12 @@ typedef struct {
   uint32_t hyundai_init_ts;                         // time of the last hyundai_init (grace-window anchor)
   uint32_t hyundai_interceptor_pedal_fault_ts;      // time of the last pedal-fault observation
   uint32_t hyundai_interceptor_pedal_fault_run;     // consecutive pedal-fault frames
-  // FCA11 rolling-test arm (hyundai.h)
-  uint32_t hyundai_fca11_roll_seen;                 // HYUNDAI_ROLL_SEEN_* bits
-  uint32_t hyundai_fca11_roll_speed_min;            // raw, slowest wheel
-  uint32_t hyundai_fca11_roll_speed_max;            // raw, fastest wheel
-  uint32_t hyundai_fca11_roll_ts_speed;
-  uint32_t hyundai_fca11_roll_ts_gear;
-  uint32_t hyundai_fca11_roll_ts_brake;
-  uint32_t hyundai_fca11_roll_ts_gas;
-  uint32_t hyundai_fca11_roll_ts_tx;                // time of the last accepted 0x38D
-  uint32_t hyundai_fca11_roll_ts_act;               // start of the continuous actuation
-  // parked LKAS11 test arm (hyundai.h)
-  uint32_t hyundai_lkas_park_seen;                  // HYUNDAI_PARK_SEEN_* bits
-  uint32_t hyundai_lkas_park_ts_arm;                // init time (the 60 s cap runs from here)
-  uint32_t hyundai_lkas_park_ts_mdps;
-  uint32_t hyundai_lkas_park_ts_speed;
-  uint32_t hyundai_lkas_park_ts_gear;
-  uint32_t hyundai_lkas_park_ts_angle;
-  uint32_t hyundai_lkas_park_ts_gas;
-  uint32_t hyundai_lkas_park_gear_ref;              // gear at the first LVR12 of this arm (must be P or N, must not change)
-  uint32_t hyundai_lkas_park_gear;                  // latest LVR12 gear
-  uint32_t hyundai_lkas_park_wheel_max;             // latest WHL_SPD11, fastest wheel (raw)
-  uint32_t hyundai_lkas_park_ts_tx;                 // time of the last accepted 0x340
-  int hyundai_lkas_park_torque_last;                // last ACCEPTED torque (rate reference)
-  int hyundai_lkas_park_rt_last;                    // real-time reference torque
-  uint32_t hyundai_lkas_park_ts_rt;                 // time the real-time reference was set
+  // pause/resume button (gas interceptor, hyundai_common.h)
+  uint32_t hyundai_controls_ts;                     // last RX message with controls_allowed set (0 = none this arm)
   // -- 1-byte fields --
   // factory MAIN lockout and pause/resume debounce (gas interceptor, hyundai_common.h)
   bool hyundai_factory_main_on;                     // EMS16 CRUISE_LAMP_M, latest sample (lockout)
-  bool hyundai_pause_armed;                         // the current/last press will resume on its debounced release
+  bool hyundai_pause_armed;                         // the current/last press grants controls on its debounced release
   uint8_t hyundai_pause_released_cnt;               // consecutive NONE samples since the button was last 4
   // fake-cruise CANCEL episode (hyundai_common.h)
   bool hyundai_fc_active;                           // EMS16 CRUISE_LAMP_S, latest bus-0 sample
@@ -454,8 +433,6 @@ typedef struct {
   // FCA11-long arm (hyundai.h)
   bool hyundai_fca11_long_cut;                      // LATCHED (pedal fault): no further actuation until the next init
   bool hyundai_fca11_long_gear_d;
-  bool hyundai_fca11_long_esc_ack;                  // TCS13 FCA_ACK of the last frame
-  bool hyundai_fca11_long_esc_standstill;           // TCS13 StandStill of the last frame
   bool hyundai_fca11_long_cam_brake;                // camera braking-class 0x38D within the last CAM_QUIET_FRAMES camera frames
   bool hyundai_fca11_long_tx_seen;                  // an accepted 0x38D since this arm
   bool hyundai_fca11_long_driver_cut;               // LATCHED (brake / gear != D) until a clean frame after a resume edge
@@ -463,15 +440,6 @@ typedef struct {
   bool hyundai_fca11_long_driver_cut_pending;
   bool hyundai_fca11_long_gas_release_seen;         // a gas release edge was observed this arm
   bool hyundai_fca11_long_gas_prev;                 // previous RX sample's gas_pressed (release-edge tracker)
-  // FCA11 rolling-test arm (hyundai.h)
-  bool hyundai_fca11_roll_cut;                      // LATCHED: no further actuation until the next init
-  bool hyundai_fca11_roll_gear_d;
-  bool hyundai_fca11_roll_camera_owns;              // LATCHED: camera requested actuation
-  bool hyundai_fca11_roll_tx_seen;                  // an accepted 0x38D since this arm
-  bool hyundai_fca11_roll_act_active;               // inside a continuous actuation
-  // parked LKAS11 test arm (hyundai.h)
-  bool hyundai_lkas_park_cut;                       // LATCHED: only passive frames until the next init
-  bool hyundai_lkas_park_tx_seen;                   // an accepted 0x340 since this arm
 } SafetyState;
 
 typedef struct {
@@ -542,16 +510,13 @@ typedef struct {
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
 
   // sunnypilot fork (patch 0064): Hyundai config flags, assigned on EVERY Hyundai init by hyundai_common_init
-  // (SafetySetup is not zero-filled by set_hooks_copy); the legacy and CAN-FD inits then force 6 of them false
+  // (SafetySetup is not zero-filled by set_hooks_copy); the legacy and CAN-FD inits then force 3 of them false
   bool hyundai_cn7_steer_ramp;                      // CN7 Elantra N: LKAS11 torque rate-up 4 instead of 3 (only with non-SCC)
   bool hyundai_gas_interceptor;                     // comma pedal longitudinal (non-SCC ICE only)
   bool hyundai_gas_interceptor_remapped;            // pedal on 0x700/0x701 instead of 0x200/0x201
-  bool hyundai_fca11_brake_test;                    // TEST-ONLY parked FCA11 (0x38D) brake injection
-  bool hyundai_fca11_rolling_test;                  // TEST-ONLY rolling-window extension of the FCA11 brake test
   bool hyundai_fca11_long;                          // PRODUCTION FCA11 braking on top of the gas interceptor
   bool hyundai_fca11_pedal_grace;                   // pedal-fault guard (a): no latch within the grace window after hyundai_init
   bool hyundai_fca11_pedal_frames_guard;            // pedal-fault guard (b): latch only after N consecutive fault frames
-  bool hyundai_lkas_park_test;                      // TEST-ONLY parked LKAS11 steering-torque sweep
 } SafetySetup;
 
 typedef struct {

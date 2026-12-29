@@ -1,0 +1,290 @@
+0095 fork hyundai: the panda's gas freshness check watches the pedal sensor (review M9)
+SAFETY C: takes effect with a panda reflash. gas_pressed is read from the pedal sensor (0x701), but the 100 ms freshness stamp came from
+EMS16. With the sensor silent and the driver on the gas the panda alone kept accepting brake frames until the 1 Hz lag check, up to
+1.95 s. The stamp now comes from the sensor frame itself; EMS16 keeps a stamp and a check of its own (it carries the factory-cruise lamps).
+Same 100 ms: the sensor sends at 98 Hz, and on 31 h of drives no gap reached 60 ms while openpilot braked.
+
+diff --git a/opendbc/safety/declarations.h b/opendbc/safety/declarations.h
+index b13e2e11..db162664 100644
+--- a/opendbc/safety/declarations.h
++++ b/opendbc/safety/declarations.h
+@@ -399,7 +399,8 @@ typedef struct {
+   uint32_t hyundai_fca11_long_ts_speed;
+   uint32_t hyundai_fca11_long_ts_gear;
+   uint32_t hyundai_fca11_long_ts_brake;
+-  uint32_t hyundai_fca11_long_ts_gas;
++  uint32_t hyundai_fca11_long_ts_gas;               // the pedal sensor (0x201 / 0x701)
++  uint32_t hyundai_fca11_long_ts_ems16;             // EMS16 (factory-cruise lamps)
+   uint32_t hyundai_fca11_long_cam_quiet;            // non-braking camera 0x38D frames, saturating at HYUNDAI_FCA11_CAM_QUIET_FRAMES
+   uint32_t hyundai_fca11_long_ts_tx;                // time of the last accepted 0x38D
+   int hyundai_fca11_long_dec_last;                  // last ACCEPTED CR_VSM_DecCmd (rate-limit reference; -1 = none this arm)
+diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
+index 338599fd..9be7982c 100644
+--- a/opendbc/safety/modes/hyundai.h
++++ b/opendbc/safety/modes/hyundai.h
+@@ -88,6 +88,15 @@ static const CanMsg HYUNDAI_TX_MSGS[] = {
+   HYUNDAI_COMMON_TX_MSGS(0)
+ };
+ 
++// active pedal dialect (see hyundai_gas_interceptor_remapped in hyundai_common.h)
++static uint32_t hyundai_interceptor_sensor_addr(void) {
++  return safety_setup.hyundai_gas_interceptor_remapped ? 0x701U : 0x201U;
++}
++
++static uint32_t hyundai_interceptor_command_addr(void) {
++  return safety_setup.hyundai_gas_interceptor_remapped ? 0x700U : 0x200U;
++}
++
+ // Must equal HYUNDAI_GAS_INTERCEPTOR_THRESHOLD in opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+ // (a unit test enforces this). Raw GAS_SENSOR units = average of the pedal's two 12-bit ADC tracks of the DRIVER's pedal.
+ // The comma pedal firmware reports the driver's raw ADC on 0x201 and applies max(driver, openpilot) only at its DAC output
+@@ -140,8 +149,15 @@ static const CanMsg HYUNDAI_TX_MSGS[] = {
+ // ESC is not currently seeing our command (no accepted frame this arm, the last accepted frame was PASSIVE, or our
+ // stream went stale and the camera's own FCA11 has been forwarded again), so every (re)opened episode starts at
+ // <= HYUNDAI_FCA11_LONG_RATE_STEP and climbs at most +RATE_STEP per accepted frame.
+-// every window input (wheels/gear/brake/gas) must have been received within this long of each actuating frame
+-#define HYUNDAI_FCA11_LONG_RX_MAX_AGE_US 100000U  // 100 ms = 10 missed frames at 100 Hz
++
++// every window input (wheels / gear / brake / the driver's gas pedal / EMS16) must have been received within this long of
++// each actuating frame.
++// 0095: "gas" is the PEDAL SENSOR (0x201 / 0x701), the frame gas_pressed is read from. It used to be EMS16, so with a silent
++// sensor gas_pressed kept its last value and the panda alone allowed braking under a pressed pedal until the 1 Hz lag check
++// (up to 1.95 s). EMS16 is still checked, for its own sake: it carries the factory-cruise lamps (the MAIN lockout).
++// Measured on 31 h of drives: the sensor sends at 98 Hz, its longest gap is 165 ms (the whole bus, right after start) and
++// no gap reached 60 ms while openpilot braked.
++#define HYUNDAI_FCA11_LONG_RX_MAX_AGE_US 100000U  // 100 ms = ~10 missed frames
+ // hand-back: with no accepted 0x38D from openpilot for this long, the camera's 0x38D is forwarded again (host or USB death
+ // can never leave the ESC without FCA11, nor holding our last command)
+ #define HYUNDAI_FCA11_LONG_TX_STALE_US 100000U
+@@ -170,10 +186,11 @@ enum {
+   HYUNDAI_LONG_SEEN_SPEED = 1,
+   HYUNDAI_LONG_SEEN_GEAR = 2,
+   HYUNDAI_LONG_SEEN_BRAKE = 4,
+-  HYUNDAI_LONG_SEEN_GAS = 8,
+-  HYUNDAI_LONG_SEEN_ALL = 15,
++  HYUNDAI_LONG_SEEN_GAS = 8,     // the pedal sensor (0x201 / 0x701)
++  HYUNDAI_LONG_SEEN_EMS16 = 16,
++  HYUNDAI_LONG_SEEN_ALL = 31,
+ };
+-// SafetyState.hyundai_fca11_long_* (11 fields, declarations.h): one per copy of the dual computation
++// SafetyState.hyundai_fca11_long_* (declarations.h): one per copy of the dual computation
+ // 0053: the camera hand-back is NOT latched any more. cam_brake is set by any braking-class bus-2 0x38D and cleared
+ // after HYUNDAI_FCA11_CAM_QUIET_FRAMES consecutive non-braking camera frames. While set: every host 0x38D is refused
+ // (TX hook), the camera's own 0x38D is forwarded to the ESC (fwd hook), and a non-zero pedal GAS_COMMAND is refused.
+@@ -298,6 +315,7 @@ static void hyundai_fca11_long_reset(void) {
+   safety.hyundai_fca11_long_ts_gear = 0U;
+   safety.hyundai_fca11_long_ts_brake = 0U;
+   safety.hyundai_fca11_long_ts_gas = 0U;
++  safety.hyundai_fca11_long_ts_ems16 = 0U;
+   safety.hyundai_fca11_long_cam_brake = false;
+   safety.hyundai_fca11_long_cam_quiet = HYUNDAI_FCA11_CAM_QUIET_FRAMES;
+   safety.hyundai_fca11_long_tx_seen = false;
+@@ -351,10 +369,14 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+       safety.hyundai_fca11_long_ts_brake = ts;
+       safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_BRAKE;
+     }
+-    if (msg->addr == 0x260U) {
++    if (msg->addr == hyundai_interceptor_sensor_addr()) {
+       safety.hyundai_fca11_long_ts_gas = ts;
+       safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_GAS;
+     }
++    if (msg->addr == 0x260U) {
++      safety.hyundai_fca11_long_ts_ems16 = ts;
++      safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_EMS16;
++    }
+   }
+ 
+   // 0038: track the GAS RELEASE edge for the per-frame hold-off. gas_pressed is the driver's physical pedal
+@@ -432,7 +454,8 @@ static bool hyundai_fca11_long_window_ok(void) {
+   uint32_t ts = safety_ts;
+   bool ok = (safety.hyundai_fca11_long_seen == (uint32_t)HYUNDAI_LONG_SEEN_ALL);
+   ok = ok && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_speed) && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_gear) &&
+-       hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_brake) && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_gas);
++       hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_brake) && hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_gas) &&
++       hyundai_fca11_long_fresh(ts, safety.hyundai_fca11_long_ts_ems16);
+   ok = ok && !safety.hyundai_fca11_long_cut && !safety.hyundai_fca11_long_driver_cut && safety.hyundai_fca11_long_gear_d && !safety.brake_pressed && !safety.gas_pressed;
+   ok = ok && hyundai_fca11_long_gas_holdoff_ok(ts);
+   return ok;
+@@ -484,15 +507,6 @@ static uint8_t hyundai_interceptor_crc8(const CANPacket_t *msg) {
+   return crc;
+ }
+ 
+-// active pedal dialect (see hyundai_gas_interceptor_remapped in hyundai_common.h)
+-static uint32_t hyundai_interceptor_sensor_addr(void) {
+-  return safety_setup.hyundai_gas_interceptor_remapped ? 0x701U : 0x201U;
+-}
+-
+-static uint32_t hyundai_interceptor_command_addr(void) {
+-  return safety_setup.hyundai_gas_interceptor_remapped ? 0x700U : 0x200U;
+-}
+-
+ // checksum/counter hooks only run for addresses in the active RX checks, of which at most one pedal sensor is present
+ static bool hyundai_is_interceptor_sensor(const CANPacket_t *msg) {
+   return (msg->addr == 0x201U) || (msg->addr == 0x701U);
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index 82e47631..b8cf599d 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -1900,7 +1900,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     # a complete window implies the production gate: openpilot engaged (controls_allowed + heartbeat)
+     self._engage(True, True)
+     self.assertTrue(self._rx(self._user_brake_msg(False)))
+-    # gas freshness in the C window is keyed on EMS16 (0x260); the pedal sensor (0x201) sets gas_pressed, not ts_gas
++    # the C window needs both fresh: the pedal sensor (0x201 / 0x701, the driver's gas) and EMS16 (the factory-cruise lamps)
+     self.assertTrue(self._rx(self._user_gas_msg(0)))
+     self.assertTrue(self._rx(self._interceptor_user_gas(0)))
+     self.assertTrue(self._rx(self._gear_msg(5)))
+@@ -2096,9 +2096,14 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self.assertFalse(any("HYUNDAI_FCA11_LONG_MIN_SPEED" in ln for ln in code),
+                      "no live use of the deleted floor identifier")
+ 
++  def _window_feeds(self):
++    """one valid frame of each input the window needs fresh, by name"""
++    return {"brake": lambda: self._rx(self._user_brake_msg(False)), "ems16": lambda: self._rx(self._user_gas_msg(0)),
++            "pedal": lambda: self._rx(self._interceptor_user_gas(0)), "gear": lambda: self._rx(self._gear_msg(5)),
++            "speed": lambda: self._rx(self._wheel_msg(self.IN_WINDOW_RAW))}
++
+   def test_needs_every_input_seen(self):
+-    feeds = {"brake": lambda: self._rx(self._user_brake_msg(False)), "gas": lambda: self._rx(self._user_gas_msg(0)),
+-             "gear": lambda: self._rx(self._gear_msg(5)), "speed": lambda: self._rx(self._wheel_msg(self.IN_WINDOW_RAW))}
++    feeds = self._window_feeds()
+     for missing in feeds:
+       with self.subTest(missing=missing):
+         self._rearm()
+@@ -2108,10 +2113,11 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+             f()
+         self.assertFalse(self._tx(self._brake_cmd(1)))
+         self.assertTrue(self._tx(self._fca11()))
++        feeds[missing]()                       # the one that was missing is what opens the window
++        self.assertTrue(self._tx(self._brake_cmd(1)))
+ 
+   def test_stale_input_blocks(self):
+-    feeds = {"brake": lambda: self._rx(self._user_brake_msg(False)), "gas": lambda: self._rx(self._user_gas_msg(0)),
+-             "gear": lambda: self._rx(self._gear_msg(5)), "speed": lambda: self._rx(self._wheel_msg(self.IN_WINDOW_RAW))}
++    feeds = self._window_feeds()
+     for stale in feeds:
+       with self.subTest(stale=stale):
+         self._rearm()
+@@ -2129,6 +2135,74 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self.safety.set_timer(1000000 + 100000)  # exactly 100 ms is fresh
+     self.assertTrue(self._tx(self._brake_cmd(1)))
+ 
++  # *** 0095 (review M9): the gas freshness check watches the pedal sensor, the frame gas_pressed is read from ***
++
++  def _brake_with_silent_sensor(self, frames=100, sensor=None):
++    """openpilot brakes at a constant 20 LSB every 20 ms; from the last good sensor frame on, every other input stays fresh
++    and the driver floors the pedal (EMS16 says so, the sensor cannot). `sensor(k)` runs before frame k (fault injection).
++    Returns [(ms since the last good sensor frame, accepted)]"""
++    self._rearm()
++    self._open_window()
++    t, _, refusals = self._stream(1000000, 2000, target=20)      # the last sensor frame arrives at t
++    self.assertEqual([], refusals)
++    out = []
++    for k in range(1, frames + 1):
++      self.safety.set_timer(t + k * self.PERIOD_MS * 1000)
++      for m in (self._user_brake_msg(False), self._user_gas_msg(1), self._gear_msg(5), self._wheel_msg(self.IN_WINDOW_RAW)):
++        self.assertTrue(self._rx(m))
++      if sensor is not None:
++        sensor(k)
++      out.append((k * self.PERIOD_MS, self._tx(self._brake_cmd(20))))
++    return out
++
++  def test_silent_pedal_sensor_stops_braking_within_100_ms(self):
++    """FAIL-BEFORE: the freshness stamp came from EMS16, so with the sensor off the bus and the driver on the gas the panda
++    accepted all 100 frames (2 s; on the car until the 1 Hz lag check, up to 1.95 s)."""
++    got = self._brake_with_silent_sensor()
++    self.assertEqual([(ms, ms <= 100) for ms, _ in got], got)
++    self.assertTrue(self._tx(self._fca11()), "the passive frame still passes: braking can always be released")
++
++  def test_silent_pedal_sensor_comes_back(self):
++    # it comes back with the pedal down: still refused, by gas_pressed itself. It comes back with the pedal up: braking is
++    # served again at once, from the onset step (our stream went stale meanwhile)
++    self._brake_with_silent_sensor(20)
++    self._rx(self._interceptor_user_gas(0x1000))
++    self.assertFalse(self._tx(self._brake_cmd(1)))
++    self._brake_with_silent_sensor(20)
++    self._rx(self._interceptor_user_gas(0))
++    self.assertFalse(self._tx(self._brake_cmd(20)))
++    self.assertTrue(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP)))
++
++  def test_bad_or_foreign_sensor_frames_do_not_count_as_fresh(self):
++    # a frame with a bad checksum says nothing about the pedal (it also drops controls: engaged again here, so that the
++    # refusal can only come from the freshness check). Nor does the sensor of the other pedal dialect
++    def corrupt(k):
++      msg = self._interceptor_user_gas(0)
++      msg[0].data[5] ^= 0xFF
++      self.assertFalse(self._rx(msg))
++      self._engage(True, True)
++      self._rx(self._wheel_msg(self.IN_WINDOW_RAW))
++
++    def foreign(k):
++      self._rx(self._interceptor_user_gas(0, ids=self.OTHER_IDS))
++
++    for name, sensor in (("corrupt", corrupt), ("other dialect", foreign)):
++      with self.subTest(name):
++        got = self._brake_with_silent_sensor(15, sensor)
++        self.assertEqual([(ms, ms <= 100) for ms, _ in got], got)
++
++  def test_ems16_is_still_checked(self):
++    # the pedal sensor alone is not enough: EMS16 carries the factory-cruise lamps the MAIN lockout reads
++    self._rearm()
++    self._open_window()
++    t, _, _ = self._stream(1000000, 1000, target=20)
++    for k in range(1, 11):
++      self.safety.set_timer(t + k * self.PERIOD_MS * 1000)
++      for name, f in self._window_feeds().items():
++        if name != "ems16":
++          f()
++      self.assertEqual(k * self.PERIOD_MS <= 100, self._tx(self._brake_cmd(20)), k)
++
+   def test_gear_gate(self):
+     for gear in (0, 4, 6, 7, 8, 12):
+       with self.subTest(gear=gear):
+@@ -2444,8 +2518,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+         self.assertFalse(self._tx(self._brake_cmd(30)), f"{name} must refuse at 10 s")
+         self.assertFalse(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP)), f"{name}: any level refused")
+     # stale inputs at 10 s: each input individually stops arriving for > 100 ms
+-    feeds = {"brake": lambda: self._rx(self._user_brake_msg(False)), "gas": lambda: self._rx(self._user_gas_msg(0)),
+-             "gear": lambda: self._rx(self._gear_msg(5)), "speed": lambda: self._rx(self._wheel_msg(self.IN_WINDOW_RAW))}
++    feeds = self._window_feeds()
+     for stale in feeds:
+       with self.subTest(stale=stale):
+         self._rearm()
+@@ -2457,7 +2530,6 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+           for name, f in feeds.items():
+             if name != stale:
+               f()
+-          self._rx(self._interceptor_user_gas(0))
+           ok = self._tx(self._brake_cmd(30))
+           if k * self.PERIOD_MS > 100:
+             self.assertFalse(ok, f"stale {stale} at +{k * self.PERIOD_MS} ms must refuse")
+diff --git a/opendbc/safety/tests/test_hyundai_dual.py b/opendbc/safety/tests/test_hyundai_dual.py
+index 272a6228..ddec8d7f 100644
+--- a/opendbc/safety/tests/test_hyundai_dual.py
++++ b/opendbc/safety/tests/test_hyundai_dual.py
+@@ -228,10 +228,11 @@ class HyundaiDualBase(SafetyTestBase):
+     self.both("hyundai_fca11_long_driver_cut", False)
+     self.both("hyundai_fca11_long_controls_prev", True)
+     t = self.feed_window(1_200_000)
+-    self.both("hyundai_fca11_long_seen", 15)
++    self.both("hyundai_fca11_long_seen", 31)
+     self.both("hyundai_fca11_long_ts_speed", self._ts(1_204_000))
+     self.both("hyundai_fca11_long_ts_gear", self._ts(1_203_000))
+-    self.both("hyundai_fca11_long_ts_gas", self._ts(1_201_000))
++    self.both("hyundai_fca11_long_ts_ems16", self._ts(1_201_000))
++    self.both("hyundai_fca11_long_ts_gas", self._ts(1_202_000))          # the pedal sensor
+     self.both("hyundai_fca11_long_gear_d", True)
+     # accepted ramp: +RATE_STEP per frame, the rate reference and the stamps advance once per accepted frame
+     for k in range(1, 6):
+@@ -412,9 +413,9 @@ class HyundaiDualBase(SafetyTestBase):
+ 
+ class TestHyundaiDualStepBase(HyundaiDualBase):
+   def test_layout_pinned(self):
+-    # the D-TX slot (12 B, no padding) + 38 state fields, 6 config flags; slot, then the 4-byte block, then the 1-byte
++    # the D-TX slot (12 B, no padding) + 39 state fields, 6 config flags; slot, then the 4-byte block, then the 1-byte
+     # block (no padding anywhere: the 4-byte block starts on a 4-byte boundary)
+-    self.assertEqual(39, len(FORK_STATE))
++    self.assertEqual(40, len(FORK_STATE))
+     self.assertEqual("pending_tx", FORK_STATE[0])
+     self.assertEqual(6, len(FORK_SETUP))
+     self.assertNotIn("hyundai_fca11_long_speed_min", FORK_STATE)

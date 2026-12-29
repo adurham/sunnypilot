@@ -210,7 +210,7 @@ class TestThroughThePlanner(OpenpilotTestCase):
       self.assertTrue(p.output_should_stop)
       sm = frame(0., 0.11, False, 5., standstill=True)
       sm['carState'].leftBlinker = True
-      p.standstill_launch.go_consent = True
+      p.stop_hold.go_consent = True
       p.update(sm)
     self.assertFalse(p.output_should_stop)
 
@@ -271,9 +271,9 @@ class TestOff(OpenpilotTestCase):
     def at(s):
       self.assertEqual(src.count(s), 1, s)
       return src.index(s)
-    order = [at("_ls_held_before = self.standstill_launch.held or self.nolead_stop_hold.holding"),
-             at("held_stop, output_a_target = self.standstill_launch.update("),
-             at("if self.nolead_stop_hold.enabled:\n      held_stop, output_a_target = self._nolead_stop_hold_step("),
-             at("self.stop_hold.should_stop = held_stop"),
+    order = [at("_ls_held_before = self.stop_hold.held or self.nolead_stop_hold.holding"),
+             at("self.stop_hold.update(should_stop_ask, "),
+             at("output_a_target = self.stop_hold.ask(output_a_target)"),
+             at("if self.nolead_stop_hold.enabled:\n      self.stop_hold.should_stop, output_a_target = self._nolead_stop_hold_step("),
              at("self._launch_style_post(_ls_held_before")]
     self.assertEqual(order, sorted(order))

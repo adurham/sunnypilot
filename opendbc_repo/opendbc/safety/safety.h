@@ -70,10 +70,8 @@ static uint64_t GET_BYTES_64_LE(const CANPacket_t *msg, int start, int len) {
 static const int MAX_WRONG_COUNTERS = 5;
 
 // UM2331 CPU_SM_2 and RAM_SM_3: rx, tx, fwd and tick run on two copies of the state and config and compare the decisions, the tick also compares the copies
-// sunnypilot fork (0068): MADS button UNAVAILABLE until the first button frame, as B6's mads_button_press initialiser
-// (set_hooks_copy keeps it now instead of setting UNAVAILABLE on every mode set)
-SafetyCopy safety_a = {.state = {.mads_button_press = MADS_BUTTON_UNAVAILABLE}, .setup = {.current_hooks = &nooutput_hooks}};
-SafetyCopy safety_b = {.state = {.mads_button_press = MADS_BUTTON_UNAVAILABLE}, .setup = {.current_hooks = &nooutput_hooks}};
+SafetyCopy safety_a = {.setup = {.current_hooks = &nooutput_hooks}};
+SafetyCopy safety_b = {.setup = {.current_hooks = &nooutput_hooks}};
 SafetyCopy *current_copy = &safety_a;
 bool safety_redundancy_fault = false;
 
@@ -294,14 +292,7 @@ static void tick_copy(void) {
     if (status->lagging || !is_msg_valid(i)) {
       rx_checks_invalid = true;
       exit_controls();
-      // sunnypilot fork (0069, B6 semantics): MADS lateral is dropped for LAG only, as in the car's B6 safety_tick. An RX check
-      // that is invalid but not lagging (bad checksum / counter / quality flag, or never seen) clears controls_allowed only.
-      // Upstream also dropped MADS lateral there, which is stricter than B6 for that one tick but erases the heartbeat
-      // backstop's disagreement history: the next heartbeat check sees lateral off and resets the mismatch count that B6 keeps
-      // counting, and a later request edge re-grants lateral with a fresh count (lane S2B-7, scenario R1).
-      if (status->lagging) {
-        mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
-      }
+      mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
     }
   }
 
@@ -388,25 +379,20 @@ static const safety_hook_config safety_hook_registry[] = {
 };
 
 static int set_hooks_copy(uint16_t mode, uint16_t param) {
-  // sunnypilot fork (0068, B6 semantics): the whole MADS state survives a safety-mode set, as in the car's B6 engine,
-  // whose set_safety_hooks reset a fixed list without any MADS field (MADS is re-initialised only by 0xdf,
-  // safety_mads_alternative_experience, sent by the host in a non-car mode before the car mode). A zero-filled MADS edge
-  // history reads a held ACC main / MADS button / controls grant as a new RISING edge after a same-mode re-init, and a
-  // zeroed mismatch count (or a cleared lateral that a new edge re-grants with a fresh count) keeps lateral past B6's
-  // third mismatching heartbeat check.
-  const MADSState mads_kept = safety.m_mads_state;
+  // sunnypilot: the MADS flags are set before the safety mode, like the alternative experience
+  const bool mads_enabled = safety.m_mads_state.system_enabled;
+  const bool mads_disengage_lateral_on_brake = safety.m_mads_state.disengage_lateral_on_brake;
+  const bool mads_pause_lateral_on_brake = safety.m_mads_state.pause_lateral_on_brake;
 
   // reset state set by safety mode
   safety = (SafetyState){
     .heartbeat_engaged = safety.heartbeat_engaged,
     .heartbeat_engaged_mismatches = safety.heartbeat_engaged_mismatches,
     .heartbeat_engaged_mads = safety.heartbeat_engaged_mads,
-    .heartbeat_engaged_mads_mismatches = safety.heartbeat_engaged_mads_mismatches,
-    .mads_button_press = safety.mads_button_press,
-    .controls_allowed_lateral = safety.controls_allowed_lateral,
+    .mads_button_press = MADS_BUTTON_UNAVAILABLE,
   };
 
-  mads_keep_state(&mads_kept);
+  mads_set_system_state(mads_enabled, mads_disengage_lateral_on_brake, mads_pause_lateral_on_brake);
 
   safety_setup.enable_gas_interceptor = false;
 
@@ -448,8 +434,8 @@ bool safety_tx_hook(CANPacket_t *msg) {
   safety_ts = microsecond_timer_get();
   // sunnypilot fork (EXPERIMENTAL option A, lane S2B2, NOT in the (2*) spec, needs the spec owner): once the copies have
   // disagreed, the copies' TX rules no longer run at all. Otherwise they keep judging the host frames the engine
-  // refuses as acceptable and re-stamp their "our frame was sent" times, so the dynamic forwarding blocks (the camera's
-  // 0x38D / the park test's 0x340) never lapse while the host streams. Same return value; fwd untouched.
+  // refuses as acceptable and re-stamp their "our frame was sent" times, so the dynamic forwarding block (the camera's
+  // 0x38D) never lapses while the host streams. Same return value; fwd untouched.
   bool allowed_b = false;
   bool allowed = false;
   if (!safety_redundancy_fault) {

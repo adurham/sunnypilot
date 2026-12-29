@@ -4,8 +4,6 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import time
-
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
@@ -41,26 +39,10 @@ FCA11_STOP_COMPLETE_ALERT = Alert("stop complete - hold brake pedal", "FCA11 is 
 FCA11_STOP_COMPLETE_BLINKER_ALERT = Alert("Blinker on: press gas to go", "FCA11 is holding the stop; keep a foot ready",
                                           AlertStatus.normal, AlertSize.small, Priority.LOW, VisualAlert.none,
                                           AudibleAlert.none, 2.)
-_BLINKER_HOLD_CACHE = {"t": None, "on": True}
-
-
-def blinker_hold_banner_enabled() -> bool:
-  """Is the blinker hold on (for the banner text)? The planner's own rule: ON unless /data/blinker_hold_off exists. The
-  file is stat()ed at most once a second, and only while the hold banner is up with a blinker on (the only caller)."""
-  now = time.monotonic()
-  c = _BLINKER_HOLD_CACHE
-  if c["t"] is None or now - c["t"] >= 1.0:
-    c["t"] = now
-    try:
-      from openpilot.sunnypilot.fork.standstill_launch import blinker_hold_killed
-      c["on"] = not blinker_hold_killed()
-    except Exception:
-      c["on"] = True
-  return bool(c["on"])
 
 
 def fca11_stop_complete_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
-  if (CS.leftBlinker or CS.rightBlinker) and blinker_hold_banner_enabled():
+  if CS.leftBlinker or CS.rightBlinker:
     return FCA11_STOP_COMPLETE_BLINKER_ALERT
   return FCA11_STOP_COMPLETE_ALERT
 
@@ -379,7 +361,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # brake so releasing openpilot/ignition leaves the car held.
   # fork (lane G1, 2026-12-04): with a turn blinker on the planner does not release the hold (fork/standstill_launch.py
   # "Blinker hold"), so the same banner says how to go. Without a blinker the event is NOT raised (owner 2026-12-28: the
-  # steady hand-off banner is pulled); the B4 alert object remains only as the banner-off fallback in the alert function.
+  # steady hand-off banner is pulled); the B4 alert object remains only as the no-blinker fallback in the alert function.
   EventNameSP.fca11StopComplete: {
     ET.WARNING: fca11_stop_complete_alert,
   },

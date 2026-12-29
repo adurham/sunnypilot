@@ -130,7 +130,7 @@ class TestStandstillFlicker(OpenpilotTestCase):
       held_stop(p)
       for stop, des in FLICKER_194_8:
         p.update(planner_sm(0., des, should_stop=bool(stop), standstill=True))
-        outs.append((bool(p.output_should_stop), float(p.output_a_target), bool(p.standstill_launch.holding)))
+        outs.append((bool(p.output_should_stop), float(p.output_a_target), bool(p.stop_hold.holding)))
     self.assertTrue(all(s for s, _, _ in outs), f'hold released on {sum(not s for s, _, _ in outs)} flicker frames')
     # a frame the debounce CONVERTED never carries a positive ask (frames the model itself flagged stop keep their small
     # positive ask, exactly as on the car: LongControl ignores a_target in `stopping`)
@@ -184,8 +184,12 @@ class TestStandstillFlicker(OpenpilotTestCase):
     seq = [planner_sm(v, d, should_stop=s) for v, d, s in
            [(5., -0.5, False)] * 20 + [(0.5, -0.2, True)] * 5 + [(0.5, 0.3, False)] * 10 + [(1.0, 0.5, False)] * 10]
     a, b = make_planner(), make_planner()
-    b.standstill_launch = sl.StandstillLaunchDebounce()
-    b.standstill_launch.update = lambda s, acc, ss, act, *rest: (s, acc)    # the stock path (the roll-in args are ignored)
+
+    class NoHold(sl.StandstillBlinkerHold):                          # the stock path: the candidates' own stop, whatever the rest is
+      def update(self, should_stop, *_a, **_k):
+        self.should_stop = should_stop
+        return should_stop
+    b.stop_hold = NoHold()
     with mpc_as_logged():
       for sm in seq:
         a.update(sm)
@@ -197,10 +201,10 @@ class TestStandstillFlicker(OpenpilotTestCase):
     from openpilot.sunnypilot.fork.standstill_launch import StandstillLaunchDebounce
     d = StandstillLaunchDebounce()
     for _ in range(5):
-      d.update(True, 0., True, True)
-    self.assertEqual(d.update(False, 0.4, True, True), (True, 0.))   # held: converted
-    self.assertEqual(d.update(False, 0.4, True, False), (False, 0.4))  # long inactive / override: pass through, reset
-    self.assertEqual(d.update(False, 0.4, True, True), (False, 0.4))   # no held stop since the reset: nothing to hold
+      d.update(True, True, True)
+    self.assertEqual((d.update(False, True, True), d.ask(0.4)), (True, 0.))      # held: converted
+    self.assertEqual((d.update(False, True, False), d.ask(0.4)), (False, 0.4))   # long inactive / override: pass through, reset
+    self.assertEqual((d.update(False, True, True), d.ask(0.4)), (False, 0.4))    # no held stop since the reset: nothing to hold
 
   def test_a_genuine_stop_still_stops(self):
     """The debounce only ever ADDS a hold: a stop request is never delayed or removed."""
@@ -209,7 +213,7 @@ class TestStandstillFlicker(OpenpilotTestCase):
     rng = np.random.default_rng(194)
     for _ in range(5000):
       s, a, ss, act = bool(rng.random() < 0.5), float(rng.uniform(-2, 2)), bool(rng.random() < 0.7), bool(rng.random() < 0.95)
-      s2, a2 = d.update(s, a, ss, act)
+      s2, a2 = d.update(s, ss, act), d.ask(a)
       if s:
         self.assertEqual((s2, a2), (s, a))
       self.assertLessEqual(a2, a)

@@ -13,13 +13,13 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
-from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import StopHold
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.fork.adaptive_follow import AdaptiveFollow, is_throttle_only
 from openpilot.sunnypilot.fork.planner_earlier import PlannerEarlierBraking
 from openpilot.sunnypilot.fork.scc import ForkSmartCruiseControl
 from openpilot.sunnypilot.fork.setspeed_ease import SetSpeedEase, law_reference_speed
+from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 
@@ -51,9 +51,9 @@ class LongitudinalPlannerSP:
 
     self.output_v_target = 0.
     self.output_a_target = 0.
-    self.stop_hold = StopHold()
+    self.stop_hold = StandstillBlinkerHold()  # fork: upstream's StopHold with the fork's release rules (fork/standstill_launch.py)
 
-  # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
+  # fork: LongitudinalPlanner steps stop_hold itself, with the inputs its rules need; the setter is upstream's 0.1 s rule
   @property
   def output_should_stop(self) -> bool:
     return self.stop_hold.should_stop

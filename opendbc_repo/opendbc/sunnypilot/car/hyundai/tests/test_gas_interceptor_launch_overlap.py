@@ -18,6 +18,7 @@ from unittest import mock
 
 from opendbc.car import structs
 import opendbc.sunnypilot.car.hyundai.fca11_long as fl
+from opendbc.sunnypilot.car.hyundai.launch_style import LAUNCH_BY_PERSONALITY
 from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame, BASE_FINGERPRINT
 from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import STD as PEDAL_STD
 from opendbc.sunnypilot.car.hyundai.tests.test_fca11_standstill_clamp import _gen_inputs
@@ -174,19 +175,24 @@ def _gen_launch(rng, n):
   return seq[:n]
 
 
+def fast_release_is(on):
+  """0058's rule on or off, for every personality (it is a value per personality since 0100, on for all three)."""
+  return mock.patch.dict(LAUNCH_BY_PERSONALITY, {p: row._replace(fast_release=bool(on)) for p, row in LAUNCH_BY_PERSONALITY.items()})
+
+
 # the pedal gate as it was before 0083: it did not follow the driver cut (see _run's driver_cut_gate)
 _GATE_BEFORE_0083 = property(lambda brake: brake.fca11_unavailable)
 
 
 def _run(seq, fast_release, ci=None, driver_cut_gate=True):
-  """Feed seq through create_gas_command with 0058's switch at fast_release; return per-frame records and the digest of
+  """Feed seq through create_gas_command with 0058's rule at fast_release; return per-frame records and the digest of
   every CAN frame sent. driver_cut_gate=False takes 0083's part of the pedal gate out: the recordings are older. (Three
   scenarios brake or shift and stay engaged, which selfdrived never does, so their driver cut lasts to the end.)"""
   CI = ci or _ci()
   h = hashlib.blake2b(digest_size=16)
   rec = []
   gate = fl.Fca11LongBrake.no_brakes if driver_cut_gate else _GATE_BEFORE_0083
-  with mock.patch.object(fl, "FCA11_FAST_LAUNCH_RELEASE_ENABLED", fast_release), mock.patch.object(fl.Fca11LongBrake, "no_brakes", gate):
+  with fast_release_is(fast_release), mock.patch.object(fl.Fca11LongBrake, "no_brakes", gate):
     for f, s in enumerate(seq):
       if s["cam"] == "ok":
         cam = (0, _fca11_cam_frame(alive=f % 16))

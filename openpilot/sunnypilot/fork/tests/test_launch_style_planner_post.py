@@ -67,7 +67,7 @@ class _Planner:
     self.launch_style = _LS(raise_on_post)
     self._ls_eng_open = False
     self._ls_eng_go = 0
-    self.standstill_launch = types.SimpleNamespace(holding=False, run_rollin=False, go_frames=0)
+    self.stop_hold = types.SimpleNamespace(holding=False, run_rollin=False, go_frames=0)
     self.output_should_stop = False
     self.no_close = types.SimpleNamespace(factor=1.0)
     self.events = []
@@ -82,7 +82,7 @@ class _Planner:
 
 def _frame(fn, p, *, active=True, standstill=True, should_stop=False, held_before=False, holding=False, rollin=False,
            go_frames=0, nc=1.0, deepened=False):
-  sl = p.standstill_launch
+  sl = p.stop_hold
   sl.holding, sl.run_rollin, sl.go_frames = holding, rollin, go_frames
   p.output_should_stop = should_stop
   p.no_close.factor = nc
@@ -222,9 +222,9 @@ def test_floor_hook_sits_after_boost_and_before_the_stop_commitment():
 
 
 def test_post_hook_reads_the_debounce_state_before_its_update_and_runs_after_it():
-  held = _at("_ls_held_before = self.standstill_launch.held")
-  upd = _at("held_stop, output_a_target = self.standstill_launch.update(")
-  pub = _at("self.stop_hold.should_stop = held_stop")     # what step_post reads back as output_should_stop
+  held = _at("_ls_held_before = self.stop_hold.held")
+  upd = _at("self.stop_hold.update(should_stop_ask, ")     # leaves stop_hold.should_stop, what step_post reads back as output_should_stop
+  nolead = _at("self.stop_hold.should_stop, output_a_target = self._nolead_stop_hold_step(")     # the one later writer of it
   post = _at("if self.launch_style.enabled:\n      self._launch_style_post(_ls_held_before, sm['carState'].standstill,")
   deep = _at("output_a_target_e2e < _ls_e2e_pre_commit, not reset_state)")
-  assert held < upd < pub < post < deep
+  assert held < upd < nolead < post < deep

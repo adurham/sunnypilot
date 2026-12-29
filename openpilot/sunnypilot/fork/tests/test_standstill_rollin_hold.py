@@ -8,15 +8,19 @@ shouldStop 1 -> 0 while the car was still rolling in at 0.10-0.18 m/s. Deployed 
 every go frame is published, LongControl leaves `stopping`, the FCA11 level 7 -> 0 and the 0056 clamp disarms; the car rolled 0.24 m.
 
 Every test drives the REAL StandstillLaunchDebounce; the planner wiring (v_ego / model travel handed in) is pinned by an AST test
-because importing the planner needs the acados solver build.
+because importing the planner needs the acados solver build. The class is upstream's StopHold with the fork's release rules (row 225):
+``step`` below is one plan frame of it, the stop to publish and the ask that goes with it.
 """
 import ast
 import math
 import os
+import random
 import unittest
+from unittest import mock
 
 from openpilot.sunnypilot.fork import standstill_launch as sl
 from openpilot.sunnypilot.fork.standstill_launch import StandstillLaunchDebounce, finite_or_none
+from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import RELEASE_DEBOUNCE_FRAMES, StopHold
 
 # (published shouldStop, aTarget, vEgo, carState.standstill), 20 Hz. The first go frame is index 20 in each.
 # drive 000001c4 t=270.643: a 10-frame go run at v 0.18 -> 0.09 m/s, standstill comes on mid-run (index 24); no lead
@@ -48,11 +52,15 @@ PLAN_NO_TRAVEL = 0.4      # modelV2.position.x[-1] on the logged dithers: -0.4 .
 PLAN_DRIVE_OFF = 55.0     # on the logged real launches: 21 .. 70 m on the first go frame
 
 
+def step(d, stop, a, standstill, active=True, v=None, travel=None):
+  return d.update(stop, standstill, active, v, travel), d.ask(a)
+
+
 def run(frames, plan_travel=PLAN_NO_TRAVEL, v_ego_passed=True):
-  d = StandstillLaunchDebounce(kill_file=None)
+  d = StandstillLaunchDebounce()
   out = []
   for stop, a, v, sst in frames:
-    out.append(d.update(bool(stop), a, bool(sst), True, v if v_ego_passed else None, plan_travel))
+    out.append(step(d, bool(stop), a, bool(sst), True, v if v_ego_passed else None, plan_travel))
   return d, out
 
 
@@ -94,10 +102,10 @@ class TestLaunchIsNotBlocked(unittest.TestCase):
   def _launch(self, plan_travel, v=0.12, n=30, sst=False, held_frames=8):
     d = StandstillLaunchDebounce()
     for _ in range(held_frames):                                   # published stop, rolling in at v
-      d.update(True, -0.3, sst, True, v, plan_travel)
+      step(d, True, -0.3, sst, True, v, plan_travel)
     pub = []
     for _ in range(n):
-      pub.append(d.update(False, 0.4, sst, True, v, plan_travel))
+      pub.append(step(d, False, 0.4, sst, True, v, plan_travel))
     return [s for s, _ in pub]
 
   def test_roll_in_launch_with_planned_travel_passes_on_the_second_go_frame(self):
@@ -113,30 +121,30 @@ class TestLaunchIsNotBlocked(unittest.TestCase):
   def test_one_frame_of_travel_is_not_intent(self):
     d = StandstillLaunchDebounce()
     for _ in range(5):
-      d.update(True, -0.3, False, True, 0.12, 0.0)
-    a = d.update(False, 0.4, False, True, 0.12, 40.0)       # one frame of travel
-    b = d.update(False, 0.4, False, True, 0.12, 0.0)        # then none: the counter restarts
-    c = d.update(False, 0.4, False, True, 0.12, 40.0)
+      step(d, True, -0.3, False, True, 0.12, 0.0)
+    a = step(d, False, 0.4, False, True, 0.12, 40.0)       # one frame of travel
+    b = step(d, False, 0.4, False, True, 0.12, 0.0)        # then none: the counter restarts
+    c = step(d, False, 0.4, False, True, 0.12, 40.0)
     self.assertEqual((a[0], b[0], c[0]), (True, True, True))
 
   def test_travel_none_or_nan_is_no_intent(self):
     for travel in (None, float('nan')):
       d = StandstillLaunchDebounce()
       for _ in range(5):
-        d.update(True, -0.3, False, True, 0.12, None)
-      pub = [d.update(False, 0.4, False, True, 0.12, finite_or_none(travel) if travel is not None else None)[0] for _ in range(20)]
+        step(d, True, -0.3, False, True, 0.12, None)
+      pub = [step(d, False, 0.4, False, True, 0.12, finite_or_none(travel) if travel is not None else None)[0] for _ in range(20)]
       self.assertEqual(pub.index(False), sl.ROLLIN_CONFIRM_FRAMES - 1)
 
   def test_a_run_at_a_held_standstill_keeps_the_shipped_ten_frame_rule_even_with_travel(self):
     d = StandstillLaunchDebounce()
     for _ in range(40):
-      d.update(True, 0.0, True, True, 0.0, PLAN_DRIVE_OFF)  # held at standstill since long
-    pub = [d.update(False, 0.5, True, True, 0.0, PLAN_DRIVE_OFF)[0] for _ in range(14)]
+      step(d, True, 0.0, True, True, 0.0, PLAN_DRIVE_OFF)  # held at standstill since long
+    pub = [step(d, False, 0.5, True, True, 0.0, PLAN_DRIVE_OFF)[0] for _ in range(14)]
     self.assertEqual(pub.index(False), sl.LAUNCH_CONFIRM_FRAMES - 1)        # byte-identical to the shipped class
     d2 = StandstillLaunchDebounce()
     for _ in range(40):
-      d2.update(True, 0.0, True, True)
-    pub2 = [d2.update(False, 0.5, True, True)[0] for _ in range(14)]
+      step(d2, True, 0.0, True, True)
+    pub2 = [step(d2, False, 0.5, True, True)[0] for _ in range(14)]
     self.assertEqual(pub, pub2)
 
   def test_a_standstill_run_ends_the_moment_the_flag_drops_exactly_like_the_shipped_class(self):
@@ -163,14 +171,14 @@ class TestLaunchIsNotBlocked(unittest.TestCase):
     seq = [(True, -0.3, True, 0.0)] * 30 + [(False, 0.3, True, 0.0)] * 5 + [(False, 0.3, False, 0.107)] * 6 + [(False, 0.3, False, 0.15)] * 5
     for ss, a, st, v in seq:
       old.append(s.update(ss, a, st, True))
-      new.append(d.update(ss, a, st, True, v, 0.4))
+      new.append(step(d, ss, a, st, True, v, 0.4))
     self.assertEqual(old, new)
     self.assertFalse(new[35][0])                              # the go passes the frame the flag drops, held run or not
 
   def test_the_logged_go_runs_all_pass_through_a_real_launch_afterwards(self):
     # the dither is held; when the planner then really goes (sustained, planned travel) the hold lets it through
     d, held = run(DRIVE_270_6)
-    outs = [d.update(False, 0.5, True, True, 0.03, PLAN_DRIVE_OFF) for _ in range(25)]
+    outs = [step(d, False, 0.5, True, True, 0.03, PLAN_DRIVE_OFF) for _ in range(25)]
     self.assertFalse(outs[-1][0])
     self.assertEqual(outs[-1][1], 0.5)                     # the launch ask itself is untouched
 
@@ -178,7 +186,6 @@ class TestLaunchIsNotBlocked(unittest.TestCase):
 class TestSafetyShape(unittest.TestCase):
   def test_shipped_class_when_v_ego_is_not_passed(self):
     # randomised lockstep: update(.., v_ego=None) == the shipped class, on every frame
-    import random
     rnd = random.Random(7)
 
     class Shipped:
@@ -205,24 +212,47 @@ class TestSafetyShape(unittest.TestCase):
       a, b = StandstillLaunchDebounce(), Shipped()
       for _ in range(400):
         ss, ask, st, act = rnd.random() < 0.6, rnd.uniform(-1, 1), rnd.random() < 0.7, rnd.random() < 0.97
-        self.assertEqual(a.update(ss, ask, st, act), b.update(ss, ask, st, act))
+        self.assertEqual(step(a, ss, ask, st, act), b.update(ss, ask, st, act))
 
-  def test_switch_off_is_the_shipped_class(self):
-    from unittest import mock
-    with mock.patch.object(sl, 'ROLLIN_HOLD_ENABLED', False):
-      _, out = run(DRIVE_270_6)
-      _, ref = run(DRIVE_270_6, v_ego_passed=False)
-      self.assertEqual(out, ref)
+  def test_upstreams_own_call_is_upstreams_stop_hold(self):
+    # the class goes where upstream builds StopHold: called the way upstream calls it (the stop alone) it is upstream's 0.1 s rule,
+    # and the ask is left alone
+    self.assertIsInstance(StandstillLaunchDebounce(), StopHold)
+    rnd = random.Random(219)
+    held = 0
+    for _ in range(200):
+      d, up = StandstillLaunchDebounce(), StopHold()
+      for _ in range(300):
+        stop = rnd.random() < 0.5
+        self.assertEqual(d.update(stop), up.update(stop))
+        self.assertEqual((d.should_stop, d.release_frames, d.ask(0.7)), (up.should_stop, up.release_frames, 0.7))
+        held += up.should_stop and not stop
+    self.assertGreater(held, 1000)
+    self.assertLess(RELEASE_DEBOUNCE_FRAMES, sl.LAUNCH_CONFIRM_FRAMES)       # why the fork's rules exist: 2 frames against 10 / 16
+
+  def test_upstreams_own_call_in_the_middle_of_a_hold_leaves_the_ask_alone(self):
+    d = StandstillLaunchDebounce()
+    for _ in range(5):
+      step(d, True, -0.4, True, True, 0.0)
+    self.assertEqual(step(d, False, 0.3, True, True, 0.0), (True, 0.0))      # held: a stop, and no ask to move
+    self.assertEqual((d.update(False), d.ask(0.3)), (True, 0.3))             # upstream's debounce still says stop; its ask is untouched
+
+  def test_the_published_stop_is_kept_where_upstream_keeps_it(self):
+    # LongitudinalPlannerSP.output_should_stop reads stop_hold.should_stop: it has to be the stop this frame publishes, on every frame
+    rnd = random.Random(5)
+    d = StandstillLaunchDebounce()
+    for _ in range(3000):
+      out, _ = step(d, rnd.random() < 0.6, 0.3, rnd.random() < 0.7, rnd.random() < 0.97, rnd.choice([0.0, 0.1, 0.4, None]), None)
+      self.assertEqual(d.should_stop, out)
 
   def test_never_adds_a_go_and_never_raises_the_ask(self):
-    import random
     rnd = random.Random(11)
     for _ in range(200):
       d = StandstillLaunchDebounce()
       for _ in range(400):
         ss, ask = rnd.random() < 0.6, rnd.uniform(-1, 1)
         st, v, tr = rnd.random() < 0.5, rnd.choice([0.0, 0.05, 0.12, 0.29, 0.31, 1.0, 5.0]), rnd.choice([None, -1.0, 0.0, 25.0, 80.0])
-        out_ss, out_a = d.update(ss, ask, st, rnd.random() < 0.97, v, tr)
+        out_ss, out_a = step(d, ss, ask, st, rnd.random() < 0.97, v, tr)
         self.assertTrue(out_ss or not ss)                      # a stop is never turned into a go
         self.assertLessEqual(out_a, ask if ss else max(ask, 0.0) if d.holding else ask)  # the ask is never raised
 
@@ -230,24 +260,24 @@ class TestSafetyShape(unittest.TestCase):
     d = StandstillLaunchDebounce()
     for v in (0.31, 0.5, 1.0, 5.0):
       for _ in range(30):
-        self.assertEqual(d.update(True, -0.5, False, True, v, 0.0), (True, -0.5))
+        self.assertEqual(step(d, True, -0.5, False, True, v, 0.0), (True, -0.5))
       for _ in range(30):
-        self.assertEqual(d.update(False, 0.5, False, True, v, 0.0), (False, 0.5))
+        self.assertEqual(step(d, False, 0.5, False, True, v, 0.0), (False, 0.5))
         self.assertFalse(d.holding)
 
   def test_inactive_planner_resets(self):
     d = StandstillLaunchDebounce()
     for _ in range(5):
-      d.update(True, -0.3, False, True, 0.12, 0.0)
-    self.assertEqual(d.update(False, 0.4, False, True, 0.12, 0.0), (True, 0.0))      # held
-    self.assertEqual(d.update(False, 0.4, False, False, 0.12, 0.0), (False, 0.4))    # long inactive: passes, resets
-    self.assertEqual(d.update(False, 0.4, False, True, 0.12, 0.0), (False, 0.4))     # nothing held since the reset
+      step(d, True, -0.3, False, True, 0.12, 0.0)
+    self.assertEqual(step(d, False, 0.4, False, True, 0.12, 0.0), (True, 0.0))      # held
+    self.assertEqual(step(d, False, 0.4, False, False, 0.12, 0.0), (False, 0.4))    # long inactive: passes, resets
+    self.assertEqual(step(d, False, 0.4, False, True, 0.12, 0.0), (False, 0.4))     # nothing held since the reset
 
   def test_nan_speed_is_not_a_roll_in(self):
     d = StandstillLaunchDebounce()
     for _ in range(5):
-      d.update(True, -0.3, False, True, finite_or_none(float('nan')), 0.0)
-    self.assertEqual(d.update(False, 0.4, False, True, finite_or_none(float('nan')), 0.0), (False, 0.4))
+      step(d, True, -0.3, False, True, finite_or_none(float('nan')), 0.0)
+    self.assertEqual(step(d, False, 0.4, False, True, finite_or_none(float('nan')), 0.0), (False, 0.4))
 
   def test_longest_logged_dither_is_inside_the_confirm_count(self):
     self.assertGreater(sl.ROLLIN_CONFIRM_FRAMES, 14)   # 11 frames this planner family, 14 the previous one (corpus census)
@@ -256,8 +286,8 @@ class TestSafetyShape(unittest.TestCase):
     # 20 consecutive go frames at a roll-in with no planned travel: the count releases it (never held forever)
     d = StandstillLaunchDebounce()
     for _ in range(6):
-      d.update(True, -0.3, False, True, 0.2, 0.0)
-    pub = [d.update(False, 0.2, False, True, 0.2, 0.0)[0] for _ in range(20)]
+      step(d, True, -0.3, False, True, 0.2, 0.0)
+    pub = [step(d, False, 0.2, False, True, 0.2, 0.0)[0] for _ in range(20)]
     self.assertFalse(pub[-1])
     self.assertEqual(pub.index(False), sl.ROLLIN_CONFIRM_FRAMES - 1)
 
@@ -280,7 +310,7 @@ class TestRealLongControl(unittest.TestCase):
     d = StandstillLaunchDebounce()
     states, outs = [], []
     for stop, a, v, sst in frames:
-      pub_stop, pub_a = d.update(bool(stop), a, bool(sst), True, v if v_ego_passed else None, PLAN_NO_TRAVEL)
+      pub_stop, pub_a = step(d, bool(stop), a, bool(sst), True, v if v_ego_passed else None, PLAN_NO_TRAVEL)
       cs = SimpleNamespace(aEgo=0., vEgo=v, brakePressed=False, cruiseState=SimpleNamespace(standstill=False))
       for _ in range(5):
         outs.append(float(loc.update(True, cs, float(pub_a), bool(pub_stop), (-3.5, 2.0))))
@@ -318,13 +348,16 @@ class TestPlannerWiring(unittest.TestCase):
   def test_update_call_passes_v_ego_and_the_model_plan_travel(self):
     tree = ast.parse(self._src())
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'update' and
-             isinstance(n.func.value, ast.Attribute) and n.func.value.attr == 'standstill_launch']
+             isinstance(n.func.value, ast.Attribute) and n.func.value.attr == 'stop_hold']
     self.assertEqual(len(calls), 1)
     args = calls[0].args
-    self.assertEqual(len(args), 6)
-    self.assertIn('finite_or_none', ast.dump(args[4]))
-    self.assertIn('model_plan_travel', ast.dump(args[5]))
-    self.assertIn("position", ast.dump(args[5]))
+    self.assertEqual(len(args), 5)
+    self.assertEqual(ast.unparse(args[0]), 'should_stop_ask')                # the candidates' stop, never the published one
+    self.assertIn('standstill', ast.dump(args[1]))
+    self.assertIn('finite_or_none', ast.dump(args[3]))
+    self.assertIn('model_plan_travel', ast.dump(args[4]))
+    self.assertIn("position", ast.dump(args[4]))
+    self.assertEqual({k.arg for k in calls[0].keywords}, {'blinker', 'driver_go', 'gas', 'brake'})
 
   def test_model_plan_travel_helper(self):
     ns: dict = {'math': math}
@@ -343,95 +376,93 @@ if __name__ == '__main__':
 
 
 class TestKillFileAndEventsAndCap(unittest.TestCase):
-  """Guards added at review: a kill file (bit-identical to the shipped class), one event per hold, an unconditional 16-frame cap."""
+  """Guards added at review: one event per hold, an unconditional 16-frame cap. The kill file it also had is retired (row 225)."""
 
-  def test_kill_file_makes_the_class_the_shipped_class_and_back(self):
-    import tempfile
-    with tempfile.TemporaryDirectory() as d:
-      kill = os.path.join(d, "rollin_hold_off")
-      _, shipped = run(DRIVE_270_6, v_ego_passed=False)
-      open(kill, "w").close()
-      dbc = StandstillLaunchDebounce(kill_file=kill)
-      out = [dbc.update(bool(st), a, bool(ss), True, v, PLAN_NO_TRAVEL) for st, a, v, ss in DRIVE_270_6]
-      self.assertEqual(out, shipped)                  # killed = the shipped debounce, frame for frame
-      os.unlink(kill)
-      dbc2 = StandstillLaunchDebounce(kill_file=kill)
-      out2 = [dbc2.update(bool(st), a, bool(ss), True, v, PLAN_NO_TRAVEL) for st, a, v, ss in DRIVE_270_6]
-      _, held = run(DRIVE_270_6)
-      self.assertEqual(out2, held)                    # no file = the roll-in hold
+  def _with_kill_file(self, seen):
+    """/data/rollin_hold_off as if it were there, for every way of asking; ``seen`` collects the questions."""
+    real = os.path.exists
 
-  def test_kill_file_is_picked_up_without_a_restart(self):
-    import tempfile
-    with tempfile.TemporaryDirectory() as d:
-      kill = os.path.join(d, "rollin_hold_off")
-      dbc = StandstillLaunchDebounce(kill_file=kill)
-      for st, a, v, ss in DRIVE_270_6[:10]:
-        dbc.update(bool(st), a, bool(ss), True, v, PLAN_NO_TRAVEL)
-      self.assertFalse(dbc._kill_on)
-      open(kill, "w").close()
-      for _ in range(sl.ROLLIN_KILL_CHECK_FRAMES + 1):
-        dbc.update(False, 0.5, False, True, 5.0, None)
-      self.assertTrue(dbc._kill_on)
+    def exists(p):
+      seen.append(str(p))
+      return str(p) == "/data/rollin_hold_off" or real(p)
+    return mock.patch("os.path.exists", exists)
+
+  def test_the_retired_kill_file_changes_nothing(self):
+    seen: list = []
+    _, held = run(DRIVE_270_6)
+    with self._with_kill_file(seen):
+      _, out = run(DRIVE_270_6)
+    self.assertEqual(out, held)                       # the roll-in hold, frame for frame
+    self.assertNotEqual(out, run(DRIVE_270_6, v_ego_passed=False)[1])
+    self.assertEqual(seen, [])                        # nothing even asks for it
+
+  def test_a_kill_file_made_during_the_drive_changes_nothing(self):
+    seen: list = []
+    d, out = StandstillLaunchDebounce(), []
+    for st, a, v, ss in DRIVE_270_6[:10]:
+      out.append(step(d, bool(st), a, bool(ss), True, v, PLAN_NO_TRAVEL))
+    with self._with_kill_file(seen):
+      for st, a, v, ss in DRIVE_270_6[10:]:
+        out.append(step(d, bool(st), a, bool(ss), True, v, PLAN_NO_TRAVEL))
+    self.assertEqual((out, seen), (run(DRIVE_270_6)[1], []))
 
   def test_hold_is_capped_at_sixteen_frames_with_no_plan_evidence(self):
     for travel in (None, float("nan"), -5.0, 0.0):
-      dbc = StandstillLaunchDebounce(kill_file=None)
+      dbc = StandstillLaunchDebounce()
       for _ in range(5):
-        dbc.update(True, -0.2, False, True, 0.2, None)           # stop published while rolling in
+        step(dbc, True, -0.2, False, True, 0.2, None)           # stop published while rolling in
       held = 0
       for i in range(40):                                        # then the model says go and never changes its mind
-        stop, a = dbc.update(False, 0.3, False, True, 0.2, travel)
+        stop, a = step(dbc, False, 0.3, False, True, 0.2, travel)
         if stop:
           held += 1
       self.assertEqual(held, sl.ROLLIN_CONFIRM_FRAMES - 1, f"travel={travel}")
 
   def test_repeated_flicker_does_not_chain_a_hold_onto_a_genuine_go(self):
-    dbc = StandstillLaunchDebounce(kill_file=None)
+    dbc = StandstillLaunchDebounce()
     for _ in range(5):
-      dbc.update(True, -0.2, False, True, 0.2, None)
+      step(dbc, True, -0.2, False, True, 0.2, None)
     pubs = []
     for _ in range(60):                                          # go for 60 frames: released once at the cap, then stays released
-      pubs.append(dbc.update(False, 0.3, False, True, 0.2, 0.0)[0])
+      pubs.append(step(dbc, False, 0.3, False, True, 0.2, 0.0)[0])
     first_release = pubs.index(False)
     self.assertEqual(first_release, sl.ROLLIN_CONFIRM_FRAMES - 1)
     self.assertFalse(any(pubs[first_release:]))
 
   def test_an_event_is_logged_on_arm_and_on_release_only(self):
-    import unittest.mock as mock
     calls = []
     with mock.patch.object(sl, "_log_event", side_effect=lambda name, **kw: calls.append((name, kw))):
-      dbc = StandstillLaunchDebounce(kill_file=None)
+      dbc = StandstillLaunchDebounce()
       for st, a, v, ss in DRIVE_270_6:                           # a dither that ends on its own: armed, never released
-        dbc.update(bool(st), a, bool(ss), True, v, PLAN_NO_TRAVEL)
+        step(dbc, bool(st), a, bool(ss), True, v, PLAN_NO_TRAVEL)
       self.assertEqual([c[0] for c in calls], ["rollin_hold_arm"])
       calls.clear()
-      d2 = StandstillLaunchDebounce(kill_file=None)              # a real launch with planned travel: armed, then released by intent
+      d2 = StandstillLaunchDebounce()              # a real launch with planned travel: armed, then released by intent
       for _ in range(5):
-        d2.update(True, -0.2, False, True, 0.2, None)
+        step(d2, True, -0.2, False, True, 0.2, None)
       for _ in range(3):
-        d2.update(False, 0.3, False, True, 0.2, PLAN_DRIVE_OFF)
+        step(d2, False, 0.3, False, True, 0.2, PLAN_DRIVE_OFF)
     self.assertEqual([c[0] for c in calls], ["rollin_hold_arm", "rollin_hold_release"])
     self.assertEqual(calls[1][1]["reason"], "intent")
     calls.clear()
     with mock.patch.object(sl, "_log_event", side_effect=lambda name, **kw: calls.append((name, kw))):
-      d3 = StandstillLaunchDebounce(kill_file=None)              # no plan evidence: released by the count
+      d3 = StandstillLaunchDebounce()              # no plan evidence: released by the count
       for _ in range(5):
-        d3.update(True, -0.2, False, True, 0.2, None)
+        step(d3, True, -0.2, False, True, 0.2, None)
       for _ in range(20):
-        d3.update(False, 0.3, False, True, 0.2, None)
+        step(d3, False, 0.3, False, True, 0.2, None)
     self.assertEqual([c[0] for c in calls], ["rollin_hold_arm", "rollin_hold_release"])
     self.assertEqual(calls[1][1]["reason"], "count")
     self.assertEqual(calls[1][1]["go_frames"], sl.ROLLIN_CONFIRM_FRAMES)
 
   def test_logging_failure_never_reaches_the_planner(self):
-    import unittest.mock as mock
     with mock.patch.dict("sys.modules", {"openpilot.common.swaglog": None}):
       sl._log_event("rollin_hold_arm", v_ego=0.2)                # import fails -> swallowed
 
   def test_inactive_planner_ends_the_hold_immediately(self):
-    dbc = StandstillLaunchDebounce(kill_file=None)
+    dbc = StandstillLaunchDebounce()
     for _ in range(5):
-      dbc.update(True, -0.2, False, True, 0.2, None)
-    self.assertTrue(dbc.update(False, 0.3, False, True, 0.2, None)[0])      # held
-    self.assertEqual(dbc.update(False, 0.9, False, False, 0.2, None), (False, 0.9))   # driver override / long inactive -> pass through
+      step(dbc, True, -0.2, False, True, 0.2, None)
+    self.assertTrue(step(dbc, False, 0.3, False, True, 0.2, None)[0])      # held
+    self.assertEqual(step(dbc, False, 0.9, False, False, 0.2, None), (False, 0.9))   # driver override / long inactive -> pass through
     self.assertFalse(dbc.held)

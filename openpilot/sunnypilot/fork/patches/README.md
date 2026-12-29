@@ -23,7 +23,7 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0064 | `0064-fork-hyundai-safety-dual-computation-port.patch` | row 187: the fork's safety state inside upstream's engine, which computes every safety decision twice and compares |
 | 0065, 0065a | `0065-fork-hyundai-fault-reaction-2star.patch`, `0065a-fork-hyundai-2star-copies-tx-frozen-while-latched.patch` | row 187: what the panda does when the two copies disagree (stop at once, back to the stock car). Work only together with `panda/0067` |
 | 0066 | `0066-fork-hyundai-safety-tests-s2b4-dispositions.patch` | row 187: safety tests only |
-| 0068, 0069 | `0068-fork-hyundai-mads-backstop-b6-semantics.patch`, `0069-fork-hyundai-mads-e6t-lag-only-b6-semantics.patch` | row 187: when the panda drops steering permission, as the car does today |
+| 0068, 0069 | `0068-fork-hyundai-mads-backstop-b6-semantics.patch`, `0069-fork-hyundai-mads-e6t-lag-only-b6-semantics.patch` | row 187: the car's old rules for when the panda drops steering permission. **Undone by 0094** |
 | 0067 | `panda/0067-panda-safety-fault-silent-and-take-pending.patch` | row 187: panda half of 0065 (panda submodule) |
 | 0070 | `0070-fork-hyundai-fca11-engage-standstill-floor.patch` | engage-at-standstill hold floor (row 196); code tag 0070 = file number |
 | 0074 | `0074-fork-hyundai-fca11-f3v2-driver-throttle.patch` | F3 v2 driver-throttle overlap + A1 (row 202); switch file `/data/fca11_driver_throttle`; code tag 0074 = file number |
@@ -40,12 +40,23 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0089 | `0089-fork-hyundai-retire-fca11-jsonl-logs.patch` | RETIRE patch: removes the FCA11 jsonl logs and the clutch channel (rows 72, 80, 90, 128) |
 | 0090 | `0090-fork-hyundai-retire-dead-brake-laws.patch` | RETIRE patch: one brake law, the continuous one; removes the laws before it and the two CarParamsSP switches (row 216); lands with its superproject half |
 | 0091 | `0091-fork-hyundai-fca11-safety-tests-on-remapped-pedal.patch` | tests only: the FCA11-long safety class also runs on the car's pedal ids 0x700/0x701 (row 217) |
+| 0092 | `0092-fork-hyundai-retire-panda-test-modes.patch` | SAFETY C, RETIRE patch: removes the bench test modes, safety-param bits 64 / 128 / 512 (rows 13, 19, 25, 28, 35, 38, 218) |
+| 0093 | `0093-fork-hyundai-retire-fca11-stop-hold-window.patch` | SAFETY C, RETIRE patch: removes the stop-hold window of 0033 / 0036; HBACmd, StopReq and BeltCmd are always refused (rows 129, 146, 218) |
+| 0094 | `0094-fork-hyundai-mads-upstream-semantics.patch` | SAFETY C: undoes 0068 and 0069, the steering permission follows upstream's text again (row 218) |
+| 0095 | `0095-fork-hyundai-panda-pedal-sensor-freshness.patch` | SAFETY C: braking needs a fresh pedal-sensor frame, not only EMS16 (row 218); code tag 0095 = file number |
+| 0096 | `0096-fork-hyundai-panda-off-press-stays-off.patch` | SAFETY C: a pause press made while engaged stays off until the next resume (row 218); code tag 0096 = file number |
+| 0097 | `0097-fork-hyundai-panda-boot-steering-ramp-clock-gas-tracks.patch` | SAFETY C: no steering permission at boot, a clock on the brake ramp, both gas tracks gated (row 218); code tag 0097 = file number |
+| 0098 | `0098-fork-hyundai-panda-followup.patch` | SAFETY C + car layer follow-up to 0095-0097: ramp debt cleared on rx, pause tracker resets off_frames on a resume grant (row 218); code tag 0098 = file number |
+
+**0092-0098 change the panda's safety code: one firmware build, one reflash.** They were cut in this order and tested as a set, so take all
+seven or none.
 
 ## Never reuse (taken elsewhere / retired / reserved)
 
 - **0061**, **0062**: December's series only (`wsSTOP/upstream-sync-2026-12-07/s4/series-r6`). 0061 = creep no-drop floor, not
   carried; 0062's text is 0075 here.
-- 0084: the optional panda half of 0083, not landed (`fork-review-opus56/OPTIONAL-0084-*.patch`).
+- 0084: the optional panda half of 0083, not landed (`fork-review-opus56/OPTIONAL-0084-*.patch`). It was cut before 0092-0097: to land it,
+  re-cut it on top of them under a new number.
 - 0079, 0081: the RETIRE patches for the StrongHold writer and for row 173's own switch file. They wait
   on `lane/sync-cons-s2-d3` until the launch-style drives are scored.
 - 0080: main's `0059-fork-hyundai-optional-telemetry-ignore-alive.patch`. **Not carried:** with it the car layer no longer

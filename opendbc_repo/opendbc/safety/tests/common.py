@@ -1144,10 +1144,9 @@ class SafetyTest(SafetyTestBase):
               continue
             if {attr, current_test}.issubset({'TestHyundaiLongitudinalSafety', 'TestHyundaiLongitudinalSafetyCameraSCC', 'TestHyundaiSafetyFCEVLong'}):
               continue
-            # (FCA11 brake test shares FCA11 0x38D with HKG longitudinal; both police its content in hyundai_tx_hook)
+            # (FCA11 long shares FCA11 0x38D with HKG longitudinal; both police its content in hyundai_tx_hook)
             base_tests = {'TestHyundaiLongitudinalSafety', 'TestHyundaiLongitudinalSafetyCameraSCC', 'TestHyundaiSafetyFCEVLong',
-                          'TestHyundaiLongitudinalESCCSafety', 'TestHyundaiNonSCCFCA11BrakeTestSafety',
-                          'TestHyundaiNonSCCFCA11RollingTestSafety', 'TestHyundaiFca11LongSafety'}
+                          'TestHyundaiLongitudinalESCCSafety', 'TestHyundaiFca11LongSafety'}
             if any(attr.startswith(test) for test in base_tests) and any(current_test.startswith(test) for test in base_tests):
               continue
             volkswagen_shared = ('TestVolkswagenMqb', 'TestVolkswagenMlb', 'TestVolkswagenMeb')
@@ -1368,15 +1367,9 @@ class CarSafetyTest(SafetyTest, MadsSafetyTestBase, RxChecksSafetyTestBase):
           if sig.calc_checksum:
             set_value(noisy_dat, sig, sig.calc_checksum(m.addr, sig, noisy_dat))
 
-        # sunnypilot fork 0068 (the car's B6 semantics): a safety-mode set keeps the MADS state (its edge history), so
-        # resetting the hooks before each frame no longer gives both frames the same start state. Both frames start from
-        # the state of ONE reset instead; the comparison is unchanged
-        self._reset_safety_hooks()
-        start = (state_buffer("safety_a")[:], state_buffer("safety_b")[:])
         states = []
         for frame, fill in ((dat, 0x00), (bytes(noisy_dat), 0xFF)):
-          state_buffer("safety_a")[:] = start[0]
-          state_buffer("safety_b")[:] = start[1]
+          self._reset_safety_hooks()
           self.assertTrue(self._rx(libsafety_py.make_CANPacket(m.addr, m.bus, frame, fill)), f"{fill=:#x}")
           states.append(state_buffer("safety_a")[:])
         self.assertEqual(states[0], states[1])

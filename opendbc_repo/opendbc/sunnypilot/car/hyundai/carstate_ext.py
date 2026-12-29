@@ -74,7 +74,8 @@ class CarStateExt:
     # 0040: the slowest WHEEL speed (km/h) of the current frame, written by the base CarState (carstate.py) when the
     # feature is armed. Read by the launch style's slip check (launch_style.py). None = not published this frame.
     self.fca11_wheel_min_kph: float | None = None
-    # 0036: the stop-hold lane's inputs (carstate.py, armed only). None / False = not published -> the lane stays off.
+    # the fastest wheel and the ESC's own brake / standstill flags (carstate.py, armed only), read by the strong hold and the
+    # hold countdown. None / False = not published -> both stay off.
     self.fca11_wheel_max_kph: float | None = None
     self.fca11_esc_ack = False
     self.fca11_esc_standstill = False
@@ -228,8 +229,9 @@ class CarStateExt:
       # factory cruise. The factory cruise can only engage while its MAIN is armed (EMS16 CRUISE_LAMP_M; off at every
       # ignition on routes 112-123), so arming MAIN locks pedal-long out: nonAdaptive -> wrongCruiseMode
       # ("Adaptive Cruise Disabled": disengages longitudinal, blocks engagement). MADS strips wrongCruiseMode from its own
-      # state machine, so lateral is unaffected. Pedal-long availability no longer follows the MAIN lamp (always True;
-      # panda acc_main_on mirrors this). Panda enforces the lockout independently (hyundai_factory_main_on, hyundai.h).
+      # state machine, so lateral is unaffected. Pedal-long availability no longer follows the MAIN lamp (always True; the
+      # panda takes no steering request from the lamp either, 0097). Panda enforces the lockout independently
+      # (hyundai_factory_main_on, hyundai.h).
       factory_main = bool(cp.vl["EMS16"]["CRUISE_LAMP_M"])
       ret.cruiseState.available = True
       ret.cruiseState.nonAdaptive = factory_main or ret.cruiseState.enabled

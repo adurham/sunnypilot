@@ -1,4 +1,4 @@
-"""lane LAUNCH (2026-12-07): the launch rise-lag bypass (runtime file /data/launch_lag_bypass_on, default OFF).
+"""lane LAUNCH (2026-12-07): the launch rise-lag bypass (0100: armed by the launch-style latch only).
 
 With HyundaiGasRiseLag on, the rise-only lag (0042-Z, tau 0.45 s) holds the pedal-path ask under the planner's ask from the moment
 the car rolls (it is re-seeded only at v <= GAS_RISE_LAG_RESET_V). The bypass keeps it re-seeded (no lag) from a launch at rest
@@ -6,20 +6,22 @@ until LAUNCH_LAG_BYPASS_V_MAX, the ask is <= 0, the ask FALLS by more than LAUNC
 ease does not end it), a driver pedal, or longitudinal off. These tests pin:
   * the latch (pure function): arms only at rest with a positive ask, holds below V_MAX through a rising ask, clears on every exit
     (including a one-frame fall > FALL_EPS once rolling), never arms rolling;
-  * the runtime flag: absent file = off, re-read at the slow cadence, never raises;
-  * through the real controller: absent file == the shipped controller frame for frame (pedal AND brake words); ON never commands
+  * through the real controller: latch down == the shipped controller frame for frame (pedal AND brake words), row 173's old
+    switch file is ignored; ON never commands
     less pedal than OFF, never more than the unlagged law of the same ask, never touches a 0x38D frame, and changes nothing on a
     rolling re-engagement, a fall, or a pedal frame;
   * lane FU2 (sign-off 16 SF1): a SLOW ease through 0 (every fall < FALL_EPS) ends the latch exactly at ask <= 0 and it never
     re-arms while rolling - the ask <= 0 exit on its own, through the latch and through the controller;
-  * lane FU2 (sign-off 16 SF2): the LIVE flag through the controller's own wiring: removing the file mid-launch ends the latch
-    within RUNTIME_FILE_CHECK_FRAMES with the pedal between OFF and ON and no step; creating it while rolling never arms it;
-  * lane FU2 (sign-off 16 SF3): the event log (carlog INFO lines): one start line, one line per sampled flag change, one arm and
+  * lane FU2 (sign-off 16 SF2): the LIVE latch through the controller's own wiring: the latch dropping mid-launch ends the bypass
+    on that frame with the pedal between OFF and ON and no step; the latch rising while rolling never arms it;
+  * lane FU2 (sign-off 16 SF3): the event log (carlog INFO lines): one start line, one line per latch change, one arm and
     one end line (with the latch's own exit reason) per bypass window, at most one arm/end line per LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES
-    under any input, silent with the file absent, and a raising logger changes no output frame.
+    under any input, silent with the latch down, and a raising logger changes no output frame.
 """
 import logging
+import os
 import random
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +35,6 @@ VR = gi.GAS_RISE_LAG_RESET_V
 
 # --- constants -------------------------------------------------------------------------------------------------------------
 def test_constants_are_pinned():
-  assert gi.LAUNCH_LAG_BYPASS_ON_FILE == "/data/launch_lag_bypass_on"
   assert VMAX == 6.0
   assert VR == 0.2
   assert gi.LAUNCH_LAG_BYPASS_FALL_EPS == 0.005
@@ -107,67 +108,87 @@ def test_latch_non_finite_previous_ask_is_no_fall():
   assert L(True, True, True, 1.0, float("nan"), 2.0, False, False) is True
 
 
-# --- the runtime flag --------------------------------------------------------------------------------------------------------
-def _flag(tmp_path, name="launch_lag_bypass_on", **kw):
-  return gi.LaunchLagBypassEnable(path=str(tmp_path / name), **kw)
+# --- the switch (0100): the launch-style car latch, nothing else ------------------------------------------------------------------
+def _style(latch):
+  """A launch-style latch in a given state. on=False: its own step and its ceiling raise never run, only the bypass sees it."""
+  return SimpleNamespace(on=False, latch=bool(latch), w=0.)
 
 
-def test_flag_absent_file_is_off(tmp_path):
-  f = _flag(tmp_path)
-  assert f.on() is False
-  for frame in range(0, 3000, 7):
-    assert f.update(frame) is False
+def test_the_retired_switch_file_is_ignored(monkeypatch):
+  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
+  real, asked = os.path.exists, []
+  monkeypatch.setattr(os.path, "exists", lambda p: asked.append(str(p)) or str(p) == "/data/launch_lag_bypass_on" or real(p))
+  CarInterface, CP, CP_SP = _get_ci_fca11("0")
+  CI = CarInterface(CP, CP_SP)
+  CI.CC.gas_rise_lag = True
+  assert not any(x[3] for x in _drive(CI, _launch()))     # a launch the planner's latch is not in: the deployed lag
+  assert "/data/launch_lag_bypass_on" not in asked        # nothing even looks for it
 
 
-def test_flag_file_arms_it(tmp_path):
-  (tmp_path / "launch_lag_bypass_on").write_text("")
-  f = _flag(tmp_path)
-  assert f.on() is True and f.update(0) is True
+def _bypass(CI, frames, v=0.0, ask=0.5, active=True, flag=None, wheels=0.0):
+  """The bypass latch per frame at a constant speed and ask; flag(f) = the planner's relayed launch flag."""
+  from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
+  cs, out = _Fca11CS(cam=(0, _fca11_cam_frame())), []
+  cs.out.vEgo, cs.fca11_wheel_min_kph, cs.fca11_wheel_max_kph = v, wheels, wheels
+  for f in range(frames):
+    cc = structs.CarControl()
+    cc.enabled = cc.latActive = True
+    cc.longActive = active
+    cc.actuators.accel = ask
+    CI.CC.create_gas_command(cc.as_reader(), cs, f, 0, gi.PERSONALITY_STANDARD, 1, bool(flag and flag(f)))
+    out.append(bool(CI.CC._lag_launch))
+  return out
 
 
-def test_flag_is_re_read_at_the_slow_cadence(tmp_path):
-  f = _flag(tmp_path)
-  assert f.update(0) is False
-  (tmp_path / "launch_lag_bypass_on").write_text("")
-  n = gi.RUNTIME_FILE_CHECK_FRAMES
-  assert f.update(n - 1) is False
-  assert f.update(n) is True
-  (tmp_path / "launch_lag_bypass_on").unlink()
-  assert f.update(2 * n - 1) is True
-  assert f.update(2 * n) is False
+def test_flag_never_up_is_off(tmp_path):
+  CI = _controller(tmp_path, "off")
+  assert not any(_bypass(CI, 400)) and CI.CC.launch_style.arms == 0
 
 
-def test_flag_vetoed_file_is_inert(tmp_path):
-  (tmp_path / "launch_lag_bypass_on").write_text("")
-  f = _flag(tmp_path, arms=False)
-  assert f.on() is False and f.update(10 * gi.RUNTIME_FILE_CHECK_FRAMES) is False
+def test_flag_up_at_rest_arms_it(tmp_path):
+  CI = _controller(tmp_path, "off")                                       # the controller's own latch, armed by the planner's flag
+  assert _bypass(CI, 50, flag=lambda f: f >= 5) == [False] * 5 + [True] * 45
 
 
-def test_flag_never_raises():
-  f = gi.LaunchLagBypassEnable(path="\0bad path")
-  assert f.on() is False and f.update(0) is False and f.update(10 ** 6) is False
+def test_flag_is_read_on_every_frame(tmp_path):
+  CI = _controller(tmp_path, "off")                                       # no 2 s cadence as the file had: up and down on that frame
+  assert _bypass(CI, 40, flag=lambda f: 5 <= f < 17 or f >= 30) == [False] * 5 + [True] * 12 + [False] * 13 + [True] * 10
 
 
-def test_default_path_is_resolved_at_construction(tmp_path, monkeypatch):
-  (tmp_path / "x").write_text("")
-  monkeypatch.setattr(gi, "LAUNCH_LAG_BYPASS_ON_FILE", str(tmp_path / "x"))
-  assert gi.LaunchLagBypassEnable().on() is True
+def test_flag_vetoed_latch_is_inert(tmp_path):
+  for kw in (dict(active=False), dict(wheels=None)):                      # long off / no wheel speeds: the car latch refuses the flag
+    CI = _controller(tmp_path, "off")
+    assert not any(_bypass(CI, 50, flag=lambda f: f >= 5, **kw)) and CI.CC.launch_style.arms == 0
+
+
+def test_flag_never_raises(tmp_path, monkeypatch):
+  """an error in the car latch: no exception, no launch, the shipped ceiling and lag for the rest of the drive"""
+  CI, ref = _controller(tmp_path, "off"), _controller(tmp_path, "off")
+  monkeypatch.setattr(CI.CC.launch_style, "update", lambda *a, **k: 1 / 0)
+  assert not any(_bypass(CI, 100, flag=lambda f: f >= 5))
+  assert (CI.CC.launch_style.on, CI.CC.launch_style.latch, CI.CC.launch_style.w) == (False, False, 0.)
+  _bypass(ref, 100)
+  assert CI.CC.gas == ref.CC.gas > 0.
+
+
+def test_the_latch_read_is_the_controllers_own(tmp_path):
+  a, b = _controller(tmp_path, "off"), _controller(tmp_path, "off")
+  assert a.CC.launch_style is not b.CC.launch_style
+  a.CC.launch_style = _style(True)
+  assert all(_bypass(a, 20)) and not any(_bypass(b, 20))
 
 
 # --- through the real controller -----------------------------------------------------------------------------------------------
 def _controller(tmp_path, mode, fca11="0"):
-  """mode: 'off' = the file absent, 'veto' = the file present but vetoed (the shipped law), 'on' = the file present,
-  'nolag' = HyundaiGasRiseLag off (the unlagged law of the same ask)."""
+  """mode: 'off' = the launch-style latch down (the shipped law), 'on' = the latch up, 'nolag' = HyundaiGasRiseLag off (the
+  unlagged law of the same ask)."""
   from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
   CarInterface, CP, CP_SP = _get_ci_fca11(fca11)
   CI = CarInterface(CP, CP_SP)
   CI.CC.gas_rise_lag = mode != "nolag"
   CI.CC.hold_fit = True                                         # the car runs HyundaiPedalHoldFit = 1
-  d = tmp_path / mode
-  d.mkdir(exist_ok=True)
-  if mode in ("on", "veto"):
-    (d / "launch_lag_bypass_on").write_text("")
-  CI.CC.launch_lag_bypass_enable = gi.LaunchLagBypassEnable(path=str(d / "launch_lag_bypass_on"), arms=(mode != "veto"))
+  if mode == "on":
+    CI.CC.launch_style = _style(True)
   return CI
 
 
@@ -208,7 +229,7 @@ def _words(o):
   return [x[0] for x in o]
 
 
-def test_absent_file_is_the_shipped_controller_frame_for_frame(tmp_path):
+def test_latch_down_is_the_shipped_controller_frame_for_frame(tmp_path):
   rng = random.Random(7)
   seqs = [_launch(), _launch(v0=2.0), _launch(ask_rate=3.0)]
   for _ in range(6):
@@ -218,8 +239,11 @@ def test_absent_file_is_the_shipped_controller_frame_for_frame(tmp_path):
       s.append((rng.uniform(-0.6, 2.0), v, rng.random() < 0.01, rng.random() < 0.005))
     seqs.append(s)
   for s in seqs:
-    a = _drive(_controller(tmp_path, "off"), s)
-    b = _drive(_controller(tmp_path, "veto"), s)
+    a = _drive(_controller(tmp_path, "off"), s)           # the controller's own launch-style object, the planner's flag down
+    ci = _controller(tmp_path, "off")
+    ci.CC.launch_style = _style(False)
+    b = _drive(ci, s)
+    assert not any(x[3] for x in a)
     assert [(x[0], x[1], x[2]) for x in a] == [(x[0], x[1], x[2]) for x in b]
 
 
@@ -405,27 +429,20 @@ def test_slow_ease_through_zero_through_the_controller(tmp_path, d):
 
 
 # --- lane FU2 (sign-off 16 SF2): the LIVE flag through the controller's own wiring ----------------------------------------------
-# The flag tests above drive the enable class; a port that steps it with `.on()` instead of `.update(frame)` (read only at build,
-# sign-off 16 mutant M5) passed them and the whole hyundai suite. These build the controller with the module path redirected
-# BEFORE construction, so the enable the controller constructs in __init__ and steps in create_gas_command is the one under test,
-# and create / remove the switch file between frames.
+# These step the latch between frames on the controller the module itself builds, so the read in create_gas_command is under test.
 def _wired_controller(tmp_path, monkeypatch, name, present):
   from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
-  path = tmp_path / name
-  if present:
-    path.write_text("")
-  monkeypatch.setattr(gi, "LAUNCH_LAG_BYPASS_ON_FILE", str(path))
   CarInterface, CP, CP_SP = _get_ci_fca11("0")
   CI = CarInterface(CP, CP_SP)
   CI.CC.gas_rise_lag = True
   CI.CC.hold_fit = True
-  assert CI.CC.launch_lag_bypass_enable.path == str(path)                 # the controller's own instance, nothing injected
-  return CI, path
+  CI.CC.launch_style = _style(present)
+  return CI, CI.CC.launch_style
 
 
-def _drive_files(CI, path, seq, schedule, cap=None):
-  """_drive, with the switch file `path` created (True) or removed (False) right before the frames in `schedule`. A seq item may
-  carry a 5th element, longActive (default True). Per frame: (word, 0x38D payloads, gas_ask, latch, gas, sampled flag). `cap` (the
+def _drive_files(CI, latch, seq, schedule, cap=None):
+  """_drive, with the launch-style latch raised (True) or dropped (False) right before the frames in `schedule`. A seq item may
+  carry a 5th element, longActive (default True). Per frame: (word, 0x38D payloads, gas_ask, latch, gas, style latch). `cap` (the
   event-log capture) is told the frame being driven."""
   from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
   cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
@@ -433,10 +450,7 @@ def _drive_files(CI, path, seq, schedule, cap=None):
   for f, x in enumerate(seq):
     accel, v, gas, brake = x[:4]
     if f in schedule:
-      if schedule[f]:
-        path.write_text("")
-      elif path.exists():
-        path.unlink()
+      latch.latch = bool(schedule[f])
     if cap is not None:
       cap.now = f
     cc = structs.CarControl()
@@ -450,24 +464,23 @@ def _drive_files(CI, path, seq, schedule, cap=None):
     d = [bytes(dat) for addr, dat, _ in sends if addr in (0x200, 0x700)]
     b = tuple(bytes(dat) for addr, dat, _ in sends if addr == 0x38D)
     out.append(((d[0][0] << 8) | d[0][1] if d else None, b, float(CI.CC.gas_ask), bool(CI.CC._lag_launch), float(CI.CC.gas),
-                bool(CI.CC.launch_lag_bypass_enable.on())))
+                bool(CI.CC.launch_style.latch)))
   return out
 
 
 @pytest.mark.parametrize("k_rm", [150, 200, 201, 333, 399])
-def test_removing_the_file_mid_launch_ends_it_within_200_frames_through_the_controller(tmp_path, monkeypatch, k_rm):
-  n = gi.RUNTIME_FILE_CHECK_FRAMES
+def test_the_latch_dropping_mid_launch_ends_it_on_that_frame_through_the_controller(tmp_path, monkeypatch, k_rm):
   s = _launch(n=700, a_veh=0.9, ask_rate=0.25)       # rolls from frame 40, still rising and below 6 m/s at the end
   on = _drive_files(*_wired_controller(tmp_path, monkeypatch, "on", True), s, {})
   off = _drive_files(*_wired_controller(tmp_path, monkeypatch, "off", False), s, {})
   ci, path = _wired_controller(tmp_path, monkeypatch, "tog", True)
   tog = _drive_files(ci, path, s, {k_rm: False})
   assert all(x[3] for x in on)                                            # ON: latched for the whole launch
-  assert tog[k_rm - 1][3] is True and s[k_rm][1] > VR                     # mid-launch, rolling, when the file goes
+  assert tog[k_rm - 1][3] is True and s[k_rm][1] > VR                     # mid-launch, rolling, when the latch drops
   k_drop = next((k for k in range(k_rm, len(s)) if not tog[k][3]), None)
-  assert k_drop is not None and k_drop - k_rm <= n                        # off within 200 frames (the next re-read)
+  assert k_drop == k_rm                                                   # off on that very frame
   assert not any(x[3] for x in tog[k_drop:])                              # and stays off: no re-arm while rolling
-  assert ci.CC.launch_lag_bypass_enable.on() is False
+  assert ci.CC.launch_style.latch is False
   assert [x[0] for x in tog[:k_drop]] == [x[0] for x in on[:k_drop]]      # ON until the drop
   for t, o, f in zip(tog, on, off):                                       # never above ON, never below OFF (= B6)
     assert f[4] - 1e-12 <= t[4] <= o[4] + 1e-12
@@ -479,8 +492,8 @@ def test_removing_the_file_mid_launch_ends_it_within_200_frames_through_the_cont
   assert sum(1 for t, o in zip(tog[k_drop:], on[k_drop:]) if t[2] < o[2] - 1e-6) > 50   # the deployed lag is back
 
 
-def test_creating_the_file_while_rolling_never_arms_until_the_next_stop(tmp_path, monkeypatch):
-  s1 = _launch(n=400, a_veh=0.9, ask_rate=0.25)                           # file absent at build; rolling from frame 40
+def test_a_latch_rising_while_rolling_never_arms_until_the_next_stop(tmp_path, monkeypatch):
+  s1 = _launch(n=400, a_veh=0.9, ask_rate=0.25)                           # latch down at build; rolling from frame 40
   v = s1[-1][1]
   stop = []
   while v > 0.0:                                                          # brake to a stop, then hold
@@ -493,8 +506,8 @@ def test_creating_the_file_while_rolling_never_arms_until_the_next_stop(tmp_path
   off = _drive_files(*_wired_controller(tmp_path, monkeypatch, "off", False), s, {})
   ci, path = _wired_controller(tmp_path, monkeypatch, "tog", False)
   assert s[150][1] > VR
-  tog = _drive_files(ci, path, s, {150: True})                            # created while rolling (~1 m/s)
-  assert ci.CC.launch_lag_bypass_enable.on() is True                      # the controller's flag did see the file
+  tog = _drive_files(ci, path, s, {150: True})                            # raised while rolling (~1 m/s)
+  assert ci.CC.launch_style.latch is True
   assert not any(x[3] for x in tog[:i_l2])                                # no arm while rolling, nor while stopping
   assert [x[0] for x in tog[:i_l2]] == [x[0] for x in off[:i_l2]]         # OFF (= B6) frame for frame until the next launch
   assert any(x[3] for x in on[:i_stop])                                   # (ON did arm on that first launch)
@@ -504,7 +517,7 @@ def test_creating_the_file_while_rolling_never_arms_until_the_next_stop(tmp_path
 
 
 # --- lane FU2 (sign-off 16 SF3): the event log -------------------------------------------------------------------------------------
-# One INFO line on carlog (forwarded to cloudlog -> rlog logMessage on the car) at build, per change of the sampled flag, and per
+# One INFO line on carlog (forwarded to cloudlog -> rlog logMessage on the car) at build, per change of the launch-style latch, and per
 # latch arm / end (+ why), coalesced to at most one arm/end line per LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES; never per frame; a logging
 # failure never changes a frame.
 class _LogCap(logging.Handler):
@@ -547,19 +560,19 @@ def _scenario(kind):
     return [(a, v, False, 200 <= k < 230) for k, (a, v, _, _) in enumerate(s)], {}, "pedal_brake"
   if kind == "long_off":
     return [(a, v, False, False, not (200 <= k < 230)) for k, (a, v, _, _) in enumerate(s)], {}, "long_off"
-  if kind == "flag_off":                                                  # the owner's abort: rm mid-launch, seen at the frame-200 read
+  if kind == "flag_off":                                                  # the launch-style latch ends mid-launch
     return s, {150: False}, "flag_off"
   raise ValueError(kind)
 
 
-def test_log_one_start_line_with_the_flag_as_read_at_build(tmp_path, monkeypatch, bylog):
-  _wired_controller(tmp_path, monkeypatch, "absent", False)
-  _wired_controller(tmp_path, monkeypatch, "present", True)
-  assert [(r["what"], r["on"]) for r in bylog.recs] == [("start", False), ("start", True)]
-  assert all(r["_level"] == logging.INFO and isinstance(r["rise_lag"], bool) for r in bylog.recs)
+def test_log_one_start_line_per_controller_says_whether_there_is_a_lag(tmp_path, monkeypatch, bylog):
+  for k in range(2):
+    _wired_controller(tmp_path, monkeypatch, str(k), False)
+  assert [r["what"] for r in bylog.recs] == ["start", "start"]
+  assert all(r["_level"] == logging.INFO and isinstance(r["rise_lag"], bool) and "on" not in r for r in bylog.recs)
 
 
-def test_log_is_silent_with_the_file_absent_except_the_start_line(tmp_path, monkeypatch, bylog):
+def test_log_is_silent_with_the_latch_down_except_the_start_line(tmp_path, monkeypatch, bylog):
   rng = random.Random(5)
   seqs = [_launch(), _launch(v0=2.0), [(a, v, False, False) for a, v in _slow_decline(0.003)]]
   for _ in range(4):
@@ -585,14 +598,15 @@ def test_log_one_arm_and_one_end_per_launch_with_its_reason(tmp_path, monkeypatc
   k_end = next(k for k in range(k_arm, len(lat)) if not lat[k])
   assert not any(lat[k_end:])
   recs = bylog.recs
-  assert [r["what"] for r in recs] == (["start", "arm", "flag", "end"] if kind == "flag_off" else ["start", "arm", "end"])
-  arm, end = recs[1], recs[-1]
+  assert [r["what"] for r in recs] == (["start", "flag", "arm", "flag", "end"] if kind == "flag_off" else ["start", "flag", "arm", "end"])
+  assert (recs[1]["frame"], recs[1]["on"]) == (0, True)                 # the latch rising
+  arm, end = recs[2], recs[-1]
   assert (arm["frame"], arm["_at"], arm["edges"]) == (k_arm, k_arm, 1) and arm["v"] <= VR and arm["ask"] > 0
   assert (end["frame"], end["_at"], end["edges"], end["reason"]) == (k_end, k_end, 1, reason)
   assert end["v"] == pytest.approx(s[k_end][1], abs=1e-3) and end["ask"] == pytest.approx(s[k_end][0], abs=2e-4)
   assert all(r["_level"] == logging.INFO for r in recs)                  # INFO: a logMessage, never an errorLogMessage
   if kind == "flag_off":
-    assert (recs[2]["frame"], recs[2]["on"]) == (k_end, False)            # the flag line first, on the same frame
+    assert (recs[3]["frame"], recs[3]["on"]) == (k_end, False)            # the flag line first, on the same frame
 
 
 def test_log_a_short_latch_still_gets_its_end_line_with_its_own_frame(tmp_path, monkeypatch, bylog):
@@ -601,28 +615,27 @@ def test_log_a_short_latch_still_gets_its_end_line_with_its_own_frame(tmp_path, 
   s = [(0.4, 0.0, k >= 30, False) for k in range(300)]                    # armed at rest, the driver's gas 0.3 s later
   ci, path = _wired_controller(tmp_path, monkeypatch, "f", True)
   _drive_files(ci, path, s, {}, bylog)
-  arm, end = bylog.recs[1:]
+  arm, end = bylog.recs[2:]                                               # after the start line and the latch rising
   assert (arm["what"], arm["frame"], arm["_at"]) == ("arm", 0, 0)
   assert (end["what"], end["frame"], end["reason"], end["edges"]) == ("end", 30, "pedal_gas", 1)
   assert end["_at"] == gi.LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES
 
 
-def test_log_flag_changes_once_per_sampled_change(tmp_path, monkeypatch, bylog):
-  n = gi.RUNTIME_FILE_CHECK_FRAMES
-  s = [(-0.5, 0.0, False, False)] * (5 * n + 10)                         # held at a stop: no launch, only the flag moves
+def test_log_flag_changes_once_per_latch_change(tmp_path, monkeypatch, bylog):
+  s = [(-0.5, 0.0, False, False)] * 1010                         # held at a stop: no launch, only the flag moves
   ci, path = _wired_controller(tmp_path, monkeypatch, "f", False)
   out = _drive_files(ci, path, s, {50: True, 250: False, 450: True, 470: False, 480: True, 900: False}, bylog)
   flags = [False] + [x[5] for x in out]
   changes = [(k, flags[k + 1]) for k in range(len(out)) if flags[k + 1] != flags[k]]
-  assert len(changes) == 4
+  assert len(changes) == 6
   assert [r["what"] for r in bylog.recs] == ["start"] + ["flag"] * len(changes)
   assert [(r["frame"], r["on"]) for r in bylog.recs[1:]] == changes
 
 
-def _expected_lines(out, flag0):
-  """The documented log rule, replayed from a run's own latch / sampled-flag trace: (what, frame, on|edges)."""
+def _expected_lines(out):
+  """The documented log rule, replayed from a run's own latch / style-latch trace: (what, frame, on|edges)."""
   exp, logged, last, pend, edge = [], False, -10 ** 9, 0, None
-  lat, flags = [False] + [x[3] for x in out], [flag0] + [x[5] for x in out]
+  lat, flags = [False] + [x[3] for x in out], [False] + [x[5] for x in out]
   for k in range(len(out)):
     if flags[k + 1] != flags[k]:
       exp.append(("flag", k, flags[k + 1]))
@@ -656,7 +669,7 @@ def test_log_lines_follow_the_latch_and_the_flag_on_random_drives(tmp_path, monk
     ci, path = _wired_controller(tmp_path, monkeypatch, "r%d" % run, present)
     out = _drive_files(ci, path, s, sched, bylog)
     got = [(r["what"], r["frame"], r["on"] if r["what"] == "flag" else r["edges"]) for r in bylog.recs[1:]]
-    assert got == _expected_lines(out, present)
+    assert got == _expected_lines(out)
     ats = [r["_at"] for r in bylog.recs[1:] if r["what"] in ("arm", "end")]
     assert all(b - a >= gi.LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES for a, b in zip(ats, ats[1:]))
     n_latch += len(ats)

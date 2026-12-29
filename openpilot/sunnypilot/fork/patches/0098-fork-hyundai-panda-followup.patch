@@ -1,0 +1,316 @@
+0098 fork hyundai: M10 follow-up (pause tracker waits after a resume grant) and ramp-debt wrap fix
+SAFETY C (comment only) + car layer; takes effect with the same panda reflash.
+ - pause_resume.py: a resumeCruise grant sets off_frames = 0, so a press in the next 150 ms, before an engaged heartbeat, is ignored
+   instead of engaging alone while the panda reads OFF; the test models that wait.
+ - hyundai.h: a paid-off ramp debt is cleared on rx, so a 71.6 min microsecond timer wrap cannot bring it back for 20 ms; comment
+   fixes from the L8 review (ramp clock wording, pedal sensor wording).
+diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
+index 2da6d162..5efd650e 100644
+--- a/opendbc/safety/modes/hyundai.h
++++ b/opendbc/safety/modes/hyundai.h
+@@ -143,10 +143,11 @@ static uint32_t hyundai_interceptor_command_addr(void) {
+ // refused. So at most 6 raises (0.24 g) can come at once, then one per 20 ms: 0 -> 46 takes at least 120 ms, whatever the
+ // host does. Holding a level, lowering it and passive frames cost nothing.
+ // RAMP_AHEAD = TX_STALE (below) + one period, and must not be less: our stream may stall for TX_STALE and still count as one
+-// stream, and its frames then arrive back to back, in a hard stop a raise each. That is the most a ramp made on the 20 ms grid
+-// can ever owe, however it is delivered, so the clock never refuses one. A refusal would cost more than it protects: the car
+-// layer starts its ramp over at 4, and three in a row end FCA11 braking until the next start. (Closed loop with a hanging send
+-// thread: with 60 ms the level fell from 21 to 4 in the middle of a stop. The longest stall on 30 h of drives was 89 ms.)
++// stream, and its frames then arrive back to back, in a hard stop a raise each. A ramp made on the 20 ms grid never owes more
++// than that if the sender catches up after a stall, so the clock does not refuse it. (A sender that hangs again and again
++// without catching up can still run into it.) A refusal would cost more than it protects: the car layer starts its ramp over
++// at 4, and three in a row end FCA11 braking until the next start. Closed loop with a hanging send thread: with 60 ms the level
++// fell from 21 to 4 in the middle of a stop. The longest stall on 30 h of drives was 89 ms.
+ // Not a minimum gap between raises either: real ones are as little as 9 ms apart.
+ #define HYUNDAI_FCA11_LONG_RAMP_PERIOD_US 20000U
+ #define HYUNDAI_FCA11_LONG_RAMP_AHEAD_US 120000U
+@@ -167,7 +168,7 @@ static uint32_t hyundai_interceptor_command_addr(void) {
+ // 0095: "gas" is the PEDAL SENSOR (0x201 / 0x701), the frame gas_pressed is read from. It used to be EMS16, so with a silent
+ // sensor gas_pressed kept its last value and the panda alone allowed braking under a pressed pedal until the 1 Hz lag check
+ // (up to 1.95 s). EMS16 is still checked, for its own sake: it carries the factory-cruise lamps (the MAIN lockout).
+-// Measured on 31 h of drives: the sensor sends at 98 Hz, its longest gap is 165 ms (the whole bus, right after start) and
++// Measured on 31 h of drives: this car's sensor sends at 98 Hz, its longest gap is 165 ms (the whole bus, right after start) and
+ // no gap reached 60 ms while openpilot braked.
+ #define HYUNDAI_FCA11_LONG_RX_MAX_AGE_US 100000U  // 100 ms = ~10 missed frames
+ // hand-back: with no accepted 0x38D from openpilot for this long, the camera's 0x38D is forwarded again (host or USB death
+@@ -357,6 +358,12 @@ static void hyundai_fca11_long_cam_step(const CANPacket_t *msg) {
+   }
+ }
+ 
++// 0097: raise time still owed now = what the last raise left, minus the time since it (see HYUNDAI_FCA11_LONG_RAMP_AHEAD_US)
++static uint32_t hyundai_fca11_long_ramp_owed(uint32_t ts) {
++  const uint32_t elapsed = safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_ramp_ts);
++  return (elapsed < safety.hyundai_fca11_long_ramp_owed_us) ? (safety.hyundai_fca11_long_ramp_owed_us - elapsed) : 0U;
++}
++
+ // Called at the END of hyundai_rx_hook for valid, RX-checked frames. Records the window inputs and LATCHES the cut on:
+ // driver brake, gear != D or a pedal fault, and steps the camera hand-back on every bus-2 0x38D.
+ // G9 (R7-B): the DRIVER-INPUT latch (brake/gear) re-arms on the openpilot RESUME edge (controls_allowed rising,
+@@ -365,6 +372,10 @@ static void hyundai_fca11_long_cam_step(const CANPacket_t *msg) {
+ // HYUNDAI_FCA11_CAM_QUIET_FRAMES quiet camera frames; a WARNING-class frame changes nothing).
+ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+   uint32_t ts = safety_ts;
++  // 0097: a debt that time has paid is struck off, or it would be back for a moment each time the microsecond timer wraps
++  if (hyundai_fca11_long_ramp_owed(ts) == 0U) {
++    safety.hyundai_fca11_long_ramp_owed_us = 0U;
++  }
+   if ((msg->bus == 2U) && (msg->addr == 0x38DU)) {
+     hyundai_fca11_long_cam_step(msg);
+   }
+@@ -458,12 +469,6 @@ static bool hyundai_fca11_long_gas_holdoff_ok(uint32_t ts) {
+          (safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_gas_released_ts) >= HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US);
+ }
+ 
+-// 0097: raise time still owed now = what the last raise left, minus the time since it (see HYUNDAI_FCA11_LONG_RAMP_AHEAD_US)
+-static uint32_t hyundai_fca11_long_ramp_owed(uint32_t ts) {
+-  const uint32_t elapsed = safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_ramp_ts);
+-  return (elapsed < safety.hyundai_fca11_long_ramp_owed_us) ? (safety.hyundai_fca11_long_ramp_owed_us - elapsed) : 0U;
+-}
+-
+ // The window, evaluated for every actuating FCA11 frame in the long mode. The cut inputs are re-checked here (not
+ // only via the latch) so a frame can never race the latch. NOTE: the speed FLOOR is deliberately NOT a cut and NOT
+ // part of ok (it is still the SEEN_SPEED evidence the window needs). 0040: the floor is DELETED as a gate - the tx
+diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
+index 72caf7f0..e4cd155d 100644
+--- a/opendbc/safety/modes/hyundai_common.h
++++ b/opendbc/safety/modes/hyundai_common.h
+@@ -78,14 +78,16 @@ enum {
+ // 0096: a press that starts while openpilot is ENGAGED is the driver's OFF, and it stays off: its release grants nothing, so
+ // gas and brakes are refused until a new press made with openpilot disengaged. Until 0096 every release granted, and 60 ms
+ // after an OFF press the panda allowed full throttle again: harmless while openpilot saw the press, but the panda is there
+-// for the time it did not.
++// for the time it did not. (Not covered, a release still grants: a press in the first 0.1 s of an engagement, before the
++// heartbeat reports it, and one within HEARTBEAT_LAG of the panda dropping controls.)
+ // "openpilot is engaged" is what its heartbeat says, the same question openpilot's own tracker asks (pause_resume.py), and
+ // not controls_allowed: a stale grant that openpilot never took must not turn a resume into an OFF (route 00000128
+ // @139.2 s), and a press repeated because openpilot ignored the first one must not switch the permission back on.
+ // The heartbeat trails openpilot by one 100 ms period, so for HEARTBEAT_LAG after the panda itself last had controls allowed
+ // (brake, MAIN or the OFF press took them) an 'engaged' heartbeat is old news and does not count: a quick OFF - ON double
+ // press resumes, as in openpilot. Measured on 30 h of drives: heartbeats at most 139 ms apart, and a disengagement reaches
+-// the panda within 99 ms.
++// the panda within 99 ms. When openpilot switches itself off, for a reason the panda does not see, the panda still takes a press
++// in the next 0.1 s for an OFF; openpilot's tracker therefore does not engage on such a press (pause_resume.py).
+ #define HYUNDAI_PAUSE_HEARTBEAT_LAG_US 200000U
+ // SafetyState.{hyundai_pause_armed, hyundai_pause_released_cnt, hyundai_controls_ts} (declarations.h): one per copy of the dual computation
+ 
+@@ -488,8 +490,7 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
+     }
+ 
+     // toggle main cruise state on rising edge of main cruise button
+-    // not for the gas interceptor: on non-SCC cars acc_main_on stays sourced from the factory cruise main lamp
+-    // (EMS16 CRUISE_LAMP_M), matching what sunnypilot reports as cruiseState.available, so there is a single writer
++    // not for the gas interceptor: there the main button is the factory cruise's, and acc_main_on stays false (0097)
+     if (main_button && !safety.hyundai_main_button_prev && safety_setup.hyundai_longitudinal_main_cruise_toggleable && !safety_setup.hyundai_gas_interceptor) {
+       safety.acc_main_on = !safety.acc_main_on;
+     }
+diff --git a/opendbc/sunnypilot/car/hyundai/pause_resume.py b/opendbc/sunnypilot/car/hyundai/pause_resume.py
+index 4d073c7b..749a0742 100644
+--- a/opendbc/sunnypilot/car/hyundai/pause_resume.py
++++ b/opendbc/sunnypilot/car/hyundai/pause_resume.py
+@@ -30,6 +30,10 @@ the same question at the start of a press, "is openpilot engaged?": here CarCont
+     deliberate driver press. Nothing else produces resumeCruise: no timer, no brake release, no speed recovery.
+   * Bounce: a release shorter than PAUSE_RELEASE_SAMPLES does not start a new press. So a press that began while
+     engaged (a disengage) can never be re-interpreted as a resume.
++  * A press in the first HEARTBEAT_LAG_FRAMES after openpilot switched ITSELF off (controls mismatch, soft disable, door, gear)
++    does nothing: the panda's last heartbeat may still say "engaged", so the panda takes it for an OFF (0096), and engaging
++    on it would leave openpilot engaged with gas and brakes refused. After a disengagement the panda saw as well (brake, this
++    button, MAIN) there is no such wait: a quick off - on double press resumes. Not once in 189 presses on 30 h of drives.
+ 
+ Route 00000128 @139.2 s: the old panda rule (arm only if !controls_allowed) diverged from this tracker after a SET that
+ openpilot refused below 25 mph left a stale panda grant: openpilot judged the press a resume, panda a disengage.
+@@ -42,7 +46,9 @@ PAUSE_BUTTON = 4  # CF_Clu_CruiseSwState (Buttons.CANCEL)
+ NO_BUTTON = 0
+ # MUST equal HYUNDAI_PAUSE_RELEASE_SAMPLES in opendbc/safety/modes/hyundai_common.h. CLU11 is 50 Hz: 3 samples = 60 ms.
+ PAUSE_RELEASE_SAMPLES = 3
+-
++# in calls of update(), i.e. 100 Hz CarState frames
++HEARTBEAT_LAG_FRAMES = 15  # 150 ms until the panda's heartbeat surely says "disengaged" (at most 139 ms apart on 30 h of drives)
++SHARED_CUT_FRAMES = 20     # 200 ms, == HYUNDAI_PAUSE_HEARTBEAT_LAG_US: so long after a cut it saw the panda ignores the heartbeat
+ 
+ class PauseResumeTracker:
+   def __init__(self):
+@@ -50,6 +56,14 @@ class PauseResumeTracker:
+     self.resume_press = False               # the current/last press started while disengaged
+     self.cancel_press = False               # the current/last press is a disengage (cancel) press
+     self.released_cnt = PAUSE_RELEASE_SAMPLES
++    self.off_frames = HEARTBEAT_LAG_FRAMES  # frames since openpilot was last engaged (saturating)
++    self.cut_frames = SHARED_CUT_FRAMES + 1  # frames since the brake, MAIN or this button last cut controls in the panda too (saturating)
++    self.brake_prev = False
++    self.factory_main_prev = False
++
++  def _panda_agrees(self) -> bool:
++    """would the panda take a press that starts now for a resume as well? (HYUNDAI_PAUSE_HEARTBEAT_LAG_US, hyundai_common.h)"""
++    return self.off_frames >= HEARTBEAT_LAG_FRAMES or self.cut_frames <= SHARED_CUT_FRAMES
+ 
+   def update(self, samples, engaged: bool, brake: bool, gas: bool, factory_main: bool) -> list[structs.CarState.ButtonEvent]:
+     """samples: every CF_Clu_CruiseSwState value received since the last call (CLU11 is 50 Hz, CarState 100 Hz).
+@@ -58,13 +72,19 @@ class PauseResumeTracker:
+     Returns the button events for this frame: cancel and/or resumeCruise."""
+     del gas
+     events: list[structs.CarState.ButtonEvent] = []
++    self.off_frames = 0 if engaged else min(self.off_frames + 1, HEARTBEAT_LAG_FRAMES)
++    self.cut_frames = min(self.cut_frames + 1, SHARED_CUT_FRAMES + 1)
++    if (brake and not self.brake_prev) or (factory_main and not self.factory_main_prev):
++      self.cut_frames = 0
++    self.brake_prev, self.factory_main_prev = brake, factory_main
+     for b in samples:
+       if b == PAUSE_BUTTON:
+         if self.released_cnt >= PAUSE_RELEASE_SAMPLES:
+           # a new press: a resume only if openpilot was disengaged, the brake up and MAIN off (the panda arms on the same three)
+           self.armed = not brake and not factory_main
+           self.cancel_press = engaged
+-          self.resume_press = not engaged
++          self.resume_press = not engaged and self._panda_agrees()
++          self.cut_frames = 0
+           if self.cancel_press:
+             events.append(structs.CarState.ButtonEvent(pressed=True, type=ButtonType.cancel))
+         self.released_cnt = 0
+@@ -81,6 +101,8 @@ class PauseResumeTracker:
+           if self.armed and self.resume_press and not brake and not factory_main:
+             events.append(structs.CarState.ButtonEvent(pressed=True, type=ButtonType.resumeCruise))
+             events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.resumeCruise))
++            self.cut_frames = SHARED_CUT_FRAMES + 1  # the panda allows controls again
++            self.off_frames = 0  # engaged from this frame (the resume press is not a cut the panda saw)
+           self.armed = False
+           self.resume_press = False
+       if brake:
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
+index 1643516b..8d33994b 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
+@@ -1284,6 +1284,135 @@ class TestPandaLockstep:
+     assert not bad, "\n".join(str(t) for t in trace if first - 25 <= t[0] <= first)
+     assert off_presses > 10, "fuzz never exercised an OFF press"
+ 
++  @pytest.mark.parametrize("seed", range(6))
++  def test_never_engaged_while_the_panda_refuses(self, seed):
++    """0096, closer to the car: the panda keeps its own controls_allowed (1 Hz heartbeat check included), heartbeats come 80-140 ms
++    apart, and openpilot also switches ITSELF off (controls mismatch, soft disable, door: nothing the panda sees), often right before
++    a press. Whatever the timing: an openpilot that engaged on a press has the panda's permission.
++    FAIL-BEFORE: a press that starts within 0.1 s after openpilot switched itself off is an OFF for the panda (its last heartbeat said
++    engaged); the tracker took it for a resume and engaged alone: gas and brakes refused until the mismatch check 2 s later."""
++    from opendbc.car.structs import CarParams
++    from opendbc.safety.tests.libsafety import libsafety_py
++    from opendbc.safety.tests.common import CANPackerSafety
++    rng = np.random.default_rng(1000 + seed)
++    safety = libsafety_py.libsafety
++    safety.set_current_safety_param_sp(int(HyundaiSafetyFlagsSP.NON_SCC | PEDAL_SP))
++    safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
++    safety.init_tests()
++    spk = CANPackerSafety("hyundai_can_generated")
++    ppk = CANPackerSafety(gi.GAS_INTERCEPTOR_DBC)
++    car = _Car()
++    btn, left, brake, next_hb = 0, 25, False, 0
++    engages = self_off = race = 0
++    off_at = -1000
++    trace = []
++    safety.safety_heartbeat(False)
++    for k in range(12000):                                   # one pass = one CLU11 sample (20 ms), 4 min
++      safety.set_timer(1_000_000 + k * 20_000)
++      if k >= next_hb:
++        safety.safety_heartbeat(car.engaged)
++        next_hb = k + int(rng.integers(4, 8))
++      if k % 50 == 0:
++        safety.safety_heartbeat_check()
++      if car.engaged and rng.random() < 0.03:                # openpilot switches itself off
++        car.engaged, off_at = False, k
++        self_off += 1
++        if btn == 0 and rng.random() < 0.7:
++          left = int(rng.integers(0, 12))                    # ... and the next press starts within 0.24 s
++      if left <= 0:                                          # press (40-240 ms), then a pause of 60 ms to 2 s
++        btn = 4 if btn == 0 else 0
++        left = int(rng.integers(2, 13)) if btn == 4 else int(rng.choice([3, 4, 5, 8, 12, 30, 100]))
++        race += btn == 4 and k - off_at < 7
++      left -= 1
++      brake = rng.random() < 0.5 if brake else rng.random() < 0.01
++      for name, vals in (("WHL_SPD11", {"WHL_SPD_FL": 15., "WHL_SPD_RR": 15., "WHL_SPD_AliveCounter_LSB": k % 4, "WHL_SPD_AliveCounter_MSB": (k % 16) >> 2}),
++                         ("TCS13", {"DriverOverride": 2 if brake else 0, "AliveCounterTCS": k % 8}), ("EMS16", {"AliveCounter": k % 4})):
++        addr, dat, bus = spk.make_can_msg(name, 0, vals)
++        assert safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
++      addr, dat, bus = _pedal_crc(ppk.make_can_msg(gi.REMAPPED_IDS.sensor_msg, 0, {"PEDAL_COUNTER": k & 0xF}))
++      assert safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
++      safety.safety_rx_hook(spk.make_can_msg_safety("CLU11", 0, {"CF_Clu_CruiseSwState": btn, "CF_Clu_AliveCnt1": k % 16}))
++      was_engaged = car.engaged
++      rets = car.step(btn=btn, brake=brake)
++      if any(r.buttonEnable for r in rets) and not was_engaged and not brake:
++        car.engaged = True
++        engages += 1
++      if brake or any(str(b.type) == "cancel" and b.pressed for r in rets for b in r.buttonEvents):
++        car.engaged = False
++      trace.append((k, btn, brake, was_engaged, car.engaged, safety.get_controls_allowed(), k - off_at))
++      assert safety.get_controls_allowed() or not car.engaged, "\n".join(str(t) for t in trace[-30:])
++    assert engages > 50 and self_off > 30 and race > 10, (engages, self_off, race)
++
++
++class TestPressAfterSelfDisengage:
++  """the tracker's half of 0096: a press right after openpilot switched itself off does nothing, any other press is what it was"""
++  NO, PRESS = [pr.NO_BUTTON], [pr.PAUSE_BUTTON]
++
++  @staticmethod
++  def _run(tracker, frames, samples, engaged=False, brake=False, main=False):
++    """`frames` 100 Hz frames with a CLU11 sample on every other one; the event types"""
++    out = []
++    for i in range(frames):
++      out += [str(e.type) for e in tracker.update(samples if i % 2 == 0 else [], engaged, brake, False, main) if e.pressed]
++    return out
++
++  def _press(self, tracker, **kw):
++    return self._run(tracker, 8, self.PRESS, **kw) + self._run(tracker, 8, self.NO, **kw)
++
++  def test_constants(self):
++    lag_us = _c_define(HYUNDAI_COMMON_H, "HYUNDAI_PAUSE_HEARTBEAT_LAG_US")
++    assert pr.SHARED_CUT_FRAMES * DT_CTRL * 1e6 == pytest.approx(lag_us)
++    assert pr.HEARTBEAT_LAG_FRAMES * DT_CTRL * 1e6 < lag_us     # so a disengagement the panda saw never has to wait
++
++  def test_first_press_ever_resumes(self):
++    assert self._press(pr.PauseResumeTracker()) == ["resumeCruise"]
++
++  @pytest.mark.parametrize("wait", [1, 2, 6, 10, 13, 14, 15, 16, 30])
++  def test_press_after_openpilot_switched_itself_off(self, wait):
++    t = pr.PauseResumeTracker()
++    assert self._run(t, 200, self.NO, engaged=True) == []
++    assert self._run(t, wait, self.NO) == []                  # `wait` frames disengaged, then the press
++    assert self._press(t) == (["resumeCruise"] if wait + 1 >= pr.HEARTBEAT_LAG_FRAMES else [])
++    if wait + 1 >= pr.HEARTBEAT_LAG_FRAMES:
++      assert self._press(t) == [], "a press right after the resume grant, with no engaged heartbeat yet, waits"
++    assert self._press(t) == ["resumeCruise"], "a later press resumes"
++
++  @pytest.mark.parametrize("wait", [1, 6, 14, 30])
++  def test_press_right_after_a_brake_tap_or_main(self, wait):
++    for cut in ("brake", "main"):
++      t = pr.PauseResumeTracker()
++      self._run(t, 200, self.NO, engaged=True)
++      self._run(t, 2, self.NO, engaged=True, **{cut: True})   # openpilot follows two frames later
++      self._run(t, 1, self.NO, **{cut: True})
++      self._run(t, wait, self.NO)
++      assert self._press(t) == ["resumeCruise"], (cut, wait)
++
++  @pytest.mark.parametrize("gap", [6, 8, 12, 20, 60])
++  def test_quick_off_on_double_press(self, gap):
++    t = pr.PauseResumeTracker()
++    self._run(t, 200, self.NO, engaged=True)
++    assert self._run(t, 2, self.PRESS, engaged=True) == ["cancel"]
++    self._run(t, 2, self.PRESS)
++    self._run(t, gap, self.NO)
++    assert self._press(t) == ["resumeCruise"]
++
++  def test_old_brake_tap_is_no_excuse(self):
++    # the brake 0.5 s before, openpilot engaged again since, then off by itself: the panda knows nothing of that
++    t = pr.PauseResumeTracker()
++    self._run(t, 10, self.NO, brake=True)
++    self._run(t, 50, self.NO, engaged=True)
++    self._run(t, 4, self.NO)
++    assert self._press(t) == []
++
++  def test_engaged_a_moment_ago_then_off_by_itself(self):
++    # the resume press itself is no "cut the panda saw": it granted
++    t = pr.PauseResumeTracker()
++    self._run(t, 50, self.NO)
++    assert self._press(t) == ["resumeCruise"]
++    self._run(t, 4, self.NO, engaged=True)
++    self._run(t, 4, self.NO)
++    assert self._press(t) == []
++
+ 
+ def _hyundai_checksum(msg):
+   # 0064: upstream c9f9841e deleted test_hyundai.checksum (#3828): its CANPacker now fills the WHL_SPD11 / TCS13 /

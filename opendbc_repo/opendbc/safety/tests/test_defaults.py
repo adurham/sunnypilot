@@ -180,14 +180,8 @@ class TestMadsModeChange(common.SafetyTestBase):
         self.safety.tick_mads_state(False, True, False, False, False)
         self.assertTrue(self.safety.get_controls_allowed_lateral())
 
-  def test_mads_state_kept_across_mode_change(self):
-    # sunnypilot fork 0068 (the car's B6 semantics) REPLACES test_mads_state_reset_on_mode_change: like B6's
-    # set_safety_hooks (a fixed reset list without any MADS field), a safety-mode set, incl. into SILENT on heartbeat loss,
-    # keeps the whole MADS state: lateral, the request, the button sample, the edge history, the disengage reason and the
-    # heartbeat mismatch count. Zero-filling it made a held ACC main / button / controls grant a new rising edge after a
-    # same-mode re-init and restarted the backstop's count (lane G56 E0 finding). Only 0xdf (the alternative experience,
-    # which the host sends in a non-car mode before every car mode) re-initialises MADS. SILENT / NO_OUTPUT transmit
-    # nothing, and the 1 Hz check drops a kept lateral within 3 checks once the heartbeat says MADS is not engaged.
+  def test_mads_state_reset_on_mode_change(self):
+    # like controls_allowed, including into SILENT when the heartbeat is lost
     for mode in (CarParams.SafetyModel.hyundai, CarParams.SafetyModel.silent):
       with self.subTest(mode=mode):
         self.safety.set_mads_params(True, False, False)
@@ -201,21 +195,15 @@ class TestMadsModeChange(common.SafetyTestBase):
         for copy in (self.safety.safety_a, self.safety.safety_b):
           copy.state.heartbeat_engaged_mads_mismatches = 2
         self.safety.set_safety_hooks(mode, 0)
-        self.assertFalse(self.safety.get_controls_allowed())  # on B6's reset list
-        self.assertTrue(self.safety.get_controls_allowed_lateral())
-        self.assertTrue(self.safety.get_controls_requested_lateral())
-        self.assertEqual(1, self.safety.get_mads_button_press())
-        self.assertTrue(self.safety.get_mads_acc_main())
-        self.assertEqual(1, self.safety.mads_get_current_disengage_reason())
-        self.assertEqual(2, self.safety.safety_a.state.heartbeat_engaged_mads_mismatches)
-        # the heartbeat's input, like heartbeat_engaged
-        self.assertTrue(self.safety.safety_a.state.heartbeat_engaged_mads)
-        # 0xdf re-initialises MADS (m_mads_state_init, unchanged from B6)
-        self.safety.set_mads_params(True, False, False)
+        self.assertFalse(self.safety.get_controls_allowed())
         self.assertFalse(self.safety.get_controls_allowed_lateral())
         self.assertFalse(self.safety.get_controls_requested_lateral())
+        self.assertEqual(-1, self.safety.get_mads_button_press())
         self.assertFalse(self.safety.get_mads_acc_main())
         self.assertEqual(0, self.safety.mads_get_current_disengage_reason())
+        self.assertEqual(0, self.safety.safety_a.state.heartbeat_engaged_mads_mismatches)
+        # the heartbeat's input, like heartbeat_engaged
+        self.assertTrue(self.safety.safety_a.state.heartbeat_engaged_mads)
 
 
 class TestHeartbeat(common.SafetyTestBase):

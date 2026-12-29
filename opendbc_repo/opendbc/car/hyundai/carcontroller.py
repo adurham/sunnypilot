@@ -154,7 +154,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
 
       # comma pedal (no-op unless CP_SP.enableGasInterceptor)
       # lane launch-style (2026-12-21): + the planner's relayed launch latch (CarControlSP.launchStyle; False on a struct
-      # without the field = today's law). The car layer acts on it only if its own /data/launch_style_on sample was ON.
+      # without the field = today's law). The car layer acts on it only for a personality with a launch ceiling.
       can_sends.extend(GasInterceptorCarController.create_gas_command(self, CC, CS, self.frame, now_nanos, CC_SP.personality,
                                                                      int(getattr(CC_SP, 'driveMode', 0) or 0),
                                                                      bool(getattr(CC_SP, 'launchStyle', False))))

@@ -18,10 +18,9 @@ enum {
   HYUNDAI_PARAM_SP_NON_SCC = 8,
   HYUNDAI_PARAM_SP_GAS_INTERCEPTOR = 16,  // comma pedal longitudinal (non-SCC ICE only), see hyundai.h
   HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED = 32,  // pedal on remapped IDs: cmd 0x700 / sensor 0x701 (needs GAS_INTERCEPTOR)
-  HYUNDAI_PARAM_SP_FCA11_BRAKE_TEST = 64,  // TEST-ONLY: parked FCA11 (0x38D) brake-injection research, see hyundai.h
-  HYUNDAI_PARAM_SP_FCA11_ROLLING_TEST = 128,  // TEST-ONLY: extends 64 to a low-speed rolling window (needs 64), see hyundai.h
+  // 64, 128 and 512 were the bench test modes (parked / rolling FCA11 braking, parked steering sweep), removed in 0092.
+  // The bits are free and do nothing.
   HYUNDAI_PARAM_SP_FCA11_LONG = 256,  // PRODUCTION (toggle-gated): FCA11 decel on top of the gas interceptor, see hyundai.h
-  HYUNDAI_PARAM_SP_LKAS_PARK_TEST = 512,  // TEST-ONLY: parked LKAS11 (0x340) steering-torque sweep, see hyundai.h
   HYUNDAI_PARAM_SP_CN7_STEER_RAMP = 1024,  // Elantra N (CN7 non-SCC): LKAS11 torque rate-up 4/frame instead of 3, see hyundai.h
   // ccNC (upstream b5e8fe58). Upstream asked for bit 16, which this fork already gave to GAS_INTERCEPTOR: 16..1024 are
   // the fork's, they are mirrored by HyundaiSafetyFlagsSP in the car layer and pinned there by unit tests, and the
@@ -49,36 +48,16 @@ enum {
 // Exactly one dialect is active: the other dialect's command is not in the TX allowlist and its sensor is not parsed.
 // SafetySetup.hyundai_gas_interceptor_remapped (declarations.h): one per copy of the dual computation
 
-// TEST-ONLY, NOT FOR ROAD USE. Parked/standstill research mode for FCA11 (0x38D) brake-message injection on non-SCC
-// cars (forward camera -> ESC). When armed, panda owns FCA11 on bus 0 (the stock camera's FCA11 is no longer forwarded)
-// and openpilot may request a small, capped CR_VSM_DecCmd at standstill only. Mutually exclusive with every
-// openpilot longitudinal mode (SCC-replacement and the gas interceptor). Limits/rules: hyundai_tx_hook.
-// SafetySetup.hyundai_fca11_brake_test (declarations.h): one per copy of the dual computation
-
-// TEST-ONLY extension of hyundai_fca11_brake_test (never on its own): instead of standstill-only, the SAME capped decel
-// is allowed ONLY inside a low-speed rolling window (D, no pedals, fresh inputs), with a latching cut. Rules and per-arm
-// state: hyundai.h (hyundai_fca11_rolling_*). Never set on CAN-FD / legacy.
-// SafetySetup.hyundai_fca11_rolling_test (declarations.h): one per copy of the dual computation
-
 // PRODUCTION FCA11 longitudinal braking (HYUNDAI_PARAM_SP_FCA11_LONG, bit 256), a fork feature armed by CarParamsSP
-// from the HyundaiFca11Brake param (default OFF). Unlike the TEST bits (64/128), this rides ON TOP of the gas
-// interceptor (pedal-long): the pedal TX/RX path stays fully active and openpilot is ENGAGED (controls_allowed +
-// heartbeat_engaged) while it sends FCA11 decel. All rules and per-arm state: hyundai.h (hyundai_fca11_long_*).
-// Never set on CAN-FD / legacy; never together with the test bits (64/128) or SCC-replacement longitudinal.
+// from the HyundaiFca11Brake param (default OFF). It rides ON TOP of the gas interceptor (pedal-long): the pedal TX/RX path
+// stays fully active and openpilot is ENGAGED (controls_allowed + heartbeat_engaged) while it sends FCA11 decel. All rules
+// and per-arm state: hyundai.h (hyundai_fca11_long_*). Never set on CAN-FD / legacy, nor with SCC-replacement longitudinal.
 // SafetySetup.hyundai_fca11_long (declarations.h): one per copy of the dual computation
 
 // PROPOSAL (0045, OWNER DECISION): the two pedal-fault guards on the FCA11-long cut (safetyParam bits 4096/8192, set
 // from the car layer's HyundaiFca11PedalGuard param). Both false = the deployed fail-closed rule: ANY pedal fault frame
 // latches hyundai_fca11_long_cut for the arm. Rules and state: hyundai.h (hyundai_fca11_pedal_fault_cut_ok).
 // SafetySetup.{hyundai_fca11_pedal_grace, hyundai_fca11_pedal_frames_guard} (declarations.h): one per copy of the dual computation
-
-// TEST-ONLY, NOT FOR ROAD USE (HYUNDAI_PARAM_SP_LKAS_PARK_TEST, bit 512). Parked steering-torque sweep: armed ONLY by the
-// steer-test runner (raw 0xdf/0xdc, openpilot stopped). While armed the ONLY transmittable message is LKAS11 (0x340),
-// and only while the car is parked (gear P or N, every wheel at standstill, inputs fresh), within a 60 s cap per arm,
-// with |torque| <= 384 and the +3/-7 per-frame rate law enforced by panda itself; any MDPS12 fault bit, driver torque,
-// gas, wheel motion, gear change or the cap LATCHES a cut until the next init. Non-SCC ICE only, never with any
-// openpilot longitudinal mode or the FCA11 test/long bits. Rules and per-arm state: hyundai.h (hyundai_lkas_park_*).
-// SafetySetup.hyundai_lkas_park_test (declarations.h): one per copy of the dual computation
 
 // Gas interceptor only: factory (conventional) cruise MAIN armed, EMS16 CRUISE_LAMP_M. The factory cruise can only engage
 // while MAIN is armed, and openpilot never sends CLU11 in this mode (no CANCEL to fight it), so pedal-long is locked out
@@ -90,17 +69,27 @@ enum {
 // only change openpilot's set speed and never grant or clear controls here (buttons-v3; openpilot's buttonEnable mirrors
 // this: opendbc/car/hyundai/carstate.py update_button_enable).
 // Holding pause/resume clears controls (the disengage). Its debounced release (HYUNDAI_PAUSE_RELEASE_SAMPLES consecutive
-// NONE samples) grants controls_allowed, but ONLY when the press started with the brake released and the factory MAIN
-// off, the brake was not pressed at any sample of the press or its debounce, and MAIN is still off at the release. The
-// grant is a PERMISSION superset of openpilot: openpilot itself only engages on it when it was disengaged at the press
-// start (pause_resume.py); after a disengage press openpilot stays off, sends zero gas, and the 1 Hz heartbeat clears the
-// unused grant. Deliberately NOT conditioned on controls_allowed (route 00000128 @139.2 s: a stale grant made panda judge
-// a press 'disengage' while openpilot judged it 'resume'). Gas may be held (engages into override). Speed is not checked:
-// there is no engage floor at all (green-light resume from standstill). Nothing else grants controls: no timer, brake
-// release, speed recovery or up/down press.
+// NONE samples) grants controls_allowed, but ONLY when the press started with openpilot disengaged, the brake released and
+// the factory MAIN off, the brake was not pressed at any sample of the press or its debounce, and MAIN is still off at the
+// release. Gas may be held (engages into override). Speed is not checked: there is no engage floor at all (green-light
+// resume from standstill). Nothing else grants controls: no timer, brake release, speed recovery or up/down press.
 // MUST equal PAUSE_RELEASE_SAMPLES in opendbc/sunnypilot/car/hyundai/pause_resume.py (a unit test enforces this).
 #define HYUNDAI_PAUSE_RELEASE_SAMPLES 3U  // CLU11 is 50 Hz: 60 ms
-// SafetyState.{hyundai_pause_armed, hyundai_pause_released_cnt} (declarations.h): one per copy of the dual computation
+// 0096: a press that starts while openpilot is ENGAGED is the driver's OFF, and it stays off: its release grants nothing, so
+// gas and brakes are refused until a new press made with openpilot disengaged. Until 0096 every release granted, and 60 ms
+// after an OFF press the panda allowed full throttle again: harmless while openpilot saw the press, but the panda is there
+// for the time it did not. (Not covered, a release still grants: a press in the first 0.1 s of an engagement, before the
+// heartbeat reports it, and one within HEARTBEAT_LAG of the panda dropping controls.)
+// "openpilot is engaged" is what its heartbeat says, the same question openpilot's own tracker asks (pause_resume.py), and
+// not controls_allowed: a stale grant that openpilot never took must not turn a resume into an OFF (route 00000128
+// @139.2 s), and a press repeated because openpilot ignored the first one must not switch the permission back on.
+// The heartbeat trails openpilot by one 100 ms period, so for HEARTBEAT_LAG after the panda itself last had controls allowed
+// (brake, MAIN or the OFF press took them) an 'engaged' heartbeat is old news and does not count: a quick OFF - ON double
+// press resumes, as in openpilot. Measured on 30 h of drives: heartbeats at most 139 ms apart, and a disengagement reaches
+// the panda within 99 ms. When openpilot switches itself off, for a reason the panda does not see, the panda still takes a press
+// in the next 0.1 s for an OFF; openpilot's tracker therefore does not engage on such a press (pause_resume.py).
+#define HYUNDAI_PAUSE_HEARTBEAT_LAG_US 200000U
+// SafetyState.{hyundai_pause_armed, hyundai_pause_released_cnt, hyundai_controls_ts} (declarations.h): one per copy of the dual computation
 
 // ********** Gas interceptor: timed factory-cruise CANCEL (the ONLY CLU11 this panda ever transmits in pedal mode) **********
 // Safety net for the MAIN lockout: if the factory (non-adaptive) cruise reports ACTIVE (EMS16 CRUISE_LAMP_S) while
@@ -368,6 +357,7 @@ static void hyundai_common_init(uint16_t param) {
   safety.hyundai_factory_main_on = false;
   safety.hyundai_pause_armed = false;
   safety.hyundai_pause_released_cnt = HYUNDAI_PAUSE_RELEASE_SAMPLES;
+  safety.hyundai_controls_ts = 0U;
   hyundai_fc_cancel_reset();
   safety.hyundai_interceptor_pedal_fault = false;
   safety.hyundai_acc_main_on_prev = false;
@@ -381,8 +371,8 @@ static void hyundai_common_init(uint16_t param) {
   safety_setup.hyundai_longitudinal = false;
 #endif
 
-  // Pedal-long and the FCA11 brake test are only defined for non-SCC ICE cars (EMS16 gas/cruise signals, no SCC ECU to
-  // fight with) and never coexist with SCC-replacement longitudinal. Safety modes that don't support them reset them after init.
+  // Pedal-long is only defined for non-SCC ICE cars (EMS16 gas/cruise signals, no SCC ECU to fight with) and never
+  // coexists with SCC-replacement longitudinal. Safety modes that don't support it reset it after init.
   // cppcheck-suppress knownConditionTrueFalse ; hyundai_longitudinal is always false in non-ALLOW_DEBUG builds
   const bool non_scc_ice_no_long = safety_setup.hyundai_non_scc && !safety_setup.hyundai_longitudinal && !safety_setup.hyundai_camera_scc &&
                                    !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal && !safety_setup.hyundai_fcev_gas_signal;
@@ -390,33 +380,11 @@ static void hyundai_common_init(uint16_t param) {
   safety_setup.hyundai_gas_interceptor_remapped = safety_setup.hyundai_gas_interceptor &&
                                      GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED);
 
-  // FCA11 brake test (TEST-ONLY) takes precedence over the pedal: while armed there is no openpilot accel path at all
-  // (no 0x200/0x700 TX).
-  safety_setup.hyundai_fca11_brake_test = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_BRAKE_TEST) && non_scc_ice_no_long;
-  if (safety_setup.hyundai_fca11_brake_test) {
-    safety_setup.hyundai_gas_interceptor = false;
-    safety_setup.hyundai_gas_interceptor_remapped = false;
-  }
-  // rolling extension: only on top of an armed bit 64 (so non-SCC ICE, no openpilot longitudinal, no pedal)
-  safety_setup.hyundai_fca11_rolling_test = safety_setup.hyundai_fca11_brake_test && GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_ROLLING_TEST);
-
-  // parked LKAS11 sweep (TEST-ONLY, bit 512): non-SCC ICE, no openpilot longitudinal, never together with the FCA11
-  // test bits (64/128 win: one test mode at a time). Like the FCA11 test it removes the pedal (no 0x200/0x700 TX) and
-  // therefore FCA11 long (bit 256, which needs the pedal) as well.
-  safety_setup.hyundai_lkas_park_test = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_LKAS_PARK_TEST) && non_scc_ice_no_long &&
-                           !safety_setup.hyundai_fca11_brake_test;
-  if (safety_setup.hyundai_lkas_park_test) {
-    safety_setup.hyundai_gas_interceptor = false;
-    safety_setup.hyundai_gas_interceptor_remapped = false;
-  }
-
   // PRODUCTION FCA11 long braking (bit 256) rides ON TOP of the gas interceptor: it needs the pedal active
-  // (non-SCC ICE, no SCC-replacement longitudinal) and is mutually exclusive with the TEST bits (64/128), which
-  // take over FCA11 for runner-driven research with openpilot disengaged. While armed, panda polices FCA11 decel
-  // with its own window/cap/rate/budget rules (hyundai.h) IN ADDITION to the pedal checks; nothing about the pedal
-  // path changes.
-  safety_setup.hyundai_fca11_long = safety_setup.hyundai_gas_interceptor && !safety_setup.hyundai_fca11_brake_test &&
-                       GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_LONG);
+  // (non-SCC ICE, no SCC-replacement longitudinal). While armed, panda polices FCA11 decel with its own window/cap/rate
+  // rules (hyundai.h) IN ADDITION to the pedal checks; nothing about the pedal path changes.
+  safety_setup.hyundai_fca11_long = safety_setup.hyundai_gas_interceptor &&
+                                    GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_FCA11_LONG);
 }
 
 static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
@@ -445,10 +413,21 @@ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
 // Gas interceptor: called on every RX message (hyundai_rx_hook), so a brake press is caught even when it falls
 // between two CLU11 samples. Brake during a pause/resume press (or its release debounce) cancels that resume.
 // FCA11 long (bit 256) also reads hyundai_interceptor_pedal_fault (defined above, before hyundai_common_init).
+// Also stamps when controls were last allowed (0096).
 static void hyundai_gas_interceptor_pedal_check(void) {
   if (safety.brake_pressed) {
     safety.hyundai_pause_armed = false;
   }
+  if (safety.controls_allowed) {
+    safety.hyundai_controls_ts = safety_ts;
+  }
+}
+
+// does openpilot say it is engaged? (0096, see HYUNDAI_PAUSE_HEARTBEAT_LAG_US)
+static bool hyundai_gas_interceptor_host_engaged(void) {
+  const bool heartbeat_current = safety.controls_allowed ||
+                                 (safety_get_ts_elapsed(safety_ts, safety.hyundai_controls_ts) > HYUNDAI_PAUSE_HEARTBEAT_LAG_US);
+  return safety.heartbeat_engaged && heartbeat_current;
 }
 
 // pause/resume button state machine, gas interceptor only. Must run BEFORE the CANCEL-held clear below: a new press
@@ -456,8 +435,9 @@ static void hyundai_gas_interceptor_pedal_check(void) {
 static void hyundai_gas_interceptor_pause_button_check(const uint8_t cruise_button) {
   if (cruise_button == HYUNDAI_BTN_CANCEL) {
     if (safety.hyundai_pause_released_cnt >= HYUNDAI_PAUSE_RELEASE_SAMPLES) {
-      // new press (not a bounce of the previous one): may grant on its release if the brake is up and MAIN is off
-      safety.hyundai_pause_armed = !safety.brake_pressed && !safety.hyundai_factory_main_on;
+      // new press (not a bounce of the previous one): may grant on its release if openpilot is disengaged (else it is the
+      // driver's OFF), the brake is up and MAIN is off
+      safety.hyundai_pause_armed = !hyundai_gas_interceptor_host_engaged() && !safety.brake_pressed && !safety.hyundai_factory_main_on;
     }
     safety.hyundai_pause_released_cnt = 0U;
   } else if (cruise_button != 0U) {
@@ -510,8 +490,7 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
     }
 
     // toggle main cruise state on rising edge of main cruise button
-    // not for the gas interceptor: on non-SCC cars acc_main_on stays sourced from the factory cruise main lamp
-    // (EMS16 CRUISE_LAMP_M), matching what sunnypilot reports as cruiseState.available, so there is a single writer
+    // not for the gas interceptor: there the main button is the factory cruise's, and acc_main_on stays false (0097)
     if (main_button && !safety.hyundai_main_button_prev && safety_setup.hyundai_longitudinal_main_cruise_toggleable && !safety_setup.hyundai_gas_interceptor) {
       safety.acc_main_on = !safety.acc_main_on;
     }

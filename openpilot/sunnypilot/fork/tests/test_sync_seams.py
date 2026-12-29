@@ -3,7 +3,8 @@
 1. shouldStop. Upstream made LongitudinalPlannerSP.output_should_stop a property whose setter is a stateful 0.1 s release debounce
    (StopHold, #2178). The fork's planner wrote the attribute twice a frame and read it in between (the candidates' stop, then the
    standstill hold's answer). Through that setter the hold is handed its own held stop back on every frame: a held car never
-   launches. The planner now writes the published value once, past the setter.
+   launches. Since 2026-12-29 (row 225) the standstill hold IS the planner's StopHold: stepped once a frame, with the candidates'
+   stop, never through the setter.
 2. curve_speed. LongitudinalPlannerSP swaps upstream's CurveSpeed for NoCurveSpeed while SCC-V is on, so one curve is braked for once.
 Every planner here is the real one on real capnp messages."""
 import itertools
@@ -78,14 +79,14 @@ class TestShouldStopHasOneWriter(OpenpilotTestCase):
 
   def test_published_stop_is_the_holds_answer_on_every_input_history(self):
     """lock step with a reference hold fed the raw model flag: every 3-run pattern of stop / go lengths up to 12 frames"""
-    p, ref = make_planner(), StandstillLaunchDebounce(kill_file=None)
+    p, ref = make_planner(), StandstillLaunchDebounce()
     n = 0
     for a, b, c in itertools.product((1, 2, 3, 9), (1, 2, 9, 10, 12), (1, 2, 11)):
       for stop, frames in ((True, a), (False, b), (True, c)):
         for _ in range(frames):
           kw = STOP if stop else GO
           p.update(planner_sm(**kw))
-          want, _ = ref.update(stop, 0., True, True, 0., kw.get('travel', 0.))
+          want = ref.update(stop, True, True, 0., kw.get('travel', 0.))
           self.assertEqual(want, bool(p.output_should_stop), (a, b, c, stop))
           n += 1
     self.assertGreater(n, 900)
@@ -94,8 +95,8 @@ class TestShouldStopHasOneWriter(OpenpilotTestCase):
     """disengaged / driver override: the hold passes through, so the published stop is the candidates' own, with no debounce"""
     p = make_planner()
     asked = []
-    orig = p.standstill_launch.update
-    p.standstill_launch.update = lambda stop, *a: (asked.append(bool(stop)), orig(stop, *a))[1]
+    orig = p.stop_hold.update
+    p.stop_hold.update = lambda stop, *a, **k: (asked.append(bool(stop)), orig(stop, *a, **k))[1]
     published = []
     for kw in (STOP, dict(v_ego=2., standstill=False, **GO), STOP, dict(v_ego=2., standstill=False, **GO), STOP):
       p.update(planner_sm(pid=False, **kw))
@@ -104,15 +105,22 @@ class TestShouldStopHasOneWriter(OpenpilotTestCase):
     self.assertEqual(asked, published)
 
   def test_control_the_setter_would_deadlock_the_launch(self):
-    """why the planner writes past the property: the old two-write sequence through upstream's setter never releases"""
+    """why the planner never writes the property: the old two-write sequence through upstream's setter never releases"""
     p = make_planner()
-    hold = StandstillLaunchDebounce(kill_file=None)
+    hold = StandstillLaunchDebounce()
     out = []
     for i in range(60):
       p.output_should_stop = i < 20
-      p.output_should_stop, _ = hold.update(p.output_should_stop, 1.0, True, True, 0., 40.)
+      p.output_should_stop = hold.update(p.output_should_stop, True, True, 0., 40.)
       out.append(bool(p.output_should_stop))
     self.assertTrue(all(out))
+
+  def test_control_the_hold_fed_its_own_answer_never_launches(self):
+    """the same trap inside one object: the planner's hold stepped with the published stop instead of the candidates'"""
+    p = make_planner()
+    for _ in range(20):
+      p.update(planner_sm(**STOP))
+    self.assertTrue(all(p.stop_hold.update(p.output_should_stop, True, True, 0., 40.) for _ in range(60)))
 
   def test_launch_style_still_sees_the_release_frame(self):
     """row 203 arms on the frame the published stop ends; one frame of extra debounce and it never arms"""

@@ -1,13 +1,17 @@
-"""lane launch-style (2026-12-21): the car side - the launch pedal ceiling behind the relayed planner latch.
+"""The car side of a launch by LongitudinalPersonality (0100), and lane launch-style (2026-12-21): the launch pedal ceiling behind the
+relayed planner latch.
 
-Pins: style weight 0 = the shipped get_personality_ceiling / pedal law bit for bit; the envelope (0.15 .. 0.23, then the
-shipped value at 8 m/s), never below shipped, never above MAX_INTERCEPTOR_GAS, STANDARD tier only; the car latch (own file
-sample, arm only on a RISING planner flag at rest with standard / NORMAL / no pedal / wheel speeds present, its own hard
+Pins: one row per personality (LAUNCH_BY_PERSONALITY: the ramp 0039, the fast brake release 0058, the latch's ceiling 0076) that says
+what the car did before the switches went, each value really read from the row; no switch file; style weight 0 = the shipped get_personality_ceiling / pedal law bit for bit; the envelope (0.15 .. 0.23, then the
+shipped value at 8 m/s), never below shipped, never above MAX_INTERCEPTOR_GAS, STANDARD tier only; the car latch (arm only on a
+RISING planner flag at rest with standard / NORMAL / no pedal / wheel speeds present, its own hard
 timeout, soft ends blend the ceiling down over CAR_BLEND_S, hard ends drop it at once, wheel slip ends it, no re-arm without
-a falling edge); through the real controller: file absent == the shipped controller frame for frame whatever the flag says,
-ON never lowers the pedal, never changes a 0x38D frame, and arms the row-173 rise-lag bypass while it holds.
+a falling edge); through the real controller: a personality without a ceiling == the shipped controller frame for frame whatever the
+flag says, ON never lowers the pedal, never changes a 0x38D frame, and arms the row-173 rise-lag bypass while it holds.
 """
+import os
 import random
+from unittest import mock
 
 import pytest
 
@@ -18,15 +22,65 @@ from opendbc.sunnypilot.car.hyundai import launch_style as lsc
 STD, AGG, REL = gi.PERSONALITY_STANDARD, gi.PERSONALITY_AGGRESSIVE, gi.PERSONALITY_RELAXED
 
 
+# --- a launch by personality (0100) ----------------------------------------------------------------------------------------------
+def test_the_launch_table_is_what_the_car_did_before():
+  """0039's rate and 0058's release were the same for every personality, 0076's ceiling standard's alone"""
+  assert lsc.LAUNCH_BY_PERSONALITY == {AGG: (0.6, True, None), STD: (0.6, True, [0.15, 0.20, 0.22, 0.23, 0.23]), REL: (0.6, True, None)}
+  assert [lsc.get_launch(p) for p in (AGG, STD, REL)] == list(lsc.LAUNCH_BY_PERSONALITY.values())
+  for unknown in (3, 7, -1, None, "x"):
+    assert lsc.get_launch(unknown) == (0.6, True, None)           # standard's ramp and release, never its latch
+
+
+def _row(p, **kw):
+  return mock.patch.dict(lsc.LAUNCH_BY_PERSONALITY, {p: lsc.LAUNCH_BY_PERSONALITY[p]._replace(**kw)})
+
+
+@pytest.mark.parametrize("tuned", [AGG, STD, REL])
+def test_the_ramp_rate_is_read_from_the_personalitys_row(tuned):
+  """from rest, asked for more than the ceiling: 40 frames (0.4 s) at the row's rate, and only that personality changes"""
+  def climb(p):
+    g = 0.
+    for _ in range(5):
+      g = gi.get_law_pedal(g, False, False, 1.5, 1.5, 0.0, p, False, 0., False, True, True)
+    return g
+  before = {p: climb(p) for p in (AGG, STD, REL)}
+  assert before == {p: pytest.approx(5 * 0.6 * 0.01) for p in before}
+  with _row(tuned, ramp_rate=0.3):
+    after = {p: climb(p) for p in before}
+  assert after == {p: pytest.approx(5 * (0.3 if p == tuned else 0.6) * 0.01) for p in before}
+
+
+@pytest.mark.parametrize("tuned", [AGG, STD, REL])
+def test_a_ceiling_in_the_row_is_what_makes_a_personality_latch(tuned):
+  with _row(STD, ceiling=None), _row(tuned, ceiling=[0.2, 0.21, 0.22, 0.23, 0.24]):
+    for p in (AGG, STD, REL):
+      c = lsc.LaunchStyleCar()
+      _step(c, 0, flag=False)
+      assert _step(c, 1, flag=True, p=p) == float(p == tuned)
+      raised = gi.get_personality_ceiling(0.0, p, 1.)
+      assert raised == (pytest.approx(max(0.2, gi._personality_ceiling(0.0, p))) if p == tuned else gi._personality_ceiling(0.0, p))
+      assert gi.get_personality_ceiling(8.0, p, 1.) == gi._personality_ceiling(8.0, p)      # each tier ends on its own shipped ceiling
+
+
+def test_the_retired_switch_files_change_nothing(tmp_path, monkeypatch):
+  s = _launch()
+  want = _drive(_controller(tmp_path, True), s)
+  assert any(x[3] == 1. for x in want) and any(x[4] for x in want)      # the ceiling and the bypass
+  real, asked = os.path.exists, []
+  for there in (False, True):
+    monkeypatch.setattr(os.path, "exists", lambda p, there=there: asked.append(str(p)) or (there and str(p).startswith("/data/launch_")) or real(p))
+    assert _drive(_controller(tmp_path, None), s) == want                # the controller as the car builds it
+  assert not [p for p in asked if p.startswith("/data/launch_")]
+
+
 # --- the ceiling ---------------------------------------------------------------------------------------------------------------
 def test_constants_are_pinned():
-  assert lsc.LAUNCH_STYLE_ON_FILE == "/data/launch_style_on"
   assert lsc.STYLE_CEIL_BP == [0., 0.5, 1.5, 3., 6., 8.]
   assert lsc.STYLE_CEIL_V == [0.15, 0.20, 0.22, 0.23, 0.23]
   assert lsc.CAR_TIMEOUT_S == 5.0 and lsc.CAR_BLEND_S == 1.0 and lsc.CAR_V_END == 8.0 and lsc.CAR_SLIP_MPS == 1.5
   assert lsc.CAR_FLAG_HARD_S == 3.9                      # review S1: younger flag drops are planner aborts (HARD)
   assert {"flag_abort", "esp"} <= lsc._HARD and "flag_off" not in lsc._HARD
-  assert gi.LAUNCH_STYLE_SHIPPED_AT_V_END == gi._personality_ceiling(8.0, STD)
+  assert gi.get_personality_ceiling(lsc.CAR_V_END, STD, 1.) == gi._personality_ceiling(8.0, STD)
 
 
 def test_weight_zero_is_the_shipped_ceiling_bit_for_bit():
@@ -83,17 +137,15 @@ def _step(c, f, flag=True, active=True, p=STD, mode=1, v=0.0, gas=False, brake=F
   return c.update(f, flag, active, p, mode, v, gas, brake, wmin, wmax, esp=esp)
 
 
-def test_file_absent_is_off(tmp_path):
-  c = lsc.LaunchStyleCar(path=str(tmp_path / "launch_style_on"))
-  assert c.on is False
+def test_built_off_is_off():
+  c = lsc.LaunchStyleCar(on=False)
   for f in range(50):
     assert c.update(f, f > 2, True, STD, 1, 0.0, False, False, 0.0, 0.0) == 0.
   assert c.latch is False and c.arms == 0
 
 
-def test_file_present_is_on(tmp_path):
-  (tmp_path / "launch_style_on").write_text("")
-  assert lsc.LaunchStyleCar(path=str(tmp_path / "launch_style_on")).on is True
+def test_the_car_builds_it_on():
+  assert lsc.LaunchStyleCar().on is True
 
 
 def test_arms_on_a_rising_flag_only():
@@ -206,21 +258,16 @@ def test_events_are_bounded():
 
 
 # --- through the real controller ---------------------------------------------------------------------------------------------------
-def _controller(tmp_path, on, fca11="0", bypass_file=False):
+def _controller(tmp_path, on, fca11="0"):
+  """on: True / False = the launch latch built so, None = as the controller builds it"""
   from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _get_ci_fca11
   CarInterface, CP, CP_SP = _get_ci_fca11(fca11)
   CI = CarInterface(CP, CP_SP)
   CI.CC.gas_rise_lag = True                                     # the car runs HyundaiGasRiseLag = 1
   CI.CC.hold_fit = True                                         # ... and HyundaiPedalHoldFit = 1
-  d = tmp_path / ("on" if on else "off")
-  d.mkdir(exist_ok=True)
-  if bypass_file:
-    (d / "launch_lag_bypass_on").write_text("")
-  CI.CC.launch_lag_bypass_enable = gi.LaunchLagBypassEnable(path=str(d / "launch_lag_bypass_on"))
-  if on:
-    (d / "launch_style_on").write_text("")
-  CI.CC.launch_style = lsc.LaunchStyleCar(path=str(d / "launch_style_on"))
-  assert CI.CC.launch_style.on is on
+  if on is not None:
+    CI.CC.launch_style = lsc.LaunchStyleCar(on=on)
+  assert CI.CC.launch_style.on is (on is not False)
   return CI
 
 
@@ -258,7 +305,7 @@ def _launch(n=600, a_veh=2.0, ask_max=2.0, hold=40, flag_at=5, flag_off_at=None)
   return seq
 
 
-def test_file_absent_is_the_shipped_controller_whatever_the_flag_says(tmp_path):
+def test_built_off_is_the_shipped_controller_whatever_the_flag_says(tmp_path):
   rng = random.Random(11)
   seqs = [_launch(), _launch(flag_off_at=300)]
   for _ in range(4):
@@ -305,8 +352,8 @@ def test_on_the_style_latch_arms_the_rise_lag_bypass(tmp_path):
   s = _launch()
   on = _drive(_controller(tmp_path, True), s)
   off = _drive(_controller(tmp_path, False), s)
-  assert any(x[4] for x in on)                       # the bypass latched during the style latch (row 173 file absent)
-  assert not any(x[4] for x in off)                  # file absent: the row-173 bypass is dead code
+  assert any(x[4] for x in on)                       # the bypass latched during the style latch
+  assert not any(x[4] for x in off)                  # no style latch, no bypass
 
 
 def test_on_flag_drop_blends_the_ceiling(tmp_path):

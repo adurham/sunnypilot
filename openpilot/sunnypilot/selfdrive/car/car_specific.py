@@ -10,7 +10,7 @@ from opendbc.car import structs
 
 from opendbc.car.chrysler.values import RAM_DT
 from openpilot.selfdrive.selfdrived.events import Events
-from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP, blinker_hold_banner_enabled
+from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
 EventName = log.OnroadEvent.EventName
 EventNameSP = custom.OnroadEventSP.EventName
@@ -73,9 +73,7 @@ class CarSpecificEventsSP:
         if self.CP_SP.fca11Brake:
           # fork (0043): the standstill HOLD COUNTDOWN v2. brakeNow still outranks every nag TIER (a real brake fault
           # outranks a nag), and the nag tiers are the ONLY hold banners: the steady "stop complete - hold brake pedal"
-          # hand-off banner is pulled (owner 2026-12-28). With a turn blinker on the banner says how to go (review
-          # 2026-12-28: gated on blinker_hold_banner_enabled() too, because with the blinker hold killed the alert
-          # function would fall back to the pulled text).
+          # hand-off banner is pulled (owner 2026-12-28). With a turn blinker on the banner says how to go.
           #
           # nag == 4 IS NOT A TIER: it is the expiry latch, and it is the one state that ACTS. The hold has ended at
           # 2:00, so this frame both tells the driver and takes openpilot's LONGITUDINAL control out: at 2:00
@@ -122,8 +120,7 @@ class CarSpecificEventsSP:
             events_sp.add(EventNameSP.fca11HoldNagLoud)
           elif nag == 1:
             events_sp.add(EventNameSP.fca11HoldNagSoft)
-          elif (CS_SP.stopComplete and (getattr(CS, "leftBlinker", False) or getattr(CS, "rightBlinker", False))
-                and blinker_hold_banner_enabled()):
+          elif CS_SP.stopComplete and (getattr(CS, "leftBlinker", False) or getattr(CS, "rightBlinker", False)):
             events_sp.add(EventNameSP.fca11StopComplete)
 
         # fork (adurham), patch 0030: FCA11-long is unavailable for the rest of this ignition (the panda has

@@ -120,9 +120,8 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     if self.CP_SP.fca11Brake:
       self.fca11_wheel_min_kph = min(cp.vl["WHL_SPD11"]["WHL_SPD_FL"], cp.vl["WHL_SPD11"]["WHL_SPD_FR"],
                                      cp.vl["WHL_SPD11"]["WHL_SPD_RL"], cp.vl["WHL_SPD11"]["WHL_SPD_RR"])
-      # 0036: the stop-hold lane's inputs, the same observables the panda's window judges. Until 0036 NOTHING wrote
-      # fca11_wheel_max_kph, so the lane's fail-closed gate refused every frame and the toggle could never put the pair
-      # on the wire. FASTEST wheel (km/h), and TCS13's FCA_ACK (the ESC executes our FCA11 brake) + StandStill.
+      # 0036: FASTEST wheel (km/h), and TCS13's FCA_ACK (the ESC executes our FCA11 brake) + StandStill. Read by the strong
+      # hold and the hold countdown (fca11_long.py).
       self.fca11_wheel_max_kph = max(cp.vl["WHL_SPD11"]["WHL_SPD_FL"], cp.vl["WHL_SPD11"]["WHL_SPD_FR"],
                                      cp.vl["WHL_SPD11"]["WHL_SPD_RL"], cp.vl["WHL_SPD11"]["WHL_SPD_RR"])
       self.fca11_esc_ack = bool(cp.vl["TCS13"]["FCA_ACK"])

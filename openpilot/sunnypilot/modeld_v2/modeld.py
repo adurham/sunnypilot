@@ -446,7 +446,6 @@ def main(demo=False):
 
     sm.update(0)
     desire = DH.desire
-    model_desire = DH.model_desire  # lane TA turn gate: the model's desire input (desire minus a deferred turn desire)
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
@@ -470,8 +469,8 @@ def main(demo=False):
     traffic_convention[int(is_rhd)] = 1
 
     vec_desire = np.zeros(model.constants.DESIRE_LEN, dtype=np.float32)
-    if model_desire >= 0 and model_desire < model.constants.DESIRE_LEN:
-      vec_desire[model_desire] = 1
+    if desire >= 0 and desire < model.constants.DESIRE_LEN:
+      vec_desire[desire] = 1
 
     # tracked dropped frames
     vipc_dropped_frames = max(0, meta_main.frame_id - last_vipc_frame_id - 1)
@@ -537,7 +536,8 @@ def main(demo=False):
 
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
-      blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
+      # fork: let go for a turn the driver asks for, not only for one the model already has (DesireHelper.turn_asked)
+      blendful_active = not DH.turn_asked and DH.lane_change_state == log.LaneChangeState.off
       action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
                                            partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled))
       prev_action = action
@@ -552,14 +552,14 @@ def main(demo=False):
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
       # fork: upstream's clear_turn_desire() after a finished turn (#2205) is NOT called. It drops a late re-pulse, and the fork's
-      # gate sends the model none (desire_helper.model_desire). `model` can also be Jetlink's wrapper: with its large model
-      # driving, that call has no such method and would end modeld after the first turn.
+      # DesireHelper sends the model none. `model` can also be Jetlink's wrapper: with its large model driving, that call has no such
+      # method and would end modeld after the first turn.
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                 plan_v=plan_speeds(model_output, Plan.VELOCITY.start))
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
-      mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.model_turn_direction  # lane TA: the turn direction the model has
+      mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.lane_turn_direction
       mdv2sp_send.modelDataV2SP.blendfulCurvature = blendful.curvature
       mdv2sp_send.modelDataV2SP.blendfulTrust = float(blendful.trust)
       mdv2sp_send.modelDataV2SP.modelCurvature = float(blendful.model_curvature)

@@ -1,14 +1,14 @@
-"""FAST LAUNCH RELEASE (fca11_long.FCA11_FAST_LAUNCH_RELEASE_ENABLED, code switch, ENABLED in this shipped patch).
+"""FAST LAUNCH RELEASE (0058; launch_style.LAUNCH_BY_PERSONALITY's fast_release since 0100, on for every personality).
 
 On a positive plan ask from a stop, the FCA11 hold releases at the panda's own per-frame rate
 (HYUNDAI_FCA11_LONG_RATE_STEP = 4 LSB per sent frame) down to <= 3 LSB, instead of walking the
-~0.5 s comfort ramp. OFF is byte-identical to the deployed path. The switch is read as a module
-constant; this build ships with it True.
+~0.5 s comfort ramp. OFF is byte-identical to the path before 0058.
 
 Tests use the car's own configuration (Elantra 2022 non-SCC, pedal + FCA11,
 StandstillClamp) and feed frames through GasInterceptorCarController.create_gas_command, exactly as
 the launch-overlap tests do.
 """
+import contextlib
 import hashlib
 import math
 import unittest
@@ -17,26 +17,28 @@ from unittest import mock
 from opendbc.car import structs
 import opendbc.sunnypilot.car.hyundai.fca11_long as fl
 import opendbc.sunnypilot.car.hyundai.gas_interceptor as gi
+from opendbc.sunnypilot.car.hyundai.launch_style import LAUNCH_BY_PERSONALITY
 from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame, BASE_FINGERPRINT
 from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import STD as PEDAL_STD
-from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor_launch_overlap import _ci, _cc, _frame, _seg, _approach, _hold
+from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor_launch_overlap import (_ci, _cc, _frame, _seg, _approach, _hold,
+                                                                                      fast_release_is)
 
 D = structs.CarState.GearShifter.drive
 PEDAL_ADDRS = (0x200, 0x700)
 
 
-def _run(seq, fast_release=False, ci=None):
-  """Feed seq through create_gas_command; return per-frame records."""
+def _run(seq, fast_release=False, ci=None, personality=fl.PERSONALITY_STANDARD):
+  """Feed seq through create_gas_command; return per-frame records. fast_release None = as shipped."""
   CI = ci or _ci()
   rec = []
-  # both arms set the switch: it ships ON, so leaving it alone would make the OFF arm a second ON arm
-  with mock.patch.object(fl, "FCA11_FAST_LAUNCH_RELEASE_ENABLED", bool(fast_release)):
+  # both arms set it: it ships ON, so leaving it alone would make the OFF arm a second ON arm
+  with contextlib.nullcontext() if fast_release is None else fast_release_is(fast_release):
     for f, s in enumerate(seq):
       cam = (0, _fca11_cam_frame(alive=f % 16)) if s.get("cam", "ok") == "ok" else None
       cs = _Fca11CS(v_ego=s["v"], cam=cam, gear=s["gear"], brake=s["brake"], gas=s["gas"])
       cs.out.standstill = s["ss"]
       cs.out.aEgo = 0.0
-      sends = CI.CC.create_gas_command(_cc(s["accel"], s["la"]), cs, f, now_nanos=0, personality=fl.PERSONALITY_STANDARD)
+      sends = CI.CC.create_gas_command(_cc(s["accel"], s["la"]), cs, f, now_nanos=0, personality=personality)
       ped = None
       b38 = None
       gas = 0.0
@@ -76,9 +78,26 @@ def _sent_levels(rec, start, end):
 
 class TestSwitch(unittest.TestCase):
   def test_default_on_pinned(self):
-    self.assertIs(fl.FCA11_FAST_LAUNCH_RELEASE_ENABLED, True,
-                  "FCA11_FAST_LAUNCH_RELEASE_ENABLED is shipped ON in patch 0058: replay proof (0.32 s earlier pedal, "
-                  "0 refusals, OFF byte-identical) is recorded in F-LAUNCH-RELEASE-2026-11-25.md")
+    self.assertEqual({p: row.fast_release for p, row in LAUNCH_BY_PERSONALITY.items()},
+                     {fl.PERSONALITY_AGGRESSIVE: True, fl.PERSONALITY_STANDARD: True, fl.PERSONALITY_RELAXED: True},
+                     "on for every personality, as patch 0058 shipped it: replay proof (0.32 s earlier pedal, "
+                     "0 refusals, OFF byte-identical) is recorded in F-LAUNCH-RELEASE-2026-11-25.md")
+
+  def test_each_personality_reads_its_own_row(self):
+    """the release belongs to the driver's personality: taken out of one row, only that personality walks the comfort ramp"""
+    seq = _approach() + _hold(300) + _seg(200, 0.5, 0.0, ss=True)
+    ask = len(_approach()) + len(_hold(300))
+    fast, slow = {}, {}
+    for p in LAUNCH_BY_PERSONALITY:
+      fast[p] = _find_release(_run(seq, None, personality=p), ask) - ask
+      self.assertEqual([r["b38"] for r in _run(seq, None, personality=p)], [r["b38"] for r in _run(seq, True, personality=p)])
+      with mock.patch.dict(LAUNCH_BY_PERSONALITY, {p: LAUNCH_BY_PERSONALITY[p]._replace(fast_release=False)}):
+        for q in LAUNCH_BY_PERSONALITY:
+          if q == p:
+            slow[p] = _find_release(_run(seq, None, personality=q), ask) - ask
+          else:
+            self.assertEqual([r["b38"] for r in _run(seq, None, personality=q)], [r["b38"] for r in _run(seq, True, personality=q)])
+    self.assertTrue(all(slow[p] > fast[p] + 20 for p in fast), (fast, slow))
 
 
 class TestOnLaunch(unittest.TestCase):

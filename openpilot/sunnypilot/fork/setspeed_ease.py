@@ -20,6 +20,15 @@ likely just engine brake to slow down enough for that / and we still accelerate 
 bumping the max speed up 5 mph / remember I adjust max/set speed in 5mph increments". Both halves are addressed
 here, and both are expressed in terms of the car's own physics / the owner's increment rather than a magic number.
 
+Setting (2026-12-29, FORK.md row 225)
+-------------------------------------
+sunnypilot's Custom ACC Speed Increments, and no switch of the fork's own: the easing runs while the increments are on and a short
+press moves the set speed by more than 1 (``presses_are_steps``; the owner's car: 5 mph). With one-unit presses (upstream's default,
+and the increments off) the target is passed through on every frame: upstream's own response. That goes for every chase of the set
+speed, not only after a press: on the last four long drives 7 of the 88 stretches the easing changed began with one, the others with
+the car below its set speed after an engage, a gas press or a car ahead leaving. Read every ``PARAMS_UPDATE_PERIOD``, as upstream's
+Smart Cruise Control reads its own. The merge gate below runs either way, the SCC-V exclusion (``fork/scc.py``) uses it.
+
 What it does
 ------------
 The cruise speed handed to ``get_cruise_accel`` is replaced by an eased speed ``v_ease``:
@@ -150,9 +159,11 @@ import math
 import numpy as np
 
 from openpilot.cereal import log
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.mapd.lib.road_type_classifier import HIGHWAY_SPEED_THRESHOLD, RoadType
 
 Personality = log.LongitudinalPersonality
@@ -195,6 +206,11 @@ MERGE_REF_HOLD_S = 0.5     # s; ref-boundary debounce: a ref that drops away mus
 MERGE_AHEAD_DIST = 500.    # m; a highway-class map limit this close ahead counts (on-ramp onto it)
 HIGHWAY_ROAD_TYPES = ('highway', 'interstate')
 _ROAD_TYPE_NAMES = {v: k for k, v in RoadType.schema.enumerants.items()}  # int -> name
+
+
+def presses_are_steps(params: Params) -> bool:
+  """The setting the easing runs on: sunnypilot's Custom ACC Speed Increments with a short press of more than one unit."""
+  return params.get_bool("CustomAccIncrementsEnabled") and params.get("CustomAccShortPressIncrement", return_default=True) > 1
 
 
 def road_type_name(road_type) -> str:
@@ -332,6 +348,9 @@ class SetSpeedEase:
 
   def __init__(self, dt: float = DT_MDL):
     self.dt = dt
+    self.params = Params()
+    self.frame = -1
+    self.enabled = presses_are_steps(self.params)
     self.v_ease: float | None = None
     self.launching = False
     self._low_accel_t = 0.
@@ -413,6 +432,11 @@ class SetSpeedEase:
     self.v_ease = v_ease
     return v_ease
 
+  def _update_params(self) -> None:
+    self.frame += 1
+    if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+      self.enabled = presses_are_steps(self.params)
+
   def merge_state(self, sm, v_set: float, v_ego: float) -> bool:
     """Evaluate the merge gate ONCE for this tick. Shared by the SCC-V exclusion (fork/scc.py) and the ease, so the
     ref-boundary debounce is not advanced twice per tick. Also resets the gate while not in control."""
@@ -428,6 +452,7 @@ class SetSpeedEase:
     """v_target = arbitrated target (cruise / SCC / SLA min); v_set = the cruise set speed (merge-gate cap, and the
     DOWN-easing discriminator: a target that is not the set speed is a curve / SLA limit and is never eased);
     merging = the merge-gate result already evaluated this tick by the planner (None = evaluate here, standalone use)."""
+    self._update_params()
     cs = sm['carState']
     v_set_cap = v_target if v_set is None else max(v_set, v_target)
     active = long_enabled and not long_override and sm['controlsState'].longControlState != LongCtrlState.off
@@ -436,7 +461,7 @@ class SetSpeedEase:
       merging = active and self.merge_gate.update_sm(sm, v_set_cap, cs.vEgo, self.dt)
     if not active:
       self.merge_gate.reset()
-    v = self.step(v_target, cs.vEgo, personality, active, a_plan, merging, v_set)
+    v = self.step(v_target, cs.vEgo, personality, active and self.enabled, a_plan, merging, v_set)
     ramping = active and (v_target - v) > RAMP_LOG_MIN_GAP
     if ramping != self.ramping or merging != self.merging:
       self.ramping, self.merging = ramping, merging

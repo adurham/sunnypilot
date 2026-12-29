@@ -282,10 +282,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   hyundai_common_init(param);
   safety_setup.hyundai_gas_interceptor = false;  // gas interceptor is only supported on CAN (non-SCC ICE) cars
   safety_setup.hyundai_gas_interceptor_remapped = false;
-  safety_setup.hyundai_fca11_brake_test = false;  // FCA11 brake test is CAN (non-SCC) only
-  safety_setup.hyundai_fca11_rolling_test = false;
   safety_setup.hyundai_fca11_long = false;  // FCA11 long braking is CAN (non-SCC ICE + pedal) only
-  safety_setup.hyundai_lkas_park_test = false;  // parked LKAS11 sweep is CAN (non-SCC ICE) only
 
   safety_setup.hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
   safety_setup.hyundai_canfd_lka_steer_msg_alt = GET_FLAG(param, HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT);

@@ -1190,7 +1190,9 @@ class TestPauseResumeButton:
 class TestPandaLockstep:
   """Randomized: the car-side tracker (CarState buttonEnable) and panda safety (controls_allowed grants) must agree on
   every engagement, sample for sample. Either one granting alone would be a divergence. buttons-v3: up/down (1/2) are in
-  the stimulus and must never produce a grant on either side; every grant is a pause/resume (4) release."""
+  the stimulus and must never produce a grant on either side; every grant is a pause/resume (4) release. 0096: the panda
+  gets openpilot's engagement from the heartbeat, at pandad's real 10 Hz, and a press that starts while it says engaged
+  must never grant."""
   @pytest.mark.parametrize("seed", range(6))
   def test_grants_agree(self, seed):
     from opendbc.car.structs import CarParams
@@ -1215,7 +1217,14 @@ class TestPandaLockstep:
     btn, brake, gas, main = 0, False, False, False
     grants_panda, grants_car, trace = [], [], []
     pause_rel, pause_started_engaged = pr.PAUSE_RELEASE_SAMPLES, False  # shadow of the press boundaries
-    for k in range(3000):
+    pause_started_hb, off_presses, hb = False, 0, False
+    safety.safety_heartbeat(False)
+    for k in range(9000):
+      # one pass = one CLU11 sample (20 ms); pandad's heartbeat every 5th, so it trails openpilot by up to 100 ms
+      safety.set_timer(1_000_000 + k * 20_000)
+      if k % 5 == 0:
+        hb = car.engaged
+        safety.safety_heartbeat(hb)
       if rng.random() < 0.15:
         btn = int(rng.choice([0, 0, 0, 1, 2, 4, 4, 4]))
       brake = bool(rng.random() < 0.06) if rng.random() < 0.3 else brake
@@ -1236,17 +1245,21 @@ class TestPandaLockstep:
       if btn == 4:
         if pause_rel >= pr.PAUSE_RELEASE_SAMPLES:
           pause_started_engaged = car.engaged
+          pause_started_hb = car.engaged and hb
+          off_presses += pause_started_hb
         pause_rel = 0
       elif btn != 0:
         pause_rel = pr.PAUSE_RELEASE_SAMPLES
       elif pause_rel < pr.PAUSE_RELEASE_SAMPLES:
         pause_rel += 1
       if after and not mid:
-        # a panda-only grant is allowed ONLY on the debounced release of a press that began while openpilot was engaged
-        # (a disengage press: openpilot stays off, the unused permission is cleared by the heartbeat)
+        # a panda-only grant is allowed ONLY on the debounced release of a press that began in the first 100 ms of an
+        # engagement, before the heartbeat could say so (openpilot stays off, the heartbeat clears the unused permission)
         grants_panda.append((k, btn == 0 and pause_rel == pr.PAUSE_RELEASE_SAMPLES and pause_started_engaged))
-        # every panda grant, taken or not, is a pause/resume release (never an up/down edge)
+        # every panda grant, taken or not, is a pause/resume release (never an up/down edge) ...
         assert btn == 0 and pause_rel == pr.PAUSE_RELEASE_SAMPLES, trace[-25:]
+        # ... and never the release of an OFF press the panda could know about (0096)
+        assert not pause_started_hb, trace[-25:]
       was_engaged = car.engaged
       rets = car.step(btn=btn, brake=brake, gas=gas, main=main)
       # an engage request only counts while disengaged (re-pressing SET while engaged is a set-speed change)
@@ -1265,11 +1278,140 @@ class TestPandaLockstep:
     panda_k = {k for k, _ in grants_panda}
     benign = {k for k, ok in grants_panda if ok}
     # 1. every openpilot engagement coincides with a panda grant on the same sample (never engaged-but-refused)
-    # 2. every panda grant openpilot didn't take is the release of a disengage press
+    # 2. every panda grant openpilot didn't take is the release of a disengage press the heartbeat had not reported yet
     bad = sorted((set(grants_car) - panda_k) | (panda_k - set(grants_car) - benign))
     first = bad[0] if bad else None
     assert not bad, "\n".join(str(t) for t in trace if first - 25 <= t[0] <= first)
-    assert benign, "fuzz never exercised a disengage-press release"
+    assert off_presses > 10, "fuzz never exercised an OFF press"
+
+  @pytest.mark.parametrize("seed", range(6))
+  def test_never_engaged_while_the_panda_refuses(self, seed):
+    """0096, closer to the car: the panda keeps its own controls_allowed (1 Hz heartbeat check included), heartbeats come 80-140 ms
+    apart, and openpilot also switches ITSELF off (controls mismatch, soft disable, door: nothing the panda sees), often right before
+    a press. Whatever the timing: an openpilot that engaged on a press has the panda's permission.
+    FAIL-BEFORE: a press that starts within 0.1 s after openpilot switched itself off is an OFF for the panda (its last heartbeat said
+    engaged); the tracker took it for a resume and engaged alone: gas and brakes refused until the mismatch check 2 s later."""
+    from opendbc.car.structs import CarParams
+    from opendbc.safety.tests.libsafety import libsafety_py
+    from opendbc.safety.tests.common import CANPackerSafety
+    rng = np.random.default_rng(1000 + seed)
+    safety = libsafety_py.libsafety
+    safety.set_current_safety_param_sp(int(HyundaiSafetyFlagsSP.NON_SCC | PEDAL_SP))
+    safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
+    safety.init_tests()
+    spk = CANPackerSafety("hyundai_can_generated")
+    ppk = CANPackerSafety(gi.GAS_INTERCEPTOR_DBC)
+    car = _Car()
+    btn, left, brake, next_hb = 0, 25, False, 0
+    engages = self_off = race = 0
+    off_at = -1000
+    trace = []
+    safety.safety_heartbeat(False)
+    for k in range(12000):                                   # one pass = one CLU11 sample (20 ms), 4 min
+      safety.set_timer(1_000_000 + k * 20_000)
+      if k >= next_hb:
+        safety.safety_heartbeat(car.engaged)
+        next_hb = k + int(rng.integers(4, 8))
+      if k % 50 == 0:
+        safety.safety_heartbeat_check()
+      if car.engaged and rng.random() < 0.03:                # openpilot switches itself off
+        car.engaged, off_at = False, k
+        self_off += 1
+        if btn == 0 and rng.random() < 0.7:
+          left = int(rng.integers(0, 12))                    # ... and the next press starts within 0.24 s
+      if left <= 0:                                          # press (40-240 ms), then a pause of 60 ms to 2 s
+        btn = 4 if btn == 0 else 0
+        left = int(rng.integers(2, 13)) if btn == 4 else int(rng.choice([3, 4, 5, 8, 12, 30, 100]))
+        race += btn == 4 and k - off_at < 7
+      left -= 1
+      brake = rng.random() < 0.5 if brake else rng.random() < 0.01
+      for name, vals in (("WHL_SPD11", {"WHL_SPD_FL": 15., "WHL_SPD_RR": 15., "WHL_SPD_AliveCounter_LSB": k % 4, "WHL_SPD_AliveCounter_MSB": (k % 16) >> 2}),
+                         ("TCS13", {"DriverOverride": 2 if brake else 0, "AliveCounterTCS": k % 8}), ("EMS16", {"AliveCounter": k % 4})):
+        addr, dat, bus = spk.make_can_msg(name, 0, vals)
+        assert safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+      addr, dat, bus = _pedal_crc(ppk.make_can_msg(gi.REMAPPED_IDS.sensor_msg, 0, {"PEDAL_COUNTER": k & 0xF}))
+      assert safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+      safety.safety_rx_hook(spk.make_can_msg_safety("CLU11", 0, {"CF_Clu_CruiseSwState": btn, "CF_Clu_AliveCnt1": k % 16}))
+      was_engaged = car.engaged
+      rets = car.step(btn=btn, brake=brake)
+      if any(r.buttonEnable for r in rets) and not was_engaged and not brake:
+        car.engaged = True
+        engages += 1
+      if brake or any(str(b.type) == "cancel" and b.pressed for r in rets for b in r.buttonEvents):
+        car.engaged = False
+      trace.append((k, btn, brake, was_engaged, car.engaged, safety.get_controls_allowed(), k - off_at))
+      assert safety.get_controls_allowed() or not car.engaged, "\n".join(str(t) for t in trace[-30:])
+    assert engages > 50 and self_off > 30 and race > 10, (engages, self_off, race)
+
+
+class TestPressAfterSelfDisengage:
+  """the tracker's half of 0096: a press right after openpilot switched itself off does nothing, any other press is what it was"""
+  NO, PRESS = [pr.NO_BUTTON], [pr.PAUSE_BUTTON]
+
+  @staticmethod
+  def _run(tracker, frames, samples, engaged=False, brake=False, main=False):
+    """`frames` 100 Hz frames with a CLU11 sample on every other one; the event types"""
+    out = []
+    for i in range(frames):
+      out += [str(e.type) for e in tracker.update(samples if i % 2 == 0 else [], engaged, brake, False, main) if e.pressed]
+    return out
+
+  def _press(self, tracker, **kw):
+    return self._run(tracker, 8, self.PRESS, **kw) + self._run(tracker, 8, self.NO, **kw)
+
+  def test_constants(self):
+    lag_us = _c_define(HYUNDAI_COMMON_H, "HYUNDAI_PAUSE_HEARTBEAT_LAG_US")
+    assert pr.SHARED_CUT_FRAMES * DT_CTRL * 1e6 == pytest.approx(lag_us)
+    assert pr.HEARTBEAT_LAG_FRAMES * DT_CTRL * 1e6 < lag_us     # so a disengagement the panda saw never has to wait
+
+  def test_first_press_ever_resumes(self):
+    assert self._press(pr.PauseResumeTracker()) == ["resumeCruise"]
+
+  @pytest.mark.parametrize("wait", [1, 2, 6, 10, 13, 14, 15, 16, 30])
+  def test_press_after_openpilot_switched_itself_off(self, wait):
+    t = pr.PauseResumeTracker()
+    assert self._run(t, 200, self.NO, engaged=True) == []
+    assert self._run(t, wait, self.NO) == []                  # `wait` frames disengaged, then the press
+    assert self._press(t) == (["resumeCruise"] if wait + 1 >= pr.HEARTBEAT_LAG_FRAMES else [])
+    if wait + 1 >= pr.HEARTBEAT_LAG_FRAMES:
+      assert self._press(t) == [], "a press right after the resume grant, with no engaged heartbeat yet, waits"
+    assert self._press(t) == ["resumeCruise"], "a later press resumes"
+
+  @pytest.mark.parametrize("wait", [1, 6, 14, 30])
+  def test_press_right_after_a_brake_tap_or_main(self, wait):
+    for cut in ("brake", "main"):
+      t = pr.PauseResumeTracker()
+      self._run(t, 200, self.NO, engaged=True)
+      self._run(t, 2, self.NO, engaged=True, **{cut: True})   # openpilot follows two frames later
+      self._run(t, 1, self.NO, **{cut: True})
+      self._run(t, wait, self.NO)
+      assert self._press(t) == ["resumeCruise"], (cut, wait)
+
+  @pytest.mark.parametrize("gap", [6, 8, 12, 20, 60])
+  def test_quick_off_on_double_press(self, gap):
+    t = pr.PauseResumeTracker()
+    self._run(t, 200, self.NO, engaged=True)
+    assert self._run(t, 2, self.PRESS, engaged=True) == ["cancel"]
+    self._run(t, 2, self.PRESS)
+    self._run(t, gap, self.NO)
+    assert self._press(t) == ["resumeCruise"]
+
+  def test_old_brake_tap_is_no_excuse(self):
+    # the brake 0.5 s before, openpilot engaged again since, then off by itself: the panda knows nothing of that
+    t = pr.PauseResumeTracker()
+    self._run(t, 10, self.NO, brake=True)
+    self._run(t, 50, self.NO, engaged=True)
+    self._run(t, 4, self.NO)
+    assert self._press(t) == []
+
+  def test_engaged_a_moment_ago_then_off_by_itself(self):
+    # the resume press itself is no "cut the panda saw": it granted
+    t = pr.PauseResumeTracker()
+    self._run(t, 50, self.NO)
+    assert self._press(t) == ["resumeCruise"]
+    self._run(t, 4, self.NO, engaged=True)
+    self._run(t, 4, self.NO)
+    assert self._press(t) == []
 
 
 def _hyundai_checksum(msg):

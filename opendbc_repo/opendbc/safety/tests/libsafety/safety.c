@@ -499,16 +499,6 @@ uint32_t get_hyundai_fca11_cam_quiet(void){
   return safety.hyundai_fca11_long_cam_quiet;
 }
 
-// sunnypilot fork (0068): set_safety_hooks keeps the MADS state now (the car's B6 semantics), so a test's fresh state
-// clears all of it here: every MADSState byte and lateral (then mads_set_system_state below, as before)
-static void init_tests_mads_state(void) {
-  uint8_t *mads = (uint8_t *)&safety.m_mads_state;
-  for (uint32_t i = 0U; i < sizeof(MADSState); i++) {
-    mads[i] = 0U;
-  }
-  safety.controls_allowed_lateral = false;
-}
-
 void init_tests(void){
   SAFETY_SET(safety_mode_cnt, 2U);  // avoid ignoring relay_malfunction logic
   safety_alternative_experience(0);
@@ -527,7 +517,6 @@ void init_tests(void){
   safety_redundancy_fault = false;
 
   // reset MADS state to prevent leaking between tests
-  SAFETY_RUN(init_tests_mads_state());
   SAFETY_RUN(mads_set_system_state(false, false, false));
   SAFETY_SET(mads_button_press, MADS_BUTTON_UNAVAILABLE);
   safety_heartbeat_mads(false);

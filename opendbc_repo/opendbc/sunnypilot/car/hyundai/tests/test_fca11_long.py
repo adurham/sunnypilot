@@ -2085,9 +2085,8 @@ class TestNoStopHoldBits(unittest.TestCase):
   ours any more, because there is no longer a field, a param, a gate or a code path that can write them. Every frame
   the law sends carries exactly the camera's value (the camera is idle -> 0), across a full stop-and-hold.
   FORK.md row 143 is the reasoning (the TCU releases the clutch on the driver's pedal
-  brake, not on 0x38D, and the FCA11 decel hold alone holds the car for 103.1 s). The PANDA window is untouched and
-  is still pinned in opendbc/safety/tests/test_hyundai.py - a frame carrying the pair is accepted there even though
-  this host can no longer build one."""
+  brake, not on 0x38D, and the FCA11 decel hold alone holds the car for 103.1 s). The panda's window for the pair is
+  gone as well (0093): opendbc/safety/tests/test_hyundai.py pins that a frame carrying it is refused in every state."""
 
   CAM = _real_camera_frame(alive=3)
 

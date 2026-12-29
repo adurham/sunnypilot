@@ -24,7 +24,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import Lon
 from openpilot.sunnypilot.fork.stop_commit import StopCommit
 from openpilot.sunnypilot.fork.no_close import NoCloseCap
 from openpilot.sunnypilot.fork.min_gap_floor import MinGapFloor
-from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold, finite_or_none, LAUNCH_CONFIRM_FRAMES
+from openpilot.sunnypilot.fork.standstill_launch import finite_or_none, LAUNCH_CONFIRM_FRAMES
 from openpilot.sunnypilot.fork.launch_style import LaunchStyle, LaunchInputs, nearest_lead_d, plan_speed_at, PLAN_T4, \
   EXIT_REASONS, IDLE as LS_IDLE
 from openpilot.sunnypilot.fork.lead_forecast import lead_forecast_enabled
@@ -184,11 +184,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # only while the car layer runs the continuous FCA11 law its zero-pedal / zero-brake hold is defined on. The
     # constructor never raises.
     self.min_gap_floor = MinGapFloor(cp_sp=CP_SP)
-    # fork (lane C, route 194 #8): a held standstill releases only on a sustained go (fork/standstill_launch.py)
-    self.standstill_launch = StandstillBlinkerHold()  # fork (lane G1): + the blinker hold (output filter, see the file)
-    # fork (lane launch-style, 2026-12-21): the owner's no-lead take-off as a floor on the e2e candidate after a released
-    # held stop (fork/launch_style.py; FILE switch /data/launch_style_on, read once here, default OFF). OFF: no message
-    # field is read for it and the e2e candidate is passed through as the same object.
+    # fork (lane launch-style, 2026-12-21): the personality's take-off as a floor on the e2e candidate after a released held stop
+    # (fork/launch_style.py get_launch_curve, like upstream's get_accel_boost: standard has the owner's, the others upstream's launch)
     self.launch_style = LaunchStyle()
     self._ls_err_logged = False
     self._ls_fill_err_logged = False
@@ -395,7 +392,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
     # fork (lane launch-style, 2026-12-21): the launch floor on the e2e candidate - after the far-lead gate, the turn limit
     # and AccelBoost, BEFORE the stop commitment, the min() and NoClose (so the MPC, a stop commitment and the cap still
-    # bind). OFF (no /data/launch_style_on at plannerd start): not evaluated, no message field read, same object.
+    # bind). An error switches it off for the drive: then not evaluated, no message field read, same object.
     if self.launch_style.enabled:
       output_a_target_e2e = self._launch_style_floor(sm, output_a_target_e2e, v_ego, steer_angle_without_offset,
                                                      output_a_target_mpc, self.a_cruise, not reset_state)
@@ -435,43 +432,29 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # latches the floor off for the drive. (v1 evaluated sm['radarState'].modelProb - not a RadarState field - here on
     # EVERY frame, param OFF included, which raises AttributeError on the first planner frame.)
     output_a_target = self.min_gap_floor.apply(sm, output_a_target, v_ego, not reset_state)
-    # sync (7875c7bb3a): the stop the candidates ask for stays LOCAL until the hold below has decided. Upstream made
-    # self.output_should_stop a property whose setter is a stateful 0.1 s release debounce (#2178, StopHold), written once a
-    # frame. This planner wrote it twice a frame and read it in between: through that setter the hold would be handed its own
-    # held stop back on every frame, and a held car would never launch.
     should_stop_ask = any(should_stop for _, _, should_stop in candidates)
-    # fork (lane C): a model shouldStop flicker must not release a held standstill (route 194 #8). Hold-only: never adds a
-    # go, never raises the ask; a moving car and a reset planner pass through unchanged. fork (stop-creep, 2026-11-29): the
-    # same hold also arms while the stop is published at v < 0.30 m/s BEFORE carState.standstill comes on (the roll-in),
-    # where the same flicker released the brake on the owner's drive (fork/standstill_launch.py, "Roll-in extension"); the
-    # model's planned travel is the intent test that lets a real launch through on its second frame.
-    # fork (lane G1, 2026-12-04, c9 mark #3): ...and while a turn blinker is on a held standstill is not released at all until
-    # gas / resume / blinker off (fork/standstill_launch.py "Blinker hold"; ON unless /data/blinker_hold_off exists).
+    # upstream's StopHold with the fork's release rules (fork/standstill_launch.py; #2178's 0.1 s alone gives a held stop up on a
+    # flicker of the model's flag): a held or rolling-in stop is released only on a sustained go, and with a turn blinker on not at
+    # all until gas / resume / blinker off. Hold-only: never adds a go, never raises the ask; a moving car and a reset planner pass
+    # through unchanged. The hold is stepped with the CANDIDATES' stop, once a frame: handed its own answer back (output_should_stop
+    # read, then written through its setter) it would never launch (tests/test_sync_seams.py).
     # driver_go is only computed with a blinker on (short-circuit): no extra work on any other frame.
     _cs = sm['carState']
     _blinker = bool(_cs.leftBlinker or _cs.rightBlinker)
     _gas = _blinker and bool(_cs.gasPressed)
     _driver_go = _gas or (_blinker and any(be.pressed and str(be.type) in DRIVER_GO_BUTTONS for be in _cs.buttonEvents))
-    self.standstill_launch.in_blinker = _blinker      # read by StandstillBlinkerHold.update (attributes: the update()
-    self.standstill_launch.in_driver_go = _driver_go  # call below keeps the shipped 6 positional args). gas / brake: the
-    self.standstill_launch.in_gas = _gas              # go-ahead survives the reset its own gas press causes, a brake
-    self.standstill_launch.in_brake = _blinker and bool(_cs.brakePressed)  # takes it back (sign-off 8 SF2)
-    # fork (lane launch-style): the debounce's state before this frame; (lane fault2) a stop the filter below held past the
-    # debounce was held too, so its release can arm the launch floor like the debounce's own (always False with the switch OFF)
-    _ls_held_before = self.standstill_launch.held or self.nolead_stop_hold.holding
-    held_stop, output_a_target = self.standstill_launch.update(should_stop_ask, output_a_target,
-                                                               sm['carState'].standstill, not reset_state,
-                                                               finite_or_none(v_ego),
-                                                               model_plan_travel(sm['modelV2'].position.x))
-    # fork (lane fault2): the no-lead stop hold, an output filter behind both holds above: it only ever turns a published go into the
+    # fork (lane launch-style): the hold's state before this frame; (lane fault2) a stop the filter below held past the
+    # hold was held too, so its release can arm the launch floor like the hold's own (always False with the switch OFF)
+    _ls_held_before = self.stop_hold.held or self.nolead_stop_hold.holding
+    self.stop_hold.update(should_stop_ask, _cs.standstill, not reset_state, finite_or_none(v_ego),
+                          model_plan_travel(sm['modelV2'].position.x), blinker=_blinker, driver_go=_driver_go, gas=_gas,
+                          brake=_blinker and bool(_cs.brakePressed))
+    output_a_target = self.stop_hold.ask(output_a_target)
+    # fork (lane fault2): the no-lead stop hold, an output filter behind the hold above: it only ever turns a published go into the
     # same hold. OFF (no /data/nolead_stop_hold_on at plannerd start): not evaluated, no message field read, same objects.
     if self.nolead_stop_hold.enabled:
-      held_stop, output_a_target = self._nolead_stop_hold_step(sm, should_stop_ask, held_stop, output_a_target, v_ego, not reset_state)
-    # published as the hold decided it, PAST upstream's StopHold and not through it. All three candidates can only ask for a stop
-    # below 0.3 m/s (drive_helpers.should_stop, the model's own flag), and there this hold already confirms a release for
-    # longer (10 / 16 frames against 2). Behind it, StopHold would only publish every confirmed launch one frame (50 ms) later, and
-    # launch style would never see the release frame it arms on.
-    self.stop_hold.should_stop = held_stop
+      self.stop_hold.should_stop, output_a_target = self._nolead_stop_hold_step(sm, should_stop_ask, self.stop_hold.should_stop,
+                                                                                output_a_target, v_ego, not reset_state)
     # fork (lane launch-style): arm on the debounce's release of a held stop, or abort on what the stages after the floor
     # did this frame (a published stop, NoClose capping, the stop commitment deepening). Never changes this frame's ask.
     if self.launch_style.enabled:
@@ -517,7 +500,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       return self.nolead_stop_hold.update(bool(stop_ask), out_stop, out_a, bool(active), finite_or_none(v_ego),
                                           finite_or_none(md.action.desiredAcceleration), model_plan_travel(md.position.x),
                                           nearest_lead_d(rs.leadOne, rs.leadTwo), bool(cs.gasPressed), bool(cs.brakePressed),
-                                          bool(self.standstill_launch.go_consent))
+                                          bool(self.stop_hold.go_consent))
     except Exception as e:
       self.nolead_stop_hold.fail()
       try:
@@ -528,8 +511,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       return out_stop, out_a
 
   def _launch_style_floor(self, sm, e2e, v_ego, steer_deg, mpc, cruise, active):
-    """fork (lane launch-style): read this frame's inputs and step the latch's floor (fork/launch_style.py). Called only
-    with the feature ON. Any exception passes the e2e candidate through unmodified and turns the feature OFF for the drive."""
+    """fork (lane launch-style): read this frame's inputs and step the latch's floor (fork/launch_style.py). Any exception
+    passes the e2e candidate through unmodified and turns the feature OFF for the drive."""
     ls = self.launch_style
     prev = ls.state
     try:
@@ -569,7 +552,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     ls = self.launch_style
     prev = ls.state
     try:
-      sl = self.standstill_launch
+      sl = self.stop_hold
       release = bool(held_before and not self.output_should_stop and not sl.holding and not sl.run_rollin
                      and sl.go_frames >= LAUNCH_CONFIRM_FRAMES and standstill)
       if not active:

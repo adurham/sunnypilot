@@ -2,6 +2,9 @@
 Tests for fork/setspeed_ease.py (personality-dependent set-speed easing). Every rule in the module docstring has a test
 here
 car-features/setspeed-ease-mutation.py mutates each rule and checks this file fails.
+
+The easing runs on sunnypilot's Custom ACC Speed Increments (row 225): TestSetting pins that; the classes that go through ``update`` or
+the planner put the owner's car's setting in the store first (EasedTestCase).
 """
 import inspect
 from unittest import mock
@@ -16,6 +19,7 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib import longitudinal_planner as upstream_lp
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.fork import setspeed_ease as se
 from openpilot.sunnypilot.fork import scc as fscc
 from openpilot.cereal import custom
@@ -25,6 +29,19 @@ P = log.LongitudinalPersonality
 VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
 PERSONALITIES = (P.relaxed, P.standard, P.aggressive)
 MPH = 0.44704
+
+
+def set_increments(on, short, params=None):
+  params = params or Params()
+  params.put_bool("CustomAccIncrementsEnabled", on, block=True)
+  params.put("CustomAccShortPressIncrement", short, block=True)
+
+
+class EasedTestCase(OpenpilotTestCase):
+  """the owner's car: Custom ACC Speed Increments on, 5 mph per short press"""
+
+  def setUp(self):
+    set_increments(True, 5)
 
 
 def capnp_personality(p):
@@ -731,7 +748,105 @@ def make_planner(init_v=20.):
   return upstream_lp.LongitudinalPlanner(CP, CP_SP, init_v=init_v, init_a=0.)
 
 
-class TestUpstreamHooks(OpenpilotTestCase):
+class TestSetting(OpenpilotTestCase):
+  """sunnypilot's CustomAccIncrementsEnabled / CustomAccShortPressIncrement are the only switch (row 225)"""
+  N_REREAD = int(round(PARAMS_UPDATE_PERIOD / DT_MDL))
+
+  def test_on_while_a_press_is_a_step(self):
+    self.assertFalse(se.SetSpeedEase().enabled)                                # upstream's defaults: off, one unit per press
+    for on, short, eased in ((True, 5, True), (True, 2, True), (True, 10, True), (True, 1, False), (False, 5, False), (False, 1, False)):
+      set_increments(on, short)
+      self.assertIs(se.SetSpeedEase().enabled, eased, (on, short))
+
+  def test_no_other_param_is_read(self):
+    asked = []
+
+    class Store:
+      def get_bool(self, key):
+        asked.append(key)
+        return True
+
+      def get(self, key, return_default=False):
+        asked.append(key)
+        return 5
+    with mock.patch.object(se, 'Params', Store):
+      e = se.SetSpeedEase()
+      for _ in range(3 * self.N_REREAD):
+        e.update(planner_sm(20., 108.), 30., True, False, 0., 30.)
+    self.assertEqual(set(asked), {"CustomAccIncrementsEnabled", "CustomAccShortPressIncrement"})
+    self.assertEqual(len(asked), 2 * (1 + 3))                                  # at build and every PARAMS_UPDATE_PERIOD
+
+  def test_one_unit_presses_are_upstreams_response(self):
+    # every frame of a drive full of presses, curve targets, launches and overrides: the target itself, not a recomputed one
+    set_increments(True, 1)
+    e = se.SetSpeedEase()
+    rng = np.random.default_rng(225)
+    v, v_set = 20., 20.
+    for _ in range(4000):
+      v_set += rng.choice([-1., 0., 0., 0., 1.]) * 5 * MPH if rng.random() < 0.05 else 0.
+      v_set = float(np.clip(v_set, 0., 38.))
+      v = float(np.clip(v + rng.uniform(-0.1, 0.1), 0., 38.))
+      target = v_set if rng.random() < 0.8 else float(rng.uniform(0., v_set + 1e-9))
+      sm = planner_sm(v, v_set * 3.6, override=bool(rng.random() < 0.02))
+      override = bool(sm['carControl'].cruiseControl.override)
+      self.assertIs(e.update(sm, target, True, override, float(rng.uniform(-1., 1.)), v_set, False), target)
+      self.assertIsNone(e._down_target)
+      self.assertFalse(e.ramping)
+
+  def test_the_merge_gate_does_not_depend_on_it(self):
+    # fork/scc.py uses the gate's result (the SCC-V exclusion): same answer, state and hold with the easing on and off
+    gates = []
+    for on in (True, False):
+      set_increments(on, 5)
+      e, rng, out, v = se.SetSpeedEase(), np.random.default_rng(7), [], 12.
+      self.assertIs(e.enabled, on)
+      for _ in range(3000):
+        v = float(np.clip(v + rng.uniform(-0.4, 0.4), 0., 34.))
+        sm = planner_sm(v, 120., car_limit=float(rng.choice([0., 45., 70., 70., 70.])) * MPH,
+                        lcs=LongCtrlState.off if rng.random() < 0.005 else LongCtrlState.pid)
+        merging = e.merge_state(sm, 33., v)
+        e.update(sm, 33., True, False, 0., 33., merging)
+        out.append((merging, e.merge_gate.merging, e.merge_gate._no_ref_t))
+      gates.append(out)
+    differ = [i for i, (a, b) in enumerate(zip(*gates, strict=True)) if a != b]      # not assertEqual: its diff of two such lists takes minutes
+    self.assertEqual(differ[:3], [])
+    self.assertEqual({m for m, _, _ in gates[0]}, {True, False})
+
+  def test_a_change_takes_effect_at_the_next_read_and_starts_from_the_cars_speed(self):
+    set_increments(True, 1)
+    e, sm = se.SetSpeedEase(), planner_sm(20., 108.)
+    out = [e.update(sm, 30., True, False, 0.5, 30., False) for _ in range(self.N_REREAD - 5)]
+    self.assertEqual(out, [30.] * len(out))
+    set_increments(True, 5)                                                     # one step per press now: eased from here
+    out = [e.update(sm, 30., True, False, 0.5, 30., False) for _ in range(20)]
+    self.assertEqual(out[:5], [30.] * 5)
+    self.assertAlmostEqual(out[5], 20. + se.get_rate(P.standard, 20.) * DT_MDL, places=6)
+    self.assertEqual(out[5:], sorted(out[5:]))
+    set_increments(True, 1)                                                     # and back: upstream's, at the next read
+    out = [e.update(sm, 30., True, False, 0.5, 30., False) for _ in range(self.N_REREAD)]
+    self.assertEqual(out[-1], 30.)
+    self.assertLess(out[0], 30.)
+
+  def test_through_the_planner_one_unit_presses_are_the_unhooked_planner(self):
+    # +10 mph, then -5 mph, through the real planner: with one-unit presses it is the planner with the hook taken out, on every frame
+    v = 45 * MPH
+    seq = [(45, 5), (55, 60), (50, 60), (45, 40)]
+    got = {}
+    for name, short in (("eased", 5), ("one unit", 1), ("hook out", 5)):
+      set_increments(True, short)
+      planner = make_planner(init_v=v)
+      if name == "hook out":
+        planner.setspeed_ease.update = lambda sm, v_target, *a: v_target
+      got[name] = []
+      for mph, n in seq:
+        for _ in range(n):
+          planner.update(planner_sm(v, mph * 1.609344))
+          got[name].append((planner.a_cruise, planner.output_a_target))
+    self.assertEqual(got["one unit"], got["hook out"])
+    self.assertNotEqual(got["one unit"], got["eased"])
+
+
+class TestUpstreamHooks(EasedTestCase):
   """The fork hooks these upstream members; a rename / signature change upstream must fail here."""
 
   def test_pinned_signatures(self):

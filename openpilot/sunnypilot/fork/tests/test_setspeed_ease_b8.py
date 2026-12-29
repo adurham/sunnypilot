@@ -15,6 +15,7 @@ import numpy as np
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib import longitudinal_planner as upstream_lp
@@ -27,6 +28,14 @@ P = log.LongitudinalPersonality
 PERSONALITIES = (P.relaxed, P.standard, P.aggressive)
 MPH = 0.44704
 KPH = 1.609344  # kph per mph
+
+
+class EasedTestCase(OpenpilotTestCase):
+  """the owner's car, on which the easing runs (row 225): Custom ACC Speed Increments on, 5 mph per short press"""
+
+  def setUp(self):
+    Params().put_bool("CustomAccIncrementsEnabled", True, block=True)
+    Params().put("CustomAccShortPressIncrement", 5, block=True)
 
 
 def law_request(v_cruise, v_law):
@@ -199,7 +208,7 @@ class TestLawReferenceSpeed(OpenpilotTestCase):
     self.assertGreater(min(n_coast, n_up, n_pass), 100)
 
 
-class TestOnePressThroughPlanner(OpenpilotTestCase):
+class TestOnePressThroughPlanner(EasedTestCase):
   """the owner's one 5 mph DOWN press through the REAL planner, with the plan's speed off the car's by delta"""
 
   def test_one_press_coasts_at_exactly_zero(self):
@@ -248,7 +257,7 @@ class TestOnePressThroughPlanner(OpenpilotTestCase):
       self.assertAlmostEqual(eased.a_cruise, float(upstream_lp.A_CRUISE_MIN), places=6)  # a real decel, as upstream
 
 
-class TestLeashThroughPlanner(OpenpilotTestCase):
+class TestLeashThroughPlanner(EasedTestCase):
   """the UP leash through the REAL planner: never above B6's bound rate(vEgo) * bump scale * LEASH_S"""
 
   def _run_up(self, v, set_from_kph, set_to_kph, delta, n=80, personality=P.standard):
@@ -309,7 +318,7 @@ class TestLeashThroughPlanner(OpenpilotTestCase):
     self.assertTrue(seen_window and seen_after)
 
 
-class TestUntouchedOutsideWindows(OpenpilotTestCase):
+class TestUntouchedOutsideWindows(EasedTestCase):
   """no recent press => the planner is the B8 planner bit for bit (set speed hold, above it, inactive, override, launch, merge)"""
 
   def _pair(self, seq, init_v):
@@ -344,7 +353,7 @@ class TestUntouchedOutsideWindows(OpenpilotTestCase):
     self._pair(seq, 20.)
 
 
-class TestWindowBoundaries(OpenpilotTestCase):
+class TestWindowBoundaries(EasedTestCase):
   def test_coast_window_edges(self):
     # set 60 -> 55 mph, the car coasts down through 55: the window opens on the press frame and closes the frame the car
     # reaches the latched target; outside it the law gets the target itself
@@ -377,7 +386,7 @@ class TestWindowBoundaries(OpenpilotTestCase):
     self.assertTrue(all(states[:first_off]) and not any(states[first_off:]))
 
 
-class TestHazardDuringTheCoast(OpenpilotTestCase):
+class TestHazardDuringTheCoast(EasedTestCase):
   """2026-12-29 (review finding H2), closed loop through the REAL planner: 70 mph, one DOWN press, and 0.5 s later something
   needs the car slower. The coast used to hold the cruise request at 0 until the car had reached the pressed speed by itself:
   first ask <= -0.5 after 7.65 s instead of 0.65 s, and never on a descent the car does not slow on at zero pedal."""
@@ -453,7 +462,7 @@ def leash_bound(planner, personality, v):
   return se.get_rate(personality, v) * se.bump_rate_scale(e._bump) * se.LEASH_S
 
 
-class TestS5TReferenceCases(OpenpilotTestCase):
+class TestS5TReferenceCases(EasedTestCase):
   """Lane S5T's extra reference cases (PM note 2026-12-08 02:40; s5t/out/t3_setspeed_{b6,c2}.txt, re-measured by lane S1D on one
   harness): with the planner built at the car's speed, B6's eased cruise candidate sits ON its leash bound after a held UP press
   and is 0.0 while the car outruns the ramp; S1B (the request taken from x) asked less in the first (0.31 / 0.155 / 0.31 /

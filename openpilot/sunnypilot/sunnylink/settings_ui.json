@@ -733,6 +733,7 @@
                   "key": "CustomAccShortPressIncrement",
                   "widget": "option",
                   "title": "Short Press Increment",
+                  "description": "Above 1, the car eases into the set speed: it speeds up to it gently, and coasts instead of braking when you lower it by up to 5 mph (8 km/h). At 1, it reacts right away.",
                   "min": 1,
                   "max": 10,
                   "step": 1,
