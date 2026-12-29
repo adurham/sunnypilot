@@ -943,7 +943,12 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     }
     // 0053: while the CAMERA is braking, openpilot may not throttle against it: a non-zero GAS_COMMAND is refused (a
     // zero / clear frame is always accepted, so the pedal stream and its fault-clear path keep flowing).
-    if (safety_setup.hyundai_fca11_long && safety.hyundai_fca11_long_cam_brake && ((gas_a != 0U) || (gas_b != 0U))) {
+    // 0084 (review H1): the same while a latch holds OUR brakes off: the driver cut (brake, or the lever is or was out
+    // of D: until the next grant) and the pedal-fault cut (until the next init). No throttle without brakes. The car
+    // layer commands zero there by itself (0083); this is the backstop. A clean grant clears the driver cut in the same
+    // rx call, so an engagement never waits for it.
+    if (safety_setup.hyundai_fca11_long && ((gas_a != 0U) || (gas_b != 0U)) &&
+        (safety.hyundai_fca11_long_cam_brake || safety.hyundai_fca11_long_driver_cut || safety.hyundai_fca11_long_cut)) {
       tx = false;
     }
   }

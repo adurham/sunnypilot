@@ -3152,6 +3152,75 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
     self.safety.set_timer(1000000 + HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US + 1)
     self.assertTrue(self._tx(self._interceptor_gas_cmd(GAS_ON)))
 
+  # *** 0084: no throttle while a latch holds the brakes off ***
+
+  def _after_a_clean_grant(self):
+    """The inherited pedal tests set controls_allowed by hand, without a frame: no grant the panda has seen, so its driver
+    cut is still up (it starts set). One clean grant first; then their own controls_allowed sweep is what is tested."""
+    self._open_window()
+    self._engage(False, False)
+
+  def test_gas_interceptor_safety_check(self):
+    self._after_a_clean_grant()
+    super().test_gas_interceptor_safety_check()
+
+  def test_gas_ceiling_matches_openpilot_cap(self):
+    self._after_a_clean_grant()
+    super().test_gas_ceiling_matches_openpilot_cap()
+
+  def test_gas_interceptor_low_byte_only(self):
+    self._after_a_clean_grant()
+    super().test_gas_interceptor_low_byte_only()
+
+  def test_other_dialect_command_blocked(self):
+    self._after_a_clean_grant()
+    super().test_other_dialect_command_blocked()
+
+  def _assert_throttle(self, allowed, msg):
+    self.assertEqual(allowed, self._tx(self._interceptor_gas_cmd(GAS_ON)), msg)
+    self.assertTrue(self._tx(self._interceptor_gas_cmd(0)), f"{msg}: the zero / clear frame always passes")
+
+  def test_no_throttle_while_the_lever_is_or_was_out_of_d(self):
+    for gear in (0, 4, 6, 7, 8, 12):
+      with self.subTest(gear=gear):
+        self._rearm()
+        self._open_window()
+        self._assert_throttle(True, "control: D")
+        self._rx(self._gear_msg(gear))
+        self._assert_throttle(False, "out of D")
+        for _ in range(5):
+          self._feed_inputs()
+        self._assert_throttle(False, "back in D, same engagement: the brakes are still cut")
+        self.assertFalse(self._tx(self._brake_cmd(1)))
+        self.safety.set_timer(1000000 + 2 * HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US)   # that try armed the 0038 window
+        self._engage(False, False)
+        self._feed_inputs()
+        self._engage(True, True)
+        self._rx(self._gear_msg(5))
+        self._assert_throttle(True, "the first frame after the next grant")
+        self.assertTrue(self._tx(self._brake_cmd(1)))
+
+  def test_no_throttle_after_a_pedal_fault_until_the_next_init(self):
+    self._rearm()
+    self._open_window()
+    self._rx(self._interceptor_user_gas(0, state=3))
+    self._engage(False, False)
+    self._feed_inputs()
+    self._open_window()
+    self._assert_throttle(False, "a new grant does not clear the pedal-fault cut")
+    self._rearm()
+    self._open_window()
+    self._assert_throttle(True, "a new init does")
+
+  def test_the_first_grant_of_an_arm_has_its_throttle_at_once(self):
+    self.safety.set_current_safety_param_sp(self._pedal_sp())
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
+    self._feed_inputs()
+    self._engage(True, True)
+    self._assert_throttle(False, "no frame since the grant yet")
+    self._rx(self._user_gas_msg(0))                                  # any clean frame
+    self._assert_throttle(True, "one clean frame later")
+
   def test_throttle_not_stripped_by_a_passive_frame(self):
     """0038: only an ACTUATING mirror frame (non-zero brake fields) arms the throttle strip; a passive close frame
     must not, so ordinary throttle passes whenever openpilot is not braking."""
