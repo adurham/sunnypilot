@@ -57,7 +57,7 @@ class Stock:
   # the canonical names, which a fork declares in params_keys.h. No model
   # manager upstream: no big-model slot or catalog, so jetlink runs its default
   KEYS = Keys(link='JetlinkLink', offroad='IsOffroad', progress='JetlinkProgress', spec='JetlinkSpec',
-              charge_phone='JetlinkChargePhone', ethernet_drive='JetlinkEthernetDrive')
+              charge_phone='JetlinkChargePhone')
   # comma's chestnut, running and in its ROM (common.hardware.usb's
   # CHESTNUT_USB_IDS + CHESTNUT_ROM_USB_IDS, which CI holds this to): written
   # out, as the owner cannot import that package
@@ -227,21 +227,6 @@ class Stock:
       return True
     self._in_control_error = None
     return bool(result)
-
-  def driver_override(self) -> bool:
-    """Is the driver steering, braking or on the gas, by the carState that
-    in_control() read for this frame? Asked by the bumpless hand-back only on
-    the frames it shapes (joining.BUMPLESS_*). True when it cannot tell (no
-    carState among IN_CONTROL_SERVICES, or not alive and valid); never raises."""
-    try:
-      if self._sm is None or 'carState' not in self.IN_CONTROL_SERVICES:
-        return True
-      if not (self._sm.all_alive(['carState']) and self._sm.all_valid(['carState'])):
-        return True
-      cs = self._sm['carState']
-      return bool(cs.steeringPressed or cs.brakePressed or cs.gasPressed)
-    except Exception:
-      return True
 
   def event(self, name: str, **fields) -> None:
     self.log.event(name, **fields)

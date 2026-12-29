@@ -14,6 +14,7 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.modeld.helpers import chestnut_present
+from openpilot.sunnypilot import jetlink_adapter
 
 # SET ME TO THE EXACT JSON VERSION WE SET IN SUNNYPILOT_MODELS REPO
 REQUIRED_JSON_VERSION = 21
@@ -52,7 +53,8 @@ def is_bundle_version_compatible(bundle: dict) -> bool:
   required to load the model. This function ensures that:
     the bundle MUST match the `REQUIRED_JSON_VERSION` set here in helpers.
   """
-  return bundle.get("minimumSelectorVersion", 0) == REQUIRED_JSON_VERSION
+  # fork (G40): a pick that runs on the phone has no file to load here, so no version of it can be too old
+  return bundle.get("runner") == "jetlink" or bundle.get("minimumSelectorVersion", 0) == REQUIRED_JSON_VERSION
 
 
 def _bundle_artifacts(bundle: custom.ModelManagerSP.ModelBundle) -> list[tuple[str, str]]:
@@ -72,7 +74,7 @@ def _bundle_is_valid_locally(bundle: custom.ModelManagerSP.ModelBundle) -> bool:
 
 
 def _bundle_needs_reset(active_bundle: custom.ModelManagerSP.ModelBundle, available_bundles: list[custom.ModelManagerSP.ModelBundle] | None) -> bool:
-  if active_bundle is None:
+  if active_bundle is None or active_bundle.runner == ModelManager.Runner.jetlink:  # fork (G40): in no catalog, on no disk
     return False
 
   if available_bundles is not None:
@@ -114,6 +116,8 @@ def get_selected_bundle(params: Params | None = None, source: str = "qcom") -> "
 
 def get_active_source(chestnut: bool | None = None, chestnut_active: bool | None = None,
                       chestnut_loading: bool | None = None, offroad: bool | None = None) -> str:
+  if jetlink_adapter.link_on():
+    return "qcom"  # fork (G40): the big model is picked to run on the phone, so this device runs the small one, a chestnut there or not
   if chestnut is None:
     chestnut = chestnut_present()
   state_valid = chestnut_active is not None or chestnut_loading is not None or offroad is not None

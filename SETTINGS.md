@@ -65,7 +65,7 @@ selector with **no row**: it is what refuses to command a pedal the car cannot h
 | `NoCloseOnLead` | "Following and stopping" group switch | same |
 | `StopApproachCommit` | "Following and stopping" group switch | same |
 
-### Upstream settings that carry a fork behaviour (2026-12-29, FORK.md row 225)
+### Upstream settings that carry a fork behaviour (2026-12-29, FORK.md rows 225 and 226)
 
 These have no fork key and no row on the Hyundai page. Each is a setting openpilot or sunnypilot already has; the fork adds what it does on
 this car.
@@ -75,6 +75,7 @@ this car.
 | `LongitudinalPersonality` (the drive mode picks it, `DriveModePersonality`) | standard in NORMAL | the launch: ramp, brake release, take-off curve, pedal ceiling (rows 65, 158, 173, 203). Relaxed and aggressive have the same ramp and release, and upstream's take-off | any other personality or drive mode |
 | `CustomAccIncrementsEnabled` + `CustomAccShortPressIncrement` | on, 5 mph | with a short press above 1 the car eases into the set speed: a gentle climb to it (after a press, an engage or a car ahead leaving), a coast down one step (rows 29, 182) | short press 1, or the increments off |
 | `LaneTurnDesire` + `LaneTurnValue` | on, 20 mph | the turn request waits until the car drives and plans no stop (row 168) | `LaneTurnDesire` off: no turn request at all |
+| Models > Big Model (`ModelManager_ActiveBundleChestnut`) | "On the phone", taken over from `JetlinkLink` = 2 at the first start | that entry: the large model runs on an iPhone on the AUX port, the small one drives until it takes over (rows 148, 226). `JetlinkLink` follows the pick; a value set by hand lasts a second | any other big model, or Default |
 | none: upstream's `StopHold` | always on | a held stop is released on a real launch only, and with a blinker on only on the driver's gas (rows 133, 160, 167) | - |
 
 ### Switch files on `/data`
@@ -88,9 +89,9 @@ A file that is there or not, read at start. No page shows them, `sunnylink` cann
 | `fca11_stop_firmup` | `16` | stop firm-up level (row 210) |
 | `fca11_engage_hold_off` | absent | turns the engage hold floor OFF (row 196) |
 | `lead_forecast_on` | absent | lead forecast (row 180) |
-| `jetlink_bumpless_on`, `jetlink_ethernet_drive_on`, `jetlink_shadow_engaged_on` | absent | Jetlink sub-features (rows 166, 188, 204) |
 | `launch_style_on`, `gas_trim_off` | present | nothing any more; can be deleted |
 | `launch_lag_bypass_on`, `rollin_hold_off`, `blinker_hold_off`, `turn_gate_off` | absent | nothing any more (gone 2026-12-29, row 225) |
+| `jetlink_bumpless_on`, `jetlink_ethernet_drive_on`, `jetlink_shadow_engaged_on` | absent | nothing any more (gone 2026-12-29, row 226) |
 
 ### Migration (nothing silently changes a default)
 

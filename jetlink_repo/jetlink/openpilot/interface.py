@@ -63,13 +63,6 @@ class Keys:
   select: str | None = None
   # API 3's kept pointers, unread since the model index: until the next minor release
   pointers: str | None = None
-  # BOOL: the big model may drive over a USB Ethernet adapter (comma.ethernet).
-  # Off when unset, and without the key: over Ethernet the large model then
-  # runs in shadow, its frames sent and its answers read, and never drives
-  # (joining.JoiningModelState's drive gate). Not read for an adapter with
-  # the ethernet_drive() member (ModelSide), whose answer decides instead.
-  # Last, so a Keys made by position keeps its meaning
-  ethernet_drive: str | None = None
 
 
 @dataclass(frozen=True)
@@ -175,43 +168,6 @@ class ModelSide(WorkerSide, Protocol):
     after it does not reset it. Off without the member, or with anything but
     True. Asked once on modeld's main thread; a raise is off, said."""
 
-  def bumpless_handback(self) -> bool:
-    """Optional (OPTIONAL): should a hand-back be held and faded? True turns
-    on joining.BUMPLESS_*: a lost link inside the small model's reset block
-    republishes the last published action for at most 5 frames while the
-    small model runs on, then the published action fades from the last one
-    to the driving model's over 15 frames (a lower acceleration goes at once),
-    and the warm-up runs 40 frames past the last held one. Off without the
-    member, or with anything but True. Asked once on modeld's main thread."""
-
-  def driver_override(self) -> bool:
-    """Optional (OPTIONAL): is the driver steering, braking or on the gas this
-    frame? On the frame thread, only on the frames a bumpless hand-back
-    shapes; True when it cannot tell, and never raises. Without the member a
-    fade ends on its first frame (stock.Stock has one, off carState)."""
-
-  def ethernet_drive(self) -> bool:
-    """Optional (OPTIONAL): may the large model drive over a phone's cable on
-    a USB Ethernet adapter (comma.ethernet)? True and nothing else is a yes;
-    anything else, or a raise, keeps it in shadow there (joining's drive
-    gate: its frames sent and its answers read, the small model driving).
-    With the member its answer alone decides and Keys.ethernet_drive is not
-    read; without it that param does, off when unset or undeclared. For a
-    fork that switches it without declaring a param (a file, say). Asked on
-    the join thread once per link that is ready, never for a gadget's."""
-
-  def shadow_while_engaged(self) -> bool:
-    """Optional (OPTIONAL): may a large model that runs in shadow over a
-    link (one the drive gate keeps from driving) be swapped in, and back in
-    after a let-go, while openpilot or MADS is in control? True and nothing
-    else is a yes; anything else, or a raise, keeps the shadow waiting for a
-    frame with nothing in control, as without the member. A shadow never
-    publishes and the small model drives every frame, so only its own budgets
-    bound it then (joining.SHADOW_*, and SHADOW_ENGAGED_RETRY between a
-    let-go and a swap back in while something is in control). Asked on the
-    join thread once per link that runs in shadow, never for one that may
-    drive; the answer holds for that link."""
-
   def control_said(self) -> str:
     """Optional (OPTIONAL): what is in control, as a log line says it, e.g.
     'openpilot 0, MADS 1', from the messages in_control() last read. For the
@@ -296,8 +252,7 @@ class FrameWarp(Protocol):
 # the protocols, where a name would be a member itself; a type checker still
 # asks for these, as typing has no optional member
 OPTIONAL: dict[type, tuple[str, ...]] = {
-  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'bumpless_handback', 'driver_override', 'ethernet_drive',
-              'shadow_while_engaged', 'control_said'),
+  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'control_said'),
   SmallModel: ('desire_key', 'numpy_inputs', 'lat_delay', 'PLANPLUS_CONTROL'),
   JoinedModel: ('get_action_from_model', 'constants', 'LAT_SMOOTH_SECONDS', 'LONG_SMOOTH_SECONDS', 'lat_delay'),
 }

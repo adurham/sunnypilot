@@ -175,6 +175,7 @@ struct ModelManagerSP @0xaedffd8f31e7b55d {
     snpe @0;
     tinygrad @1;
     stock @2;
+    jetlink @3;  # fork (G40): the big model runs on the phone or a computer on the link (sunnypilot/jetlink_adapter/pick.py)
   }
 
   struct Override {

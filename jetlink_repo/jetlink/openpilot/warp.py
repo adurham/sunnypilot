@@ -200,14 +200,26 @@ def make_coherent(out) -> None:
   For an adapter's model_warp too. Move a buffer before the first call of
   the JIT that writes it: that call links its address into the JIT, which
   would keep writing the memory this frees."""
-  from tinygrad.device import Device
-  dev = Device[out.device]
-  mem = dev._gpu_alloc(out.nbytes, flags=COHERENT_WRITEBACK)
-  if mem.meta[0].flags & COHERENT_WRITEBACK != COHERENT_WRITEBACK:
-    dev._gpu_free(mem)
-    raise RuntimeError(f"the GPU driver kept back IO-coherent memory (flags {mem.meta[0].flags:#x})")
+  if getattr(out, '_base', None) is not None:
+    # a piece of a larger buffer: tinygrad would drop the new memory and keep
+    # the old, without a word
+    raise RuntimeError("a view of another buffer cannot be made coherent by itself")
+  mem = coherent_memory(out.device, out.nbytes)
   out.deallocate()
   out.allocate(opaque=mem)
+
+
+def coherent_memory(device: str, nbytes: int):
+  """The KGSL memory make_coherent moves a buffer to, for a Buffer's `opaque`.
+  tinygrad allocates it on the device's iface (QCOMDevice._gpu_alloc and
+  _gpu_free until 2026-11, which went with the move)."""
+  from tinygrad.device import Device
+  iface = Device[device].iface
+  mem = iface.alloc(nbytes, flags=COHERENT_WRITEBACK)
+  if mem.meta[0].flags & COHERENT_WRITEBACK != COHERENT_WRITEBACK:
+    iface.free(mem)
+    raise RuntimeError(f"the GPU driver kept back IO-coherent memory (flags {mem.meta[0].flags:#x})")
+  return mem
 
 
 def reset_queues(queues, arrays, prev_desire=None):
@@ -246,8 +258,16 @@ def reset_for_stock(state, prev_desire=None):
   zeroes it: the recurrent state on the GPU (input_queues named by
   state_pairs) and the one packed host buffer (packed_input), and the desire
   edge. `state` is the ModelState, or a modeld_v2 native bundle's adapter,
-  which keeps the same layout."""
-  return reset_queues([state.input_queues[name] for name in state.state_pairs], (state.packed_input,), prev_desire)
+  which keeps the same layout.
+
+  Since openpilot 1.0 (commaai/openpilot#39534) each state trades buffers with
+  its next_ output after every frame, so the one the next frame reads may be
+  either: both are zeroed. Zeroing the one captured here alone left the
+  history in place after an odd number of small-model frames."""
+  outputs = getattr(state, 'outputs', {})
+  queues = [q for name, next_name in state.state_pairs.items() for q in (state.input_queues[name], outputs.get(next_name))
+            if q is not None]
+  return reset_queues(queues, (state.packed_input,), prev_desire)
 
 
 def prepare_reset(model):

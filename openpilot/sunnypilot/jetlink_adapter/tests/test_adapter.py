@@ -102,13 +102,6 @@ class TestTheDevice(unittest.TestCase):
     from openpilot.common.hardware.usb import CHESTNUT_ROM_USB_IDS, CHESTNUT_USB_IDS
     self.assertEqual(Adapter.CHESTNUT_IDS, frozenset(CHESTNUT_USB_IDS + CHESTNUT_ROM_USB_IDS))
 
-  def test_a_cable_is_a_chestnut_guess_only_while_jetlink_is_off(self):
-    with mock.patch.object(jetlink_adapter, 'link_on', return_value=False):
-      self.assertTrue(jetlink_adapter.chestnut_cable(True))
-      self.assertFalse(jetlink_adapter.chestnut_cable(False))
-    with mock.patch.object(jetlink_adapter, 'link_on', return_value=True):
-      self.assertFalse(jetlink_adapter.chestnut_cable(True))   # a Jetson or an iPhone on the port, not a chestnut
-
   def test_blendful_rides_on_the_stock_action(self):
     stock_calls = []
 

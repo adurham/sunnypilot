@@ -31,7 +31,7 @@ from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
-from openpilot.common.hardware.usb import cable_connected
+from openpilot.common.hardware.usb import cable_connected, usb_host_connected
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
@@ -291,8 +291,10 @@ def main(demo=False):
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
-  # a Jetson or an iPhone on the USB-C port looks like a chestnut to cable_connected(): the cable counts only while Jetlink is off
-  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and (chestnut_present() or jetlink_adapter.chestnut_cable(cable_connected()))
+  # fork: the Big Model pick says what is on the cable, so with the phone picked it is no chestnut, and neither is a cable that
+  # something else has enumerated on, or one with a USB host on it (stock modeld's guard, and the UI's)
+  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and \
+    jetlink_adapter.chestnut_fitted(chestnut_present(), cable_connected() and not usb_host_connected())
   jetlink_adapter.prepare(CHESTNUT)  # before going realtime: the GPU thread it starts would inherit SCHED_FIFO 54 on core 7
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice

@@ -10,11 +10,12 @@ import raylib_nb as rl
 
 from openpilot.cereal import custom
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog, BigDialog
+from openpilot.sunnypilot.jetlink_adapter import pick as jetlink_pick
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl
 from openpilot.selfdrive.ui.ui_state import ui_state, device
 from openpilot.selfdrive.ui.sunnypilot.model_info import (active_source, big_model_state, bundles_for_source, carrying_model,
-                                                           default_model_name, model_cache_size_mb, model_info, queued_name,
+                                                           default_model_name, model_cache_size_mb, model_info, pick_link, queued_name,
                                                            refresh_in_progress, refresh_model_list)
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.multilang import tr
@@ -146,7 +147,7 @@ class ModelsLayoutMici(NavScroller):
     favorites = set(favs.split(';')) if favs else set()
 
     bundles = bundles_for_source(source)
-    if not bundles:
+    if not bundles and source != "chestnut":  # fork (G40): the phone needs no model list
       gui_app.push_widget(BigDialog(title=tr("No models available"),
                                     description=tr("No models are available for this hardware yet. Connect to the internet and refresh the model list.")))
       return
@@ -156,6 +157,10 @@ class ModelsLayoutMici(NavScroller):
     default_btn = BigButton(default_model_name(source).lower())
     default_btn.set_click_callback(lambda s=source: self._select_default(s))
     folder_buttons.append(default_btn)
+    if source == "chestnut":  # fork (G40): the phone is one more big model to pick
+      phone_btn = BigButton(jetlink_pick.NAMES[jetlink_pick.PHONE].lower())
+      phone_btn.set_click_callback(self._select_phone)
+      folder_buttons.append(phone_btn)
 
     for folder in sorted(folders.keys(), key=lambda f: max((bundle.index for bundle in folders[f]), default=-1), reverse=True):
       btn = BigButton(folder.lower())
@@ -176,6 +181,11 @@ class ModelsLayoutMici(NavScroller):
 
   def _select_default(self, source):
     ui_state.params.remove(ACTIVE_BUNDLE_KEYS[source])
+    jetlink_pick.follow(ui_state.params)
+    self._pop_to_main()
+
+  def _select_phone(self):
+    pick_link(jetlink_pick.PHONE)
     self._pop_to_main()
 
   def _confirm_clear_cache(self):

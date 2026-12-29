@@ -1,57 +1,65 @@
 # Jetlink on this fork
 
-Runs the comma large driving model on an iPhone (or Mac/Jetson) over the comma's AUX USB-C port, with the small
-model as the always-on fallback. Phase 1 wiring: manager (`jetlinkd` owner), modeld + modeld_v2 (join/attach),
-selfdrived (swap events), hardwared (power-off + alert). No UI and no model-manager integration yet: the iPhone app
-picks the model.
+Runs the comma large driving model on an iPhone over the comma's AUX USB-C port, with the small model as the always-on
+fallback. (A Mac, PC or Jetson works over the same link.) `FORK.md` rows 148, 156, 188, 204 and 226.
 
-**Default off.** `JetlinkLink` (INT, default 0) is the setting: 0 off, 1 USB host (Jetson/PC/Mac), 2 iOS. With it
-at 0 every hook answers as if jetlink did not exist (`tests/test_default_off.py`). Two things still run with the
-link off, by jetlink's design: hardwared binds the shutdown/alert hooks (fail-open: a jetlink failure never blocks
-a power-off), and the launch script's boot hook is skipped unless the param file is non-zero.
+## The setting: Models > Big Model > "On the phone"
 
-Pins: `jetlink_repo` (adurham/jetlink, fork of zoompilot/jetlink) vendored at `ca02c05`
-(`jetlink/ethernet-join-2026-12-11`, jetlink/ tree `996d68dc`: `48be013` + `57dabf7` modeld joins a phone's cable on
-a USB Ethernet adapter + `ca02c05` `jetlink-root.sh udc` skips FunctionFS's log switch while FunctionFS has made
-none); `48be013` is
-(`jetlink/ethernet-harden-2026-12-10`, jetlink/ tree `6acd24a6`: `befc4f1` + `30cc8df` no udc step on a USB/iOS
-move without an adapter + `4f0a943` the drive gate decides a phone's cable from the comma and fails closed +
-`48be013` the shadow's cost bounded and latched, its let-go its own, what it is handed copied); `befc4f1` is
-(`jetlink/ethernet-on-car-2026-12-10`, jetlink/ tree `ba07463c`: `8e1baf8` + `8114c04` the iPhone's cable on a USB
-Ethernet adapter + `0b41c38` Ethernet R0, the phone's big model in SHADOW over Ethernet unless
-`/data/jetlink_ethernet_drive_on` exists (`FORK.md` row 188) + `befc4f1` tests only); `8e1baf8` is
-(`lane/handback-2026-12-04`: `6745da6` + `aff4780` the bumpless hand-back, off unless `/data/jetlink_bumpless_on`
-exists, + `8e1baf8` the link-timeout diagnostics, logging only); `6745da6` is
-(`lane/marks-car-2026-12-02`: Jetlink `809da38`, the car's warm hand-back lineage, + the thumbs-marks
-port + the Opus delta-sign-off fixes K1–K4), API 4. The warm hand-back (`FORK.md` row 156) is kept: the
-vendored interface still declares
-the optional `warm_handback`, and the adapter still answers True. Adapter derived from zoompilot's
-(MIT, Zeph Leggett).
+One pick, in upstream's own list (`pick.py`). It is stored where upstream stores a big model,
+`ModelManager_ActiveBundleChestnut`, as a bundle with the runner `jetlink` and no files. The iPhone app says which model.
 
-## Test (nothing here touches the car until it is deployed and the param is written)
+`JetlinkLink` (INT, default 0) follows the pick: 0 off, 1 a computer, 2 the phone. The page writes it at the pick, the model
+manager on every tick, and nothing else should: a value set by hand lasts until the next tick. It is still a param of its own
+because `launch_chffrplus.sh`, `jetlink-root.sh`, `jetlinkd` and `link_on()` read it as a file. At manager's start a link that
+is on without such a pick becomes the pick (`pick.adopt`), so a car that had it set by hand keeps its phone. No reboot: manager
+starts `jetlinkd` at its next loop, and modeld reads the link when a drive starts.
 
-Offline, on the workstation (stdlib + the repo venv): `pytest openpilot/sunnypilot/jetlink_adapter`.
+- **Default off.** With `JetlinkLink` 0 every hook answers as if jetlink did not exist (`tests/test_default_off.py`). By
+  jetlink's design hardwared's shutdown and alert hooks are bound even then, fail-open: a jetlink failure never blocks a
+  power-off.
+- **What is on the cable.** With the phone picked nothing on the USB-C port is a chestnut; without it, neither is a cable that
+  anything else has enumerated on, or one with a USB host on it (`chestnut_fitted`). Unplug a phone that is no longer the pick:
+  with the link off nothing here may answer it, and then its cable looks like a chestnut on its way (upstream's guess), which
+  modeld waits for at every start.
+- **A computer** (`JetlinkLink` 1) is not offered on the page. Set by hand before a start it becomes the pick "On a computer".
+- **sunnylink** cannot pick the phone (`sunnylinkd.picks_the_phone`). Its Default button turns it off, as for any big model.
 
-On the car (needs the owner's go-ahead for the deploy and the param write), iPhone on iOS 26.1+ running the
-Jetlink app built from jetlink v0.9.0, a USB 3 cable in the **AUX** port (never OBD-C), the comma on its own
-power port:
+## What the page says
 
-1. Offroad: set `JetlinkLink` to 2 (`params.put("JetlinkLink", 2)` or the file `/data/params/d/JetlinkLink`),
-   reboot so manager and modeld read it.
-2. Open the app, allow Local Network, keep it on screen: wait for "Connected over USB 3".
-3. Offroad bench first (Benchmark -> 1 Minute / 10 Minutes in the app), then a parked onroad cycle watching
-   `modelV2.big`, then a short drive with the small model as fallback.
-4. Roll back: `JetlinkLink` = 0 and reboot.
+`pick.state()` over jetlink's snapshot; `model_info.big_model_state()` hands the first two to upstream's own text.
 
-Over a USB Ethernet adapter on the comma's port instead of the cable (`FORK.md` row 188): no gadget, the same
-192.168.60.1 network on the adapter, nothing to change in the app. modeld joins it when jetlinkd's live record says
-the cable is on an adapter whose network is up (asked once, at modeld's start, as for the gadget: a modeld that starts
-before then stays on the small model for that run and logs why). The big model runs there in SHADOW only (every
-frame sent and answered, never published, never in control; the small model drives) unless
-`/data/jetlink_ethernet_drive_on` exists: `touch` it parked to let it drive over Ethernet, `rm` it to go back to
-shadow; no rebuild, no Params key. Jetlink fails closed: a phone's cable it cannot positively say is the gadget's (a
-live gadget owner saying so, and no adapter on the port) is treated as Ethernet. The file is read once per ready
-link and its answer holds for that link: removing it takes effect at the NEXT link, and a big model already driving
-over Ethernet keeps driving until its link ends or it hands back. The shadow's cost on the small model's frame is
-bounded (link work 10 ms, the whole frame 46 ms, waits on the link 5 ms) and after 3 let-gos in one modeld run the
-shadow is off until modeld restarts (`shadow_off` in the runtime record and on `jetlinkLink`).
+| state | means |
+|---|---|
+| failed | the load failed, or the link cannot run: the small model drives until the next drive |
+| loading | modeld or the link is starting |
+| absent | nothing is connected |
+| ready, waiting | it takes over once openpilot and MADS are both off |
+| driving | the phone's model drives |
+| shadow | a USB Ethernet adapter is on the port: it runs beside the small model and never drives |
+
+**Over a USB Ethernet adapter the phone's model never drives** (`FORK.md` row 188). An adapter is an ordinary network and no
+phone app can prove yet that it is the owner's, so its frames are sent and answered and nothing of them is published. For the
+phone to drive, its cable goes straight into the comma's AUX port. Until 2026-12-29 the file `/data/jetlink_ethernet_drive_on`
+could open that; it and the two other switch files (`jetlink_bumpless_on`, `jetlink_shadow_engaged_on`) do nothing any more.
+On either cable the comma takes a phone's dial only from the cable's own network (`lending.over_the_cable`).
+
+## The vendored library
+
+`jetlink_repo` is adurham/jetlink (fork of zoompilot/jetlink) at `ca02c05` (`jetlink/ethernet-join-2026-12-11`, jetlink/ tree
+`996d68dc`), edited in place since: the shadow's rests and the why-is-it-waiting lines (row 204), and row 226 (the warp's
+memory on the pinned tinygrad, the hand-back reset, the cable check, the retired switches, `Status.shadow`). A re-vendor has to
+carry these; `tests/` fails without them. API 4. Adapter derived from zoompilot's (MIT, Zeph Leggett).
+
+## Test
+
+Offline, on the workstation: `pytest openpilot/sunnypilot/jetlink_adapter openpilot/selfdrive/ui/sunnypilot/tests/test_big_model_on_the_phone.py`.
+`tests/test_warp_on_tinygrad.py` runs what jetlink calls of tinygrad against the pinned one: read it first after a tinygrad bump.
+
+On the car, iPhone on iOS 26.1+ with the Jetlink app, a USB 3 cable in the **AUX** port (never OBD-C, no adapter), the comma on
+its own power port:
+
+1. Parked: Models > Big Model > "On the phone". Open the app, allow Local Network, keep it on screen until it says connected.
+2. The page should say the big model takes over during the drive.
+3. Drive with openpilot and MADS off for a moment, so it can take over. It drives from there, engaged or not.
+4. Afterwards, the minutes it drove are the ones with `modelV2.big` set.
+5. Back: Models > Big Model > Default, and unplug the phone.

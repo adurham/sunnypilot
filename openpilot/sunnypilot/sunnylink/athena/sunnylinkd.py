@@ -99,6 +99,17 @@ BLOCKED_PARAMS = {
 }
 
 
+def picks_the_phone(key: str, value: str, compression: bool) -> bool:
+  """fork (G40): JetlinkLink, blocked above, follows the Big Model pick, so a pick that runs on the phone is refused here too. Anything
+  else a model slot is sent stays upstream's: the web page's Default button writes an empty one."""
+  if not key.startswith("ModelManager_ActiveBundle"):
+    return False
+  from openpilot.sunnypilot.jetlink_adapter.pick import NAMES  # lazy: avoids heavy import at module level
+  raw = base64.b64decode(value)
+  bundle = json.loads(gzip.decompress(raw) if compression else raw)
+  return isinstance(bundle, dict) and bundle.get("ref") in NAMES
+
+
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
   cloudlog.info("sunnylinkd.handle_long_poll started")
   sm = messaging.SubMaster(['deviceState'])
@@ -281,6 +292,9 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
       continue
 
     try:
+      if picks_the_phone(key, value, compression):
+        cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to pick the phone with '{key}'")
+        continue
       save_param_from_base64_encoded_string(key, value, compression)
     except Exception as e:
       cloudlog.error(f"sunnylinkd.saveParams.exception {e}")

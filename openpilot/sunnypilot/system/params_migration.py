@@ -104,6 +104,15 @@ def _migrate_model_bundle_slots(_params):
     cloudlog.exception(f"Error migrating model bundle slots: {e}")
 
 
+def _adopt_jetlink_link(_params):
+  # fork (G40): JetlinkLink set by hand becomes the Big Model pick, which it follows from here on
+  try:
+    from openpilot.sunnypilot.jetlink_adapter import pick  # lazy: avoids heavy import at module level
+    pick.adopt(_params)
+  except Exception as e:
+    cloudlog.exception(f"Error adopting JetlinkLink as the Big Model pick: {e}")
+
+
 def _migrate_torque_control_tune(_params):
   # 0.0 was seeded as the default on every device. Only EnforceTorqueControl users could pick a version, so their 0.0 may be a choice
   if _params.get("TorqueControlTuneMigrated") == TORQUE_CONTROL_TUNE_MIGRATION_VERSION:
@@ -153,6 +162,9 @@ def run_migration(_params):
 
   # seed TeslaMadsScreenButton for existing Tesla installs
   _migrate_tesla_mads_screen_button(_params)
+
+  # first: the seeding below would fill an empty slot with the small model, only for this to replace it
+  _adopt_jetlink_link(_params)
 
   # seed the chestnut model slot from the pre-split single slot
   _migrate_model_bundle_slots(_params)
