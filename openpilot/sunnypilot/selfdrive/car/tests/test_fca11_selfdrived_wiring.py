@@ -96,7 +96,7 @@ class Sd:
     d.car_events_sp.update = spy
     self.frame = 0
 
-  def step(self, *, latched=False, res=False, gas=False, lkas=False, v=10.0, gear=GearShifter.drive, nag=0):
+  def step(self, *, latched=False, res=False, gas=False, lkas=False, v=10.0, gear=GearShifter.drive, nag=0, drive_mode=0):
     d = self.d
     CS = car.CarState.new_message()
     CS.canValid = True
@@ -111,6 +111,7 @@ class Sd:
     cs_sp = custom.CarStateSP.new_message()
     cs_sp.fca11Unavailable = latched
     cs_sp.holdNag = nag
+    cs_sp.driveMode = drive_mode
     d.sm.m["carStateSP"] = cs_sp
     cc = car.CarControl.new_message()
     # what controlsd publishes: long active while the MAIN machine is engaged and the driver is NOT on the gas

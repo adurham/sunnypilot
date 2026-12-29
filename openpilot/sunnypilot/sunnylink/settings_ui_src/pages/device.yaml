@@ -13,6 +13,7 @@ sections:
   items:
   - key: OffroadMode
     widget: toggle
+    blocked: true
     title: Force Offroad Mode
   - key: DeviceBootMode
     widget: option

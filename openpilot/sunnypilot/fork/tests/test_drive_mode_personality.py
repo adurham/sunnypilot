@@ -11,6 +11,8 @@ Covers:
   * manual gap-button cycling between mode changes is preserved (no re-assert until the next change);
   * the block gate on the real selfdrived StateMachine: N -> no new engage, and disengage-if-engaged;
   * lateral untouched: the block event is stripped by MADS (mads.py) so a MADS lateral-only engagement lives;
+  * the driver is told why: the lockout alert is on screen for as long as the car is in N (review M7), through the real
+    SelfdriveD.step();
   * OFF inert (param default) and unknown/absent inert (never force, never block).
 """
 from types import SimpleNamespace
@@ -19,15 +21,18 @@ import pytest
 
 from openpilot.cereal import custom, log
 from openpilot.common.params import Params
+from openpilot.common.test import OpenpilotTestCase
 from opendbc.car import structs
 from opendbc.sunnypilot.car.hyundai.drive_mode import DriveModeResult as R
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.sunnypilot.fork import drive_mode_personality as dmp
 from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem
-from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.selfdrive.car.tests.test_fca11_selfdrived_wiring import Sd
+from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP, EventsSP
 
 EventName = log.OnroadEvent.EventName
+LOCKOUT = custom.OnroadEventSP.EventName.driveModePersonalityLockout
 OpenpilotState = log.SelfdriveState.OpenpilotState
 P = log.LongitudinalPersonality
 
@@ -41,6 +46,7 @@ class _SS:
     self.params = params
     self.personality = personality
     self.drive_mode_result = drive_mode_result
+    self.events_sp = EventsSP()
 
 
 class _Params:
@@ -266,6 +272,60 @@ class TestLateralUntouched:
     mads.update_events(cs)
     assert not sd.events.has(EventName.driveModePersonalityBlock)
     assert not sd.events.contains(ET.NO_ENTRY)         # after the strip: lateral can engage / stay engaged
+
+
+# --------------------------------------------------------------------------------------------------
+# the lockout is said (review M7: the alert was defined, but nothing raised it, and MADS strips the block's own)
+# --------------------------------------------------------------------------------------------------
+
+class TestLockoutAlert(OpenpilotTestCase):
+  def test_raised_on_every_frame_in_n_and_only_there(self):
+    for mode, want in ((N, [LOCKOUT]), (N_CUSTOM, [LOCKOUT]), (NORMAL, []), (ECO, []), (SPORT, []), (0, []), (5, []), (None, [])):
+      with self.subTest(mode=mode):
+        ss = _SS(_Params())
+        for _ in range(3):
+          ss.events_sp.clear()
+          dmp.step(ss, Events(), mode)
+          assert ss.events_sp.names == want
+
+  def _sd(self, monkeypatch, enabled=True, mads=True):
+    s = Sd(monkeypatch, {"Mads": mads})
+    s.d.drive_mode_personality = enabled
+    s.d.drive_mode_result = dmp.UNKNOWN
+    s.d.personality = P.standard            # NORMAL's own, so no personality alert is in the way
+    out = s.step(res=True, drive_mode=NORMAL)
+    for _ in range(30):                     # past the 0.2 s of the engage chime's own (textless) alert
+      out = s.step(drive_mode=NORMAL)
+    assert out["enabled"] and out["mads"] == mads and out["text1"] == ""      # control: engaged, nothing on screen
+    return s
+
+  def test_driver_sees_why_speed_control_is_off(self, monkeypatch):
+    """The car as it is driven, MADS on: N drops longitudinal, lateral stays, and the reason is on screen from that frame until the
+    car leaves N, a refused RES press included."""
+    text = EVENTS_SP[LOCKOUT][ET.PERMANENT].alert_text_1
+    s = self._sd(monkeypatch)
+    for frame in range(300):
+      out = s.step(drive_mode=N, res=frame == 150)
+      assert not out["enabled"] and out["mads"], (frame, out)
+      assert out["text1"] == text, (frame, out)
+
+    for _ in range(30):
+      out = s.step(drive_mode=NORMAL)
+    assert out["text1"] == "" and out["mads"], out
+    assert s.step(drive_mode=NORMAL, res=True)["enabled"]
+
+  def test_shown_without_mads_too(self, monkeypatch):
+    """There the block's own chime and refusal still play first; the banner says why once they are over."""
+    s = self._sd(monkeypatch, mads=False)
+    for _ in range(50):
+      out = s.step(drive_mode=N)
+    assert not out["enabled"] and out["text1"] == EVENTS_SP[LOCKOUT][ET.PERMANENT].alert_text_1, out
+
+  def test_nothing_with_the_feature_off(self, monkeypatch):
+    s = self._sd(monkeypatch, enabled=False)
+    for _ in range(50):
+      out = s.step(drive_mode=N)
+    assert out["enabled"] and out["text1"] == "", out
 
 
 # --------------------------------------------------------------------------------------------------

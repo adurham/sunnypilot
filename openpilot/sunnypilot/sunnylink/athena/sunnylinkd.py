@@ -57,6 +57,8 @@ params = Params()
 # Parameters that should never be remotely modified
 BLOCKED_PARAMS = {
   "AdbEnabled",
+  "AthenadUploadQueue",  # athenad uploads any path listed here
+  "BackupManager_RestoreVersion",  # fork: restores a backup that carries the driving keys; device-side restore still works
   "CompletedSunnylinkConsentVersion",
   "CompletedTrainingVersion",
   "CompletedTrainingVersionSP",
@@ -67,8 +69,33 @@ BLOCKED_PARAMS = {
   "GithubSshKeys",   # Direct SSH key injection
   "HasAcceptedTerms",
   "HasAcceptedTermsSP",
+  "OffroadMode",  # fork: ends the drive at any speed; the screen refuses it while the car moves
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
+
+  # fork: the switches that decide how this car drives (SETTINGS.md). Some act within a second, mid-drive, the rest at the next
+  # ignition, and saveParams checks no value's range.
+  "AdaptiveFollowDistance",
+  "DriveModePersonality",
+  "HyundaiFca11AffineGain",
+  "HyundaiFca11Brake",
+  "HyundaiFca11DynamicBrakes",
+  "HyundaiFca11PedalGuard",
+  "HyundaiFca11Shaping",
+  "HyundaiFca11StandstillClamp",
+  "HyundaiFca11StrongHold",
+  "HyundaiGasInterceptor",
+  "HyundaiGasInterceptorIDSet",
+  "HyundaiGasRiseLag",
+  "HyundaiLongitudinalMode",
+  "HyundaiPedalDeliveryLaw",
+  "HyundaiPedalHoldFit",
+  "JetlinkLink",
+  "JetlinkSpec",  # device-managed: the large model Jetlink loads
+  "MinGapBrakeFloor",
+  "NoCloseOnLead",
+  "PlannerEarlierBraking",
+  "StopApproachCommit",
 }
 
 

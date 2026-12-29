@@ -4,8 +4,26 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import re
+from pathlib import Path
+
+from openpilot.sunnypilot import fork
 from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
+from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
+
+# upstream's own setting, on sunnylink's Hyundai page / no effect on how the car drives
+NOT_FORK_DRIVING_KEYS = {"HyundaiLongitudinalTuning", "JetlinkChargePhone", "JetlinkProgress"}
+
+
+def registered_keys() -> set[str]:
+  return {k.decode() for k in Params().all_keys()}
+
+
+def fork_driving_keys() -> set[str]:
+  """Every key of the fork's Hyundai and Jetlink families, and the switch of every fork module (`PARAM = "..."`)."""
+  switches = {key for path in Path(fork.__path__[0]).glob("*.py") for key in re.findall(r'^PARAM = "(\w+)"', path.read_text(), re.M)}
+  return switches | ({k for k in registered_keys() if k.startswith(("Hyundai", "Jetlink"))} - NOT_FORK_DRIVING_KEYS)
 
 
 class TestSunnylinkdMethods(OpenpilotTestCase):
@@ -64,6 +82,25 @@ class TestSunnylinkdMethods(OpenpilotTestCase):
     sunnylinkd.saveParams({"DoReboot": "MQ==", "DoShutdown": "MQ==", "DoUninstall": "MQ==", "SpeedLimitOffset": "5"})
 
     assert [p[0] for p in self.saved_params] == ["SpeedLimitOffset"]
+
+  def test_saveParams_refuses_offroad_mode_and_upload_queue(self):
+    """fork (review M6): the first ends the drive at any speed, the second makes athenad upload any file the device can read."""
+    sunnylinkd.saveParams({"OffroadMode": "MQ==", "AthenadUploadQueue": "W10=", "SpeedLimitOffset": "5"})
+
+    assert [p[0] for p in self.saved_params] == ["SpeedLimitOffset"]
+
+  def test_saveParams_refuses_every_fork_driving_key(self):
+    """fork (review M6): the list is collected, so a new driving switch fails here until it is in BLOCKED_PARAMS."""
+    keys = fork_driving_keys()
+    assert {"HyundaiLongitudinalMode", "NoCloseOnLead", "DriveModePersonality", "JetlinkLink"} <= keys  # the collection works
+
+    sunnylinkd.saveParams(dict.fromkeys(keys, "MQ=="))
+
+    assert [p[0] for p in self.saved_params] == []
+
+  def test_blocked_params_are_registered(self):
+    """fork: a name that is not a key (a typo, or a key params_keys.h has dropped) protects nothing."""
+    assert sunnylinkd.BLOCKED_PARAMS <= registered_keys()
 
   def test_toggleLogUpload_survives_session_process(self):
     sunnylinkd.DISALLOW_LOG_UPLOAD.clear()

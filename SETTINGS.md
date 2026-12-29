@@ -26,6 +26,10 @@
 This is the place to look up a fork key. The header keeps the registration
 (type/default/flags) and a pointer here; its inline comments are local notes, not the reference.
 
+sunnylink's `saveParams` refuses every fork key that changes how the car drives (`BLOCKED_PARAMS` in `sunnylinkd.py`, FORK.md row 217).
+A new one has to be added there; `test_sunnylinkd.py` fails until it is, if it is named `Hyundai*` or `Jetlink*` or is a fork module's
+`PARAM`. Restoring a sunnylink backup still writes them, parked only.
+
 Scope: every fork-owned key the Hyundai vehicle page can show or the car stores, plus the three
 longitudinal rail switches that share that page. (`OffloadMode` is gone: the Mac offload path was dropped 2026-12-21,
 FORK.md row 56.)

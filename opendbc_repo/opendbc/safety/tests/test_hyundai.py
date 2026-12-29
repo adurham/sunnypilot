@@ -4017,7 +4017,8 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
   # *** not armed: byte-for-byte pedal behavior ***
 
   def test_without_bit_is_pedal_only(self):
-    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.GAS_INTERCEPTOR | self.SAFETY_PARAM_SP)
+    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.GAS_INTERCEPTOR | self.DIALECT_SP |
+                                            self.SAFETY_PARAM_SP)
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
     self._engage(True, True)
     self._open_window()
@@ -4340,6 +4341,16 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
         self.assertLessEqual(sum(r[4] for r in recs), 2 * onsets)
         self.assertFalse(py.fca11_unavailable, "in-flight refusals are not a wall")
         self.assertFalse(py.fca11_divergence, "in-flight refusals are not a divergence")
+
+
+@parameterized_class(LDA_BUTTON)
+class TestHyundaiFca11LongSafetyRemapped(TestHyundaiFca11LongSafety):
+  """The same rules on the REMAPPED pedal ids (0x700/0x701), the ones this fork's car has. They select RX and TX lists of
+  their own in hyundai_init, so a check missing from those (the camera's 0x38D, the relay check) is invisible to the class above."""
+  PEDAL_IDS = REMAPPED_IDS
+  OTHER_IDS = STANDARD_IDS
+  DIALECT_SP = HyundaiSafetyFlagsSP.GAS_INTERCEPTOR_REMAPPED
+  TX_MSGS = [[0x340, 0], [0x485, 0], [REMAPPED_IDS.command_addr, 0], [0x38D, 0]]
 
 
 @parameterized_class(LDA_BUTTON)

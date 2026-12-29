@@ -18,6 +18,7 @@ from typing import Any
 
 from openpilot.common.parameterized import parameterized
 
+from openpilot.sunnypilot.sunnylink.athena.sunnylinkd import BLOCKED_PARAMS
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import (
   DEFINITION_PATH,
   TORQUE_VERSIONS_PATH,
@@ -194,6 +195,13 @@ class TestReleaseBranchGates(OpenpilotTestCase):
     assert item is not None, f"{key} not found in schema"
     rules = (item.get("visibility") or []) + (item.get("enablement") or [])
     assert _references_capability_field(rules, "is_sp_release"), f"{key} missing is_sp_release gate"
+
+
+class TestBlockedParams(OpenpilotTestCase):
+  def test_refused_params_are_read_only(self, schema):
+    """fork (review M6): a key sunnylinkd refuses must not be offered as a live control ("Force Offroad Mode")."""
+    offered = [item["key"] for item in _walk_items(schema) if item["key"] in BLOCKED_PARAMS and not item.get("blocked")]
+    assert not offered
 
 
 class TestSpuriousOffroadGatesDropped(OpenpilotTestCase):

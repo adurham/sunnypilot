@@ -1619,6 +1619,7 @@
             {
               "key": "OffroadMode",
               "widget": "toggle",
+              "blocked": true,
               "title": "Force Offroad Mode"
             },
             {

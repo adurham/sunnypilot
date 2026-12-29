@@ -7,7 +7,8 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.cereal import log, messaging
 from openpilot.cereal.messaging import SubMaster, PubMaster
 from openpilot.selfdrive.ui.soundd import SELFDRIVE_STATE_TIMEOUT, AudioStreamSlot, Soundd, check_selfdrive_timeout_alert
-from openpilot.system.tests.test_micd import FakeStream
+from openpilot.system import micd
+from openpilot.system.tests.test_micd import FakeSD, FakeStream
 
 AudibleAlert = log.SelfdriveState.AudibleAlert
 
@@ -195,3 +196,16 @@ class TestAudioStreamSlot(OpenpilotTestCase):
       time.sleep(0.01)
     assert slot.get_active() is not None
 
+  def test_stream_comes_back_after_portaudio_failed_to_initialize(self, mocker):
+    """review M4, through the real open: soundd stayed alive while each of its acquire threads died the way the first one did."""
+    mocker.patch.object(micd.cloudlog, "warning")
+    sd = FakeSD(init_fails=1)
+    slot = AudioStreamSlot(lambda: micd.open_audio_stream(sd, sd.factory(), log_prefix="test", retry_delay=0.0), log_prefix="test")
+
+    for _ in range(100):  # soundd's loop: no stream held, acquire again
+      if slot.get_active() is not None:
+        break
+      slot.ensure()
+      time.sleep(0.01)
+
+    assert slot.get_active() is not None

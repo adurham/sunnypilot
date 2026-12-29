@@ -1,0 +1,40 @@
+0091 fork hyundai: the FCA11-long safety tests also run on the car's own pedal ids (FORK row 217; review 2026-12-28 finding M8)
+Tests only: opendbc/safety/tests/test_hyundai.py. No panda, car-layer or safety code changes (no reflash).
+
+- TestHyundaiFca11LongSafetyRemapped: the whole class again on the remapped pedal ids 0x700/0x701. Those select RX and TX lists of their
+  own in hyundai_init, and this class never ran on them: deleting the camera's 0x38D check or the gear check from the car's RX list, or
+  the 0x38D relay check from its TX list, passed every safety test. A subclass and not another parameter, so every existing test
+  keeps its id (two car-layer test files use TestHyundaiFca11LongSafety_0 by name).
+- test_without_bit_is_pedal_only: the pedal dialect bit was missing from its safety param, so it only worked on 0x200.
+
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index 24b0d944..6c3f04c3 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -4017,7 +4017,8 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+   # *** not armed: byte-for-byte pedal behavior ***
+ 
+   def test_without_bit_is_pedal_only(self):
+-    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.GAS_INTERCEPTOR | self.SAFETY_PARAM_SP)
++    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.GAS_INTERCEPTOR | self.DIALECT_SP |
++                                            self.SAFETY_PARAM_SP)
+     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0)
+     self._engage(True, True)
+     self._open_window()
+@@ -4342,6 +4343,16 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+         self.assertFalse(py.fca11_divergence, "in-flight refusals are not a divergence")
+ 
+ 
++@parameterized_class(LDA_BUTTON)
++class TestHyundaiFca11LongSafetyRemapped(TestHyundaiFca11LongSafety):
++  """The same rules on the REMAPPED pedal ids (0x700/0x701), the ones this fork's car has. They select RX and TX lists of
++  their own in hyundai_init, so a check missing from those (the camera's 0x38D, the relay check) is invisible to the class above."""
++  PEDAL_IDS = REMAPPED_IDS
++  OTHER_IDS = STANDARD_IDS
++  DIALECT_SP = HyundaiSafetyFlagsSP.GAS_INTERCEPTOR_REMAPPED
++  TX_MSGS = [[0x340, 0], [0x485, 0], [REMAPPED_IDS.command_addr, 0], [0x38D, 0]]
++
++
+ @parameterized_class(LDA_BUTTON)
+ class TestHyundaiNonSCCCN7SteerRampSafety(TestHyundaiNonSCCSafety):
+   """Elantra N (CN7 non-SCC) CN7_STEER_RAMP bit: the full inherited torque/driver/rt/steer-req suite runs with rate-up 4;
