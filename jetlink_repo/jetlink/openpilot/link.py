@@ -215,6 +215,25 @@ def no_carrier() -> str:
     return ''
 
 
+PHONE_MAC_FILE = Path('/data/jetlink_phone_mac')
+
+
+def _peer_mac(client) -> str | None:
+  """The MAC address of the peer at the other end of `client`'s socket, from the kernel ARP table, or None."""
+  sock = getattr(getattr(client, 't', None), 'sock', None)
+  if sock is None:
+    return None
+  try:
+    peer = sock.getpeername()[0]
+    for line in Path('/proc/net/arp').read_text().splitlines()[1:]:
+      fields = line.split()
+      if len(fields) >= 6 and fields[0] == peer and fields[3] != '00:00:00:00:00:00':
+        return fields[3].lower()
+  except Exception:
+    return None
+  return None
+
+
 def drive_gate(client) -> str | None:
   """Why the large model may not drive over `client`'s link, or None when it
   may: the joining model's drive gate (JoiningModelState `shadow`).
@@ -223,16 +242,16 @@ def drive_gate(client) -> str | None:
   answer holds for the link's life (JoiningModelState._may_not_drive).
 
   Fails closed on a phone's cable. A link is the cable when its own socket is
-  on the cable network (on_the_cable), or its hello said a cable or Ethernet;
-  it drives only when the comma says it is the gadget's (cable_carrier: the
-  owner's live record says the gadget and no USB Ethernet adapter is on the
-  port) and its hello did not say Ethernet. Anything else, an adapter on the
-  port, a record that is missing, stale or says another medium, a read that
-  fails, is taken for a USB Ethernet adapter, where the large model runs in
-  shadow. Nothing switches that off: an adapter is an ordinary network that
-  anything can be at the end of, so it drives there once the phone proves who
-  it is, which no phone app can do yet. Every other link (the gadget's
-  FunctionFS, a LAN) drives as before and nothing is read for it. Files only."""
+  on the cable network (on_the_cable), or its hello said a cable; it drives
+  only when the comma says it is the gadget's (cable_carrier: the owner's live
+  record says the gadget and no USB Ethernet adapter is on the port) and its
+  hello did not say Ethernet. A phone on the USB Ethernet adapter drives once
+  its MAC is pinned in PHONE_MAC_FILE; the first dial on the adapter pins the
+  peer's MAC (trust on first use) and a later dial must match it. Anything
+  else, a record that is missing, stale or says another medium, or a read that
+  fails, is taken for a USB Ethernet adapter and runs in shadow unless pinned.
+  Every other link (the gadget's FunctionFS, a LAN) drives as before and
+  nothing is read for it. Files only."""
   said = getattr(client, 'link', None)
   said = said if isinstance(said, dict) else {}
   if not (on_the_cable(client) or said.get('kind') == 'cable' or said.get('medium') == 'eth'):
@@ -246,6 +265,23 @@ def drive_gate(client) -> str | None:
     what = f"the phone's cable is a USB Ethernet adapter ({how})"
   else:
     what = f"what carries the phone's cable is not known ({how}), so it is taken for a USB Ethernet adapter"
+  if carrier == 'eth':
+    mac = _peer_mac(client)
+    try:
+      pinned = PHONE_MAC_FILE.read_text().strip().lower()
+    except OSError:
+      pinned = ''
+    if mac and not pinned:
+      try:
+        PHONE_MAC_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PHONE_MAC_FILE.write_text(mac + '\n')
+      except OSError:
+        return f"{what}, and over one the phone cannot prove who it is yet"
+      return None
+    if mac and pinned and mac == pinned:
+      return None
+    if pinned:
+      return f"{what} and its MAC {mac or 'unreadable'} is not the pinned phone {pinned}"
   return f"{what}, and over one the phone cannot prove who it is yet"
 
 

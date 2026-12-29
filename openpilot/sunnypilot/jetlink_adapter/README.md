@@ -35,11 +35,13 @@ starts `jetlinkd` at its next loop, and modeld reads the link when a drive start
 | absent | nothing is connected |
 | ready, waiting | it takes over once openpilot and MADS are both off |
 | driving | the phone's model drives |
-| shadow | a USB Ethernet adapter is on the port: it runs beside the small model and never drives |
+| shadow | a USB Ethernet adapter is on the port whose peer MAC is not the pinned phone |
+| driving | the phone's model drives (gadget cable, or the pinned phone on a USB Ethernet adapter) |
 
-**Over a USB Ethernet adapter the phone's model never drives** (`FORK.md` row 188). An adapter is an ordinary network and no
-phone app can prove yet that it is the owner's, so its frames are sent and answered and nothing of them is published. For the
-phone to drive, its cable goes straight into the comma's AUX port. Until 2026-12-29 the file `/data/jetlink_ethernet_drive_on`
+**Over a USB Ethernet adapter the phone drives once its MAC is pinned** (`FORK.md` row 188). The first dial over the adapter
+writes the peer's MAC to `/data/jetlink_phone_mac` (trust on first use); a later dial must match it, otherwise its frames only
+run in shadow. An adapter is an ordinary network and no phone app can prove who it is, so the MAC pin is the identity check.
+For the gadget cable the phone goes straight into the comma's AUX port. Until 2026-12-29 the file `/data/jetlink_ethernet_drive_on`
 could open that; it and the two other switch files (`jetlink_bumpless_on`, `jetlink_shadow_engaged_on`) do nothing any more.
 On either cable the comma takes a phone's dial only from the cable's own network (`lending.over_the_cable`).
 
