@@ -227,6 +227,45 @@ def hardware_thread():
     self.assertIn("ok   wrapper-lint: 1 ParamsWorker module(s)", out)
     self.assertIn("openpilot/system/hardware/hardwared.py", out)
 
+  def test_wrapper_lint_catches_a_probe_missing_from_the_probes_dict(self):
+    hw = """HARDWARED_PARAM_READS = ("HasAcceptedTerms",)
+def hardware_thread():
+  params = ParamsWorker(HARDWARED_PARAM_READS, probes={"a": lambda: True})
+  x = params.probe("b")
+"""
+    with tempfile.TemporaryDirectory() as d:
+      t = _mini_tree(Path(d), ["HyundaiFca11X"], _IFACE_OK, _READER_OK)
+      hwd = t / "openpilot" / "system" / "hardware"
+      hwd.mkdir(parents=True)
+      (hwd / "hardwared.py").write_text(hw, encoding="utf-8")
+      rc, out = _run(t, t)
+      self.assertEqual(1, rc, out)
+      self.assertIn("FAIL wrapper-lint", out)
+      self.assertIn("params.probe('b')", out)
+
+  def test_wrapper_lint_catches_a_borrowed_reader_key(self):
+    hw = """HARDWARED_PARAM_READS = ("HasAcceptedTerms",)
+def hardware_thread():
+  params = ParamsWorker(HARDWARED_PARAM_READS)
+  x = params.get("HasAcceptedTerms")
+"""
+    pm = """class PowerMonitoring:
+  def __init__(self, params=None):
+    self.params = params
+  def should_shutdown(self):
+    return self.params.get_bool("NotInHardwaredList")
+"""
+    with tempfile.TemporaryDirectory() as d:
+      t = _mini_tree(Path(d), ["HyundaiFca11X"], _IFACE_OK, _READER_OK)
+      hwd = t / "openpilot" / "system" / "hardware"
+      hwd.mkdir(parents=True)
+      (hwd / "hardwared.py").write_text(hw, encoding="utf-8")
+      (hwd / "power_monitoring.py").write_text(pm, encoding="utf-8")
+      rc, out = _run(t, t)
+      self.assertEqual(1, rc, out)
+      self.assertIn("FAIL wrapper-lint borrowed", out)
+      self.assertIn("NotInHardwaredList", out)
+
   def test_cli_exit_codes(self):
     with tempfile.TemporaryDirectory() as d:
       self.assertEqual(2, CPR.main(["--tree", d]))

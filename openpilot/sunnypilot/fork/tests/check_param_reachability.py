@@ -397,27 +397,28 @@ def _str_seq(node) -> set[str] | None:
 
 
 def wrapper_registry_gaps(rel: str, path: str):
-  """(read_list, read_keys, unresolved) for the ParamsWorker constructions in one file, or None when the file has none.
+  """(read_list, read_keys, probe_list, probe_keys, unresolved) for the ParamsWorker constructions in one file, or None.
 
   read_list: union of the allow-lists passed to ParamsWorker(...); read_keys: every string-literal key read through a
-  variable bound to such a construction (``<var>.get("<K>")`` / ``<var>.get_bool("<K>")``); unresolved: one message per
-  construction whose allow-list is not a literal or module-level constant string sequence (the guard cannot verify it).
+  variable bound to such a construction (``<var>.get("<K>")`` / ``<var>.get_bool("<K>")``); probe_list: keys of the
+  ``probes={...}`` dict literal; probe_keys: literal names passed to ``<var>.probe("<K>")``; unresolved: one message per
+  construction whose allow-list (or probe dict) is not a literal or module-level constant (the guard cannot verify it).
   """
   try:
     with open(path, "rb") as fh:
       data = fh.read()
   except OSError as e:
-    return set(), set(), [f"cannot read: {e}"]
+    return set(), set(), set(), set(), [f"cannot read: {e}"]
   if b"ParamsWorker" not in data:
     return None
   try:
     src = data.decode("utf-8")
   except UnicodeDecodeError as e:
-    return set(), set(), [f"cannot decode as utf-8: {e}"]
+    return set(), set(), set(), set(), [f"cannot decode as utf-8: {e}"]
   try:
     tree = ast.parse(src)
   except SyntaxError as e:
-    return set(), set(), [f"parse error: {e}"]
+    return set(), set(), set(), set(), [f"parse error: {e}"]
 
   consts: dict[str, set[str]] = {}
   for node in tree.body:
@@ -427,6 +428,7 @@ def wrapper_registry_gaps(rel: str, path: str):
         consts[node.targets[0].id] = seq
 
   read_list: set[str] = set()
+  probe_list: set[str] = set()
   vars_: set[str] = set()
   unresolved: list[str] = []
   calls = []
@@ -448,6 +450,12 @@ def wrapper_registry_gaps(rel: str, path: str):
           if isinstance(t, ast.Name):
             vars_.add(t.id)
   for call in calls:
+    probes = next((kw.value for kw in call.keywords if kw.arg == "probes"), None)
+    if probes is not None:
+      if isinstance(probes, ast.Dict) and all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in probes.keys):
+        probe_list |= {k.value for k in probes.keys}
+      else:
+        unresolved.append(f"line {call.lineno}: probes= is not a dict literal with string keys")
     spec = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "read_keys"), None)
     if spec is None:
       unresolved.append(f"line {call.lineno}: ParamsWorker(...) has no read_keys argument")
@@ -470,7 +478,56 @@ def wrapper_registry_gaps(rel: str, path: str):
       continue
     if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
       read_keys.add(node.args[0].value)
-  return read_list, read_keys, unresolved
+
+  probe_keys: set[str] = set()
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+      continue
+    if node.func.attr != "probe" or not isinstance(node.func.value, ast.Name):
+      continue
+    if node.func.value.id not in vars_:
+      continue
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+      probe_keys.add(node.args[0].value)
+  return read_list, read_keys, probe_list, probe_keys, unresolved
+
+
+# review 2026-12-28 (task-1 finding 1): files that BORROW hardwared's ParamsWorker (hardwared passes it in) - their
+# literal .get/get_bool reads must also be covered by a wrapper's read list, or the guard is blind to them.
+BORROWED_WORKER_READERS = (
+  "openpilot/system/hardware/power_monitoring.py",
+  "openpilot/sunnypilot/selfdrive/selfdrived/stall_hardening.py",
+)
+
+
+def borrowed_worker_reads(rel: str, path: str):
+  """(string-literal keys read via a params-like receiver (params / self.params / self._params), errors) for one file."""
+  try:
+    with open(path, "rb") as fh:
+      data = fh.read()
+  except OSError as e:
+    return set(), [f"cannot read: {e}"]
+  if b"params" not in data:
+    return set(), []
+  try:
+    tree = ast.parse(data.decode("utf-8"))
+  except (UnicodeDecodeError, SyntaxError) as e:
+    return set(), [f"cannot parse: {e}"]
+
+  def receiver_is_params(node) -> bool:
+    if isinstance(node, ast.Name):
+      return node.id in ("params", "_params")
+    return isinstance(node, ast.Attribute) and node.attr in ("params", "_params")
+
+  keys: set[str] = set()
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+      continue
+    if node.func.attr not in WRAPPER_READ_ATTRS or not receiver_is_params(node.func.value):
+      continue
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+      keys.add(node.args[0].value)
+  return keys, []
 
 
 def _wrapper_lint(rc: int, tree: str) -> int:
@@ -482,6 +539,7 @@ def _wrapper_lint(rc: int, tree: str) -> int:
   bad = False
   modules: list[str] = []
   n_reads = 0
+  read_list_all: set[str] = set()
   for d, dirs, fs in os.walk(root):
     dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
     for f in sorted(fs):
@@ -494,9 +552,10 @@ def _wrapper_lint(rc: int, tree: str) -> int:
       res = wrapper_registry_gaps(rel, ap)
       if res is None:
         continue
-      read_list, read_keys, unresolved = res
+      read_list, read_keys, probe_list, probe_keys, unresolved = res
       modules.append(rel)
       n_reads += len(read_keys)
+      read_list_all |= read_list
       for msg in unresolved:
         bad = True
         rc = 1
@@ -506,6 +565,11 @@ def _wrapper_lint(rc: int, tree: str) -> int:
         rc = 1
         print(f"FAIL wrapper-lint: {rel} reads param {k!r} via ParamsWorker but it is not in its read_keys list")
         print(f"     KeyError 'param {k} not registered with ParamsWorker' kills the daemon on its FIRST loop")
+      for k in sorted(probe_keys - probe_list):
+        bad = True
+        rc = 1
+        print(f"FAIL wrapper-lint: {rel} calls params.probe({k!r}) but probes= has no such key")
+        print("     KeyError in ParamsWorker.probe kills the daemon on the frame it reads the probe")
   if not modules:
     # A minimal fixture tree has no ParamsWorker module. Say so - never print an ok line; the repo-tree test asserts
     # this lint RUNS on the real tree, so the guard cannot go quiet by accident.
@@ -514,8 +578,24 @@ def _wrapper_lint(rc: int, tree: str) -> int:
   if n_reads == 0:
     print("FAIL wrapper-lint: found 0 literal param reads through a ParamsWorker -- the scanner cannot see the reads")
     return 1
+  n_borrowed = 0
+  for rel in BORROWED_WORKER_READERS:
+    ap = os.path.join(tree, rel)
+    if not os.path.isfile(ap):
+      continue
+    keys, errs = borrowed_worker_reads(rel, ap)
+    n_borrowed += len(keys)
+    for msg in errs:
+      bad = True
+      rc = 1
+      print(f"FAIL wrapper-lint borrowed: {rel}: {msg}")
+    for k in sorted(keys - read_list_all):
+      bad = True
+      rc = 1
+      head = f"FAIL wrapper-lint borrowed: {rel} reads param {k!r} through the borrowed ParamsWorker but no wrapper read "
+      print(head + "list covers it -- add it to HARDWARED_PARAM_READS")
   tag = "ok  " if not bad else "FAIL"
-  print(f"{tag} wrapper-lint: {len(modules)} ParamsWorker module(s) {modules}, {n_reads} literal read key(s)")
+  print(f"{tag} wrapper-lint: {len(modules)} ParamsWorker module(s) {modules}, {n_reads} literal read key(s), {n_borrowed} borrowed-read key(s)")
   return rc
 
 
