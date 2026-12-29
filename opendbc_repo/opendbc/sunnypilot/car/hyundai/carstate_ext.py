@@ -7,7 +7,6 @@ See the LICENSE.md file in the root directory for more details.
 
 import copy
 from enum import StrEnum
-import time
 
 from opendbc.car import Bus, structs
 from opendbc.can.parser import CANParser
@@ -15,13 +14,10 @@ from opendbc.car.hyundai.values import HyundaiFlags, CAR
 from opendbc.sunnypilot.car.hyundai.gas_interceptor import GAS_INTERCEPTOR_BUS_KEY, HYUNDAI_GAS_INTERCEPTOR_THRESHOLD, \
                                                          PedalFaultMonitor, get_interceptor_gas, get_interceptor_ids
 from opendbc.sunnypilot.car.hyundai.drive_mode import DRIVE_MODE_MSG, DRIVE_MODE_SIGNAL, DriveModeDebouncer
-from opendbc.sunnypilot.car.hyundai.cruise_delivery import ENGINE_RPM_HOLD_TICKS, ENGINE_RPM_RANGE
 from opendbc.sunnypilot.car.hyundai.fuel_level import FUEL_MSG, FUEL_SIGNAL, FuelLevelTracker
 from opendbc.sunnypilot.car.hyundai.fca11_long import FCA11_ADDR
 from opendbc.sunnypilot.car.hyundai.pause_resume import PauseResumeTracker
-from opendbc.sunnypilot.car.hyundai.wheel_consent import WheelConsentDetector, WheelGesture
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HYUNDAI_FCA11_PEDAL_STATE_OK
-from opendbc.sunnypilot.car.hyundai.driver_throttle import Ems16AclAct   # 0074: the ECU's own accelerator flag (F3)
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -67,49 +63,21 @@ class CarStateExt:
     self.fca11_cam_frames: list[tuple[int, bytes]] = []   # 0053: every camera 0x38D of this tick (hand-back counter)
     self.fca11_now_nanos: int = 0
     self.fca11_lead_closing = False
-    # 18x (b): the driveline's creep torque (TCU_DCT13 0x162 Clutch_Driving_Tq, Nm). None = no frame this tick (or no
-    # such message on this platform). Read by the level trace (fca11_long._log_dyn_send) and never by the law itself.
-    self.fca11_clutch_tq_nm: float | None = None
-    # 0063 (cruise delivery lane ON only): the engine speed for the cruise map's gear term, TCU_DCT13 0x162
-    # Cluster_Engine_RPM (already subscribed at a NaN rate, so it can never time a parser out). The newest frame of the
-    # tick; a tick without one keeps the last value for ENGINE_RPM_HOLD_TICKS, then None (= no gear term). Never read
-    # with the lane OFF.
-    self.engine_rpm: float | None = None
-    self._engine_rpm_age = 0
-    # 0029 CAL command mode: the lead's distance (the cal sequencer skips a rep when a lead is within
-    # plan.conditions.min_lead_m), and the cal-hold flag the controller publishes so the gas
-    # neutralization below reads it. Both are inert (False / None) unless cal mode is running.
-    self.fca11_lead_drel_m: float | None = None
     # 0045 lead fields (written by the controller from CarControlSP.leadOne; None = no lead).
+    self.fca11_lead_drel_m: float | None = None
     self.fca11_lead_vrel_mps: float | None = None
-    self.fca11_lead_one = None
-    self.fca11_cal_active = False
     # 0030 (D1-b): the FCA11-long hand-back flag (camera owns / pedal fault), written by the controller each frame
-    # (same pattern as fca11_cal_active) and mirrored onto CarStateSP.fca11Unavailable for the superproject alert.
+    # (same pattern as fca11_lead_closing) and mirrored onto CarStateSP.fca11Unavailable for the superproject alert.
     self.fca11_unavailable = False
     self.fca11_camera_braking = False   # 0053: transient camera hand-back (written by the controller each frame)
-    self.fca11_driver_throttle = False  # 0074 v2 (D5): braking withheld under a light foot (written by the controller)
     self.fca11_divergence = False       # 0053: Python <-> panda disagreement on the camera hand-back
-    # 17c FEEDBACK: the transient driver-mark confirmation (0 none / 1 "marked GOOD" / 2 "marked BAD"), written by the
-    # controller each frame from Fca11LongBrake.mark_alert_code and mirrored onto CarStateSP.driverMark for the alert.
-    self.fca11_mark = 0
     # 0040: the slowest WHEEL speed (km/h) of the current frame, written by the base CarState (carstate.py) when the
-    # feature is armed. The FCA11 episode logger (fca11_log.py) stores it so the post-drive log answers "what did the
-    # ESC do below 12 km/h / at standstill". None = not published this frame.
+    # feature is armed. Read by the launch style's slip check (launch_style.py). None = not published this frame.
     self.fca11_wheel_min_kph: float | None = None
     # 0036: the stop-hold lane's inputs (carstate.py, armed only). None / False = not published -> the lane stays off.
     self.fca11_wheel_max_kph: float | None = None
     self.fca11_esc_ack = False
     self.fca11_esc_standstill = False
-    # 0074 (F3): the ECU's own accelerator flag (EMS16 CF_Ems_AclAct) as this tick's TRUSTED verdict (checksum, alive
-    # counter, defined value - driver_throttle.Ems16AclAct). Read only by the FCA11 law's driver-throttle gate; False =
-    # not pressed, no frame, or untrusted. Armed only with FCA11 braking on.
-    self.fca11_acl_act = False
-    self._fca11_acl_reader: Ems16AclAct | None = None
-    self._fca11_acl_reader_failed = False   # 0074 v2 (review D6.2): a reader that cannot be built is never retried
-    # 0074 v2 (review D4): the DRIVER's own pedal reading (interceptor ADC, the value gasPressed compares to 420), so the
-    # gate can require the ECU's flag to be backed by it; None without the interceptor.
-    self.fca11_driver_adc: float | None = None
     # pause/resume button (gas interceptor only). pedal_long_engaged = CarControl.enabled, written by the CarController
     # every frame (this CarState instance is the CS it receives), so it is the engagement state BEFORE a new press.
     self.pause_resume = PauseResumeTracker()
@@ -127,14 +95,6 @@ class CarStateExt:
     # holds the last good value across CAN gaps and rejects the bus's transient outliers (a start burst
     # and a one-frame end-of-drive zero payload); published 0.0 = no level accepted yet.
     self.fuel_level_tracker = FuelLevelTracker()
-    # 0034: the STEERING-WHEEL consent gesture. The double-press detector lives HERE, in the CarState
-    # phase, because that is the ONE place that both sees the raw CLU11 button stream AND can act on a
-    # frame BEFORE the CarController consumes CS.buttonEvents -- which is what lets a gesture swallow its
-    # own taps so they never reach cruise.py's set-speed path. The detector writes NOTHING; it only
-    # produces a "fire"/"dismiss"/None verdict, consumed by the FCA11 controller via the two methods below.
-    self.wheel_consent_detector = WheelConsentDetector()
-    self._pending_wheel_gesture: str | None = None   # a fresh verdict for the controller to consume this frame
-    self._wheel_fca11_brake = None                    # the Fca11LongBrake instance registered by the controller
 
   def update_drive_mode(self, cp) -> int:
     """Read CLU13 CF_Clu_DriveMode off the C-CAN parser (debounced one source frame). Absent -> unknown (0)."""
@@ -148,20 +108,6 @@ class CarStateExt:
     value across gaps and rejects transients; 0.0 = no valid level accepted yet."""
     frames = cp.vl_all[FUEL_MSG].get(FUEL_SIGNAL, []) if FUEL_MSG in cp.vl_all else []
     return self.fuel_level_tracker.update(frames)
-
-  def update_engine_rpm(self, cp) -> float | None:
-    """0063: the newest TCU_DCT13 Cluster_Engine_RPM of this tick (rpm; the DBC applies the 0.9766 factor). A value
-    outside ENGINE_RPM_RANGE (a silent bus leaves raw 0) is not a reading; no reading for ENGINE_RPM_HOLD_TICKS ticks
-    -> None, so the cruise map's gear term switches itself off (g = 1) instead of acting on a stale gear."""
-    frames = cp.vl_all["TCU_DCT13"].get("Cluster_Engine_RPM", []) if "TCU_DCT13" in cp.vl_all else []
-    rpm = float(frames[-1]) if frames else None
-    if rpm is not None and ENGINE_RPM_RANGE[0] <= rpm <= ENGINE_RPM_RANGE[1]:
-      self.engine_rpm, self._engine_rpm_age = rpm, 0
-    else:
-      self._engine_rpm_age += 1
-      if self._engine_rpm_age > ENGINE_RPM_HOLD_TICKS:
-        self.engine_rpm = None
-    return self.engine_rpm
 
   def update_telemetry(self, ret_sp, cp) -> None:
     """0048: KDMLink-derived telemetry off the C-CAN parser (messages folded in by patch 0046;
@@ -243,12 +189,6 @@ class CarStateExt:
       cp_gas = can_parsers[GAS_INTERCEPTOR_BUS_KEY]
       sensor_msg = get_interceptor_ids(self.CP_SP).sensor_msg  # GAS_SENSOR (0x201) or GAS_SENSOR_R (0x701)
       ret.gasPressed = get_interceptor_gas(cp_gas, sensor_msg) > HYUNDAI_GAS_INTERCEPTOR_THRESHOLD
-      self.fca11_driver_adc = float(get_interceptor_gas(cp_gas, sensor_msg))   # 0074 v2 (D4): the same driver reading
-      # 0029 CAL: during a scripted CAL hold the commanded pedal is forced to 0, so the bus pedal the
-      # car layer parses IS the driver's own input here. gasPressed is therefore left reporting the
-      # driver's pedal HONESTLY (not forced False): mid-hold the driver's foot is off (fca11_ok), and a
-      # driver intervention must stay visible for the post-drive analysis. The panda independently cuts
-      # on its own live gas_pressed, so nothing is hidden from it.
       self.interceptor_state = int(cp_gas.vl[sensor_msg]["STATE"])
       # 0042 v3: the panda faults on the pedal STATE of EVERY 0x701 frame, but `vl` above holds only the LAST value
       # of the window, so a single fault frame sandwiched between accepted states (route 156's boot [5, 3, 5]) never
@@ -283,24 +223,6 @@ class CarStateExt:
           self.fca11_cam_frame = (cap[0], bytes(cap[1]))
         # 0053: EVERY camera 0x38D of this tick, in order (the hand-back counts camera frames, like the panda)
         self.fca11_cam_frames = list(can_parsers[Bus.cam].captured_all.get(FCA11_ADDR, ()))
-        if self.CP_SP.fca11Brake:   # 0074 (F3): this tick's trusted EMS16 accelerator flag, off the parser's own decode
-          try:   # v2 (review D6.2): building the reader can never raise out of a CarState update - not pressed instead
-            if self._fca11_acl_reader is None and not self._fca11_acl_reader_failed:
-              self._fca11_acl_reader = Ems16AclAct(cp.dbc_name)
-            self.fca11_acl_act = bool(self._fca11_acl_reader is not None and self._fca11_acl_reader.update(cp))
-          except Exception:
-            self._fca11_acl_reader_failed = True
-            self.fca11_acl_act = False
-        # 18x (b): the driveline's creep torque, TCU_DCT13 0x162 Clutch_Driving_Tq. The DBC applies the 10-bit raw's
-        # -512 Nm offset, so this is Nm as measured (+26 Nm = creep torque live, -20 Nm = clutch OPEN). Read from the
-        # all-frames view of THIS tick: no frame -> None, and a value outside a plausible driveline range (a silent bus
-        # leaves the parser at raw 0 = -512 Nm) -> None, so a missing frame can never be logged as a real torque.
-        # Purely additive: no existing CarState/CarStateSP field is read, written or reordered here.
-        tq_frames = cp.vl_all["TCU_DCT13"].get("Clutch_Driving_Tq", []) if "TCU_DCT13" in cp.vl_all else []
-        tq = float(tq_frames[-1]) if tq_frames else None
-        self.fca11_clutch_tq_nm = tq if (tq is not None and -100.0 <= tq <= 100.0) else None
-      if getattr(self.CP_SP, "cruiseDeliveryMap", False):
-        self.update_engine_rpm(cp)
 
       # Factory cruise lockout: openpilot sends no CLU11 in this mode (no CANCEL), so it must never have to fight the
       # factory cruise. The factory cruise can only engage while its MAIN is armed (EMS16 CRUISE_LAMP_M; off at every
@@ -340,19 +262,12 @@ class CarStateExt:
       # engage in this mode (CarState.update_button_enable), so they need no brake/MAIN bookkeeping here
       ret.buttonEvents = kept + pause_events
 
-      # 0034: the STEERING-WHEEL consent gesture. Runs AFTER ret.buttonEvents is finalised (so it sees the
-      # up/down events whether they came from the base create_button_events or any fork override) and
-      # BEFORE the CarController consumes them. It is inert unless a rep is actually parked; when it is,
-      # it CONSUMES its own two taps (they leave buttonEvents here, exactly like the pause/resume press
-      # above) so a wheel consent gesture never also nudges the set speed.
-      self.update_wheel_consent(ret)
-
     ret_sp.speedLimit = self.update_speed_limit(cp, cp_cam) * speed_conv
     ret_sp.driveMode = self.update_drive_mode(cp)
     ret_sp.fuelLevel = self.update_fuel_level(cp)
     self.update_telemetry(ret_sp, cp)
-    # 0030 (D1-b): surface the FCA11-long hand-back (set by the controller on the previous frame, same 1-frame pattern
-    # as fca11_cal_active). Only when the feature is armed, so the field is exactly "FCA11-long is unavailable now".
+    # 0030 (D1-b): surface the FCA11-long hand-back (set by the controller on the previous frame). Only when the feature
+    # is armed, so the field is exactly "FCA11-long is unavailable now".
     ret_sp.fca11Unavailable = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_unavailable", False))
     # 0044: WHY it is unavailable (bitfield 1 pedal / 2 refusal wall / 3 both), same armed gate and same 1-frame
     # pattern. Observability only - read from a qlog; nothing consumes it.
@@ -363,7 +278,6 @@ class CarStateExt:
     ret_sp.fca11LatchDetail = int(getattr(self, "fca11_latch_detail", 0)) if bool(self.CP_SP.fca11Brake) else 0
     # 0053: the transient camera hand-back and the Python <-> panda divergence fault (same 1-frame pattern).
     ret_sp.fca11CameraBraking = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_camera_braking", False))
-    ret_sp.fca11DriverThrottle = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_driver_throttle", False))
     ret_sp.fca11Divergence = bool(self.CP_SP.fca11Brake and getattr(self, "fca11_divergence", False))
     # 0040: the three FCA11 braking alerts (see structs.py CarStateSP). Only when the feature is armed, so the fields
     # are exactly "this alert is up right now".
@@ -375,51 +289,6 @@ class CarStateExt:
     # 3 final (110 s) / 4 EXPIRED (120 s, a sticky latch). Same 1-frame pattern and same `armed` gate, so the field is
     # exactly "this state is up right now"; car_specific.py raises the three tier alerts and the expiry.
     ret_sp.holdNag = int(getattr(self, "fca11_hold_nag", 0)) if armed else 0
-    # 17c FEEDBACK: the transient driver-mark confirmation (0 none / 1 "marked GOOD" / 2 "marked BAD"), written by the
-    # controller each frame from Fca11LongBrake.mark_alert_code (same 1-frame pattern). Not gated on `armed`: the code
-    # can only be non-zero when a mark was just typed, and a mark cannot be typed without the law.
-    ret_sp.driverMark = int(getattr(self, "fca11_mark", 0))
-
-  # ------------------------------------------------------------------ 0034 wheel consent gesture
-  def register_wheel_brake(self, brake) -> None:
-    """0034: the FCA11 controller hands its Fca11LongBrake here (called every controller frame, right
-    before it consumes the gesture) so the CarState phase can ask it for the pending rep id. Idempotent."""
-    self._wheel_fca11_brake = brake
-
-  def update_wheel_consent(self, ret) -> None:
-    """0034: run the double-press detector on this frame's cruise-button events and decide whether the
-    taps leave for the set-speed path or are consumed as a wheel consent gesture. Sets
-    ``_pending_wheel_gesture`` ("fire" / "dismiss") for the controller to consume this frame.
-
-    INERT unless the FCA11 cal sequencer has a rep parked: with no rep the detector is never called, so
-    ``ret.buttonEvents`` is left EXACTLY as built above and set-speed behaves byte-for-byte as today."""
-    self._pending_wheel_gesture = None
-    brake = self._wheel_fca11_brake
-    seq = getattr(brake, "cal_seq", None) if brake is not None else None
-    if seq is None:
-      return
-    pending = seq.pending_rep_id
-    if pending is None and not self.wheel_consent_detector.active:
-      # no rep parked and no tap window open -> the detector is never stepped, so ordinary set-speed
-      # presses (single, double, either arrow) are byte-for-byte today's behaviour.
-      return
-    gesture, consumed = self.wheel_consent_detector.update(ret.buttonEvents, pending, time.monotonic())
-    if gesture != WheelGesture.NONE:
-      self._pending_wheel_gesture = "fire" if gesture == WheelGesture.FIRE else "dismiss"
-    if consumed:
-      # CONSUME the edges the gesture acted on, so its taps do not ALSO nudge the set speed: the gesture
-      # and the set-speed action are mutually exclusive BY CONSTRUCTION. Only the triggering tap of a
-      # gesture is dropped, and only while a rep is pending -- exactly the frames on which it matters.
-      kept = [be for be in ret.buttonEvents
-              if (be.type, bool(be.pressed)) not in consumed]
-      ret.buttonEvents = kept
-
-  def consume_wheel_consent(self) -> str | None:
-    """0034: called by the FCA11 controller each frame AFTER it has stepped the sequencer. Returns the
-    gesture to apply ("fire" / "dismiss") or None, consuming it (so a gesture fires at most once)."""
-    gesture = self._pending_wheel_gesture
-    self._pending_wheel_gesture = None
-    return gesture
 
   def update_canfd_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser],
                        speed_factor: float) -> None:

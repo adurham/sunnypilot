@@ -66,8 +66,7 @@ def _band() -> float:
 
 
 def _cp_sp():
-  return structs.CarParamsSP(fca11Brake=True, enableGasInterceptor=True,
-                              fca11AffineGain=True, fca11DynamicBrakes=True)
+  return structs.CarParamsSP(fca11Brake=True, enableGasInterceptor=True)
 
 
 def _cc(accel):
@@ -83,9 +82,7 @@ class _Drive:
 
   def __init__(self, personality=STD):
     self.b = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
-    self.b._dyn_log = None
-    self.b._mark_log = None
-    assert self.b.cont_law, "this file tests the 0037 continuous law - the car's own path"
+    assert self.b.enabled
     self.f = 0
     self.p = personality
     self.sent = []      # (frame, level) for every frame the law produced
@@ -752,13 +749,8 @@ class Test0040FloorPins(unittest.TestCase):
     return d
 
   def _open(self):
-    """An open episode at >= 1 LSB, then the 0035 dynamic release ramp switched OFF.
-
-    The ramp is a separate downstream path (`_dyn_release_level`, l.4062) that re-emits decaying levels after the law
-    has already released; these pins are about `_cont_level`'s own ordering, so the observation is kept on the law.
-    """
+    """An open episode at >= 1 LSB."""
     d = _Drive().run(120, -0.60, v=self.V, a_ego=0.0)
-    d.b.dynamic_brakes = False
     self.assertGreaterEqual(max(d.wire()), 1, "the episode never opened")
     return d
 
@@ -817,7 +809,6 @@ class Test0040FloorPins(unittest.TestCase):
     ff = self._ff(self.AT_070)
     self.assertAlmostEqual(ff, 0.70, places=12)
     d = _Drive()
-    d.b.dynamic_brakes = False
     self._pin(d, 60, self.AT_070, -6.0)
     self.assertEqual(d.levels, [], f"the unfloored 0.5..1.0 LSB demand reached the wire: {d.levels[:8]}")
     self.assertEqual(d.b._cont_q_last, 0)

@@ -4,9 +4,7 @@
    (StopHold, #2178). The fork's planner wrote the attribute twice a frame and read it in between (the candidates' stop, then the
    standstill hold's answer). Through that setter the hold is handed its own held stop back on every frame: a held car never
    launches. The planner now writes the published value once, past the setter.
-2. curve_speed. Upstream's CurveSpeed and the fork's L1 stage both lived in planner.curve_speed, and LongitudinalPlannerSP swaps
-   that attribute for NoCurveSpeed while SCC-V is on. The fork's stage is planner.curve_preview now; while it holds a curve it
-   switches SCC-V off for that curve, which must not bring upstream's own curve braking in on top.
+2. curve_speed. LongitudinalPlannerSP swaps upstream's CurveSpeed for NoCurveSpeed while SCC-V is on, so one curve is braked for once.
 Every planner here is the real one on real capnp messages."""
 import itertools
 
@@ -17,7 +15,6 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.fork import launch_style as ls
-from openpilot.sunnypilot.fork.curve_speed import CurveSpeedPreview
 from openpilot.sunnypilot.fork.standstill_launch import LAUNCH_CONFIRM_FRAMES, StandstillLaunchDebounce
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, NoCurveSpeed
 
@@ -135,31 +132,13 @@ class TestShouldStopHasOneWriter(OpenpilotTestCase):
     self.assertEqual(ls.LAUNCH_CONFIRM_FRAMES, LAUNCH_CONFIRM_FRAMES)
 
 
-class TestCurveStagesKeepTheirOwnAttribute(OpenpilotTestCase):
-  def test_the_fork_stage_survives_upstreams_swap(self):
-    """SCC-V on (the car's setting): upstream's attribute becomes NoCurveSpeed, the fork's stage is untouched and still called"""
+class TestUpstreamsCurveOffset(OpenpilotTestCase):
+  def test_scc_vision_on_replaces_upstreams_offset(self):
     p = make_planner(init_v=20.)
     p.scc.vision.enabled = True
-    stage = p.curve_preview
     LongitudinalPlannerSP._update_curve_speed(p)
     self.assertIsInstance(p.curve_speed, NoCurveSpeed)
-    self.assertIs(stage, p.curve_preview)
-    self.assertIsInstance(p.curve_preview, CurveSpeedPreview)
     p.update(planner_sm(v_ego=20., model_stop=False, standstill=False, travel=200.))
-
-  def test_upstreams_offset_stays_out_while_the_fork_stage_holds_a_curve(self):
-    p = make_planner(init_v=20.)
-    p.scc.vision.enabled = True
-    p.scc.vision._update_params = lambda: None           # the owner's setting stays ON
-    p.curve_preview = CurveSpeedPreview(stage=1, scc_vision=p.scc.vision)
-    seen = []
-    for holding in (False, True, True, True, False, False, False):
-      p.curve_preview.sccv_suppress = holding
-      LongitudinalPlannerSP._update_curve_speed(p)
-      p.scc.vision._update_params()                      # what scc.update does each frame: the stage's gate runs here
-      seen.append((type(p.curve_speed), bool(p.scc.vision.enabled)))
-    self.assertEqual({NoCurveSpeed}, {k for k, _ in seen})
-    self.assertEqual([True, False, False, False, True, True, True], [v for _, v in seen])   # the gate really switched it off
 
   def test_scc_vision_off_by_the_owner_gives_upstreams_offset_back(self):
     p = make_planner(init_v=20.)

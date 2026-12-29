@@ -95,7 +95,7 @@ def fca11_fu_read_level(path: str | None = None) -> int:
 
 
 def fca11_stop_firmup(armed: bool, brake_need, path: str | None = None) -> "StopFirmup | None":
-  """Fca11LongBrake's constructor hook. `armed`: this is the continuous-law instance the car runs. Reads the file once.
+  """Fca11LongBrake's constructor hook. `armed`: FCA11 braking is on. Reads the file once.
   Returns None when OFF. `brake_need` is the law's own fca11_cont_brake_need (its brake demand for an ask at a speed)."""
   if not armed:
     return None

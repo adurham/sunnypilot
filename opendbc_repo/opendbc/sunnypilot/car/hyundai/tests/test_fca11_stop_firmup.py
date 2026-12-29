@@ -5,7 +5,7 @@ in lockstep on the same inputs with a simulated panda in the loop (test_fca11_en
 from its last ACCEPTED frame, the 100 ms stale rule, echoes 1-3 frames late). The property test also runs broken copies of
 the module that must FAIL it (positive controls).
 
-  (a) the switch: which file contents mean which level; OFF builds no object; read once, only on the continuous-law instance
+  (a) the switch: which file contents mean which level; OFF builds no object; read once, only with FCA11 braking on
   (b) constants pinned to the law's own
   (c) an ordinary stop: fires once, 16 on the wire within 0.12 s and >= 0.15 s before the wheels stop, at most +2 per sent
       frame, never below OFF; the law's own rise passes it after the stop and from there on the wire is OFF's
@@ -142,12 +142,10 @@ class TestSwitch(unittest.TestCase):
     with _switch(None):
       self.assertIsNone(_brake().fu)
 
-  def test_only_on_the_continuous_law_and_read_once(self):
+  def test_only_with_fca11_braking_and_read_once(self):
     with _switch(LEVEL) as path:
       b = _brake()
       self.assertEqual(b.fu.level_lsb, LEVEL)
-      self.assertIsNone(_brake(aff=False).fu)
-      self.assertIsNone(_brake(dyn=False).fu)
       self.assertIsNone(_brake(brake=False).fu)
       os.unlink(path)
       self.assertEqual(b.fu.level_lsb, LEVEL)                   # the running controller keeps what it read

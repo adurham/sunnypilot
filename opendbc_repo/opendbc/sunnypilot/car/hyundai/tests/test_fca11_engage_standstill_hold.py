@@ -110,9 +110,9 @@ def _killed():
       yield
 
 
-def _cp_sp(clamp=True, sh=1, aff=True, dyn=True, brake=True):
-  """The car's own settings (route 1d9 initData): Brake, AffineGain, DynamicBrakes, StandstillClamp, StrongHold 1."""
-  return structs.CarParamsSP(fca11Brake=brake, enableGasInterceptor=True, fca11AffineGain=aff, fca11DynamicBrakes=dyn,
+def _cp_sp(clamp=True, sh=1, brake=True):
+  """The car's own settings (route 1d9 initData): Brake, StandstillClamp, StrongHold 1."""
+  return structs.CarParamsSP(fca11Brake=brake, enableGasInterceptor=True,
                              fca11StandstillClamp=clamp, fca11StrongHold=sh, fca11PedalGuard=1)
 
 
@@ -234,7 +234,7 @@ class _Drive:
     cam = (now, _real_camera_frame(alive=(self.f // fl.FCA11_SEND_EVERY) % 16)) if cam_ok else None
     cs = _CS(v_ego=v, cam=cam, now=now, a_ego=a_ego, gear=gear, brake=brake, gas=gas)
     cs.out.standstill = standstill
-    cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = cs.fca11_lead_one = None
+    cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = None
     if lead is not None:
       cs.fca11_lead_drel_m, cs.fca11_lead_vrel_mps = lead      # (dRel m, vRel m/s): what _closing_demand reads
     cs.fca11_esc_ack = ack
@@ -311,11 +311,9 @@ def _first(d, level, since=0):
 class TestWiring(unittest.TestCase):
   """(a) who may switch it on."""
 
-  def test_default_on_and_only_on_the_continuous_law(self):
+  def test_default_on_and_only_with_fca11_braking(self):
     self.assertTrue(_brake().eh_on)                                   # the car's settings
     self.assertTrue(_brake(clamp=False, sh=0).eh_on)                  # not tied to the clamp or the strong hold
-    self.assertFalse(_brake(aff=False).eh_on)                         # no shaping -> feel/old law -> inert
-    self.assertFalse(_brake(dyn=False).eh_on)                         # no DynamicBrakes -> no continuous law -> inert
     self.assertFalse(_brake(brake=False).eh_on)                       # FCA11 braking off -> inert
 
   def test_the_kill_file_and_the_build_switch(self):
@@ -967,7 +965,6 @@ class TestRealGasPath(unittest.TestCase):
     CP = CarInterface.get_params(car, fp, [], alpha_long=False, is_release=False, docs=False)
     CP_SP = CarInterface.get_params_sp(CP, car, fp, [], alpha_long=False, is_release_sp=False, docs=False)
     setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": True},
-                                               {"HyundaiFca11AffineGain": True}, {"HyundaiFca11DynamicBrakes": True},
                                                {"HyundaiFca11StandstillClamp": True}, {"HyundaiFca11StrongHold": 1}])
     if eh:
       return CarInterface(CP, CP_SP)
@@ -1102,10 +1099,8 @@ class TestLoggedD9(unittest.TestCase):
       cs.fca11_wheel_min_kph = cs.fca11_wheel_max_kph = c["v"][i] * 3.6
       if c["lead"][i] > 0:
         cs.fca11_lead_drel_m, cs.fca11_lead_vrel_mps = c["dRel"][i], c["vRel"][i]
-        cs.fca11_lead_one = SimpleNamespace(status=True, dRel=c["dRel"][i], vRel=c["vRel"][i], vLead=c["v"][i] + c["vRel"][i],
-                                            aLeadK=0.0, modelProb=0.0, radar=False)
       else:
-        cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = cs.fca11_lead_one = None
+        cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = None
       cc = structs.CarControl()
       cc.enabled = cc.latActive = c["en"][i] > 0
       cc.longActive = c["longact"][i] > 0
@@ -1696,7 +1691,7 @@ class TestStopDemandGap(unittest.TestCase):
 
 # ---------------------------------------------------------------------------------------------------------------------
 def _floor_lines(info):
-  """the floor's own carlog lines (the shared carlog also carries other layers' lines, e.g. 0074's build line)"""
+  """the floor's own carlog lines (the shared carlog also carries other layers' lines, e.g. 0082's build line)"""
   return [c.args[0] for c in info.call_args_list if c.args and "fca11 0070 " in c.args[0]]
 
 
@@ -1718,8 +1713,8 @@ class TestLog(unittest.TestCase):
       _brake()
     self.assertIn("OFF: build switch False", _floor_lines(info)[-1])
     with unittest.mock.patch.object(fl.carlog, "info") as info:
-      _brake(aff=False)
-    self.assertEqual(_floor_lines(info), [])                        # no floor on that instance: no line
+      _brake(brake=False)
+    self.assertEqual(_floor_lines(info), [])                        # FCA11 braking off: no floor, no line
 
   def test_each_ended_engagement_is_logged_with_its_numbers(self):
     with unittest.mock.patch.object(fl.carlog, "info") as info:

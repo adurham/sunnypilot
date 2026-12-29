@@ -116,8 +116,7 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     )
     ret.standstill = cp.vl["WHL_SPD11"]["WHL_SPD_FL"] <= STANDSTILL_THRESHOLD and cp.vl["WHL_SPD11"]["WHL_SPD_RR"] <= STANDSTILL_THRESHOLD
     # 0040: the SLOWEST wheel speed in km/h (min of the four WHL_SPD11), the same observable the panda's deleted speed
-    # floor watched. The FCA11 episode logger stores it so a drive's logs can answer "what did the ESC do below
-    # 12 km/h / at standstill". Cheap (a min of four floats); inert unless FCA11-long is armed.
+    # floor watched. The launch style's slip check reads it. Cheap (a min of four floats); inert unless FCA11-long is armed.
     if self.CP_SP.fca11Brake:
       self.fca11_wheel_min_kph = min(cp.vl["WHL_SPD11"]["WHL_SPD_FL"], cp.vl["WHL_SPD11"]["WHL_SPD_FR"],
                                      cp.vl["WHL_SPD11"]["WHL_SPD_RL"], cp.vl["WHL_SPD11"]["WHL_SPD_RR"])
@@ -368,13 +367,8 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
       # their own bus rates (measured on the owner's routes) so the parser tracks validity for them;
       # CarStateExt.update_telemetry reads them off this parser every frame. Legacy-CAN only (the CAN-FD
       # path never sees these messages and leaves the fields at 0).
-      # 18x (b): TCU_DCT13 0x162 Clutch_Driving_Tq - the driveline creep torque the crawl rule's level was chosen from
-      # (the k="b" level trace records it). Subscribed with a NaN rate = ignore_alive (opendbc/can/parser.py:161), so an
-      # optional instrument can NEVER time a parser out / make canValid flap, and its rate is whatever the TCU sends
-      # (measured ~7-15 Hz on the owner's routes, not 100). Empty frame -> carstate_ext publishes None.
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [(DRIVE_MODE_MSG, 10), ("EMS_453", 100), ("ESP_49D", 10),
-                                                         ("BATT_568", 20), ("N_MODE_4A0", 20),
-                                                         ("TCU_DCT13", float("nan"))], 0),
+                                                         ("BATT_568", 20), ("N_MODE_4A0", 20)], 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
     }
     if CP_SP.enableGasInterceptor:

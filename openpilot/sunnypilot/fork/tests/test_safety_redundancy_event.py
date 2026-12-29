@@ -29,7 +29,6 @@ from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
-from openpilot.sunnypilot.selfdrive.selfdrived.stall_hardening import ChestnutCache, LaggingLog, SelfReport
 from openpilot.sunnypilot.mads import mads as mads_module
 from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem
 
@@ -296,7 +295,8 @@ class Rig:
     d.big_model_failed = False
     d.big_model_ready_t = -1e9
     d.jetlink_swaps = None
-    d.chestnut = ChestnutCache(self.params)
+    d.chestnut_loading = False
+    d.chestnut_active = None
     d.car_events = InjectedEvents(log.OnroadEvent)
     d.car_events_sp = InjectedEvents(custom.OnroadEventSP.Event)
     d.icbm = SimpleNamespace(run=lambda *a, **kw: None, state=0, cruise_button=0, v_target=0.)
@@ -305,12 +305,7 @@ class Rig:
     d.camera_packets = ["narrowRoadCameraState", "cabinCameraState", "wideRoadCameraState"]
     d.sensor_packets = ["accelerometer", "gyroscope"]
     d.ignored_processes = set()
-    d.rk = SimpleNamespace(lagging=False, remaining=0.0, avg_dt=SimpleNamespace(get_average=lambda: 0.01))
-    d.io_wait = SimpleNamespace(fraction=0.0, valid=False, sample=lambda: None)
-    d.self_report = SelfReport()
-    d.self_report_errors = 0
-    d.params_ms = 0.0
-    d.lagging_log = LaggingLog(context=d.stall_context, log_fn=lambda *a, **kw: None)
+    d.rk = SimpleNamespace(lagging=False)
     d.CS_prev = self.make_cs()
     d.mads = ModularAssistiveDrivingSystem(d)
     self.d = d

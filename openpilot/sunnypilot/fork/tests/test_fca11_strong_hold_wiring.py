@@ -55,8 +55,7 @@ def _cp_sp(value, extra=None):
   CarInterface = interfaces[car]
   CP = CarInterface.get_params(car, fp, [], alpha_long=False, is_release=False, docs=False)
   CP_SP = CarInterface.get_params_sp(CP, car, fp, [], alpha_long=False, is_release_sp=False, docs=False)
-  vals = {"HyundaiLongitudinalMode": "2", "HyundaiFca11Shaping": "1", "HyundaiLongitudinalTuning": "0",
-          "HyundaiFca11DynamicBrakes": "1", KEY: value}
+  vals = {"HyundaiLongitudinalMode": "2", "HyundaiLongitudinalTuning": "0", KEY: value}
   vals.update(extra or {})
   setup_interfaces(CarInterface, CP, CP_SP, initialize_params(FakeParams(vals)))
   return CarInterface, CP, CP_SP
@@ -98,8 +97,9 @@ class TestRealChainToCapnp(unittest.TestCase):
         self.assertEqual(helpers.convert_to_capnp(cp).fca11StrongHold, 0)
         self.assertEqual(CarInterface(CP, cp).CC.fca11_brake.sh_mode, 0)
 
-  def test_inert_without_the_continuous_law(self):
-    CarInterface, CP, cp = _cp_sp(1, {"HyundaiFca11DynamicBrakes": "0"})
+  def test_inert_without_fca11_braking(self):
+    CarInterface, CP, cp = _cp_sp(1, {"HyundaiLongitudinalMode": "1"})
+    self.assertEqual(cp.fca11StrongHold, 0)
     self.assertEqual(CarInterface(CP, cp).CC.fca11_brake.sh_mode, 0)
 
 

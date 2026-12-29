@@ -54,6 +54,14 @@ def _upd(b, cc, cs, f, sent):
   sent += [bytes(s.dat) for s in sends if s.address == fl.FCA11_ADDR and len(s.dat) == 8 and s.dat[1] != 0]
   return sends
 
+def _until_sent(b, start, sent, **cs):
+  """Step a hard ask until one of OUR actuating frames is out (the law climbs from 0, so not on its first frame); returns the next frame."""
+  for f in range(start, start + 60):
+    _upd(b, _cc(), _CS(**{"cam": _cam(), **cs}), f, sent)
+    if sent:
+      return f + 1
+  raise AssertionError("no actuating frame")
+
 
 class TestDeployedSurfacingKept(unittest.TestCase):
   """The latch is the OR of the two sources and the proof-heal clears it - on an accepted echo of OUR OWN actuating
@@ -94,17 +102,17 @@ class TestRestore(unittest.TestCase):
     b = _brake()
     b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL)
     sent = []
-    _upd(b, _cc(), _CS(cam=_cam()), 0, sent)
+    f = _until_sent(b, 0, sent)
     self.assertEqual(fl.FCA11_CUT_SOURCE_PEDAL, b.fca11_cut_source)
     b.observe_echo([(128, sent[-1])])          # proof the panda takes OUR actuating frames
-    b.update(_cc(), _CS(cam=_cam()), 1)
+    b.update(_cc(), _CS(cam=_cam()), f)
     self.assertFalse(b.fca11_unavailable)
     b = _brake()
     b.restore_session_latch(fl.FCA11_CUT_SOURCE_PEDAL | fl.FCA11_CUT_SOURCE_REFUSED)
     sent = []
-    _upd(b, _cc(), _CS(cam=_cam()), 0, sent)
+    f = _until_sent(b, 0, sent)
     b.observe_echo([(128, sent[-1])])
-    b.update(_cc(), _CS(cam=_cam()), 1)
+    b.update(_cc(), _CS(cam=_cam()), f)
     self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, b.fca11_cut_source, "the pedal part healed, the wall holds")
 
   def test_restore_keeps_the_stored_source_and_defaults_to_pedal(self):
@@ -132,7 +140,7 @@ def _brake_guard(guard):
 
 
 # the car's own logged CarParamsSP (route 000001d9, build 015fdab0c3, window header): the law path the car runs
-CAR_1D9_CP_SP = {"fca11Brake": True, "enableGasInterceptor": True, "fca11AffineGain": True, "fca11DynamicBrakes": True,
+CAR_1D9_CP_SP = {"fca11Brake": True, "enableGasInterceptor": True,
                  "fca11StandstillClamp": True, "fca11StrongHold": 1, "fca11PedalGuard": 1,
                  "gasRiseLag": True, "pedalDeliveryLaw": True, "pedalHoldFit": True}
 
@@ -191,11 +199,11 @@ class TestReasonCode(unittest.TestCase):
     b = _brake()
     sent = []
     _upd(b, _cc(), _CS(state=3, cam=_cam()), 0, sent)
-    for f in range(1, 4):
+    for f in range(1, 41):
       _upd(b, _cc(), _CS(cam=_cam()), f, sent)
       self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL, b.fca11_latch_reason, "kept between the edges")
     b.observe_echo([(128, sent[-1])])
-    b.update(_cc(), _CS(cam=_cam()), 5)
+    b.update(_cc(), _CS(cam=_cam()), 41)
     self.assertFalse(b.fca11_unavailable)
     self.assertEqual(fl.FCA11_LATCH_REASON_PEDAL | fl.FCA11_LATCH_REASON_HEALED, b.fca11_latch_reason)
     self.assertEqual((3 << 8) | 1, b.fca11_latch_detail)
@@ -743,7 +751,7 @@ class TestHealByteMatch(unittest.TestCase):
                      "the probation tripped: wall (cut source 2), reason 4 = probation")
 
   def test_our_1_to_3_lsb_frames_are_proof_too_with_the_cars_own_config(self):
-    """Delta review N3: with the car's own logged CarParamsSP (route 1d9: affine gain, dynamic brakes, standstill clamp,
+    """Delta review N3: with the car's own logged CarParamsSP (route 1d9: standstill clamp,
     strong hold 1, PedalGuard 1) an episode opens at 1 LSB, 8 frames after the ask; an accepted echo of such a sub-bite
     frame of OURS is proof like any other - E must remember every actuating frame we send, not only >= 4 LSB ones."""
     b = _brake_car()
@@ -917,7 +925,7 @@ class TestStickyWall(unittest.TestCase):
   def test_the_car_layer_class(self):
     """The driver's gas edge reaches the panda before openpilot (route 167 @607.5): a press seen at ANY point of the burst
     classes it "gas"; a first refusal within 0.2 s of longActive rising is the engage-edge race (167 @232.8)."""
-    for name, n_brake, gas_at_drop, want in (("gas", 60, True, "gas"), ("engage edge", 8, False, "engage_edge"),
+    for name, n_brake, gas_at_drop, want in (("gas", 60, True, "gas"), ("engage edge", 14, False, "engage_edge"),
                                              ("neither", 60, False, "unexplained")):
       b = _brake()
       f, _ = self._refuse(b, self._braking(b, n=n_brake), fl.FCA11_REFUSED_STREAK_CUT)

@@ -1,4 +1,4 @@
-"""0037: the ONE continuous brake law (FCA11_CONT_ENABLED) - conformance + engine braking first.
+"""0037: the ONE continuous brake law - conformance + engine braking first.
 
 Owner (2026-11-05): "As long as it's linear I don't care. The entire point is that we need to treat braking with the same
 logic and respect that we do for accelerating. We don't gate accelerating to buckets." DESIGN.md lane-E §3-§5 is the
@@ -10,10 +10,11 @@ name:
   (c) phantom 1/2/3 model frames - peak <= the §5 slew-only bound, and the episode closes by itself
   (d) driver brake / gas - immediate cut
   (e) standstill - the hold is reached by a blend, never a step
-  (f) the OFF path (pre-0037) is byte-identical, pinned against a series34 capture
+  (f) nothing selects the law (0090): FCA11 braking on is this law, whatever the old switches say
 
 Run from the opendbc root:  PYTHONPATH=. python -m pytest -q opendbc/sunnypilot/car/hyundai/tests/test_fca11_continuous.py
 """
+import itertools
 import math
 import unittest
 
@@ -26,28 +27,12 @@ STD = fl.PERSONALITY_STANDARD
 PERS = (fl.PERSONALITY_AGGRESSIVE, STD, fl.PERSONALITY_RELAXED)
 
 
-def _cont_flag() -> bool:
-  """The switch, tolerant of the PRE-0037 tree (where the name does not exist): the file must run on `series34` and
-  fail by BEHAVIOUR there, not by AttributeError."""
-  return bool(getattr(fl, "FCA11_CONT_ENABLED", False))
+def _cp_sp():
+  return structs.CarParamsSP(fca11Brake=True, enableGasInterceptor=True)
 
 
-def _cp_sp(cont=True, aff=True, dyn=True):
-  prev = _cont_flag()
-  fl.FCA11_CONT_ENABLED = cont
-  try:
-    return structs.CarParamsSP(fca11Brake=True, enableGasInterceptor=True, fca11AffineGain=aff, fca11DynamicBrakes=dyn)
-  finally:
-    fl.FCA11_CONT_ENABLED = prev
-
-
-def _brake(cont=True):
-  prev = _cont_flag()
-  fl.FCA11_CONT_ENABLED = cont
-  try:
-    return fl.Fca11LongBrake(structs.CarParams(), _cp_sp(cont))
-  finally:
-    fl.FCA11_CONT_ENABLED = prev
+def _brake():
+  return fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
 
 
 def _cc(accel, long_active=True):
@@ -76,8 +61,8 @@ def _gas_word(dat: bytes) -> int:
   return _gas_signals()["GAS_COMMAND"].get_raw_value(dat)
 
 
-def _elantra_ci():
-  """The car's own object: Elantra 2022 non-SCC with the gas interceptor + FCA11 brake (AffineGain, DynamicBrakes)."""
+def _elantra_ci(extra=()):
+  """The car's own object: Elantra 2022 non-SCC with the gas interceptor + FCA11 brake. `extra`: more params, as card feeds them."""
   from opendbc.car.car_helpers import interfaces
   from opendbc.car.hyundai.values import CAR
   from opendbc.sunnypilot.car.interfaces import setup_interfaces
@@ -88,18 +73,15 @@ def _elantra_ci():
   CarInterface = interfaces[car]
   CP = CarInterface.get_params(car, fingerprint, [], alpha_long=False, is_release=False, docs=False)
   CP_SP = CarInterface.get_params_sp(CP, car, fingerprint, [], alpha_long=False, is_release_sp=False, docs=False)
-  setup_interfaces(CarInterface, CP, CP_SP, [
-    {"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": True},
-    {"HyundaiFca11AffineGain": True}, {"HyundaiFca11DynamicBrakes": True},
-  ])
+  setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": True}, *extra])
   return CarInterface(CP, CP_SP)
 
 
 class _Drive:
   """Feeds (ask, v, aEgo[, lead, standstill]) frames and records every SENT 0x38D level as (frame, dec)."""
 
-  def __init__(self, cont=True, personality=STD):
-    self.b = _brake(cont)
+  def __init__(self, personality=STD):
+    self.b = _brake()
     self.f = 0
     self.p = personality
     self.sent = []
@@ -112,9 +94,8 @@ class _Drive:
       cs.out.gasPressed = gas
       if lead is not None:
         cs.fca11_lead_drel_m, cs.fca11_lead_vrel_mps = lead
-        cs.fca11_lead_one = object()
       else:
-        cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = cs.fca11_lead_one = None
+        cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = None
       for s in self.b.update(_cc(accel), cs, self.f, self.p):
         self.sent.append((self.f, fl._get_bits(s.dat, 8, 8)))
       self.f += 1
@@ -284,7 +265,7 @@ class TestEngineBrakingFirst(unittest.TestCase):
     """The gas law's negative branch on this path: hold_cmd(v) at ask 0, EXACTLY 0.0 at ask = -coast(v), 0 beyond -
     and the continuous hand-over predicate the gas law reads is true at the same point."""
     b = _brake()
-    self.assertTrue(b.cont_law)
+    self.assertTrue(b.enabled)
     for v in (5.0, 10.0, 20.0, 30.0):
       coast = fl.fca11_cont_coast(v)
       hold = gi.get_hold_command(v)
@@ -317,7 +298,7 @@ class TestGasPathZeroFrame(unittest.TestCase):
   def test_coast_ask_sends_the_all_zero_pedal_frame(self):
     from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
     CI = self._ci()
-    self.assertTrue(CI.CC.fca11_brake.cont_law)
+    self.assertTrue(CI.CC.fca11_brake.enabled)
     cs = _Fca11CS(v_ego=20.0, cam=(0, _fca11_cam_frame(alive=5)))
     v = 20.0
     coast = fl.fca11_cont_coast(v)
@@ -406,19 +387,7 @@ class TestDriverOverride(unittest.TestCase):
 
   def test_driver_brake_also_zeroes_the_pedal(self):
     from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
-    from opendbc.car.car_helpers import interfaces
-    from opendbc.car.hyundai.values import CAR
-    from opendbc.sunnypilot.car.interfaces import setup_interfaces
-    from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import BASE_FINGERPRINT, STD as PEDAL
-    car = CAR.HYUNDAI_ELANTRA_2022_NON_SCC
-    fp = {i: {} for i in range(8)}
-    fp[0] = {**BASE_FINGERPRINT, **PEDAL}
-    CI_ = interfaces[car]
-    CP = CI_.get_params(car, fp, [], alpha_long=False, is_release=False, docs=False)
-    CP_SP = CI_.get_params_sp(CP, car, fp, [], alpha_long=False, is_release_sp=False, docs=False)
-    setup_interfaces(CI_, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": True},
-                                      {"HyundaiFca11AffineGain": True}, {"HyundaiFca11DynamicBrakes": True}])
-    CI = CI_(CP, CP_SP)
+    CI = _elantra_ci()
     cs = _Fca11CS(v_ego=15.0, cam=(0, _fca11_cam_frame(alive=5)))
     for f in range(0, 120, 2):
       CI.CC.create_gas_command(_cc(1.0), cs, f, 0)
@@ -465,51 +434,41 @@ class TestStandstill(unittest.TestCase):
     d.run(200, 0.4, v=0.0, a_ego=0.0, standstill=True)
     self.assertEqual(d.levels(since=t + 160), [], d.seq(since=t)[:20])
     self.assertLessEqual(max(d.seq(since=t)[:10]), 30)
+    # 0058 (fast launch release): from a standstill hold the level falls at the panda's own step, not at the comfort slew
     for a, b in zip(d.seq(since=t), d.seq(since=t)[1:]):
-      self.assertLessEqual(a - b, 3, d.seq(since=t)[:20])
+      self.assertLessEqual(a - b, fl.HYUNDAI_FCA11_LONG_RATE_STEP, d.seq(since=t)[:20])
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# (f) the OFF path: the sent-level series of the PRE-0037 law, captured on the lane's `series34` base commit
-# (84c8dbd) with the same script. Byte-identity is asserted against this literal, so the OFF path can never drift.
-OFF_SCRIPT = [(60, -1.0, 15.0), (80, -2.5, 15.0), (40, -0.2, 15.0), (40, 0.5, 15.0),
-              (40, -1.5, 2.0), (40, -1.5, 0.7)]
-OFF_EXPECTED = [(20, 4), (22, 4), (24, 4), (26, 4), (28, 4), (30, 4), (32, 4), (34, 4), (36, 4), (38, 4), (40, 4),
-                (42, 4), (44, 4), (46, 4), (48, 4), (50, 4), (52, 4), (54, 4), (56, 4), (58, 4), (60, 8), (62, 12),
-                (64, 16), (66, 20), (68, 24), (70, 28), (72, 29), (74, 29), (76, 29), (78, 29), (80, 29), (82, 29),
-                (84, 29), (86, 29), (88, 29), (90, 29), (92, 29), (94, 30), (96, 30), (98, 30), (100, 30), (102, 30),
-                (104, 30), (106, 30), (108, 30), (110, 30), (112, 30), (114, 30), (116, 30), (118, 30), (120, 30),
-                (122, 30), (124, 30), (126, 30), (128, 30), (130, 30), (132, 30), (134, 30), (136, 30), (138, 30),
-                (140, 0), (220, 4), (222, 8), (224, 12), (226, 14), (228, 14), (230, 14), (232, 14), (234, 14),
-                (236, 14), (238, 14), (240, 14), (242, 14), (244, 14), (246, 14), (248, 14), (250, 14), (252, 14),
-                (254, 14), (256, 14), (258, 14), (260, 17), (262, 20), (264, 20), (266, 20), (268, 20), (270, 20),
-                (272, 20), (274, 20), (276, 20), (278, 20), (280, 20), (282, 20), (284, 20), (286, 20), (288, 20),
-                (290, 20), (292, 20), (294, 20), (296, 20), (298, 20)]
+class TestOneLaw(unittest.TestCase):
+  """(f) 0090: HyundaiFca11Shaping, HyundaiFca11AffineGain and HyundaiFca11DynamicBrakes used to pick one of four brake laws. The
+  car still stores them. Whatever they say (and on a libparams that does not know them), every frame of ours is the same."""
+  OLD_SWITCHES = ("HyundaiFca11Shaping", "HyundaiFca11AffineGain", "HyundaiFca11DynamicBrakes")
+  SCRIPT = [(60, 1.0, 15.0, False), (80, -1.0, 15.0, False), (60, -2.5, 15.0, False), (40, -0.2, 14.0, False), (60, -0.6, 12.0, False),
+            (120, -1.5, 2.0, False), (60, -1.5, 0.7, False), (100, -2.0, 0.0, True), (60, 0.8, 0.0, True), (60, 1.0, 1.5, False)]
 
-
-class TestOffPathIdentity(unittest.TestCase):
-  """(f) FCA11_CONT_ENABLED = False emits the pre-0037 series byte for byte - the shipped law is still the OFF path."""
-
-  def test_off_path_is_byte_identical(self):
-    b = _brake(cont=False)
-    self.assertFalse(getattr(b, "cont_law", False))
-    out = []
-    f = 0
-    for n, ask, v in OFF_SCRIPT:
+  def _frames(self, extra):
+    from opendbc.sunnypilot.car.hyundai.tests.test_gas_interceptor import _Fca11CS, _fca11_cam_frame
+    CI, out, f = _elantra_ci(extra), [], 0
+    for n, ask, v, standstill in self.SCRIPT:
       for _ in range(n):
-        cs = _CS(v_ego=v, cam=_cam(), a_ego=-1.2)
-        cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = cs.fca11_lead_one = None
-        for s in b.update(_cc(ask), cs, f, STD):
-          out.append((f, fl._get_bits(s.dat, 8, 8)))
+        cs = _Fca11CS(v_ego=v, cam=(0, _fca11_cam_frame(alive=(f // 2) % 16)))
+        cs.out.standstill = standstill
+        cs.out.aEgo = min(0.0, ask)
+        out.append([(a, bytes(d), b) for a, d, b in CI.CC.create_gas_command(_cc(ask), cs, f, 0)])
         f += 1
-    self.assertEqual(out, OFF_EXPECTED)
+    return out
 
-  def test_the_switch_defaults_on_for_this_path(self):
-    self.assertTrue(_cont_flag(), "FCA11_CONT_ENABLED must exist and default True on this path")
-    self.assertTrue(_brake(cont=True).cont_law)
-    # and it is a code constant, not a params key: absent CP_SP flags leave the pre-0037 instance alone
-    cp = structs.CarParamsSP(fca11Brake=True, enableGasInterceptor=True, fca11AffineGain=False, fca11DynamicBrakes=True)
-    self.assertFalse(fl.Fca11LongBrake(structs.CarParams(), cp).cont_law)
+  def test_the_old_switches_change_nothing(self):
+    want = self._frames(())
+    levels = {fl._get_bits(d, 8, 8) for sends in want for a, d, _ in sends if a == fl.FCA11_ADDR}
+    self.assertTrue({1, 2, 3} & levels and max(levels) == fl.FCA11_CONT_CEIL_LSB, levels)   # this IS the continuous law, and it brakes
+    for values in itertools.product((None, False, True), repeat=3):
+      with self.subTest(values=values):
+        self.assertEqual(want, self._frames([{k: v} for k, v in zip(self.OLD_SWITCHES, values, strict=True)]))
+
+  def test_without_fca11_braking_nothing_brakes(self):
+    self.assertTrue(all(a != fl.FCA11_ADDR for sends in self._frames([{"HyundaiFca11Brake": False}]) for a, _, _ in sends))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -540,7 +499,6 @@ class TestPhantomOnTheGasWire(unittest.TestCase):
       d, vr = lead if lead is not None else (None, None)
       setattr(cs, "fca11_lead_drel_m", d)
       setattr(cs, "fca11_lead_vrel_mps", vr)
-      setattr(cs, "fca11_lead_one", object() if lead is not None else None)
       sends = CI.CC.create_gas_command(_cc(self.ASK), cs, len(gas), 0)
       pedal = [d for a, d, _s in sends if a in (0x200, 0x700)]
       gas.append(float(CI.CC.gas))
@@ -661,6 +619,35 @@ class TestTrimThroughTheHandover(unittest.TestCase):
     tail = [x for f, x in d.sent if f >= t + 60]
     self.assertEqual(tail, [0.0] * len(tail), "a held trim must not hold a level after the phantom")
     self.assertEqual(d.b._track_trim, 0.0)
+
+class TestTracksTheNeed(unittest.TestCase):
+  """0035, owner complaint #1 ("braking does whatever the first request was and never adjusts"): inside ONE episode the level follows
+  what is needed, up and down. Without the feedback trim the first two fail, without the closing demand the third."""
+
+  def test_level_rises_while_the_car_under_delivers_a_steady_ask(self):
+    d = _Drive().run(100, -1.4, 15.0, a_ego=-1.0)
+    at1s = d.levels()[-1]
+    at3s = d.run(200, -1.4, 15.0, a_ego=-1.0).levels()[-1]
+    self.assertGreaterEqual(at3s, at1s + 4, (at1s, at3s))
+
+  def test_level_falls_while_the_car_over_delivers(self):
+    d = _Drive().run(100, -1.4, 15.0, a_ego=-1.4)
+    at1s = d.levels()[-1]
+    at3s = d.run(200, -1.4, 15.0, a_ego=-2.0).levels()[-1]
+    self.assertLessEqual(at3s, at1s - 2, (at1s, at3s))
+    self.assertGreaterEqual(at3s, 4)
+
+  def test_closing_lead_raises_the_level_above_the_ask(self):
+    """Ask -1.0, but a lead 20 m ahead closing at 8 m/s needs 64 / (2 * 16) = 2.0 m/s^2."""
+    plain = _Drive().run(150, -1.0, 15.0, a_ego=-1.0).levels()[-1]
+    lead = _Drive().run(150, -1.0, 15.0, a_ego=-1.0, lead=(20.0, -8.0)).levels()[-1]
+    self.assertGreaterEqual(lead, plain + 8, (plain, lead))
+
+  def test_easing_need_lowers_the_level(self):
+    d = _Drive().run(150, -2.0, 15.0, a_ego=-1.5)
+    high = d.levels()[-1]
+    low = d.run(150, -1.1, 15.0, a_ego=-1.3).levels()[-1]
+    self.assertLess(low, high - 3, (high, low))
 
 
 if __name__ == "__main__":

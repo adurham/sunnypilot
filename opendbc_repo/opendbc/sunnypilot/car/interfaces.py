@@ -20,7 +20,6 @@ from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.car.volkswagen.values import VolkswagenFlags
-from opendbc.sunnypilot.car.hyundai.cruise_delivery import cruise_delivery_switch
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP, HYUNDAI_FCA11_PEDAL_GUARD_GRACE, \
@@ -164,24 +163,8 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
     CP_SP.fca11Brake = True
     CP_SP.safetyParam |= HyundaiSafetyFlagsSP.FCA11_LONG
 
-  # 0044: the opt-in FCA11 brake-SHAPING law (HyundaiFca11AffineGain, PERSISTENT BOOL, default "0" = OFF). Before 0044
-  # NOTHING wrote CP_SP.fca11AffineGain (the key was not even registered in params_keys.h), so the law was unreachable
-  # on the car; the sim reached it through an env override that hid the gap. Read it HERE, from the SAME params_dict and
-  # with the SAME truthy parser as the sibling HyundaiFca11Brake (True or "1"/b"1"; anything else - missing key on a
-  # stale libparams, junk - is OFF, never raises). The DEPENDENCY is enforced in the car layer, not only in the UI: a
-  # persisted ON with FCA11 Braking off is INERT (the shaping law shapes FCA11 braking; without it there is nothing to
-  # shape). Read at CarParams build time => a toggle takes effect at the NEXT ignition.
-  if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11AffineGain")):
-    CP_SP.fca11AffineGain = True
-
-  # 18x: the DYNAMIC-RELEASE build (HyundaiFca11DynamicBrakes, PERSISTENT BOOL, default "0" = OFF): gentle 1 LSB onset,
-  # a per-sent-frame decrease limit, a soft release ramp and the k="b" level trace. Written HERE because the car layer
-  # only READS getattr(CP_SP, "fca11DynamicBrakes", False) - without this writer the key was a no-op in every build
-  # (the 0043/0044 class the reachability guard exists for). Same truthy parser, same dependency: the dynamic release
-  # shapes FCA11 braking, so it is inert without HyundaiFca11Brake. OFF (the default, and every CP_SP built by an older
-  # libparams) = the deployed law plus only the three UNCONDITIONAL 18x rules. Next ignition to take effect.
-  if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11DynamicBrakes")):
-    CP_SP.fca11DynamicBrakes = True
+  # 0090: nothing selects the brake law any more. FCA11 braking on = the continuous law; HyundaiFca11Shaping,
+  # HyundaiFca11AffineGain and HyundaiFca11DynamicBrakes are not read.
   # PROPOSAL (0045, OWNER DECISION): the pedal-fault guard mode (HyundaiFca11PedalGuard, INT, default "0"). A bitfield:
   # 1 = grace window after hyundai_init, 2 = N consecutive fault frames, 3 = both; 0 = the deployed fail-closed rule.
   # Written HERE because the car layer only READS CP_SP.fca11PedalGuard - without this writer the key would be a no-op
@@ -225,21 +208,12 @@ def _initialize_hyundai_gas_interceptor(CP: structs.CarParams, CP_SP: structs.Ca
   # armed). Read at CarParams build time => a toggle takes effect at the NEXT ignition. OFF = byte for byte deployed.
   if _param_truthy(params_dict.get("HyundaiGasRiseLag")):
     CP_SP.gasRiseLag = True
-  # 0063 CRUISE DELIVERY MAP (switch FILE /data/cruise_delivery_map holding "1"; absent, unreadable or anything else =
-  # OFF - no Params key, so no libparams rebuild): the positive-ask pedal law above 8 m/s becomes the refitted 2-D
-  # (speed x ask) map with a gear (engine rpm per m/s) term, in NORMAL drive mode only; the planner reads the same flag
-  # (CarParamsSP) to force GasTrim off and to cap a positive ask at what the map delivers at the 0.35 pedal cap. It rides
-  # the pedal feature (this function only runs with the pedal armed). The file is read ONCE, here, at CarParams build
-  # (card start) => a change takes effect at the NEXT card start. OFF = byte for byte deployed (car layer and planner).
-  if cruise_delivery_switch():
-    CP_SP.cruiseDeliveryMap = True
   # 0056 STANDSTILL CLAMP (HyundaiFca11StandstillClamp, PERSISTENT BOOL, default "0" = OFF): at a stop, raise the
   # continuous law's standstill hold to its 30-step level at the panda's +4 per sent frame (7 -> 30 in ~0.12 s instead of
   # ~0.7 s). Written HERE because the car layer only READS getattr(CP_SP, "fca11StandstillClamp", False) - without this
   # writer the key would be a no-op (the 0043/0044 unreachable-key class). Same truthy parser and the same dependency as
   # the sibling FCA11 keys: it shapes FCA11 braking, so it is inert without HyundaiFca11Brake.
-  # The car layer additionally requires the continuous law (AffineGain + DynamicBrakes) - on any other law it
-  # is inert. Read at CarParams build time => a toggle takes effect at the NEXT ignition. OFF = byte for byte deployed.
+  # Read at CarParams build time => a toggle takes effect at the NEXT ignition. OFF = byte for byte deployed.
   if CP_SP.fca11Brake and _param_truthy(params_dict.get("HyundaiFca11StandstillClamp")):
     CP_SP.fca11StandstillClamp = True
   # 0057 STRONG STANDSTILL HOLD (HyundaiFca11StrongHold, PERSISTENT INT, default "0" = OFF; 1 = On, 2 = Parked test): at

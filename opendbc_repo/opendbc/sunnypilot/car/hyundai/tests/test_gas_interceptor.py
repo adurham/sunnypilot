@@ -373,10 +373,8 @@ class TestThresholds:
     for v in (17.5, 18.9, 19.9):
       assert gi.get_pedal_command(1.0, v) > 0.30, v  # route 123 climb: needed ~0.37, old cap 0.15
 
-  def test_low_speed_launch_ceiling(self, monkeypatch):
+  def test_low_speed_launch_ceiling(self):
     # pause/resume may engage from a standstill: the launch is limited (pedal ~4-5x stronger per unit at <6 m/s).
-    # Pins the SHIPPED ceiling, so the launch-ceiling opening (test_gas_interceptor_launch_ceiling.py) is OFF here.
-    monkeypatch.setattr(gi, "LAUNCH_CEILING_OPEN_ENABLED", False)
     assert gi.get_pedal_command(5., 0.) == pytest.approx(0.12)
     assert gi.get_pedal_command(5., 5.) == pytest.approx(0.20)
     assert gi.get_pedal_command(5., 11.2) == pytest.approx(gi.MAX_INTERCEPTOR_GAS)
@@ -1374,27 +1372,29 @@ class TestFca11LongControllerIntegration:
     for f in range(2, 120, 2):
       CI.CC.create_gas_command(self._cc(1.5), cs, f, 0)
     assert CI.CC.gas > 0.
-    # now brake: gas must be exactly zero THIS frame and a 0x38D must appear
-    sends = CI.CC.create_gas_command(self._cc(-2.0), cs, 120, 0)
-    assert CI.CC.gas == 0.
-    fca = [(a, d) for a, d, _ in sends if a == 0x38D]
-    assert len(fca) == 1
-    # pedal stream keeps flowing (a zero frame), no 0x38D duplicate
-    assert sum(1 for a, _ in [(a, d) for a, d, _ in sends] if a == 0x200) == 1
+    # now brake: gas must be exactly zero from THIS frame on, and the 0x38D stream must follow (the law climbs from 0)
+    fca = []
+    for f in range(120, 200, 2):
+      sends = CI.CC.create_gas_command(self._cc(-2.0), cs, f, 0)
+      assert CI.CC.gas == 0.
+      n = [d for a, d, _ in sends if a == 0x38D]
+      assert len(n) == (1 if fca or n else 0)                 # once it brakes: one 0x38D on every send slot, never two
+      assert sum(1 for a, _, _ in sends if a == 0x200) == 1   # pedal stream keeps flowing (a zero frame)
+      fca += n
+    assert len(fca) > 30
 
   def test_no_mirror_without_fresh_camera(self):
-    CI, CP_SP = self._ccr()
-    cs = _Fca11CS(cam=None)
-    sends = CI.CC.create_gas_command(self._cc(-2.0), cs, 0, 0)
-    assert not any(addr == 0x38D for addr, _dat, _src in sends)
+    def fca(cam, now):
+      CI, _ = self._ccr()
+      out = []
+      for f in range(0, 80, 2):
+        out += [d for a, d, _ in CI.CC.create_gas_command(self._cc(-2.0), _Fca11CS(cam=cam), f, now) if a == 0x38D]
+      return out
+    assert not fca(None, 0)
     # fresh-at-capture frame but the controller's "now" is >100 ms later -> stale (now_nanos is the freshness reference)
-    cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
-    sends = CI.CC.create_gas_command(self._cc(-2.0), cs, 0, int(0.3 * 1e9))
-    assert not any(addr == 0x38D for addr, _dat, _src in sends)
+    assert not fca((0, _fca11_cam_frame()), int(0.3 * 1e9))
     # right at the freshness edge (100 ms) it still sends
-    cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
-    sends = CI.CC.create_gas_command(self._cc(-2.0), cs, 0, int(0.100 * 1e9))
-    assert any(addr == 0x38D for addr, _dat, _src in sends)
+    assert fca((0, _fca11_cam_frame()), int(0.100 * 1e9))
 
   def test_camera_request_cuts_and_handback(self):
     """0053: a camera BRAKE hands back (no 0x38D, pedal forced to 0, transient alert); a WARNING does neither."""
@@ -1411,7 +1411,7 @@ class TestFca11LongControllerIntegration:
     assert not CI.CC.fca11_brake.blocked_until_resume
     CI, CP_SP = self._ccr()
     cs = _Fca11CS(cam=(0, _fca11_cam_frame(warn=2)))  # a camera WARNING only
-    sends = CI.CC.create_gas_command(self._cc(-2.0), cs, 0, 0)
+    sends = [s for f in range(0, 40, 2) for s in CI.CC.create_gas_command(self._cc(-2.0), cs, f, 0)]
     assert any(addr == 0x38D for addr, _dat, _src in sends), "a warning must not stop openpilot braking"
     assert not CI.CC.fca11_brake.cam_brake
 
@@ -1419,9 +1419,9 @@ class TestFca11LongControllerIntegration:
     CI, CP_SP = self._ccr()
     cam = _fca11_cam_frame(alive=7)
     cs = _Fca11CS(cam=(0, cam))
-    # drive send slots; the rate limiter ramps 4 -> 30 over ~7 frames
+    # drive send slots; the law climbs from 0
     dats = []
-    for f in range(0, 32, 2):
+    for f in range(0, 80, 2):
       sends = CI.CC.create_gas_command(self._cc(-2.0), cs, f, 0)
       dats += [d for a, d, _ in sends if a == 0x38D]
     dat = dats[-1]
@@ -1433,21 +1433,26 @@ class TestFca11LongControllerIntegration:
     assert _get_bits(dat, 31, 1) == 0         # DecCmdAct stays 0
     assert _get_bits(dat, 35, 4) == (7 + 1) & 0xF  # alive + 1, byte4 bits 3-6
     assert dat[7] == hyundai_checksum(dat[:7])
-    assert _get_bits(dat, 8, 8) == 20         # -2.0 -> clamped 0.20 g raw (STANDARD default) once ramped
-    assert _get_bits(dats[0], 8, 8) == 4      # first frame is rate-limited to +0.04 g
+    assert _get_bits(dat, 8, 8) == CI.CC.fca11_brake.brake_level > 8   # the law's own level, on the wire
+    assert 1 <= _get_bits(dats[0], 8, 8) <= 4                          # an episode opens inside the panda's +4 onset gate
     assert dat[4] & 0x80                       # undefined byte4 bit7 preserved
 
-  def test_personality_reaches_gas_command(self):
-    # the create_gas_command personality arg must reach Fca11LongBrake: the emitted cap is the tier cap
-    from opendbc.sunnypilot.car.hyundai.fca11_long import _get_bits, PERSONALITY_MAX_DEC
-    for p, cap in ((2, 12), (1, 20), (0, 30)):
+  def test_personality_reaches_gas_command(self, monkeypatch):
+    # the create_gas_command personality arg must reach Fca11LongBrake: it scales the demand (fca11_cont_gain). The feedback trim is off
+    # here because the double's measured decel never answers it
+    from opendbc.sunnypilot.car.hyundai import fca11_long as fl
+    monkeypatch.setattr(fl, "FCA11_CONT_TRIM_ENABLED", False)
+    levels = []
+    for p, gain in ((2, 0.85), (1, 1.00), (0, 1.20)):
       CI, CP_SP = self._ccr()
       cs = _Fca11CS(cam=(0, _fca11_cam_frame()))
       dats = []
-      for f in range(0, 32, 2):
+      for f in range(0, 200, 2):
         sends = CI.CC.create_gas_command(self._cc(-2.0), cs, f, 0, p)
         dats += [d for a, d, _ in sends if a == 0x38D]
-      assert _get_bits(dats[-1], 8, 8) == cap == PERSONALITY_MAX_DEC[p], (p, cap)
+      levels.append(fl._get_bits(dats[-1], 8, 8))
+      assert abs(levels[-1] - fl.fca11_cont_lsb(gain * fl.fca11_cont_brake_need(2.0, 20.))) <= 1., (p, levels)
+    assert levels == sorted(set(levels)), levels                       # relaxed < standard < aggressive
 
 
 # *** over-speed gas release (route 16a): engaged + real set speed + vEgo > set + 0.5 m/s + plan ask <= 0 -> the gas
@@ -2073,7 +2078,7 @@ class TestPedalDelivery17c:
 
   def test_filter_is_reset_on_disengage_only_and_survives_a_coast(self):
     # review C4.2: the filter used to be re-armed on every frame whose command was exactly 0 - i.e. after every
-    # over-speed release, FCA11 episode, cal hold and deep-ask coast - so the hand-back applied the raw ask at once.
+    # over-speed release, FCA11 episode and deep-ask coast - so the hand-back applied the raw ask at once.
     # It must advance through those zero states and be cleared ONLY by a disengage.
     vs = self.SET_KPH * CV.KPH_TO_MS
     CI = self._ci()
@@ -2419,8 +2424,8 @@ class TestSmallFallSmoothed:
 
 
 def _get_ci_rise_combo(rise: bool, delivery: bool = False, cont: bool = False):
-  """CarInterface with the pedal armed, the 0042 lag on/off, and optionally the delivery law / the continuous brake
-  law's negative branch (`cont_law`), which are the two configs the re-review (N1) showed the lag could go above OFF."""
+  """CarInterface with the pedal armed, the 0042 lag on/off, and optionally the delivery law / FCA11 braking (the continuous
+  negative branch of the pedal law), which are the two configs the re-review (N1) showed the lag could go above OFF."""
   fingerprint = {i: {} for i in range(8)}
   fingerprint[0] = {**BASE_FINGERPRINT, **REM}
   CarInterface = interfaces[CAR_UNDER_TEST]
@@ -2431,18 +2436,15 @@ def _get_ci_rise_combo(rise: bool, delivery: bool = False, cont: bool = False):
     params_list.append({"HyundaiPedalDeliveryLaw": True})
   if rise:
     params_list.append({"HyundaiGasRiseLag": True})
+  if cont:
+    params_list.append({"HyundaiFca11Brake": True})
   setup_interfaces(CarInterface, CP, CP_SP, params_list)
-  assert CP_SP.enableGasInterceptor
+  assert CP_SP.enableGasInterceptor and CP_SP.fca11Brake is cont
   # NO assert on CP_SP.gasRiseLag here: on the 0040 tree the field does not exist, and the pin must then fail on the
   # BEHAVIOUR it protects (the two arms come out equal / the walk walks), not on a precondition.
   if delivery:
     assert CP_SP.pedalDeliveryLaw is True
-  CI = CarInterface(CP, CP_SP)
-  if cont:
-    # the 0037 continuous negative branch: the brake law sets this from its own shape track, which the harness's
-    # zeroed FCA11 state cannot reach, so it is forced here exactly as the car runs it on 193/194.
-    CI.CC.fca11_brake.cont_law = True
-  return CI
+  return CarInterface(CP, CP_SP)
 
 
 def _get_ci_rise(rise: bool, pedal=REM):
@@ -2493,6 +2495,7 @@ class TestGasRiseLag42:
       CI.update([])
       CI.CS.out.vEgo = float(v)
       CI.CS.out.vCruise = float(vc)
+      CI.CS.out.gearShifter = structs.CarState.GearShifter.drive
       CI.CS.out.brakePressed = bool(brake)
       CI.CS.out.gasPressed = bool(gas)
       CI.apply(CC.as_reader(), self._sp(1), i * int(DT_CTRL * 1e9))
@@ -2625,7 +2628,7 @@ class TestGasRiseLag42:
     assert below > 100                   # ... and the lag really is in play (the check is not vacuous)
 
   def test_pedal_never_exceeds_with_the_cont_law_on(self):
-    """Opus re-review N1a: `cont_law and accel < 0.` read the LAGGED ask, so on a sign crossing (raw >= 0, lagged still
+    """Opus re-review N1a: the continuous branch's `accel < 0.` read the LAGGED ask, so on a sign crossing (raw >= 0, lagged still
     < 0) ON took the continuous negative branch and OFF the positive one; that branch carries no soft re-entry, so ON
     came back onto the gas FASTER than OFF (+21.7 LSB for ~100 frames at 22 m/s). The selector must read the RAW ask.
     Mutation pin: `accel_raw` -> `accel` on that line fails here by value."""
@@ -2635,7 +2638,7 @@ class TestGasRiseLag42:
     on = self._run(_get_ci_rise_combo(True, cont=True), series)
     off = self._run(_get_ci_rise_combo(False, cont=True), series)
     d = [o[1] - f[1] for o, f in zip(on, off)]
-    assert max(d) <= 0., max(d)          # NEVER above the OFF pedal on the config the car runs (cont_law)
+    assert max(d) <= 0., max(d)          # NEVER above the OFF pedal on the config the car runs (FCA11 braking on)
     assert min(d) < -1e-3                # ... and the lag is in play (not vacuous)
     # the crossing frame is a real crossing: the lagged ask is still negative while the raw ask is +0.3
     assert on[190][0] < 0.
@@ -2904,8 +2907,7 @@ def _get_ci_hold(fit: bool, pedal=REM):
 
 # the car's as-found pedal-path keys (BRIEF-fix-2026-11-19.md), the same list sim/hold-fix2/lawsim.py uses
 DEPLOYED_KEYS_47 = {"HyundaiGasInterceptor": True, "HyundaiPedalDeliveryLaw": True, "HyundaiGasRiseLag": True,
-                    "HyundaiFca11Brake": True, "HyundaiFca11AffineGain": True, "HyundaiFca11DynamicBrakes": True,
-                    "HyundaiFca11PedalGuard": 1}
+                    "HyundaiFca11Brake": True, "HyundaiFca11PedalGuard": 1}
 
 
 def _get_ci_hold47(fit: bool, overrides=None):
@@ -2945,7 +2947,6 @@ class _Hold47Arm:
     self.cs = _Fca11CS(v_ego=10., cam=(0, _fca11_cam_frame(alive=5)))
     self.cs.fca11_lead_drel_m = None
     self.cs.fca11_lead_vrel_mps = None
-    self.cs.fca11_lead_one = None
     self.frame = 0
 
   def step(self, ask, v, vc=255.0, lead=None, active=True, fault=0, gas_pressed=False, brake_pressed=False,
@@ -2957,11 +2958,10 @@ class _Hold47Arm:
     cs.out.brakePressed = bool(brake_pressed)
     cs.interceptor_state = int(fault)
     if lead is None:
-      cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = cs.fca11_lead_one = None
+      cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = None
       cs.fca11_lead_closing = False
     else:
       cs.fca11_lead_drel_m, cs.fca11_lead_vrel_mps = float(lead[0]), float(lead[1])
-      cs.fca11_lead_one = object()
       cs.fca11_lead_closing = float(lead[1]) < -0.5
     cc = structs.CarControl()
     cc.enabled = cc.latActive = True

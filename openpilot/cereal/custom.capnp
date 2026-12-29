@@ -469,8 +469,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     fca11BrakeNow @33;  # fork (0040): persistent RED "BRAKE NOW" - ESC non-response or hold lost; clears only on driver brake
     fca11CameraBraking @34;  # fork (0053): TRANSIENT - the stock camera is braking, openpilot braking paused (resumes on its own)
     fca11Divergence @35;  # fork (0053): panda refused FCA11 while the car layer saw no camera braking (Python <-> panda disagreement)
-    driverMarkGood @36;  # fork (17c FEEDBACK): TRANSIENT 2 s "Marked GOOD" - one bookmark press (verdict landed)
-    driverMarkBad @37;  # fork (17c FEEDBACK): TRANSIENT 2 s "Marked BAD" - two bookmark presses within 2 s
+    driverMarkGoodDEPRECATED @36;  # RETIRED ordinal (FORK.md row 98), was "Marked GOOD"; kept so old logs decode, no alert defined
+    driverMarkBadDEPRECATED @37;  # RETIRED ordinal (FORK.md row 98), was "Marked BAD"; kept so old logs decode, no alert defined
     fca11HoldNagSoft @38;  # fork (0043): hold countdown 1/4 - SILENT banner at 60 s ("Stopped - press the brake")
     fca11HoldNagLoud @39;  # fork (0043): hold countdown 2/4 - audible and CONTINUOUS from 90 s (soundd loops warningSoft)
     fca11HoldExpired @40;  # fork (0043): hold countdown 4/4 - 120 s: the brakes ARE released (PERMANENT + NO_ENTRY until brake)
@@ -478,7 +478,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     fca11LongDropped @42;  # fork (L5): the FCA11 braking-unavailable latch (or the lever leaving D) dropped an ENGAGED longitudinal - long-only takeover
     fca11EngageRefused @43;  # fork (L5): an engage request refused while FCA11 braking is unavailable or the lever is in S / M (the reason + what to do)
     fca11UnavailableReminder @44;  # fork (L5): the braking-unavailable banner re-announced when the car leaves Park
-    curveSpeedTooFast @45;  # fork (lane L1): CurveSpeedPreview - even braking at its cap the curve ahead projects > 2.8 m/s^2
+    curveSpeedTooFastDEPRECATED @45;  # RETIRED ordinal (FORK.md row 198), was "Too Fast for the Curve Ahead"; kept so old logs decode, no alert defined
   }
 }
 
@@ -489,11 +489,13 @@ struct CarParamsSP @0x80ae746ee2596b11 {
   intelligentCruiseButtonManagementAvailable @4 :Bool;
   enableGasInterceptor @5 :Bool;
   fca11Brake @6 :Bool;  # fork: production FCA11 longitudinal braking toggle (HyundaiFca11Brake), default OFF
-  fca11AffineGain @7 :Bool;  # fork (0041): affine-gain law opt-in (HyundaiFca11AffineGain, default OFF); mirrors opendbc CarParamsSP
+  fca11AffineGain @7 :Bool;  # RETIRED 2026-12-29 (patch 0090, FORK.md row 216): picked between the FCA11 brake laws; one law is left (no reader, no
+                             # writer, no field in the opendbc CarParamsSP dataclass). Kept: append-only schema, new logs carry False, old logs of
+                             # this car carry True. DO NOT REUSE @7 or the name.
   fca11Shadow @8 :Bool;  # RETIRED 2026-12-21 (patch 0077): the FCA11 SHADOW log-only mode is gone (no param, no reader, no writer, no field in
                          # the opendbc CarParamsSP dataclass). The slot stays because a capnp schema is append-only: old logs still decode,
                          # new logs carry False. DO NOT REUSE @8 or the name.
-  fca11DynamicBrakes @10 :Bool;  # fork (18x): dynamic brakes - every episode ramps in from 1 LSB (jerk-limited rise), rate-limited decrease, soft release ramp, k="b" trace (HyundaiFca11DynamicBrakes, default OFF); mirrors opendbc CarParamsSP
+  fca11DynamicBrakes @10 :Bool;  # RETIRED 2026-12-29 (patch 0090, FORK.md row 216), with @7 and for the same reason. DO NOT REUSE @10 or the name.
   fca11StopHoldClutch @11 :Bool;  # RETIRED 2026-11-10 (patch 0044): the stop-hold PAIR lane is gone from the host (no param, no
                                   # reader, no writer, no field in the opendbc CarParamsSP dataclass). The slot is kept because a capnp
                                   # schema is append-only - old logs still decode, new logs carry False. DO NOT REUSE @11 or the name.
@@ -504,7 +506,8 @@ struct CarParamsSP @0x80ae746ee2596b11 {
   fca11StandstillClamp @14 :Bool;  # fork (0056, TEST SETTING): FCA11 standstill clamp - the stopped hold reaches its 30 steps at the panda's +4 per sent frame (param HyundaiFca11StandstillClamp, default OFF); mirrors opendbc CarParamsSP. Also the A/B arm marker in every rlog
   pedalHoldFit @15 :Bool;  # fork (0047): the pedal law's MEASURED low/mid-speed hold table (param HyundaiPedalHoldFit, default OFF); identical to the deployed hold at 0 m/s and at 20 m/s and up; mirrors opendbc CarParamsSP
   fca11StrongHold @16 :UInt8;  # fork (0057, TEST SETTING): "Stronger Hold At Stops" - 0 off / 1 on (a held stop may rise from 30 to 40 steps at a real standstill) / 2 the parked staircase test 32-46 (param HyundaiFca11StrongHold, INT, default 0); mirrors opendbc CarParamsSP. Also the arm marker in every rlog
-  cruiseDeliveryMap @17 :Bool;  # fork (0063): refitted 2-D cruise pedal map + gear term, planner 0.35-cap accel ceiling (switch file /data/cruise_delivery_map, default OFF; set once at CarParams build, so the logged value says whether the lane was active); mirrors opendbc CarParamsSP
+  cruiseDeliveryMap @17 :Bool;  # RETIRED 2026-12-29 (patch 0086, FORK.md row 197): the 0063 cruise delivery map is gone (no reader, no writer, no field
+                                # in the opendbc CarParamsSP dataclass). Kept: append-only schema, new logs carry False. DO NOT REUSE @17 or the name.
 
   neuralNetworkLateralControl @2 :NeuralNetworkLateralControl;
 
@@ -630,8 +633,8 @@ struct CarStateSP @0xb86e6369214c01c8 {
   nModeSteering @17 :UInt8;     # 0 Comfort / 1 Normal / 2 Sport
   fca11CameraBraking @18 :Bool;  # fork (0053): TRANSIENT - stock camera braking, openpilot braking paused (self-releasing)
   fca11Divergence @19 :Bool;     # fork (0053): panda refused FCA11 while the car layer saw no camera braking
-  driverMark @20 :UInt8;         # fork (17c FEEDBACK): TRANSIENT driver-mark confirmation, 0 none / 1 "marked GOOD" /
-                                 # 2 "marked BAD" (see fca11_long.on_driver_mark + driver_mark.py)
+  driverMark @20 :UInt8;         # RETIRED 2026-12-29 (patch 0088, FORK.md rows 98 / 115): the driver marks are gone, nothing writes this.
+                                 # Kept: a capnp schema is append-only (old logs still decode, new logs carry 0). DO NOT REUSE @20 or the name.
   holdNag @21 :UInt8;            # fork (0043): standstill hold countdown MEASURED FROM THE DEAD STOP (all four wheels at
                                  # rest, not just FL/RR), 0 none / 1 soft (60 s) / 2 loud (90 s) / 3 final (110 s) /
                                  # 4 EXPIRED (120 s, a STICKY latch). Raised as EventNameSP.fca11HoldNagSoft /
@@ -655,10 +658,8 @@ struct CarStateSP @0xb86e6369214c01c8 {
   fca11LatchDetail @24 :UInt16;  # fork (L5 C): the frame data behind it: pedal = STATE nibble << 8 | fault frames (or
                                  # the trailing run with a guard); refusal wall / probation = refused echoes; restored
                                  # = the stored cut source; divergence = its events. Observability only.
-  fca11DriverThrottle @25 :Bool; # fork (0074 v2, D5): TRANSIENT - the driver's light throttle withheld openpilot
-                                 # braking within the last 0.5 s (driver_throttle.py; only with the
-                                 # /data/fca11_driver_throttle switch on, default OFF). car_specific.py raises the
-                                 # existing fca11CameraBraking event for it with its own text (no new event ordinal).
+  fca11DriverThrottle @25 :Bool; # RETIRED 2026-12-29 (patch 0085, FORK.md row 202): brake under the driver's light throttle is gone, nothing
+                                 # writes this. Kept: a capnp schema is append-only (old logs decode, new logs carry False). DO NOT REUSE @25.
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

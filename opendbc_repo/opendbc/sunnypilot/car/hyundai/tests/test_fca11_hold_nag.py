@@ -20,8 +20,7 @@ Four tiers, counted in SENT 0x38D frames at 50 Hz (controller 100 Hz / FCA11_SEN
                                    wheel-speed frame does too). Gas alone, gear, the disengage and creep still do not
                                    clear it.
 The clock starts at a DEAD STOP - all four wheels at rest - not when the braking began (CD3, owner definition), and
-EVERY proof that says "deployed" runs the CAR'S CarParamsSP (continuous brake law ON, see _cp_sp_deployed), not the
-Brake-only arm; both arms are in the matrix.
+EVERY proof that says "deployed" runs the CAR'S CarParamsSP (see _cp_sp_deployed).
 The law is UNTOUCHED: this block is a pure observer of the sent level and never writes it. The tests below prove the
 wire is byte-identical to the tree without the countdown, including through a disengage at 5999/6000/6001 sent frames.
 
@@ -65,16 +64,12 @@ def _cp_sp(fca11=True):
 # Every CP_SP field the car has ON at runtime, by its STRUCT name (opendbc/car/structs.py CarParamsSP), not by the
 # params key that writes it:
 #   HyundaiFca11Brake=1          -> fca11Brake
-#   HyundaiFca11AffineGain=1     -> fca11AffineGain
-#   HyundaiFca11DynamicBrakes=1  -> fca11DynamicBrakes
 #   HyundaiPedalDeliveryLaw=1    -> pedalDeliveryLaw
 #   HyundaiGasRiseLag=1          -> gasRiseLag
 #   HyundaiGasInterceptor=1      -> enableGasInterceptor
-# (the 0034 stop-hold clutch pair is retired - patch 0044 - so its key is no longer read or set here)
-# The countdown proofs used to be built with `_cp_sp()` (Brake + interceptor only), which leaves the CONTINUOUS brake
-# law OFF - so they measured a configuration the car does not run. Everything that says "deployed" below uses this.
-DEPLOYED_ON = ("fca11Brake", "fca11AffineGain", "fca11DynamicBrakes", "pedalDeliveryLaw", "gasRiseLag",
-               "enableGasInterceptor")
+# (the 0034 stop-hold clutch pair is retired - patch 0044 - and so are the two switches that used to pick the brake law -
+# patch 0090 -, so none of their keys is read or set here)
+DEPLOYED_ON = ("fca11Brake", "pedalDeliveryLaw", "gasRiseLag", "enableGasInterceptor")
 
 
 def _cp_sp_deployed():
@@ -86,31 +81,8 @@ def _cp_sp_deployed():
 
 
 def _assert_deployed(brake):
-  """Fail LOUDLY if the harness is not really running the car's configuration.
-
-  The instance attributes are the law's own resolution of CP_SP (Fca11LongBrake.__init__), so this catches a
-  mis-built struct rather than re-asserting the fields back at itself. Measured on this tree:
-    cont_law      True   <- FCA11_CONT_ENABLED and shape_track (the continuous law the car runs)
-    shape_track   True   <- affine_gain AND fca11DynamicBrakes
-    affine_gain   True   <- fca11AffineGain AND fca11Brake
-    feel          False  <- the 0049 feel layer is OLD-LAW-instance only (`and not self.affine_gain`)
-    dynamic_brakes False <- scoped to the feel path, so it is False on the shaped/continuous instance even with
-                            CP_SP.fca11DynamicBrakes True. The release RAMP is a feel-path feature and therefore
-                            does NOT run on the car; the passive close frame (_release_pending) does.
-  """
+  """Fail LOUDLY if the harness is not really running the car's configuration (a mis-built struct measures nothing)."""
   assert brake.enabled, "deployed config must actuate (fca11Brake AND the gas interceptor)"
-  assert brake.affine_gain, "deployed config must resolve affine_gain"
-  assert brake.shape_track, "deployed config must resolve shape_track (affine AND fca11DynamicBrakes)"
-  assert brake.cont_law, "deployed config must resolve cont_law - the continuous brake law the car runs"
-  assert not brake.feel, "affine_gain supersedes the feel layer - feel must be False on the deployed instance"
-  assert not brake.dynamic_brakes, "the release ramp is feel-path only: dynamic_brakes is False on the shaped instance"
-  assert not brake.standstill_hold, "standstill_hold is feel-path only"
-
-
-def _assert_brake_only(brake):
-  """The OTHER arm of the matrix: Brake + interceptor only, i.e. the pre-0043 continuous law OFF."""
-  assert brake.enabled and brake.feel
-  assert not brake.affine_gain and not brake.shape_track and not brake.cont_law
 
 
 def _hold(brake, n, ask=-2.0, v=0.0, standstill=True, brake_pressed=False, gear=None, start=0, record=None,
@@ -227,20 +199,20 @@ class TestCountdownOnTheRealClass(unittest.TestCase):
   """The counter is armed by the SENT level, tiered at 60/90/110/120 s, and latches at 120 s."""
 
   def test_a_the_lsb_arming_gate_is_what_starts_the_clock(self):
-    """The SAME 61 s standstill hold never nags when the arming level is above what the law sends, and reaches soft
+    """The SAME 62 s standstill hold never nags when the arming level is above what the law sends, and reaches soft
     when it is at or below it: the clock is armed by the SENT level, not by "we are stopped"."""
     real = fl.FCA11_HOLD_NAG_MIN_LSB
     try:
       fl.FCA11_HOLD_NAG_MIN_LSB = 31          # one LSB above the 30 LSB ceiling the wire allows
-      rec = _hold(fl.Fca11LongBrake(structs.CarParams(), _cp_sp()), int(61 * 100))
+      rec = _hold(fl.Fca11LongBrake(structs.CarParams(), _cp_sp()), int(62 * 100))
       levels = [lv for _f, lv in _levels(rec)]
       self.assertGreaterEqual(len(levels), 2900, "the law must still be holding (activity bound)")
       self.assertEqual(30, max(levels))
       self.assertEqual({NONE}, {nag for _f, _s, nag in rec})
 
       fl.FCA11_HOLD_NAG_MIN_LSB = 30          # the level it actually sends
-      rec2 = _hold(fl.Fca11LongBrake(structs.CarParams(), _cp_sp()), int(61 * 100))
-      self.assertGreaterEqual(len(_armed(rec2)), SOFT_F, "activity: 61 s must produce >= 3000 armed sent frames")
+      rec2 = _hold(fl.Fca11LongBrake(structs.CarParams(), _cp_sp()), int(62 * 100))
+      self.assertGreaterEqual(len(_armed(rec2)), SOFT_F, "activity: 62 s must produce >= 3000 armed sent frames")
       self.assertEqual(SOFT, rec2[-1][2])
     finally:
       fl.FCA11_HOLD_NAG_MIN_LSB = real
@@ -373,7 +345,7 @@ class TestCountdownOnTheRealClass(unittest.TestCase):
   def test_g_the_nag_changes_no_wire_byte(self):
     """Golden stream, LOCAL: the same 240 s hold run twice through the REAL class, once with the escalation neutralised
     (hold_nag_level pinned to 0 and the latch forced off). Every 0x38D byte and every frame number must be identical -
-    the observer cannot reach the law. The CROSS-TREE pin is test_j/test_k below."""
+    the observer cannot reach the law. The CROSS-TREE pin is TestDeployedConfig below."""
     real = fl.hold_nag_level
     try:
       normal = _hold(fl.Fca11LongBrake(structs.CarParams(), _cp_sp()), int(240 * 100))
@@ -400,9 +372,9 @@ def _re_sent(record):
   return _wire(record)
 
 
-# *** The GOLDEN, taken from the tree WITHOUT the countdown (the 0040 base + 0042). ***
+# *** The GOLDEN script. Its pins (DEPLOYED_* below) were taken from the tree WITHOUT the countdown (the 0040 base + 0042). ***
 # The two streams above run in THIS tree, so a side effect _hold_nag_step had on the law would appear in both runs and
-# cancel out. These pins cannot: they were taken by running the SAME script through the base class (/tmp/CD-base =
+# cancel out. The pins cannot: they were taken by running the SAME script through the base class (/tmp/CD-base =
 # aa9bff6f + patches 0001..0040 + 0042, no countdown at all). The whole stream - frame number + every 0x38D byte - is
 # byte-for-byte what that tree puts on the wire.
 # RE-PIN RULE: if the law changes, re-run this file's `_scenario_streams()` against the base tree and take its hashes;
@@ -410,8 +382,6 @@ def _re_sent(record):
 # WHICH writes it catches (measured, not argued): the hold CEILING (FCA11_STANDSTILL_HOLD_LSB written down to 20), the
 # actuation GATE (self._actuating = False) and the panda's rate REFERENCE (self._dec_last_sent = 0) each change the
 # sha256 or the sent count and fail this test.
-GOLDEN_BASE_SHA256 = "133319d868752ebf419a9a1e181590b74ca44e8828c74f1cf4643dce490db0de"
-GOLDEN_BASE_SENT_FRAMES = 35753
 # 722 s: approach 5 s; hold 130 s; brake tap; re-engage; hold 200 s; gas; N; re-engage; hold 190 s; disengage; hold
 # 190 s; launch. 72 200 controller frames at 100 Hz.
 GOLDEN_SCRIPT = (
@@ -433,15 +403,13 @@ GOLDEN_SCRIPT = (
 def _scenario_streams(cp_sp=None, check=None):
   """Run GOLDEN_SCRIPT through the REAL class.
 
-  `cp_sp` selects the configuration (default: the Brake-only harness arm) and `check` is called with the built
+  `cp_sp` selects the configuration and `check` is called with the built
   instance so a caller can ASSERT the configuration really resolved (see _assert_deployed).
   Returns (sha256, sent_frames, armed_frames, nag-per-frame, [(frame, level)] of every sent frame).
   """
   brake = fl.Fca11LongBrake(structs.CarParams(), cp_sp if cp_sp is not None else _cp_sp())
   if check is not None:
     check(brake)
-  brake._dyn_log = None
-  brake._mark_log = None
   h = hashlib.sha256()
   sent = armed = 0
   frame = 0
@@ -469,71 +437,17 @@ def _scenario_streams(cp_sp=None, check=None):
   return h.hexdigest(), sent, armed, nag, levels
 
 
-class TestGoldenStreamOnTheBase(unittest.TestCase):
-  """The CROSS-TREE golden: a 722 s scripted drive with every reset event, hashed against the tree without the
-  countdown."""
-
-  def test_j_a_722_s_scripted_hold_reproduces_the_base_bytes(self):
-    sha, sent, armed, nag, levels = _scenario_streams()
-    self.assertEqual(GOLDEN_BASE_SENT_FRAMES, sent)
-    self.assertEqual(GOLDEN_BASE_SHA256, sha, "the countdown must not change ONE byte of the base stream")
-    # the stream IS a real hold (>= 20 LSB on 99 % of sent frames), so the identity above means something
-    self.assertGreaterEqual(armed, int(0.99 * sent))
-    # and the countdown really ran across that stream: every tier was reached in the first 130 s hold, and each tier
-    # landed on its own ARMED SENT FRAME count (3000 / 4500 / 5500 / 6000), not on wall time
-    armed_frames = [f for f, lv in levels if lv >= ARM_LSB]
-    self.assertGreaterEqual(len(armed_frames), EXPIRE_F, "activity: the first hold must reach expiry")
-    for want, threshold in ((SOFT, SOFT_F), (LOUD, LOUD_F), (FINAL, FINAL_F), (EXPIRED, EXPIRE_F)):
-      f_want = nag.index(want)
-      self.assertEqual(threshold, sum(1 for f in armed_frames if f <= f_want),
-                       f"tier {want} must land on armed sent frame {threshold}")
-    ends, stop = [], 0
-    for dur, _kw in GOLDEN_SCRIPT:
-      stop += int(dur * 100)
-      ends.append(nag[stop - 1])
-    # brake / gas / N / disengage: the two holds both expire, so 4 survives every phase end after them - the brake
-    # tap at 135 s is the ONE thing that drops it back to 0, and nothing after it (gas, N, disengage, moving) clears it
-    self.assertEqual([0, EXPIRED, NONE, NONE, EXPIRED, EXPIRED, EXPIRED, EXPIRED, EXPIRED, EXPIRED, EXPIRED, EXPIRED],
-                     ends)
-
-  def test_k_a_disengage_at_the_expiry_boundary_is_byte_identical_to_the_base(self):
-    """P1(b): the same hold, disengaged one armed sent frame before expiry (5999), exactly at it (6000) and one after
-    (6001), plus a 130 s hold that is never disengaged. Every one must hash to what the BASE tree produces for that
-    exact stream: the observer cannot change a byte, not even on the frame it expires on."""
-    for n in (5999, 6000, 6001):
-      sha, sent, armed, nag = _disengage_stream(n_armed=n)
-      self.assertEqual(n, armed, "activity: exactly n armed sent frames before the disengage")
-      self.assertEqual(BASE_DISENGAGE_SHA[("armed", n)], sha, f"disengage at armed sent frame {n}")
-      # the nag is non-decreasing up to the disengage and drops to 0 the frame the counter resets, unless the latch
-      # caught it - so max() is the state the disengage arrived in
-      self.assertEqual(EXPIRED if n >= EXPIRE_F else FINAL, max(nag),
-                       f"the latch state when the disengage lands {n} armed frames in")
-    # the brief words this as "sent frame N": same measurement, and it lands 4 armed frames short of the boundary
-    # because the onset ramp is below the arming level. The wire is identical either way; the latch is not.
-    sha, sent, armed, nag = _disengage_stream(n_sent=6000)
-    self.assertEqual(6000, sent)
-    self.assertEqual(5996, armed)
-    self.assertEqual(BASE_DISENGAGE_SHA[("sent", 6000)], sha, "disengage at the 6000th SENT frame")
-    self.assertEqual(FINAL, max(nag), "4 armed frames short of expiry is not expiry")
-    self.assertEqual(NONE, nag[-1], "and with no latch the counter reset takes the banner away")
-    # and a plain 130 s hold that is never disengaged
-    sha, sent, armed, nag = _disengage_stream(None, hold_frames=13000)
-    self.assertEqual(6500, sent)
-    self.assertEqual(BASE_130S_SHA, sha, "a 130 s hold")
-    self.assertEqual(EXPIRED, nag[-1])
 def _disengage_stream(n_armed=None, n_sent=None, hold_frames=12600, cp_sp=None, check=None):
   """Feed a steady standstill hold and drop longActive on the frame the boundary is reached.
 
   `n_armed` counts SENT frames at or above the arming level (what the countdown counts); `n_sent` counts every SENT
-  0x38D (what P1(b)'s wording says). They are NOT the same number: the first 4 sent frames of an episode are the onset
-  ramp and sit below 20 LSB, so "sent frame 6000" is "armed frame 5996" - which is why BOTH are measured here.
+  0x38D (what P1(b)'s wording says). They are NOT the same number: the first sent frames of an episode are the onset
+  ramp and sit below 20 LSB - which is why BOTH are measured here.
   Returns (sha256 of frame+bytes over every sent 0x38D, sent count, armed count, nag per controller frame).
   """
   brake = fl.Fca11LongBrake(structs.CarParams(), cp_sp if cp_sp is not None else _cp_sp())
   if check is not None:
     check(brake)
-  brake._dyn_log = None
-  brake._mark_log = None
   h = hashlib.sha256()
   sent = armed = 0
   nag = []
@@ -550,24 +464,10 @@ def _disengage_stream(n_armed=None, n_sent=None, hold_frames=12600, cp_sp=None, 
   return h.hexdigest(), sent, armed, nag
 
 
-# Hashes of the same streams produced by the BASE tree (aa9bff6f + 0001..0040 + 0042, no countdown at all), taken by
-# running this file's `_disengage_stream` against it. See the RE-PIN RULE above.
-BASE_DISENGAGE_SHA = {
-  ("armed", 5999): "969c68f3bf5a724f13be8a7d8165bafb6e910b484c597f44c706c3f877ee16c9",
-  ("armed", 6000): "ecbe08bed6cd9d808e8c40d13e10452b99c0d2b72743bd484dd1e76d2961bd69",
-  ("armed", 6001): "7de985a07e05dd90d19f05de52ba8758c02dcb75f322f04eacc50e1d4c3eeae4",
-  ("sent", 6000): "b098e3e8a5fb5adbd90c63108b7b9baca91f55583685583874b9438d33332ef1",
-}
-BASE_130S_SHA = "a3efc997d1302589fc4ff20c14616aa19513ae22733ac12164c4f9167329304c"
-
-
 # *** THE DEPLOYED-CONFIG PINS (CD3). ***
-# Same golden streams, same re-pin rule - but built with _cp_sp_deployed(), i.e. the configuration the CAR runs
-# (continuous brake law ON). Taken FROM /tmp/CD-base with pin_deployed.py; the base publishes no nag at all
-# (max_nag 0 on every stream), so these hashes cannot carry a countdown side effect.
-# MEASURED (CD3): the deployed stream is NOT the brake-only stream - 35 765 sent 0x38D against 35 753, because the
-# continuous law ramps 1..30 LSB instead of stepping 4..30 - so the pins are a separate set, and the Brake-only set stays
-# as the second arm of the matrix.
+# Built with _cp_sp_deployed(), i.e. the configuration the CAR runs. Taken FROM /tmp/CD-base with pin_deployed.py; the
+# base publishes no nag at all (max_nag 0 on every stream), so these hashes cannot carry a countdown side effect.
+# (The second set, for the feel law the car did not run, went with that law: patch 0090.)
 DEPLOYED_GOLDEN_SHA256 = "0eb2cf024e7ff9cc3e5ae9e61c4fdd3d3097d97adafdf427d8a7b63df1aeec4f"
 DEPLOYED_GOLDEN_SENT_FRAMES = 35765
 DEPLOYED_DISENGAGE_SHA = {
@@ -580,13 +480,7 @@ DEPLOYED_130S_SHA = "a0b2df95e70df93fbc24a70d312d88c0e1fb5dbdaafa9c1313d94ff1366
 
 
 class TestDeployedConfig(unittest.TestCase):
-  """CD3: the SAME proofs under the configuration the car actually runs.
-
-  The gap this closes: `_cp_sp()` sets fca11Brake + enableGasInterceptor only, so `cont_law` is False in every proof
-  above - the plain Brake-only (feel) law. The car runs affine gain + dynamic brakes, which resolves cont_law True
-  (the continuous brake law, fca11_long.py `self.cont_law = FCA11_CONT_ENABLED and self.shape_track`). Every test here
-  asserts the RESOLVED law attributes first, so a mis-built config fails loudly instead of silently measuring the wrong
-  law.
+  """CD3: the wire is byte-identical to the tree without the countdown, under the configuration the car runs.
 
   0070: the pins below were taken on the law WITHOUT the engage-at-standstill hold floor, and these streams re-engage at
   a standstill (GOLDEN_SCRIPT's re-engages, `_disengage_stream` from frame 0), where the floor changes the wire by
@@ -599,15 +493,6 @@ class TestDeployedConfig(unittest.TestCase):
     p = unittest.mock.patch.object(fl, "FCA11_EH_ENABLED", False)
     p.start()
     self.addCleanup(p.stop)
-
-  def test_config_resolves_the_continuous_law_and_not_the_brake_only_arm(self):
-    dep = fl.Fca11LongBrake(structs.CarParams(), _cp_sp_deployed())
-    _assert_deployed(dep)          # cont_law/shape_track/affine_gain True; feel/dynamic_brakes False
-    bo = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
-    _assert_brake_only(bo)         # feel True; affine/cont_law False
-    # the two arms really are different laws, not a relabelled struct
-    self.assertTrue(dep.cont_law and not bo.cont_law)
-    self.assertTrue(bo.feel and not dep.feel)
 
   def test_j_deployed_722_s_hold_is_byte_identical_to_the_base(self):
     """P1(a) under the deployed config: the 722 s scripted drive (every reset event) hashes to what the tree WITHOUT
@@ -627,6 +512,13 @@ class TestDeployedConfig(unittest.TestCase):
       f_want = nag.index(want)
       self.assertEqual(threshold, sum(1 for f in armed_frames if stop <= f <= f_want),
                        f"tier {want} must land {threshold} armed sent frames after the stop")
+    ends, stop = [], 0
+    for dur, _kw in GOLDEN_SCRIPT:
+      stop += int(dur * 100)
+      ends.append(nag[stop - 1])
+    # brake / gas / N / disengage: the two holds both expire, so 4 survives every phase end after them - the brake
+    # tap at 135 s is the ONE thing that drops it back to 0, and nothing after it (gas, N, disengage, moving) clears it
+    self.assertEqual([0, EXPIRED, NONE, NONE, EXPIRED, EXPIRED, EXPIRED, EXPIRED, EXPIRED, EXPIRED, EXPIRED, EXPIRED], ends)
 
   def test_k_deployed_disengage_at_the_expiry_boundary_is_byte_identical_to_the_base(self):
     """P1(b) under the deployed config: disengage at armed sent frame 5999 / 6000 / 6001, at the 6000th SENT frame,
@@ -662,13 +554,11 @@ class TestDeployedConfig(unittest.TestCase):
 # is the one this gate acts on), the lag to a real dead stop is at most 0.175 s, and the strict gate changes no hold
 # length (197's longest hold is 97.88 s either way).
 class TestDeadStopGate(unittest.TestCase):
-  """Every test here runs the CAR'S configuration (continuous law ON) and asserts it resolved."""
+  """Every test here runs the CAR'S configuration and asserts it resolved."""
 
   def _brake(self):
     b = fl.Fca11LongBrake(structs.CarParams(), _cp_sp_deployed())
     _assert_deployed(b)
-    b._dyn_log = None
-    b._mark_log = None
     return b
 
   def test_the_threshold_is_the_one_carstate_uses(self):

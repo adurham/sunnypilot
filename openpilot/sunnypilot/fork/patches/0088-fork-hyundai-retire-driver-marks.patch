@@ -1,0 +1,1035 @@
+0088 fork hyundai: retire the driver marks (FORK rows 98, 115; review G42)
+A RETIRE patch. Removed: driver_mark.py, the k="m" snapshot / writer / confirmation in fca11_long.py, CarStateSP.driverMark, its
+tests. Upstream's userBookmark still marks a moment in the log. The capnp slot CarStateSP.driverMark @20 stays as a tombstone.
+Off the car, the Hermes cron `comma-marks-pull` and the scorecard's marks_join.py read these records: they get no new ones.
+No opendbc/safety/ change: no reflash.
+
+diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
+index d66d068dbbd0993a7e53516ef4d54e57fbf96568..b7f8150561f07e800e61ae60f6a80e05b5fbfa4b 100644
+--- a/opendbc/car/structs.py
++++ b/opendbc/car/structs.py
+@@ -261,11 +261,6 @@ class CarStateSP:
+   # controller from Fca11LongBrake.hold_nag (a pure observer of the SENT level - the wire is untouched) and read by
+   # car_specific.py -> events.py. Coupled with custom.capnp CarStateSP.holdNag (@21).
+   holdNag: int = auto_field()
+-  # 17c FEEDBACK: transient driver-mark confirmation, 0 = none / 1 = "marked GOOD" / 2 = "marked BAD". Armed for 2 s by
+-  # Fca11LongBrake.on_driver_mark (the single write path of the k="m" record), carried by the controller's 1-frame
+-  # pattern through CarState, and raised as a 2 s alert by car_specific.py -> events.py. Coupled with custom.capnp
+-  # CarStateSP.driverMark (@20).
+-  driverMark: int = auto_field()
+   # 0047: CLU13 CF_Clu_FuelLevel - fuel-tank level in percent (KDMLink-validated 16-bit sender
+   # decode; see sunnypilot/car/hyundai/fuel_level.py); 0.0 = not decoded / no valid frame yet.
+   # Coupled with custom.capnp CarStateSP.
+diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+index 4f10babe01cb369bb2a0f9dc0992e557052d7e4c..83b6484e8c0815129b87369d17d1a9e7743d9fb7 100644
+--- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
++++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+@@ -75,9 +75,6 @@ class CarStateExt:
+     self.fca11_unavailable = False
+     self.fca11_camera_braking = False   # 0053: transient camera hand-back (written by the controller each frame)
+     self.fca11_divergence = False       # 0053: Python <-> panda disagreement on the camera hand-back
+-    # 17c FEEDBACK: the transient driver-mark confirmation (0 none / 1 "marked GOOD" / 2 "marked BAD"), written by the
+-    # controller each frame from Fca11LongBrake.mark_alert_code and mirrored onto CarStateSP.driverMark for the alert.
+-    self.fca11_mark = 0
+     # 0040: the slowest WHEEL speed (km/h) of the current frame, written by the base CarState (carstate.py) when the
+     # feature is armed. The FCA11 episode logger (fca11_log.py) stores it so the post-drive log answers "what did the
+     # ESC do below 12 km/h / at standstill". None = not published this frame.
+@@ -305,10 +302,6 @@ class CarStateExt:
+     # 3 final (110 s) / 4 EXPIRED (120 s, a sticky latch). Same 1-frame pattern and same `armed` gate, so the field is
+     # exactly "this state is up right now"; car_specific.py raises the three tier alerts and the expiry.
+     ret_sp.holdNag = int(getattr(self, "fca11_hold_nag", 0)) if armed else 0
+-    # 17c FEEDBACK: the transient driver-mark confirmation (0 none / 1 "marked GOOD" / 2 "marked BAD"), written by the
+-    # controller each frame from Fca11LongBrake.mark_alert_code (same 1-frame pattern). Not gated on `armed`: the code
+-    # can only be non-zero when a mark was just typed, and a mark cannot be typed without the law.
+-    ret_sp.driverMark = int(getattr(self, "fca11_mark", 0))
+ 
+   def update_canfd_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser],
+                        speed_factor: float) -> None:
+diff --git a/opendbc/sunnypilot/car/hyundai/driver_mark.py b/opendbc/sunnypilot/car/hyundai/driver_mark.py
+deleted file mode 100644
+index 02369e2eefd6ceddde9e2aeb10aee5a66ba83897..0000000000000000000000000000000000000000
+--- a/opendbc/sunnypilot/car/hyundai/driver_mark.py
++++ /dev/null
+@@ -1,175 +0,0 @@
+-"""
+-Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
+-
+-This file is part of sunnypilot and is licensed under the MIT License.
+-See the LICENSE.md file in the root directory for more details.
+-
+-17c FEEDBACK MARKER: the driver's verdict on a felt event, typed by BOOKMARK PRESS COUNT.
+-
+-WHY
+-The owner marks felt events with the on-screen bookmark button; what lands in the log is a bare
+-``userBookmark``/``bookmarkButton`` pair with no verdict and no state, so a review has to guess what each press meant
+-(route 17c: 15 presses, one of them ``19:13:21 bookmark x2`` that the review read as ONE event). The originally
+-planned trigger - the steering-wheel star button - was proven to reach none of the logged CAN buses. The bookmark
+-pair is the mark mechanism that does land (recorded in rlog AND qlog).
+-
+-THE GESTURES. The owner's constraint, stated after driving build 3: "I can't take my eyes off the road for 2 seconds to
+-tap 1 second apart" - a verdict must be ONE action, with no counting and no timing by the driver.
+-- GOOD: the bookmark SWIPE (drag the bookmark in from the right edge) - unchanged muscle memory. The pair of messages is
+-  one bookmark press; the original convention is kept on top of it: 1 press = good, a 2nd within MARK_GAP_S = bad.
+-- BAD: a TWO-FINGER TAP anywhere on the driving screen (openpilot/selfdrive/ui/sunnypilot/mici/onroad/bookmark_icon.py,
+-  decision in openpilot/sunnypilot/fork/mark_gesture.py). The tap publishes the SAME pair in the REVERSED order -
+-  ``userBookmark`` first, where the swipe sends ``bookmarkButton`` first - and that order IS the verdict, typed
+-  immediately. Order rather than a new service or a message count: no new process/param, every upstream consumer still
+-  sees a normal bookmark pair, and card's SubMaster keeps each message's own logMonoTime (it coalesces same-service
+-  messages inside a cycle, so a count would not survive the trip). A dropped half stays a bookmark press, so a lost
+-  message costs a mark instead of inventing a BAD verdict the driver never made.
+-
+-TYPING IS DEFERRED, NEVER CORRECTED. An isolated press is only KNOWN isolated MARK_GAP_S later, so the record is
+-written at burst close while the state snapshot is frozen AT THE PRESS (the caller buffers ``mark_snapshot()`` per
+-press). Cost: a "good" record and its on-screen confirmation appear ~2.0 s after the press; a "bad" burst appears at
+-the second press. Nothing is ever rewritten, so a record stream read in time order can never show a verdict flip.
+-
+-WHAT LIVES HERE: the pure typing state machine + the level-window statistics. No I/O, no messaging, no car state - so
+-both are testable against a fake clock. The write path is one function, ``Fca11LongBrake.on_driver_mark(verdict,
+-source, snapshot)``, so a future wheel-button trigger is a caller change and not a law change.
+-"""
+-
+-# A second press within this many seconds of the previous one makes a BURST (verdict "bad").
+-MARK_GAP_S = 2.0
+-# The UI publishes userBookmark AND bookmarkButton back to back for a BOOKMARK press (measured: <= 0.106 ms apart on
+-# route 181), so two messages landing inside this window are ONE press. The SAME window decides the two-finger tap: it
+-# publishes bookmarkButton ALONE, and "alone" is only known this far after its first message.
+-MARK_PAIR_DEDUP_S = 0.25
+-# the two-finger tap's source string in the k="m" record (the bookmark swipe uses mark_source()'s strings)
+-MARK_SOURCE_TOUCH2 = "touch2"
+-# what the UI can publish per press. Either name alone is a press; together they are ONE bookmark press.
+-MARK_SERVICES = ("userBookmark", "bookmarkButton")
+-# The tap is signalled by the ORDER of the pair: the layout publishes ``userBookmark`` FIRST and ``bookmarkButton``
+-# second, the reverse of the bookmark swipe (upstream's `_on_bookmark_clicked` always sends the button half first).
+-# ORDER, NOT COUNT: card's SubMaster coalesces several messages of one service inside a cycle (it keeps the last one and
+-# sets `updated`), so a count is not observable there - but every message's own `logMonoTime` is, which is why the hook
+-# feeds THIS value in as the press time rather than the frame clock. A lone half (a dropped message) stays a bookmark
+-# press, so a lost message can only ever cost a mark and never invent a BAD verdict the driver did not make.
+-# "our own level over the last 5 s": the controller runs at 100 Hz, so 5 s is 500 frames.
+-MARK_LEVEL_WINDOW_FRAMES = 500
+-# the on-screen confirmation is transient: 2 s at 100 Hz.
+-MARK_ALERT_FRAMES = 200
+-# CarStateSP.driverMark codes
+-MARK_CODE_NONE = 0
+-MARK_CODE_GOOD = 1
+-MARK_CODE_BAD = 2
+-MARK_VERDICT_CODE = {"good": MARK_CODE_GOOD, "bad": MARK_CODE_BAD}
+-
+-# Every k="m" record carries exactly these keys (plus "k"/"verdict"/"source"); the tests assert the whole set.
+-MARK_SNAPSHOT_FIELDS = (
+-  "t_wall", "t_mono_ns", "frame", "ep",
+-  "lsb_cmd", "braking", "ask_mps2", "a_ego_mps2", "v_ego_mps",
+-  "standstill", "gas_pressed", "brake_pressed", "personality",
+-  "clutch_tq_nm", "lead_present", "lead_drel_m", "lead_vrel_mps",
+-  "engaged", "long_active", "armed",
+-  "lsb_min", "lsb_max", "lsb_mean", "lsb_frames",
+-)
+-
+-
+-def level_window_stats(samples, frame_now: int, window_frames: int = MARK_LEVEL_WINDOW_FRAMES) -> dict:
+-  """min/max/mean/frames of OUR OWN commanded level over the last ``window_frames`` controller frames.
+-
+-  ``samples`` is an iterable of ``(frame, lsb)`` for frames that actually SENT an actuating 0x38D (the same population
+-  the k="b" trace records), oldest first. No samples in the window -> ``min/max/mean`` are null and ``frames`` is 0:
+-  null, never 0, so "we sent nothing" can never be read as "we commanded zero".
+-  """
+-  lo = frame_now - window_frames
+-  lv = [int(l) for f, l in samples if lo <= f <= frame_now]
+-  if not lv:
+-    return dict(lsb_min=None, lsb_max=None, lsb_mean=None, lsb_frames=0)
+-  return dict(lsb_min=min(lv), lsb_max=max(lv), lsb_mean=round(sum(lv) / len(lv), 2), lsb_frames=len(lv))
+-
+-
+-class MarkTyping:
+-  """Gesture typing. Pure: it only ever sees a monotonic clock in ns and the service name of each message.
+-
+-  ``press(t_ns, service)`` -> the press's sequence id, or None when the message is the second half of the press already
+-  open (the UI publishes two services per bookmark press). ``poll(t_ns)`` -> the verdicts that became KNOWN at this
+-  clock, as ``(seq, verdict, n_presses, source)``, in the order they became known; every press is reported once.
+-
+-  TWO GESTURES, one press each, and the DRIVER never counts or times anything:
+-  - the bookmark swipe -> the pair -> a bookmark press: ONE press = good, a second within MARK_GAP_S = bad (the original
+-    convention, kept), typed when the burst closes;
+-  - the two-finger tap -> ``bookmarkButton`` ALONE -> an immediate bad with source MARK_SOURCE_TOUCH2. It is typed the
+-    moment its press window closes (~0.25 s) and never joins a burst, so a tap can neither be swallowed by, nor
+-    retro-type, a nearby swipe.
+-  """
+-
+-  def __init__(self, gap_s: float = MARK_GAP_S, dedup_s: float = MARK_PAIR_DEDUP_S):
+-    self._gap_ns = int(gap_s * 1e9)
+-    self._dedup_ns = int(dedup_s * 1e9)
+-    self._open: list[int] = []               # sequence ids of the BOOKMARK presses in the OPEN burst
+-    self._last_burst_ns: int | None = None   # first-message time of the last BOOKMARK press in the burst
+-    self._pending: dict | None = None        # the press whose window has not closed yet
+-    self._seq = 0
+-    self._done: list[tuple[int, str, int, str]] = []
+-
+-  @property
+-  def open_presses(self) -> int:
+-    return len(self._open) + (1 if self._pending is not None else 0)
+-
+-  def press(self, t_ns: int, service: str = MARK_SERVICES[0]) -> int | None:
+-    """Register one press MESSAGE of ``service`` (default: the bookmark half). None = the second half of the open press."""
+-    t_ns = int(t_ns)
+-    if service not in MARK_SERVICES:
+-      raise ValueError(f"unknown mark service {service!r}")
+-    if self._pending is not None and abs(t_ns - self._pending["t_first"]) < self._dedup_ns:
+-      p = self._pending
+-      p["services"].add(service)
+-      if t_ns < p["t_first"]:            # the messages can be offered in any call order, so the EARLIEST one wins
+-        p["t_first"] = t_ns
+-        p["first_service"] = service
+-      return None
+-    self._classify(t_ns)
+-    seq = self._seq
+-    self._seq += 1
+-    self._pending = {"seq": seq, "services": {service}, "t_first": t_ns, "first_service": service}
+-    return seq
+-
+-  def poll(self, t_ns: int) -> list[tuple[int, str, int, str]]:
+-    """Close what is decidable at this clock: an expired press window, then an expired burst."""
+-    t_ns = int(t_ns)
+-    self._classify(t_ns)
+-    if self._open and self._last_burst_ns is not None and (t_ns - self._last_burst_ns) > self._gap_ns:
+-      self._finalize()
+-    out, self._done = self._done, []
+-    return out
+-
+-  def _classify(self, t_ns: int) -> None:
+-    """Decide the pending press once its window has closed.
+-
+-    The complete pair with ``userBookmark`` FIRST is the two-finger tap (bad, now, source MARK_SOURCE_TOUCH2); anything
+-    else - the bookmark swipe's pair (button half first), a lone half, a single service - is a bookmark press and joins
+-    the burst accounting, so a dropped message can only cost a mark and never invent a BAD verdict."""
+-    p = self._pending
+-    if p is None or (t_ns - p["t_first"]) < self._dedup_ns:
+-      return
+-    self._pending = None
+-    if len(p["services"]) == len(MARK_SERVICES) and p["first_service"] == MARK_SERVICES[0]:
+-      self._done.append((p["seq"], "bad", 1, MARK_SOURCE_TOUCH2))
+-      return
+-    if self._open and self._last_burst_ns is not None and (p["t_first"] - self._last_burst_ns) > self._gap_ns:
+-      self._finalize()
+-    self._open.append(p["seq"])
+-    self._last_burst_ns = p["t_first"]
+-
+-  def _finalize(self) -> None:
+-    n = len(self._open)
+-    if not n:
+-      return
+-    verdict = "bad" if n >= 2 else "good"
+-    source = mark_source(n)
+-    self._done.extend((seq, verdict, n, source) for seq in self._open)
+-    self._open = []
+-    self._last_burst_ns = None
+-
+-
+-def mark_source(n_presses: int) -> str:
+-  """The record's ``source``: the mechanism + the burst shape the press count produced."""
+-  return "bookmark_single" if n_presses <= 1 else "bookmark_double"
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 4df71412df1785c7099df6d809f2e1a1e4312e60..3beab8f05ff23e170de0d68f0f3004ce685ce59f 100644
+--- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
++++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+@@ -62,7 +62,6 @@ from opendbc.car import structs
+ from opendbc.car.carlog import carlog
+ from opendbc.car.hyundai.hyundaican import hyundai_checksum
+ from opendbc.car.can_definitions import CanData
+-from opendbc.sunnypilot.car.hyundai import driver_mark
+ from opendbc.sunnypilot.car.hyundai.stop_firmup import fca11_stop_firmup   # 0082: a firm level before the wheels stop
+ from opendbc.sunnypilot.car.hyundai.values import (HYUNDAI_FCA11_LONG_MAX_DEC, HYUNDAI_FCA11_LONG_RATE_STEP,
+                                                    HYUNDAI_FCA11_PEDAL_STATE_OK, HYUNDAI_FCA11_CAM_BRAKE_MASK,
+@@ -2306,17 +2305,8 @@ class Fca11LongBrake:
+         gas_window_hold_frames=FCA11_GAS_WINDOW_HOLD_FRAMES,
+         rolling_release_accel=FCA11_ROLLING_RELEASE_ACCEL, rolling_release_v_max=FCA11_ROLLING_RELEASE_V_MAX,
+         rolling_release_lead_m=FCA11_ROLLING_RELEASE_LEAD_M))
+-    # 17c FEEDBACK (k="m"): the driver's verdict channel. Same writer discipline as the k="b" channel above - share
+-    # the dynamic-release writer when it exists, else open the same stream lazily on the FIRST mark
+-    # (so an idle drive opens no file and writes nothing). See driver_mark.py for the gesture and the typing rules.
+-    self._mark_log = None              # resolved by _mark_writer(); never a second writer on the same path
+-    self._mark_alert = driver_mark.MARK_CODE_NONE   # 0 none, 1 "marked GOOD", 2 "marked BAD" (CarStateSP.driverMark)
+-    self._mark_alert_until = -1        # controller frame the current confirmation expires on
+-    self._lsb_hist = deque(maxlen=driver_mark.MARK_LEVEL_WINDOW_FRAMES)  # (frame, lsb) of SENT actuating frames
+     self._plateau_sent: tuple[int, int] | None = None  # PLATEAU: (frame, lsb) of the last SENT actuating frame
+-    self._frame_last = 0               # last controller frame seen by update() (the record's frame reference)
+-    self._ask_last = 0.0               # the planner ask consumed this frame, clipped to FCA11_A_MAX_MSS2
+-    self._personality_last = 0         # raw LongitudinalPersonality of the last frame
++    self._frame_last = 0               # last controller frame seen by update()
+ 
+   # ---- 18x: the gas-facing flag ----
+ 
+@@ -3605,11 +3595,10 @@ class Fca11LongBrake:
+ 
+   def _sh_writer(self):
+     """0057: the writer for the k="sh" channel - the SAME stream (fca11-shadow.jsonl) and the SAME one-writer-per-path
+-    rule as the k="b" and k="m" channels: share the dynamic-release writer, else the driver-mark
+-    one, else open our own header. Opened LAZILY (the first strong-hold record), so a drive on which it never engages
++    rule as the k="b" channel: share the dynamic-release writer, else open our own header. Opened LAZILY (the first strong-hold record), so a drive on which it never engages
+     touches no file; inert when the log dir is disabled (FCA11_LOG_DIR=0). Never created with the setting OFF."""
+     if self._sh_log_w is None:
+-      w = self._dyn_log if self._dyn_log is not None else self._mark_log
++      w = self._dyn_log
+       if w is None:
+         from opendbc.sunnypilot.car.hyundai import fca11_shadow_log
+         w = fca11_shadow_log.ShadowLogger(header=dict(
+@@ -4455,99 +4444,9 @@ class Fca11LongBrake:
+       self._dyn_log = None           # a broken log must never affect the law
+       return
+ 
+-  # ---- 17c FEEDBACK: the driver's verdict (k="m") ----
+-
+-  @property
+-  def frame_now(self) -> int:
+-    """The last controller frame update() saw - the frame reference a driver mark is typed against."""
+-    return int(self._frame_last)
+-
+   def _note_sent_level(self, frame: int, lsb: int) -> None:
+-    """Remember the level actually SENT this frame (the k="b" population), so a mark can report the last 5 s of our
+-    own level. A bounded deque push: no I/O, no send-path read, nothing that can change a CanData byte."""
+-    self._lsb_hist.append((int(frame), int(lsb)))
+-    self._plateau_sent = (int(frame), int(lsb))   # PLATEAU: the level built into THIS frame's 0x38D (read by _log_tick)
+-
+-  def _mark_writer(self):
+-    """The writer for the k="m" channel: the SAME stream (fca11-shadow.jsonl) and the SAME one-writer-per-path rule as
+-    the k="b" channel - share the dynamic-release writer, else open our own header. Opened LAZILY
+-    (first mark only) so an idle drive touches no file; None when the log dir is disabled."""
+-    if self._mark_log is None:
+-      from opendbc.sunnypilot.car.hyundai import fca11_shadow_log
+-      self._mark_log = self._dyn_log
+-      if self._mark_log is None and getattr(self, "_sh_log_w", None):
+-        self._mark_log = self._sh_log_w   # 0057: the strong-hold writer already owns the stream (never a second one)
+-      if self._mark_log is None:
+-        self._mark_log = fca11_shadow_log.ShadowLogger(header=dict(
+-          note=("FCA11 DRIVER-MARK trace (k=m): one record per driver verdict, by SOURCE. GOOD = the bookmark swipe "
+-                "(the UI's pair, button half first); a SECOND press within mark_gap_s also reads bad, the original "
+-                "burst convention kept on top of the swipe. BAD = a TWO-FINGER TAP (source touch2), one action, sent as "
+-                "the same pair in the REVERSED order (userBookmark first) and typed immediately. " +
+-                "The snapshot is frozen at the PRESS instant (t_wall/t_mono_ns); a swipe's record lands when the burst "
+-                "closes, a tap's as soon as its press window closes."),
+-          mark_gap_s=driver_mark.MARK_GAP_S, mark_pair_dedup_s=driver_mark.MARK_PAIR_DEDUP_S,
+-          mark_level_window_frames=driver_mark.MARK_LEVEL_WINDOW_FRAMES))
+-    return self._mark_log
+-
+-  def mark_snapshot(self, CS, now_nanos: int, frame: int | None = None,
+-                    engaged: bool = False, long_active: bool = False) -> dict:
+-    """Freeze the state a driver mark is about, AT THE PRESS. Nothing here is invented: every field is what the law and
+-    the car layer hold on this frame. Lead fields follow the k="f" trace convention (vRel = vLead - vEgo, negative =
+-    closing; absent lead => lead_present False and every lead value null, never 0)."""
+-    f = self.frame_now if frame is None else int(frame)
+-    # CARD CALLS THIS WITH carState (capnp), NOT ONLY WITH THE opendbc CarState: capnp has no `.out` member, so the old
+-    # `CS.out.aEgo` killed card on the first mark press - card exit 1, no carState, no engagement for the rest of the
+-    # drive (route 18e 2026-11-03, 17:49). Accept either object: an opendbc CarState exposes `.out`, a capnp carState
+-    # IS the out struct. Fields the capnp struct does not carry read as their neutral default instead of raising.
+-    out = CS
+-    if hasattr(CS, "out"):
+-      out = CS.out
+-    lead = getattr(CS, "fca11_lead_one", None)
+-    rec = dict(
+-      t_wall=time.time(), t_mono_ns=int(now_nanos), frame=f, ep=int(self._sh_episode_id),
+-      # our commanded level: the last level that went ON THE WIRE (the panda's reference), and whether we are actuating
+-      lsb_cmd=int(self._dec_last_sent), braking=bool(self._actuating),
+-      ask_mps2=round(float(self._ask_last), 4),
+-      a_ego_mps2=float(getattr(out, "aEgo", 0.0) or 0.0), v_ego_mps=float(getattr(out, "vEgo", 0.0) or 0.0),
+-      standstill=bool(getattr(out, "standstill", False)),
+-      gas_pressed=bool(getattr(out, "gasPressed", False)), brake_pressed=bool(getattr(out, "brakePressed", False)),
+-      personality=int(self._personality_last),
+-      clutch_tq_nm=getattr(CS, "fca11_clutch_tq_nm", None),
+-      lead_present=lead is not None,
+-      lead_drel_m=getattr(CS, "fca11_lead_drel_m", None) if lead is not None else None,
+-      lead_vrel_mps=getattr(CS, "fca11_lead_vrel_mps", None) if lead is not None else None,
+-      engaged=bool(engaged), long_active=bool(long_active), armed=bool(self.enabled),
+-    )
+-    rec.update(driver_mark.level_window_stats(list(self._lsb_hist), f))
+-    return rec
+-
+-  def on_driver_mark(self, verdict: str, source: str, snapshot: dict) -> dict:
+-    """THE write path for a driver verdict. One function, so a future wheel-button (or any other) trigger is a caller
+-    change and never a law change.
+-
+-    Writes one k="m" record (schema 2) into the FCA11 shadow stream and arms the transient on-screen confirmation. Inert
+-    when the log dir is disabled (no record, no exception) - but the CONFIRMATION is independent of logging: the owner
+-    must still see that his press landed. A broken log can never take card down (the writer swallows OSErrors; the
+-    record build is wrapped here).
+-    """
+-    code = driver_mark.MARK_VERDICT_CODE.get(verdict, driver_mark.MARK_CODE_NONE)
+-    # arm the confirmation first: it must never depend on the log succeeding
+-    self._mark_alert = code
+-    self._mark_alert_until = self.frame_now + driver_mark.MARK_ALERT_FRAMES
+-    rec = dict(snapshot, k="m", verdict=verdict, source=source)
+-    try:
+-      w = self._mark_writer()
+-      if w is not None:
+-        w.write(rec)
+-        w.flush()   # a mark is a driver event, not a 50 Hz stream: it must survive an abrupt end of drive
+-    except Exception:  # a broken mark log must never affect the law or card
+-      self._mark_log = None
+-    return rec
+-
+-  def mark_alert_code(self, frame: int) -> int:
+-    """CarStateSP.driverMark for this frame: the confirmation code while its 2 s window is open, else 0. Read by
+-    GasInterceptorCarController.create_gas_command and surfaced by the superproject (car_specific -> events)."""
+-    return int(self._mark_alert) if int(frame) < self._mark_alert_until else driver_mark.MARK_CODE_NONE
++    """PLATEAU: remember the level built into THIS frame's 0x38D (read by _log_tick). No I/O, no send-path read."""
++    self._plateau_sent = (int(frame), int(lsb))
+ 
+   def _feel_update_band(self, v_kph: float, CS) -> bool:
+     """0049: update + return the hold-band latch (ENTER <= FCA11_FEEL_HOLD_BAND_KPH or standstill; EXIT >= EXIT_KPH)."""
+@@ -4681,11 +4580,7 @@ class Fca11LongBrake:
+     return max(1, min(int(new_acc), ceiling))
+ 
+   def update(self, CC: structs.CarControl, CS, frame: int, personality=PERSONALITY_STANDARD) -> list[CanData]:
+-    # 17c FEEDBACK: latch the frame-local facts a driver mark may be typed against later in the same step (the press is
+-    # seen in card's carState phase, the snapshot must describe THIS frame). Three assignments, no effect on the law.
+     self._frame_last = int(frame)
+-    self._ask_last = float(min(float(CC.actuators.accel), FCA11_A_MAX_MSS2))
+-    self._personality_last = int(personality)
+     sends = self._update_law(CC, CS, frame, personality)
+     for s in sends:   # L5 E: remember our own ACTUATING 0x38D payloads for the byte-matched proof-heal
+       if s.address == FCA11_ADDR and len(s.dat) == 8 and s.dat[1] != 0:
+@@ -5154,7 +5049,7 @@ class Fca11LongBrake:
+       # 18x (d): the level-on-the-wire trace (no-op unless the dynamic release is ON).
+       if frame % FCA11_SEND_EVERY == 0:
+         self._log_dyn_send(CS, frame, dec_cmd, accel, v_kph_now)
+-        self._note_sent_level(frame, dec_cmd)   # 17c FEEDBACK: the 5 s level window a driver mark reads back
++        self._note_sent_level(frame, dec_cmd)
+     else:
+       # not braking: the camera's own FCA11 keeps flowing, and G7 sends ONE passive frame to close the
+       # panda's episode (see _passive_frame). The camera path alone does NOT pass the panda TX hook, so
+@@ -5202,7 +5097,7 @@ class Fca11LongBrake:
+           self._cont_q_last = int(ramp)
+           self._cont_q_bus = int(ramp)
+           self._log_dyn_send(CS, frame, ramp, accel, v_kph_now)
+-          self._note_sent_level(frame, ramp)  # 17c FEEDBACK: a SENT ramp frame is part of the 5 s level window too
++          self._note_sent_level(frame, ramp)
+         self._actuating = True
+         self._in_rel_ramp = True
+         self._sent_this_episode = True
+diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+index e210967420d22588ea36fd109eccf5db7e943b03..c1a05727130262df041850855545389e4dee2e96 100644
+--- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
++++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+@@ -1246,11 +1246,6 @@ class GasInterceptorCarController:
+     # design). 0 on every frame of a drive whose holds are
+     # shorter than FCA11_HOLD_NAG_SOFT_FRAMES (60 s).
+     CS.fca11_hold_nag = int(self.fca11_brake.hold_nag)
+-    # 17c FEEDBACK: the transient driver-mark confirmation (0 none / 1 "marked GOOD" / 2 "marked BAD") armed by
+-    # Fca11LongBrake.on_driver_mark for 2 s. Same 1-frame pattern as the flags above: CarStateExt copies it into
+-    # CarStateSP.driverMark on the NEXT frame and car_specific.py raises the alert. 0 on every frame of a drive in
+-    # which the driver never marked anything.
+-    CS.fca11_mark = self.fca11_brake.mark_alert_code(frame)
+ 
+     # jerk-limited upward from the last computed command. The command is 0 while inactive, so the FIRST active frame
+     # of an episode has nothing to ramp from - and ramping from 0 physically closed the engine throttle at every
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py b/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
+deleted file mode 100644
+index f13c5e80bf1531f7c6844a51201b8f9427f49261..0000000000000000000000000000000000000000
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_driver_mark.py
++++ /dev/null
+@@ -1,568 +0,0 @@
+-"""
+-Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
+-
+-This file is part of sunnypilot and is licensed under the MIT License.
+-See the LICENSE.md file in the root directory for more details.
+-
+-17c FEEDBACK marker (k="m") unit tests - car layer.
+-
+-Covers, per BRIEF-FEEDBACK-marker.md:
+-  * the pure typing state machine (1 press -> good; 2 presses <= 2.0 s -> BOTH bad; 2 presses 5 s apart -> two goods;
+-    the UI's per-press PAIR of messages counts ONCE; a burst of 3 is all bad);
+-  * the 5 s level window (null, never 0, when nothing was sent);
+-  * the record: EVERY field of a k="m" line asserted from a synthetic CS, plus lead/clutch pass-through;
+-  * logging disabled -> no record, no file, no exception (and the confirmation still arms);
+-  * the 2 s confirmation code window;
+-  * NO mark -> no k="m" at all (negative control) and no file created (idle = no I/O);
+-  * marks fired mid-drive do not change a single CanData byte of the law's output.
+-"""
+-import json
+-import os
+-import shutil
+-import tempfile
+-import unittest
+-
+-from opendbc.car import structs
+-from opendbc.sunnypilot.car.hyundai import driver_mark as dm
+-from opendbc.sunnypilot.car.hyundai import fca11_long as fl
+-
+-S = 1_000_000_000
+-
+-# ---- the numbers MEASURED on the car (route 181: 7 known presses, read from BOTH the rlog and the qlog) -------------
+-# One press publishes FOUR messages - userBookmark x2 + bookmarkButton x2, the duplication being rlog+qlog - and the
+-# largest gap WITHIN one press was 0.106 ms. The smallest gap between two DISTINCT presses on that drive was 49.79 s.
+-# The owner's intended "bad" gesture is two presses about 1.0 s apart. These are observations, not invented bounds:
+-# they are what makes the 0.25 s pair guard safe (0.25 s / 0.106 ms ~= 2360x margin) and they are pinned below so that
+-# a later tweak to the guard cannot silently swallow the gesture it exists to keep.
+-REAL_INTRA_PRESS_GAP_S = 0.000106
+-REAL_MIN_INTER_PRESS_GAP_S = 49.79
+-REAL_BAD_GESTURE_S = 1.0
+-
+-
+-def _real_camera_frame(dec=0, alive=5):
+-  b = bytearray(8)
+-
+-  def setb(start, length, val):
+-    for i in range(length):
+-      pos = start + i
+-      b[pos // 8] |= ((int(val) >> i) & 1) << (pos % 8)
+-  setb(0, 1, 1)          # prefill
+-  setb(3, 2, 3)          # warn = 3 (no warning)
+-  setb(8, 8, dec)        # CR_VSM_DecCmd
+-  setb(18, 2, 2)         # FCA_Status
+-  setb(23, 4, alive)     # CR_FCA_Alive
+-  return bytes(b)
+-
+-
+-class _CS:
+-  """Minimal CarState double: the attributes the law reads, plus the ones a mark snapshots."""
+-
+-  def __init__(self, v_ego=20.0, a_ego=0.0, brake=False, gas=False, standstill=False, cam=None,
+-               lead_m=None, lead_vrel=None, clutch_tq=None, lead_one=None):
+-    self.out = structs.CarState()
+-    self.out.vEgo = v_ego
+-    self.out.aEgo = a_ego
+-    self.out.gearShifter = structs.CarState.GearShifter.drive
+-    self.out.brakePressed = brake
+-    self.out.gasPressed = gas
+-    self.out.standstill = standstill
+-    self.interceptor_state = 0
+-    self.interceptor_fault_seen = False
+-    self.fca11_cam_frame = cam
+-    self.fca11_now_nanos = 0
+-    self.fca11_lead_closing = False
+-    self.fca11_wheel_min_kph = None
+-    self.fca11_echoes = []
+-    self.fca11_clutch_tq_nm = clutch_tq
+-    if lead_m is not None or lead_one is not None:
+-      self.fca11_lead_drel_m = lead_m
+-      self.fca11_lead_vrel_mps = lead_vrel
+-      self.fca11_lead_one = lead_one if lead_one is not None else object()
+-
+-
+-def _cc(accel=0.0, enabled=True, long_active=True):
+-  cc = structs.CarControl()
+-  cc.enabled = enabled
+-  cc.longActive = long_active
+-  cc.actuators.accel = accel
+-  return cc
+-
+-
+-def _cp_sp(fca11=True, pedal=True, dyn=False):
+-  cp_sp = structs.CarParamsSP()
+-  cp_sp.fca11Brake = fca11
+-  cp_sp.enableGasInterceptor = pedal
+-  cp_sp.fca11DynamicBrakes = dyn
+-  return cp_sp
+-
+-
+-class TestMarkTyping(unittest.TestCase):
+-  """The gesture, on a fake clock. Pure - no car, no log."""
+-
+-  def _burst(self, times_s):
+-    t = dm.MarkTyping()
+-    seqs = [t.press(int(x * S)) for x in times_s]
+-    return t, seqs
+-
+-  def test_single_press_is_good_only_after_the_gap(self):
+-    t, seqs = self._burst([10.0])
+-    self.assertEqual(1, seqs[0] is not None and t.open_presses)
+-    self.assertEqual([], t.poll(int(11.9 * S)), "a press is never typed before the window closes")
+-    self.assertEqual([(0, "good", 1, "bookmark_single")], t.poll(int(12.05 * S)))
+-
+-  def test_double_press_is_bad_including_the_first(self):
+-    t, _ = self._burst([10.0, 11.0])
+-    self.assertEqual([], t.poll(int(11.5 * S)))
+-    self.assertEqual([(0, "bad", 2, "bookmark_double"), (1, "bad", 2, "bookmark_double")], t.poll(int(13.1 * S)))
+-
+-  def test_two_presses_five_seconds_apart_are_two_goods(self):
+-    t, _ = self._burst([10.0, 15.0])
+-    out = []
+-    out += t.poll(int(12.1 * S))
+-    out += t.poll(int(17.1 * S))
+-    self.assertEqual([(0, "good", 1, "bookmark_single"), (1, "good", 1, "bookmark_single")], out)
+-
+-  def test_the_ui_pair_counts_once(self):
+-    # the UI publishes userBookmark AND bookmarkButton per press, back to back
+-    t, seqs = self._burst([10.0, 10.002])
+-    self.assertIsNotNone(seqs[0])
+-    self.assertIsNone(seqs[1], "the other half of the same press must not become a second press")
+-    self.assertEqual([(0, "good", 1, "bookmark_single")], t.poll(int(12.1 * S)))
+-
+-  def test_burst_of_three_is_all_bad(self):
+-    t, _ = self._burst([10.0, 11.0, 12.0])
+-    self.assertEqual([(0, "bad", 3, "bookmark_double"), (1, "bad", 3, "bookmark_double"), (2, "bad", 3, "bookmark_double")], t.poll(int(14.1 * S)))
+-
+-  def test_a_later_press_closes_the_previous_burst_immediately(self):
+-    t, _ = self._burst([10.0, 20.0])   # press 2 arrives while burst 1 is still open (poll was never called)
+-    out = t.poll(int(22.1 * S))
+-    self.assertEqual([(0, "good", 1, "bookmark_single"), (1, "good", 1, "bookmark_single")], out)
+-
+-  def test_boundary_just_inside_the_gap_is_a_burst(self):
+-    t, _ = self._burst([10.0, 11.99])
+-    self.assertEqual("bad", t.poll(int(14.1 * S))[0][1])
+-
+-  def test_boundary_just_outside_the_gap_is_two_marks(self):
+-    t, _ = self._burst([10.0, 12.01])
+-    self.assertEqual([(0, "good", 1, "bookmark_single"), (1, "good", 1, "bookmark_single")], t.poll(int(14.1 * S)))
+-
+-  def test_source_names(self):
+-    self.assertEqual("bookmark_single", dm.mark_source(1))
+-    self.assertEqual("bookmark_double", dm.mark_source(2))
+-    self.assertEqual("bookmark_double", dm.mark_source(3))
+-
+-
+-class TestRealPressSpacing(unittest.TestCase):
+-  """The route-181 measurements, typed through the pure state machine.
+-
+-  The service NAME never reaches ``MarkTyping`` (both services land in the same ``press()`` call), so the four messages
+-  of one press are pinned here as a TIME pattern; the rlog/qlog message order is pinned in the glue file, where the
+-  two services are actually distinguished.
+-  """
+-
+-  def _msgs(self, t0_s, offsets_s):
+-    """Feed one message per offset (in nanoseconds, exactly as ``int(x * 1e9)`` would truncate on the car)."""
+-    t = dm.MarkTyping()
+-    return t, [t.press(int(round((t0_s + o) * S))) for o in offsets_s]
+-
+-  def test_four_messages_of_one_press_collapse_to_one_press(self):
+-    # route 181: one press = 4 messages, the largest measured gap inside it 0.106 ms
+-    g = REAL_INTRA_PRESS_GAP_S
+-    t, seqs = self._msgs(10.0, [0.0, 0.00005, 0.00005 + g, 0.00005 + 2 * g])
+-    self.assertEqual(1, sum(s is not None for s in seqs), "the four messages are ONE press, not four")
+-    self.assertEqual(1, t.open_presses)
+-    self.assertEqual([], t.poll(int(12.0 * S)), "still inside the burst window: nothing typed yet")
+-    self.assertEqual([(0, "good", 1, "bookmark_single")], t.poll(int(12.1 * S)))
+-
+-  def test_pair_guard_collapses_one_millisecond(self):
+-    t, seqs = self._msgs(10.0, [0.0, 0.001])
+-    self.assertIsNotNone(seqs[0])
+-    self.assertIsNone(seqs[1], "1 ms is the same press")
+-    self.assertEqual([(0, "good", 1, "bookmark_single")], t.poll(int(12.1 * S)))
+-
+-  def test_pair_guard_does_not_collapse_a_quarter_second(self):
+-    # at exactly the guard value the comparison is strict (<), so the message IS a new press - the boundary is
+-    # asserted rather than implied: a future widening of MARK_PAIR_DEDUP_S has to argue with this test.
+-    t, seqs = self._msgs(10.0, [0.0, dm.MARK_PAIR_DEDUP_S])
+-    self.assertIsNotNone(seqs[1], "0.25 s apart is a NEW press, not the other half of a pair")
+-    self.assertEqual([(0, "bad", 2, "bookmark_double"), (1, "bad", 2, "bookmark_double")], t.poll(int(12.5 * S)),
+-                     "and a real second press 0.25 s later is a burst, not two marks")
+-
+-  def test_the_guard_is_far_below_the_slowest_message_and_the_fastest_real_press(self):
+-    self.assertGreater(dm.MARK_PAIR_DEDUP_S / REAL_INTRA_PRESS_GAP_S, 2000,
+-                       "0.25 s vs the measured 0.106 ms intra-press gap: ~2360x, the measured margin")
+-    self.assertGreaterEqual(REAL_BAD_GESTURE_S / dm.MARK_PAIR_DEDUP_S, 4.0,
+-                            "the owner's 1.0 s bad gesture must stay >=4x clear of the guard")
+-    self.assertLess(dm.MARK_PAIR_DEDUP_S, REAL_MIN_INTER_PRESS_GAP_S,
+-                    "and so must the closest two distinct presses ever measured")
+-
+-  def test_the_typing_constants_are_pinned(self):
+-    self.assertEqual(2.0, dm.MARK_GAP_S, "the burst window is 2.0 s; changing it is a gesture change")
+-    self.assertEqual(0.25, dm.MARK_PAIR_DEDUP_S, "the pair guard is 0.25 s; changing it is a gesture change")
+-    self.assertLess(dm.MARK_PAIR_DEDUP_S, dm.MARK_GAP_S)
+-
+-  def test_the_real_bad_gesture_is_two_bad_presses(self):
+-    # the owner's intended "negative": two presses ~1.0 s apart
+-    t, seqs = self._msgs(10.0, [0.0, REAL_BAD_GESTURE_S])
+-    self.assertEqual([0, 1], [s for s in seqs if s is not None])
+-    self.assertEqual([(0, "bad", 2, "bookmark_double"), (1, "bad", 2, "bookmark_double")], t.poll(int(13.1 * S)),
+-                     "every press of the burst is typed bad, the first included")
+-
+-  def test_presses_forty_nine_seconds_apart_are_two_goods(self):
+-    # the closest two distinct presses on route 181 - far outside MARK_GAP_S, so two separate verdicts
+-    t, _ = self._msgs(10.0, [0.0, REAL_MIN_INTER_PRESS_GAP_S])
+-    out = t.poll(int(12.1 * S))
+-    out += t.poll(int((10.0 + REAL_MIN_INTER_PRESS_GAP_S + 2.1) * S))
+-    self.assertEqual([(0, "good", 1, "bookmark_single"), (1, "good", 1, "bookmark_single")], out)
+-
+-  def test_burst_of_three_one_second_apart_is_all_bad(self):
+-    # the fastest honest rule for 3+ presses: the burst IS the message, so every press of it is typed bad.
+-    t, _ = self._msgs(10.0, [0.0, REAL_BAD_GESTURE_S, 2 * REAL_BAD_GESTURE_S])
+-    self.assertEqual([], t.poll(int(13.9 * S)))
+-    self.assertEqual([(0, "bad", 3, "bookmark_double"), (1, "bad", 3, "bookmark_double"), (2, "bad", 3, "bookmark_double")], t.poll(int(14.1 * S)))
+-
+-
+-class TestLevelWindow(unittest.TestCase):
+-  def test_window_stats(self):
+-    samples = [(100, 4), (200, 8), (400, 2), (900, 30)]
+-    st = dm.level_window_stats(samples, 600)     # window = frames 100..600 (frame 900 is NEWER than frame_now)
+-    self.assertEqual(dict(lsb_min=2, lsb_max=8, lsb_mean=round(14 / 3, 2), lsb_frames=3), st)
+-    st = dm.level_window_stats([], 600)
+-    self.assertEqual(dict(lsb_min=None, lsb_max=None, lsb_mean=None, lsb_frames=0), st,
+-                     "no sent frame in the window -> null, never 0")
+-
+-
+-class TestMarkRecord(unittest.TestCase):
+-  def setUp(self):
+-    self.dir = tempfile.mkdtemp(prefix="fca11mark-")
+-    self._env = os.environ.get("FCA11_LOG_DIR")
+-    os.environ["FCA11_LOG_DIR"] = self.dir
+-    self.brake = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
+-
+-  def tearDown(self):
+-    if self._env is None:
+-      os.environ.pop("FCA11_LOG_DIR", None)
+-    else:
+-      os.environ["FCA11_LOG_DIR"] = self._env
+-    shutil.rmtree(self.dir, ignore_errors=True)
+-
+-  def _records(self):
+-    p = os.path.join(self.dir, "fca11-shadow.jsonl")
+-    if not os.path.exists(p):
+-      return []
+-    with open(p) as f:
+-      return [json.loads(line) for line in f if line.strip()]
+-
+-  def test_every_snapshot_field_is_populated(self):
+-    cs = _CS(v_ego=12.5, a_ego=-0.42, gas=False, brake=False, clutch_tq=37.5,
+-             lead_m=24.0, lead_vrel=-1.75)
+-    snap = self.brake.mark_snapshot(cs, now_nanos=123_456_789, frame=4242, engaged=True, long_active=True)
+-    self.assertEqual(set(dm.MARK_SNAPSHOT_FIELDS), set(snap))
+-    self.assertEqual(4242, snap["frame"])
+-    self.assertEqual(123456789, snap["t_mono_ns"])
+-    self.assertAlmostEqual(12.5, snap["v_ego_mps"])
+-    self.assertAlmostEqual(-0.42, snap["a_ego_mps2"])
+-    self.assertFalse(snap["gas_pressed"])
+-    self.assertFalse(snap["brake_pressed"])
+-    self.assertFalse(snap["standstill"])
+-    self.assertAlmostEqual(37.5, snap["clutch_tq_nm"])
+-    self.assertTrue(snap["lead_present"])
+-    self.assertAlmostEqual(24.0, snap["lead_drel_m"])
+-    self.assertAlmostEqual(-1.75, snap["lead_vrel_mps"])
+-    self.assertTrue(snap["engaged"])
+-    self.assertTrue(snap["long_active"])
+-    self.assertTrue(snap["armed"])
+-    self.assertEqual(0, snap["lsb_cmd"])
+-    self.assertFalse(snap["braking"])
+-    self.assertEqual(0, snap["lsb_frames"])
+-    self.assertIsNone(snap["lsb_min"])
+-    self.assertIsNone(snap["lsb_max"])
+-    self.assertIsNone(snap["lsb_mean"])
+-    self.assertIsInstance(snap["t_wall"], float)
+-
+-  def test_no_lead_means_null_never_zero(self):
+-    snap = self.brake.mark_snapshot(_CS(), now_nanos=1, frame=1)
+-    self.assertFalse(snap["lead_present"])
+-    self.assertIsNone(snap["lead_drel_m"])
+-    self.assertIsNone(snap["lead_vrel_mps"])
+-
+-  def test_asked_and_personality_come_from_the_frame_the_law_saw(self):
+-    self.brake.update(_cc(-1.5), _CS(cam=(0, _real_camera_frame())), 7, personality=2)   # 2 = relaxed (raw)
+-    snap = self.brake.mark_snapshot(_CS(), now_nanos=1)
+-    self.assertEqual(7, snap["frame"], "frame defaults to the last controller frame")
+-    self.assertAlmostEqual(-1.5, snap["ask_mps2"])
+-    self.assertEqual(2, snap["personality"])
+-
+-  def test_record_lands_in_the_shared_stream_with_every_field(self):
+-    snap = self.brake.mark_snapshot(_CS(), now_nanos=5, frame=9, engaged=True, long_active=False)
+-    rec = self.brake.on_driver_mark("good", "bookmark_single", snap)
+-    on_disk = [r for r in self._records() if r["k"] == "m"]
+-    self.assertEqual(1, len(on_disk))
+-    self.assertEqual(on_disk[0], json.loads(json.dumps(rec)))
+-    self.assertEqual({"k", "verdict", "source", "schema"} | set(dm.MARK_SNAPSHOT_FIELDS), set(on_disk[0]))
+-    self.assertEqual("good", on_disk[0]["verdict"])
+-    self.assertEqual("bookmark_single", on_disk[0]["source"])
+-    self.assertEqual(2, on_disk[0]["schema"])
+-
+-  def test_level_window_is_wired_to_the_send_path(self):
+-    # drive real actuating frames: the level the law puts on the wire must reach the mark's 5 s window
+-    cs = _CS(cam=(0, _real_camera_frame()))
+-    for f in range(0, 60, 2):
+-      self.brake.update(_cc(-2.0), cs, f)
+-    self.assertTrue(self.brake._lsb_hist, "a sent frame must be remembered")
+-    snap = self.brake.mark_snapshot(cs, now_nanos=1, frame=58)
+-    self.assertGreater(snap["lsb_frames"], 0)
+-    self.assertGreater(snap["lsb_max"], 0)
+-    self.assertEqual(int(self.brake._dec_last_sent), snap["lsb_cmd"])
+-    self.assertTrue(snap["braking"])
+-
+-  def test_share_the_writer_never_two(self):
+-    # the dynamic-release channel opens the stream first; the mark must ride the SAME writer (one header, one file)
+-    brake = fl.Fca11LongBrake(structs.CarParams(), _cp_sp(dyn=True))
+-    self.assertIsNotNone(brake._dyn_log)
+-    brake.update(_cc(-2.0), _CS(cam=(0, _real_camera_frame())), 0)
+-    brake.on_driver_mark("bad", "bookmark_double", brake.mark_snapshot(_CS(), now_nanos=1, frame=2))
+-    recs = self._records()
+-    self.assertEqual(1, len([r for r in recs if r["k"] == "hdr"]), "one writer per path: never a second header")
+-    self.assertEqual(1, len([r for r in recs if r["k"] == "m"]))
+-
+-
+-class TestInert(unittest.TestCase):
+-  def setUp(self):
+-    self.dir = tempfile.mkdtemp(prefix="fca11mark-off-")
+-    self._env = os.environ.get("FCA11_LOG_DIR")
+-
+-  def tearDown(self):
+-    if self._env is None:
+-      os.environ.pop("FCA11_LOG_DIR", None)
+-    else:
+-      os.environ["FCA11_LOG_DIR"] = self._env
+-    shutil.rmtree(self.dir, ignore_errors=True)
+-
+-  def test_logging_disabled_no_record_no_exception_but_the_confirmation_still_arms(self):
+-    os.environ["FCA11_LOG_DIR"] = "0"
+-    brake = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
+-    rec = brake.on_driver_mark("bad", "bookmark_double", brake.mark_snapshot(_CS(), now_nanos=1, frame=3))
+-    self.assertEqual("bad", rec["verdict"], "the record is still built (the caller can log it), it just is not written")
+-    self.assertEqual(dm.MARK_CODE_BAD, brake.mark_alert_code(3), "the owner must still SEE that the mark landed")
+-
+-  def test_negative_control_no_mark_no_record_and_no_file(self):
+-    os.environ["FCA11_LOG_DIR"] = self.dir
+-    brake = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
+-    cs = _CS(cam=(0, _real_camera_frame()))
+-    for f in range(300):
+-      brake.update(_cc(-2.0 if f < 150 else 0.0), cs, f)
+-    self.assertFalse(os.path.exists(os.path.join(self.dir, "fca11-shadow.jsonl")),
+-                     "no shadow channel, no dynamic channel and no mark -> card must not open the mark stream at all")
+-    # the pre-existing episode logger (fca11_log, not this lane) may write its own file; nothing may carry a mark
+-    for name in os.listdir(self.dir):
+-      with open(os.path.join(self.dir, name)) as fh:
+-        self.assertNotIn('"k":"m"', fh.read(), f"no k=m record may exist in {name}")
+-    self.assertEqual(dm.MARK_CODE_NONE, brake.mark_alert_code(299), "an idle drive raises no confirmation")
+-
+-  def test_marks_never_change_a_byte_of_the_law_output(self):
+-    os.environ["FCA11_LOG_DIR"] = "0"   # keep the log out of the comparison
+-    asks = [-2.0, -1.8, -1.2, -0.9, -0.6, -0.4, -0.2, 0.0, 0.5, -3.0] * 12
+-    plain = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
+-    marked = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
+-    a, b = [], []
+-    for f, ask in enumerate(asks):
+-      cs = _CS(v_ego=18.0 - 0.02 * f, cam=(0, _real_camera_frame(dec=0)))
+-      a.append([(int(s.address), bytes(s.dat)) for s in plain.update(_cc(ask), cs, f)])
+-      if f % 10 == 0:   # mark in the middle of the drive, as the driver would
+-        marked.on_driver_mark("bad", "bookmark_double", marked.mark_snapshot(cs, now_nanos=f, frame=f, engaged=True))
+-      b.append([(int(s.address), bytes(s.dat)) for s in marked.update(_cc(ask), cs, f)])
+-    self.assertEqual(a, b, "a mark must not touch a single CanData byte of the law's output")
+-
+-
+-class TestWriterUnavailable(unittest.TestCase):
+-  """A mark whose writer cannot exist must still be inert: no record, no exception, confirmation unaffected."""
+-
+-  def setUp(self):
+-    self._env = os.environ.get("FCA11_LOG_DIR")
+-    self.tmp = tempfile.mkdtemp(prefix="fca11mark-nowrite-")
+-
+-  def tearDown(self):
+-    if self._env is None:
+-      os.environ.pop("FCA11_LOG_DIR", None)
+-    else:
+-      os.environ["FCA11_LOG_DIR"] = self._env
+-    shutil.rmtree(self.tmp, ignore_errors=True)
+-
+-  def test_uncreatable_log_dir_raises_nothing_and_writes_nothing(self):
+-    # "no log dir": the parent of the configured dir is a FILE, so ShadowLogger's makedirs fails with ENOTDIR and the
+-    # writer stays disabled - the same inertness as FCA11_LOG_DIR="0", reached the way a bad path reaches it.
+-    blocker = os.path.join(self.tmp, "not-a-dir")
+-    with open(blocker, "w") as f:
+-      f.write("")
+-    unwritable = os.path.join(blocker, "fca11-log")
+-    os.environ["FCA11_LOG_DIR"] = unwritable
+-    brake = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
+-    snap = brake.mark_snapshot(_CS(), now_nanos=1, frame=7)
+-    rec = brake.on_driver_mark("good", "bookmark_single", snap)
+-    self.assertEqual("good", rec["verdict"], "the record is still built for the caller")
+-    self.assertEqual(dm.MARK_CODE_GOOD, brake.mark_alert_code(7), "the confirmation never depends on the writer")
+-    self.assertFalse(os.path.exists(unwritable), "nothing may be created")
+-    self.assertFalse(os.path.exists(os.path.join(unwritable, "fca11-shadow.jsonl")))
+-    # and a second mark on the dead writer is still inert
+-    brake.on_driver_mark("bad", "bookmark_double", brake.mark_snapshot(_CS(), now_nanos=2, frame=9))
+-    self.assertEqual(dm.MARK_CODE_BAD, brake.mark_alert_code(9))
+-
+-
+-class TestAlertWindow(unittest.TestCase):
+-  def test_confirmation_is_2s_then_silent(self):
+-    os.environ["FCA11_LOG_DIR"] = "0"
+-    try:
+-      brake = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
+-      brake.update(_cc(), _CS(), 1000)
+-      brake.on_driver_mark("good", "bookmark_single", brake.mark_snapshot(_CS(), now_nanos=1))
+-      self.assertEqual(dm.MARK_CODE_GOOD, brake.mark_alert_code(1000))
+-      self.assertEqual(dm.MARK_CODE_GOOD, brake.mark_alert_code(1000 + dm.MARK_ALERT_FRAMES - 1))
+-      self.assertEqual(dm.MARK_CODE_NONE, brake.mark_alert_code(1000 + dm.MARK_ALERT_FRAMES))
+-      self.assertEqual(200, dm.MARK_ALERT_FRAMES, "2 s at the 100 Hz controller rate")
+-    finally:
+-      os.environ.pop("FCA11_LOG_DIR", None)
+-
+-
+-if __name__ == "__main__":
+-  unittest.main()
+-
+-class TestTwoFingerTap(unittest.TestCase):
+-  """The BAD gesture the owner can actually make while driving: a TWO-FINGER TAP = the pair with `userBookmark` FIRST.
+-
+-  The bookmark swipe publishes the pair `bookmarkButton` first (upstream's order); the tap publishes the same pair in the
+-  REVERSED order (the layout's `_on_bad_mark`). That order is the signature, and everything below is about it - plus the
+-  one action property: no counting, no second press, no waiting.
+-  """
+-
+-  @staticmethod
+-  def _swipe(t, at_s, gap_ns=100):
+-    """The GOOD gesture as the typing sees it: the pair with the button half first (upstream's order)."""
+-    t.press(int(at_s * S), "bookmarkButton")
+-    t.press(int(at_s * S) + gap_ns, "userBookmark")
+-
+-  @staticmethod
+-  def _tap(t, at_s, gap_ns=100):
+-    """The BAD gesture as the typing sees it: the pair with `userBookmark` first (the reverse)."""
+-    t.press(int(at_s * S), "userBookmark")
+-    t.press(int(at_s * S) + gap_ns, "bookmarkButton")
+-
+-  def test_a_tap_is_bad_immediately_and_says_so(self):
+-    t = dm.MarkTyping()
+-    self._tap(t, 10.0)
+-    self.assertEqual([], t.poll(int(10.2 * S)), "still inside the press window")
+-    self.assertEqual([(0, "bad", 1, dm.MARK_SOURCE_TOUCH2)], t.poll(int(10.3 * S)),
+-                     "typed as soon as its own press window closes - not after MARK_GAP_S")
+-
+-  def test_a_tap_needs_no_second_action(self):
+-    t = dm.MarkTyping()
+-    self._tap(t, 10.0)
+-    self.assertEqual([(0, "bad", 1, dm.MARK_SOURCE_TOUCH2)], t.poll(int(10.3 * S)))
+-    self.assertEqual([], t.poll(int(12.5 * S)), "nothing else is typed afterwards")
+-
+-  def test_the_swipe_order_is_never_a_tap(self):
+-    t = dm.MarkTyping()
+-    self._swipe(t, 10.0)
+-    self.assertEqual([(0, "good", 1, "bookmark_single")], t.poll(int(13.0 * S)))
+-
+-  def test_a_lone_half_is_a_bookmark_press_not_a_tap(self):
+-    # a dropped message must never invent a BAD verdict the driver did not make: one half = a bookmark press (good)
+-    for service in ("userBookmark", "bookmarkButton"):
+-      with self.subTest(service=service):
+-        t = dm.MarkTyping()
+-        t.press(int(10.0 * S), service)
+-        self.assertEqual([(0, "good", 1, "bookmark_single")], t.poll(int(13.0 * S)))
+-
+-  def test_a_tap_and_a_swipe_do_not_contaminate_each_other(self):
+-    t = dm.MarkTyping()
+-    self._tap(t, 10.0)
+-    self._swipe(t, 11.0)
+-    self.assertEqual([(0, "bad", 1, dm.MARK_SOURCE_TOUCH2)], t.poll(int(11.3 * S)))
+-    self.assertEqual([(1, "good", 1, "bookmark_single")], t.poll(int(13.2 * S)))
+-
+-  def test_a_swipe_and_a_tap_do_not_contaminate_each_other(self):
+-    t = dm.MarkTyping()
+-    self._swipe(t, 10.0)
+-    self._tap(t, 11.0)
+-    self.assertEqual([(1, "bad", 1, dm.MARK_SOURCE_TOUCH2)], t.poll(int(11.3 * S)))
+-    self.assertEqual([(0, "good", 1, "bookmark_single")], t.poll(int(13.2 * S)))
+-
+-  def test_a_tap_never_joins_an_open_burst(self):
+-    t = dm.MarkTyping()
+-    self._swipe(t, 10.0)
+-    self._tap(t, 10.5)                       # inside MARK_GAP_S of the swipe
+-    self.assertEqual([(1, "bad", 1, dm.MARK_SOURCE_TOUCH2), (0, "good", 1, "bookmark_single")],
+-                     t.poll(int(13.0 * S)),
+-                     "the tap is its own record; it neither joins the burst nor makes the swipe bad")
+-
+-  def test_the_message_order_is_what_decides(self):
+-    # the same two services, the two orders, two verdicts - and the earliest message wins whatever order the caller uses
+-    t_a = dm.MarkTyping()
+-    t_a.press(int(10.0 * S) + 100, "bookmarkButton")          # offered in reverse call order...
+-    t_a.press(int(10.0 * S), "userBookmark")                  # ...but userBookmark is genuinely EARLIER
+-    self.assertEqual([(0, "bad", 1, dm.MARK_SOURCE_TOUCH2)], t_a.poll(int(13.0 * S)))
+-
+-  def test_the_tap_source_is_its_own_name(self):
+-    self.assertEqual("touch2", dm.MARK_SOURCE_TOUCH2)
+-    self.assertNotIn(dm.MARK_SOURCE_TOUCH2, (dm.mark_source(1), dm.mark_source(2)),
+-                     "the record must never confuse the two-finger tap with a bookmark press")
+-
+-  def test_the_services_are_the_ui_pair(self):
+-    self.assertEqual(("userBookmark", "bookmarkButton"), dm.MARK_SERVICES,
+-                     "MARK_SERVICES[0] is the tap's first half: changing this order flips every verdict")
+-
+-  def test_an_unknown_service_is_refused(self):
+-    with self.assertRaises(ValueError):
+-      dm.MarkTyping().press(int(10.0 * S), "bookmark")
+-
+-
+-class TestStreamHeader(TestMarkRecord):
+-  """The k="m" stream's own header note is what a later review reads to know what a press MEANT - so it is pinned here.
+-
+-  It went stale once already: after the gesture changed, the header still described the press-count convention only,
+-  which is exactly the kind of record that makes a review mis-read the data it is looking at.
+-  """
+-
+-  def test_the_header_names_both_gestures_and_the_sources(self):
+-    # the first RECORD opens the stream and writes the header (the writer is lazy: an idle drive touches no file)
+-    cs = _CS(v_ego=12.5, a_ego=-0.42, gas=False, brake=False, clutch_tq=37.5, lead_m=24.0, lead_vrel=-1.75)
+-    snap = self.brake.mark_snapshot(cs, now_nanos=123_456_789, frame=4242, engaged=True, long_active=True)
+-    self.brake.on_driver_mark("bad", dm.MARK_SOURCE_TOUCH2, snap)
+-    hdr = [r for r in self._records() if r.get("k") == "hdr"]
+-    self.assertEqual(1, len(hdr), "the header is written once, when the stream opens")
+-    note = hdr[0]["note"]
+-    self.assertIn("TWO-FINGER", note, "the header must describe the BAD gesture the driver actually makes")
+-    self.assertIn(dm.MARK_SOURCE_TOUCH2, note)
+-    self.assertIn("swipe", note.lower(), "and the GOOD one")
+-    self.assertEqual(dm.MARK_GAP_S, hdr[0]["mark_gap_s"])
+-    self.assertEqual(dm.MARK_PAIR_DEDUP_S, hdr[0]["mark_pair_dedup_s"])
+-
+-
+-class TestMarkSnapshotAcceptsCapnpCarState(TestMarkRecord):
+-  """REGRESSION, route 18e 2026-11-03 17:49: card calls mark_snapshot with carState (capnp), which has no `.out`
+-  member, and `CS.out.aEgo` raised AttributeError -> card exit 1 -> no carState, no engagement for the rest of the
+-  drive. The snapshot must accept EITHER object: the opendbc CarState (has `.out`) or a capnp carState (IS the out)."""
+-
+-  def _capnp_cs(self):
+-    cs = structs.CarState.new_message()
+-    cs.vEgo = 13.7
+-    cs.aEgo = -0.31
+-    cs.gasPressed = True
+-    cs.brakePressed = False
+-    cs.standstill = False
+-    return cs
+-
+-  def test_capnp_carstate_does_not_raise_and_reports_its_own_numbers(self):
+-    snap = self.brake.mark_snapshot(self._capnp_cs(), now_nanos=1_000_000_000, frame=7)
+-    self.assertAlmostEqual(13.7, snap["v_ego_mps"], places=3)
+-    self.assertAlmostEqual(-0.31, snap["a_ego_mps2"], places=3)
+-    self.assertTrue(snap["gas_pressed"])
+-    self.assertFalse(snap["brake_pressed"])
+-    self.assertFalse(snap["lead_present"], "a capnp carState carries no fork lead fields -> absent, never 0")
+-
+-  def test_the_opendbc_carstate_path_is_unchanged(self):
+-    cs = _CS(v_ego=12.5, a_ego=-0.42, gas=False, brake=True)
+-    snap = self.brake.mark_snapshot(cs, now_nanos=1, frame=1)
+-    self.assertAlmostEqual(12.5, snap["v_ego_mps"], places=3)
+-    self.assertAlmostEqual(-0.42, snap["a_ego_mps2"], places=3)
+-    self.assertTrue(snap["brake_pressed"])
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py
+index 9cf566b1f5f3c5ad73b47d8f1fc297d511027857..a399f28715f98eb89a18e20cbe1c60a73143b0a3 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_brake_commit.py
+@@ -84,7 +84,6 @@ class _Drive:
+   def __init__(self, personality=STD):
+     self.b = fl.Fca11LongBrake(structs.CarParams(), _cp_sp())
+     self.b._dyn_log = None
+-    self.b._mark_log = None
+     assert self.b.cont_law, "this file tests the 0037 continuous law - the car's own path"
+     self.f = 0
+     self.p = personality
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py
+index a9ea6df80864c35729619da51468d32b2ba90d78..0cc53f62923a21fddb02daed541b1b148acc6c82 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_hold_nag.py
+@@ -441,7 +441,6 @@ def _scenario_streams(cp_sp=None, check=None):
+   if check is not None:
+     check(brake)
+   brake._dyn_log = None
+-  brake._mark_log = None
+   h = hashlib.sha256()
+   sent = armed = 0
+   frame = 0
+@@ -533,7 +532,6 @@ def _disengage_stream(n_armed=None, n_sent=None, hold_frames=12600, cp_sp=None,
+   if check is not None:
+     check(brake)
+   brake._dyn_log = None
+-  brake._mark_log = None
+   h = hashlib.sha256()
+   sent = armed = 0
+   nag = []
+@@ -668,7 +666,6 @@ class TestDeadStopGate(unittest.TestCase):
+     b = fl.Fca11LongBrake(structs.CarParams(), _cp_sp_deployed())
+     _assert_deployed(b)
+     b._dyn_log = None
+-    b._mark_log = None
+     return b
+ 
+   def test_the_threshold_is_the_one_carstate_uses(self):

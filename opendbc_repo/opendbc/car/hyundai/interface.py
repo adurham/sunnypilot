@@ -32,8 +32,8 @@ class CarInterface(CarInterfaceBase):
     # fork: FCA11 longitudinal braking (HyundaiFca11Brake). 0040: the planner-side 12 km/h floor is DELETED - the PID
     # may ask for brake (down to -FCA11_A_MAX_MSS2) at ANY speed, down to and through zero, so the car layer can guide
     # the car to a complete stop and hold it. The "0.30 g" figure is the personality-agnostic PANDA cap, and the
-    # accel<->command conversion uses FCA11_BRAKE_GAIN, whose value, meaning and provenance (three non-interchangeable
-    # estimates) are documented in ONE place: the FCA11_BRAKE_GAIN block in sunnypilot/car/hyundai/fca11_long.py. Do not
+    # accel<->command conversion is the law's own measured table (FCA11_CONT_PLANT_* in
+    # sunnypilot/car/hyundai/fca11_long.py). Do not
     # restate a "correct" slope here. With the toggle OFF this returns exactly today's (-3.5, +2.0) bounds, so
     # pedal-only behavior is byte-for-byte unchanged (the pedal law ignores negative accel).
     if CP_SP.fca11Brake:

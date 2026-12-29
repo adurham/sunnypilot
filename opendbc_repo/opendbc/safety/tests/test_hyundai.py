@@ -4233,8 +4233,6 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
     cp_sp.fca11Brake = True
     cp_sp.enableGasInterceptor = True
     py = fl.Fca11LongBrake(structs.CarParams(), cp_sp)
-    py.log.enabled = False
-    py.cal_seq = None
 
     class _CS:
       pass

@@ -112,14 +112,11 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     # fork: FCA11 long braking low-speed hand-over alert gate — a lead is present and still closing. Read by
     # Fca11LongBrake._alert (via CS) to warn the driver below floor+margin, before the planner runs out of authority.
     CS.fca11_lead_closing = bool(CC_SP.leadOne.status) and float(CC_SP.leadOne.vRel) < -0.5
-    # 0029 CAL: the lead's distance, for the cal sequencer's "no lead within min_lead_m" condition.
-    # None when there is no lead (the sequencer treats None as safe). Inert when cal is off.
+    # 0045: the lead's distance (None = no lead), read by the closing-lead demand and the stop firm-up.
     CS.fca11_lead_drel_m = float(CC_SP.leadOne.dRel) if CC_SP.leadOne.status else None
-    # 0045: the lead's closing speed vRel = vLead - vEgo (m/s, < 0 = closing), and the lead itself (dRel / status / modelProb /
-    # radar / vLead / aLeadK). None without a lead. CONTROL INPUTS, not a log: the FCA11 closing-lead demand, the lead-loss hold
-    # (0051) and the driver-throttle gate (0074) read them. They outlive the Shadow mode that added them (0077).
+    # 0045: the lead's closing speed vRel = vLead - vEgo (m/s, < 0 = closing). None without a lead. CONTROL INPUTS, not a log:
+    # the same two readers. They outlive the Shadow mode that added them (0077).
     CS.fca11_lead_vrel_mps = float(CC_SP.leadOne.vRel) if CC_SP.leadOne.status else None
-    CS.fca11_lead_one = CC_SP.leadOne if CC_SP.leadOne.status else None
 
     can_sends = []
 

@@ -7,8 +7,8 @@
    FCA11 braking, and Pedal.
 3. The old pedal and FCA11-braking switches are gone from the page; the car still reads the same
    internal keys, so nothing about the wire changes.
-4. `HyundaiFca11AffineGain` is renamed to **`HyundaiFca11Shaping`**; the old key is read as a
-   fallback and stays readable for at least one release.
+4. Pedal + FCA11 has **one brake law** (2026-12-29, opendbc patch 0090, FORK.md row 216). The two rows that used to
+   pick one, "Smooth FCA11 Braking" and "Smooth Brake Release", are gone.
 5. Migration is one write: your stored pedal=1 / brake=1 becomes mode 2, so the first ignition after
    the update behaves exactly as before.
 6. No default changed. The two rail switches `AdaptiveFollowDistance` and `NoCloseOnLead` were
@@ -50,10 +50,9 @@ selector with **no row**: it is what refuses to command a pedal the car cannot h
 |---|---|---|
 | `HyundaiGasInterceptor` | folded into `HyundaiLongitudinalMode` (modes 1/2); legacy key still fed to the car layer | one master selector instead of a hidden prerequisite |
 | `HyundaiFca11Brake` | folded into `HyundaiLongitudinalMode` (mode 2); legacy key still fed | same |
-| `HyundaiFca11AffineGain` | renamed to `HyundaiFca11Shaping`; old key read as fallback and kept registered | the name was a historical misnomer (it selects the shaping law, not an affine gain) |
+| `HyundaiFca11Shaping` (before: `HyundaiFca11AffineGain`), `HyundaiFca11DynamicBrakes` | removed 2026-12-29 (patch 0090): no row, no reader; a stored value is inert | there is one brake law, nothing left to pick |
 | `HyundaiFca11Shadow` | removed 2026-12-21 (patch 0077); a stored value is inert | V3 became the law the car runs, nothing left to compare |
 | `HyundaiFca11StopHoldClutch` | removed 2026-11-10 (patch 0046): no key, no row; a stored value is inert | never proven on the car |
-| `HyundaiFca11DynamicBrakes` | FCA11 braking group switch | genuine modifier of the brake request |
 | `HyundaiPedalDeliveryLaw` | Pedal group switch | genuine pedal modifier |
 | `HyundaiGasRiseLag` | Pedal group switch | genuine pedal modifier |
 | `DriveModePersonality` | Longitudinal group switch (live, no restart) | genuine live modifier |
@@ -73,15 +72,13 @@ selector with **no row**: it is what refuses to command a pedal the car cannot h
   as before. A fresh device has neither legacy key and keeps mode 0, which is the old default pair
   `(0,0)`. `(0,1)` is the old inert combination (braking without the pedal never actuated
   anything) and maps to Stock, with the legacy brake value left untouched and readable.
-* `HyundaiFca11Shaping` is written **once** from `HyundaiFca11AffineGain` when the new key is
-  absent. Both default OFF; the owner's `1` migrates to `1`.
-* Neither key is ever overwritten once present. Once the new key exists it is **authoritative**;
+* The mode is never overwritten once present. Once it exists it is **authoritative**;
   this is the one deliberate semantic change, named here rather than hidden: a later external write
   of a legacy key (an old backup restore, an SSH set) no longer re-enables a path the owner did not
   select. The legacy keys stay registered and readable for at least one release, so a rollback to a
   pre-0046 build still finds the values it wrote.
-* The car layer still receives `HyundaiGasInterceptor`, `HyundaiFca11Brake`, and
-  `HyundaiFca11AffineGain` in `params_list`; the values are the resolved model. That is why this
+* The car layer still receives `HyundaiGasInterceptor` and `HyundaiFca11Brake` in `params_list`;
+  the values are the resolved model. That is why this
   consolidation needs **no opendbc, panda, capnp, or firmware change**, and why the wire is
   byte-identical for the same resolved state.
 
@@ -96,11 +93,9 @@ Read sites are the deployed build `744a2de4` (`dev`, 2026-11-07) for `opendbc/..
 | `HyundaiGasInterceptor` | BOOL `"0"` | no row (legacy, still fed) | `initialize_params:149`; `opendbc/sunnypilot/car/interfaces.py:133` | arms the whole comma-pedal stack: `enableGasInterceptor`, op long, `pcmCruise=False`, `minEnableSpeed=-1`, `GAS_INTERCEPTOR` safety bit | next ignition | mode 0 (fed value); a stale libparams leaves it off | legacy of mode 1/2 |
 | `HyundaiGasInterceptorIDSet` | STRING `"auto"` | no row | `initialize_params:154`; `opendbc/sunnypilot/car/interfaces.py:136` | pedal CAN dialect: `auto` / `standard` (0x200/0x201) / `remapped` (0x700/0x701); a forced dialect not seen leaves the feature off | next ignition | pedal not armed | safety selector; on this car the only live value is `auto`→remapped |
 | `HyundaiFca11Brake` | BOOL `"0"` | no row (legacy, still fed) | `initialize_params:160`; `opendbc/sunnypilot/car/interfaces.py:167` | arms the FCA11 brake stack: `CP_SP.fca11Brake`, `FCA11_LONG` safety bit 256 | next ignition | mode ≠ 2 (fed value) | legacy of mode 2 |
-| `HyundaiFca11Shaping` | BOOL `"0"` | Smooth FCA11 Braking | `fork/hyundai_settings.py:126` (`resolve_shaping`) → `initialize_params:167` | opt-in brake-shaping law (continuous when Dynamic Brakes is also ON; the 0043 shaped law otherwise) | next ignition | mode ≠ 2 | **renamed** from `HyundaiFca11AffineGain` |
-| `HyundaiFca11AffineGain` | BOOL `"0"` | no row (legacy fallback) | `fork/hyundai_settings.py:126` (`resolve_shaping`); `initialize_params:167` | same reader path as Shaping via the fallback; the car layer still receives this key name | next ignition | mode ≠ 2 | legacy, read for ≥ 1 release |
-| `HyundaiFca11DynamicBrakes` | BOOL `"0"` | Smooth Brake Release | `initialize_params:180`; `opendbc/sunnypilot/car/interfaces.py:190` | makes the continuous law possible (with Shaping), adds the 18x release ramp / rate limit / soft release / `k="b"` trace | next ignition | mode ≠ 2 | genuine modifier; not independent of Shaping for the continuous law |
-| `HyundaiFca11StandstillClamp` | BOOL `"0"` | Firm Hold At Stops (test setting) | `initialize_params:196`; `opendbc/sunnypilot/car/interfaces.py:232`; `fca11_long.py::_ss_watch` / `_ss_clamp_step` (patch 0056) | at a stop (CarState.standstill and vEgo <= 0.08 m/s) the stopped-car hold reaches its 30 steps at the panda's +4 per sent frame (~0.12 s) instead of the 2 m/s³ slew (~0.7 s); a floor on the wire only, it never lowers today's level, never exceeds 30, never acts while moving, under a driver pedal or once the planner asks to move; OFF = today's law byte for byte | next ignition | mode ≠ 2, or the continuous law not selected (Shaping + Smooth Brake Release both ON) | test setting for the on-car A/B (FORK row 154); not validated |
-| `HyundaiFca11StrongHold` | INT `"0"` | Stronger Hold At Stops (test setting): Off / On / Parked test | `initialize_params` (after the clamp feed); `opendbc/sunnypilot/car/interfaces.py` (after the clamp writer); `fca11_long.py::_sh_watch` / `_sh_step` (patch 0057) | 1 On: at a REAL standstill (CarState.standstill and vEgo <= 0.08 m/s), once the law itself holds its 30 steps, the planner still asks to stay stopped (ask <= -1.0 m/s²), no pedal, gear D and the ESC acknowledges (FCA_ACK), the request rises 30 -> 32 -> 34 -> 36 -> 38 -> 40 at +2 per sent frame (half the panda's +4, so one lost frame cannot get the next one refused) and holds 40; a floor on the wire only, it never lowers today's level, never rises while moving; once raised it steps aside on a launch request, an eased ask (> -1.0 m/s²), a pedal, a veto or >= 0.5 m/s (before it has risen, an eased ask only holds it off while it lasts: a one-frame eased ask does not stop it rising on the next frame), and an FCA_ACK drop while raised turns it off for the rest of the ignition. 2 Parked test: one staircase 32/36/40/44/46 (8 s each, climbed at the same +2) per ignition, parked, aborted on any motion > 0.05 m/s, ESC standstill / FCA_ACK loss or an FCA11 alert, never after the car was driven > 2 m/s that ignition. 0 = today's law byte for byte | next ignition | mode ≠ 2, or the continuous law not selected (Shaping + Smooth Brake Release both ON) | test setting (FORK row 155); the ESC's response above 30 is UNMEASURED - run the parked test first |
+| `HyundaiFca11Shaping`, `HyundaiFca11AffineGain`, `HyundaiFca11DynamicBrakes` | BOOL `"0"` | no row | none (retired 2026-12-29, patch 0090; the logs keep `CarParamsSP.fca11AffineGain @7` and `fca11DynamicBrakes @10` as unused fields) | was: picked the FCA11 brake law | never | always | retired; registered for ONE more release so a rollback still finds the stored 1, then delete |
+| `HyundaiFca11StandstillClamp` | BOOL `"0"` | Firm Hold At Stops (test setting) | `initialize_params:196`; `opendbc/sunnypilot/car/interfaces.py:232`; `fca11_long.py::_ss_watch` / `_ss_clamp_step` (patch 0056) | at a stop (CarState.standstill and vEgo <= 0.08 m/s) the stopped-car hold reaches its 30 steps at the panda's +4 per sent frame (~0.12 s) instead of the 2 m/s³ slew (~0.7 s); a floor on the wire only, it never lowers today's level, never exceeds 30, never acts while moving, under a driver pedal or once the planner asks to move; OFF = today's law byte for byte | next ignition | mode ≠ 2 | test setting for the on-car A/B (FORK row 154); not validated |
+| `HyundaiFca11StrongHold` | INT `"0"` | Stronger Hold At Stops (test setting): Off / On / Parked test | `initialize_params` (after the clamp feed); `opendbc/sunnypilot/car/interfaces.py` (after the clamp writer); `fca11_long.py::_sh_watch` / `_sh_step` (patch 0057) | 1 On: at a REAL standstill (CarState.standstill and vEgo <= 0.08 m/s), once the law itself holds its 30 steps, the planner still asks to stay stopped (ask <= -1.0 m/s²), no pedal, gear D and the ESC acknowledges (FCA_ACK), the request rises 30 -> 32 -> 34 -> 36 -> 38 -> 40 at +2 per sent frame (half the panda's +4, so one lost frame cannot get the next one refused) and holds 40; a floor on the wire only, it never lowers today's level, never rises while moving; once raised it steps aside on a launch request, an eased ask (> -1.0 m/s²), a pedal, a veto or >= 0.5 m/s (before it has risen, an eased ask only holds it off while it lasts: a one-frame eased ask does not stop it rising on the next frame), and an FCA_ACK drop while raised turns it off for the rest of the ignition. 2 Parked test: one staircase 32/36/40/44/46 (8 s each, climbed at the same +2) per ignition, parked, aborted on any motion > 0.05 m/s, ESC standstill / FCA_ACK loss or an FCA11 alert, never after the car was driven > 2 m/s that ignition. 0 = today's law byte for byte | next ignition | mode ≠ 2 | test setting (FORK row 155); the ESC's response above 30 is UNMEASURED - run the parked test first |
 | `HyundaiFca11StopHoldClutch` | not registered | no row | none (retired 2026-11-10, patch 0046; the logs keep `CarParamsSP.fca11StopHoldClutch @11` as an unused field) | was: `CF_VSM_HBACmd=1 + FCA_StopReq=1` on the 0x38D frame during a standstill hold | never | always | retired; it had 0 candidate frames on the 2026-11-09 drives |
 | `HyundaiPedalDeliveryLaw` | BOOL `"0"` | Light Braking Response | `initialize_params:197`; `opendbc/sunnypilot/car/interfaces.py:204`; `gas_interceptor.py:735` | measured-inverse pedal law for light negative asks + one-sided ask filter; NORMAL drive mode only | next ignition | pedal not armed | genuine modifier |
 | `HyundaiGasRiseLag` | BOOL `"0"` | Smooth Gas Application | `initialize_params:203`; `opendbc/sunnypilot/car/interfaces.py:214`; `gas_interceptor.py:738` | rise-only first-order lag (τ 0.45 s) on the accel ask; falls pass through | next ignition | pedal not armed | genuine modifier |
@@ -112,8 +107,8 @@ Read sites are the deployed build `744a2de4` (`dev`, 2026-11-07) for `opendbc/..
 
 ### Does anything actually read it? Any dead keys?
 
-**No fork key is dead.** Every row above has at least one production reader, and every reader is
-wired to a registered key in the deployed build. The nuances:
+**No fork key is dead by accident.** Every row above has at least one production reader and every reader is
+wired to a registered key, except the three retired brake-law switches, which wait out one release. The nuances:
 
 * `HyundaiLongitudinalTuning` is **dead as configured on this car**: the CAN wire is byte-identical
   for 0/1/2 (the tuned accel is published, not sent, because `scc_long` is False with the pedal),
@@ -144,7 +139,7 @@ The page is grouped, top to bottom:
 
 1. **Longitudinal** — mode selector; Drive Mode Personality; Stock Acceleration Tuning (Stock only).
 2. **Following and stopping** — Single Follow Gap; Don't Speed Up To A Lead; Commit To The Stop.
-3. **FCA11 braking** — Smooth FCA11 Braking; Smooth Brake Release.
+3. **FCA11 braking** — Firm Hold At Stops; Stronger Hold At Stops.
 4. **Pedal** — Light Braking Response; Smooth Gas Application.
 
 Each row has one plain-English sentence (no patch numbers, no LSB/capnp/`scc_long` jargon). Rows

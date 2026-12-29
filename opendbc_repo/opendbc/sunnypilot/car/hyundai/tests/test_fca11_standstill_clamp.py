@@ -33,15 +33,15 @@ D = structs.CarState.GearShifter.drive
 P = structs.CarState.GearShifter.park
 
 
-def _cp_sp(clamp=None, aff=True, dyn=True):
-  kw = dict(fca11Brake=True, enableGasInterceptor=True, fca11AffineGain=aff, fca11DynamicBrakes=dyn)
+def _cp_sp(clamp=None):
+  kw = dict(fca11Brake=True, enableGasInterceptor=True)
   if clamp is not None:
     kw["fca11StandstillClamp"] = clamp
   return structs.CarParamsSP(**kw)
 
 
-def _brake(clamp=None, aff=True, dyn=True, cls=fl.Fca11LongBrake):
-  return cls(structs.CarParams(), _cp_sp(clamp, aff, dyn))
+def _brake(clamp=None, cls=fl.Fca11LongBrake):
+  return cls(structs.CarParams(), _cp_sp(clamp))
 
 
 def _cc(accel, long_active=True):
@@ -64,7 +64,7 @@ class _Drive:
            cam_ok=True):
     cs = _CS(v_ego=v, cam=_cam() if cam_ok else None, a_ego=a_ego, gear=gear, brake=brake, gas=gas)
     cs.out.standstill = standstill
-    cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = cs.fca11_lead_one = None
+    cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = None
     out = None
     for s in self.b.update(_cc(accel, long_active), cs, self.f, STD):
       out = fl._get_bits(s.dat, 8, 8)
@@ -100,14 +100,11 @@ def _pair(script):
 class TestWiring(unittest.TestCase):
   """(a) who may switch it on."""
 
-  def test_default_is_off_and_needs_the_continuous_law(self):
+  def test_default_is_off_and_needs_fca11_braking(self):
     self.assertFalse(_brake().ss_clamp)                       # field absent -> OFF
     self.assertFalse(_brake(clamp=False).ss_clamp)
     self.assertTrue(_brake(clamp=True).ss_clamp)
-    self.assertFalse(_brake(clamp=True, aff=False).ss_clamp)  # no shaping -> feel/old law -> inert
-    self.assertFalse(_brake(clamp=True, dyn=False).ss_clamp)  # no DynamicBrakes -> no continuous law -> inert
-    cp = structs.CarParamsSP(fca11Brake=False, enableGasInterceptor=True, fca11AffineGain=True, fca11DynamicBrakes=True,
-                             fca11StandstillClamp=True)
+    cp = structs.CarParamsSP(fca11Brake=False, enableGasInterceptor=True, fca11StandstillClamp=True)
     self.assertFalse(fl.Fca11LongBrake(structs.CarParams(), cp).ss_clamp)   # FCA11 braking off -> inert
 
   def test_setup_interfaces_writer(self):
@@ -123,8 +120,7 @@ class TestWiring(unittest.TestCase):
     def written(extra):
       CP = CarInterface.get_params(car, fp, [], alpha_long=False, is_release=False, docs=False)
       CP_SP = CarInterface.get_params_sp(CP, car, fp, [], alpha_long=False, is_release_sp=False, docs=False)
-      setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11AffineGain": True},
-                                                 {"HyundaiFca11DynamicBrakes": True}] + extra)
+      setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}] + extra)
       return CP_SP.fca11StandstillClamp
 
     self.assertFalse(written([{"HyundaiFca11Brake": True}]))                                         # key absent
@@ -329,7 +325,6 @@ class TestRealGasPath(unittest.TestCase):
     CP = CarInterface.get_params(car, fp, [], alpha_long=False, is_release=False, docs=False)
     CP_SP = CarInterface.get_params_sp(CP, car, fp, [], alpha_long=False, is_release_sp=False, docs=False)
     setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": True},
-                                               {"HyundaiFca11AffineGain": True}, {"HyundaiFca11DynamicBrakes": True},
                                                {"HyundaiFca11StandstillClamp": clamp}])
     return CarInterface(CP, CP_SP)
 

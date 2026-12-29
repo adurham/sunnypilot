@@ -6,14 +6,14 @@ until LAUNCH_LAG_BYPASS_V_MAX, the ask is <= 0, the ask FALLS by more than LAUNC
 ease does not end it), a driver pedal, or longitudinal off. These tests pin:
   * the latch (pure function): arms only at rest with a positive ask, holds below V_MAX through a rising ask, clears on every exit
     (including a one-frame fall > FALL_EPS once rolling), never arms rolling;
-  * the runtime flag: absent file = off, re-read at the slow cadence, never raises, no build constant can arm it;
+  * the runtime flag: absent file = off, re-read at the slow cadence, never raises;
   * through the real controller: absent file == the shipped controller frame for frame (pedal AND brake words); ON never commands
     less pedal than OFF, never more than the unlagged law of the same ask, never touches a 0x38D frame, and changes nothing on a
     rolling re-engagement, a fall, or a pedal frame;
   * lane FU2 (sign-off 16 SF1): a SLOW ease through 0 (every fall < FALL_EPS) ends the latch exactly at ask <= 0 and it never
     re-arms while rolling - the ask <= 0 exit on its own, through the latch and through the controller;
   * lane FU2 (sign-off 16 SF2): the LIVE flag through the controller's own wiring: removing the file mid-launch ends the latch
-    within PEDAL_MAP_FILE_CHECK_FRAMES with the pedal between OFF and ON and no step; creating it while rolling never arms it;
+    within RUNTIME_FILE_CHECK_FRAMES with the pedal between OFF and ON and no step; creating it while rolling never arms it;
   * lane FU2 (sign-off 16 SF3): the event log (carlog INFO lines): one start line, one line per sampled flag change, one arm and
     one end line (with the latch's own exit reason) per bypass window, at most one arm/end line per LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES
     under any input, silent with the file absent, and a raising logger changes no output frame.
@@ -129,7 +129,7 @@ def test_flag_is_re_read_at_the_slow_cadence(tmp_path):
   f = _flag(tmp_path)
   assert f.update(0) is False
   (tmp_path / "launch_lag_bypass_on").write_text("")
-  n = gi.PEDAL_MAP_FILE_CHECK_FRAMES
+  n = gi.RUNTIME_FILE_CHECK_FRAMES
   assert f.update(n - 1) is False
   assert f.update(n) is True
   (tmp_path / "launch_lag_bypass_on").unlink()
@@ -137,16 +137,10 @@ def test_flag_is_re_read_at_the_slow_cadence(tmp_path):
   assert f.update(2 * n) is False
 
 
-def test_flag_no_build_constant_can_arm_it(tmp_path, monkeypatch):
-  monkeypatch.setattr(gi, "PEDAL_MAP_FIT_ENABLED", True)        # the sibling flag's build constant must not leak in
-  f = _flag(tmp_path)
-  assert f.on() is False and f.update(0) is False
-
-
 def test_flag_vetoed_file_is_inert(tmp_path):
   (tmp_path / "launch_lag_bypass_on").write_text("")
   f = _flag(tmp_path, arms=False)
-  assert f.on() is False and f.update(10 * gi.PEDAL_MAP_FILE_CHECK_FRAMES) is False
+  assert f.on() is False and f.update(10 * gi.RUNTIME_FILE_CHECK_FRAMES) is False
 
 
 def test_flag_never_raises():
@@ -462,7 +456,7 @@ def _drive_files(CI, path, seq, schedule, cap=None):
 
 @pytest.mark.parametrize("k_rm", [150, 200, 201, 333, 399])
 def test_removing_the_file_mid_launch_ends_it_within_200_frames_through_the_controller(tmp_path, monkeypatch, k_rm):
-  n = gi.PEDAL_MAP_FILE_CHECK_FRAMES
+  n = gi.RUNTIME_FILE_CHECK_FRAMES
   s = _launch(n=700, a_veh=0.9, ask_rate=0.25)       # rolls from frame 40, still rising and below 6 m/s at the end
   on = _drive_files(*_wired_controller(tmp_path, monkeypatch, "on", True), s, {})
   off = _drive_files(*_wired_controller(tmp_path, monkeypatch, "off", False), s, {})
@@ -614,7 +608,7 @@ def test_log_a_short_latch_still_gets_its_end_line_with_its_own_frame(tmp_path, 
 
 
 def test_log_flag_changes_once_per_sampled_change(tmp_path, monkeypatch, bylog):
-  n = gi.PEDAL_MAP_FILE_CHECK_FRAMES
+  n = gi.RUNTIME_FILE_CHECK_FRAMES
   s = [(-0.5, 0.0, False, False)] * (5 * n + 10)                         # held at a stop: no launch, only the flag moves
   ci, path = _wired_controller(tmp_path, monkeypatch, "f", False)
   out = _drive_files(ci, path, s, {50: True, 250: False, 450: True, 470: False, 480: True, 900: False}, bylog)

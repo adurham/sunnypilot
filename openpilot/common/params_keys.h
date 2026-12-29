@@ -156,8 +156,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"BlinkerLateralReengageDelay", {PERSISTENT | BACKUP, INT, "0"}},  // seconds
     {"BlinkerMinLateralControlSpeed", {PERSISTENT | BACKUP, INT, "20"}},  // MPH or km/h
     {"BlinkerPauseLateralControl", {PERSISTENT | BACKUP, INT, "0"}},
-    {"BluetoothAllowed", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"BluetoothEnabled", {PERSISTENT, BOOL, "0"}},
     {"Brightness", {PERSISTENT | BACKUP, INT, "0"}},
     {"CarList", {PERSISTENT, JSON}},
     {"CarParamsSP", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, BYTES}},
@@ -244,11 +242,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SunnylinkDongleId", {PERSISTENT, STRING}},
     {"SunnylinkdPid", {PERSISTENT, INT}},
     {"SunnylinkEnabled", {PERSISTENT, BOOL, "1"}},
-    {"SunnylinkLocalConnectPhoneRequest", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
-    {"SunnylinkLocalConnectPhoneWindow", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
-    {"SunnylinkLocalBleGrants", {PERSISTENT | DONT_LOG, JSON}},
-    {"SunnylinkLocalBleKey", {PERSISTENT | DONT_LOG, BYTES}},
-    {"SunnylinkLocalBluetoothStatus", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
     {"SunnylinkTempFault", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, BOOL, "0"}},
 
     // Backup Manager params
@@ -261,11 +254,12 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // migrated into this key once (openpilot/sunnypilot/fork/hyundai_settings.py). Read at CarParams
     // build time => takes effect at the NEXT ignition. Default 0 = the old default pair (0, 0).
     {"HyundaiLongitudinalMode", {PERSISTENT | BACKUP, INT, "0"}},
-    // fork (0046): user-facing brake-shaping key; replaces the historical misnomer
-    // HyundaiFca11AffineGain. The shim reads the old key while this one is absent and writes this
-    // one once; the car layer still receives the value under the old name (opendbc
-    // setup_interfaces). Inert unless mode 2 (Pedal + FCA11). Default 0 = the old default.
+    // fork: RETIRED 2026-12-29 (opendbc patch 0090, FORK.md row 216). These three picked between the FCA11 brake laws; one law
+    // is left, nothing reads them and there is no row. Registered for ONE more release: the car stores 1 and the default is 0,
+    // so if they were deleted now, a rollback would start on a brake law this car does not drive with. Then delete all three.
     {"HyundaiFca11Shaping", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"HyundaiFca11AffineGain", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"HyundaiFca11DynamicBrakes", {PERSISTENT | BACKUP, BOOL, "0"}},
     // fork: comma pedal longitudinal (non-SCC), opt-in. LEGACY (0046): no UI row; still the key the
     // car layer receives, resolved from HyundaiLongitudinalMode. Kept registered/readable for at
     // least one release; PERSISTENT | BACKUP so an old backup restore cannot break libparams.
@@ -274,18 +268,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // fork: FCA11 longitudinal braking on the comma pedal (default OFF). LEGACY (0046): no UI row;
     // resolved from HyundaiLongitudinalMode (mode 2). Kept registered/readable.
     {"HyundaiFca11Brake", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork: FCA11 longitudinal braking on the comma pedal (default OFF)
-    // fork (0044): FCA11 brake-SHAPING law, default OFF. LEGACY NAME (0046): the user-facing key is
-    // HyundaiFca11Shaping; this one is read as the fallback until the shim has written the new key,
-    // and stays registered/readable for at least one release. Inert unless
-    // HyundaiFca11Brake is also ON (enforced in opendbc setup_interfaces). Read at CarParams build time => a toggle takes
-    // effect at the NEXT ignition; the UI only enables it offroad.
-    {"HyundaiFca11AffineGain", {PERSISTENT | BACKUP, BOOL, "0"}},
-    // fork (18x): the DYNAMIC-RELEASE build of the FCA11 law - gentle 1 LSB onset, a per-sent-frame decrease limit, a soft
-    // release ramp, and the k="b" level trace (level + measured aEgo + ask, per sent frame, in the FCA11 shadow log file).
-    // Read at CarParams build time => takes effect at the NEXT ignition. Inert unless HyundaiFca11Brake is also ON
-    // (enforced in opendbc setup_interfaces). Default OFF; the three UNCONDITIONAL 18x rules (low-speed release hold,
-    // crawl floor, 100 ms gas window) are NOT behind this key and run on every build.
-    {"HyundaiFca11DynamicBrakes", {PERSISTENT | BACKUP, BOOL, "0"}},
     // PROPOSAL (0045, OWNER DECISION): pedal-fault guard mode for FCA11-long. Bitfield, default "0" = the deployed
     // fail-closed rule (ANY pedal fault frame latches the cut for the ignition). 1 = a pedal fault observed within
     // HYUNDAI_FCA11_PEDAL_FAULT_GRACE_US (0.5 s) of hyundai_init does not latch; 2 = latch only after
@@ -297,9 +279,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // fork (0056, TEST SETTING, default OFF): the standstill clamp. At a stop the continuous FCA11 law's standstill hold
     // reaches its 30-step level at the panda's +4 per sent frame (~0.12 s) instead of the 2 m/s^3 slew (~0.7 s); it only
     // ever ADDS braking once the car is stopped (vEgo <= 0.08 m/s and CarState.standstill), never while the driver presses
-    // gas or brake, never when the planner asks to move. Inert unless HyundaiFca11Brake is ON and the continuous law runs
-    // (HyundaiFca11Shaping + HyundaiFca11DynamicBrakes). Read at CarParams build time => takes effect at the NEXT
-    // ignition. OFF (the default) = today's law, byte for byte.
+    // gas or brake, never when the planner asks to move. Inert unless HyundaiFca11Brake is ON. Read at CarParams build
+    // time => takes effect at the NEXT ignition. OFF (the default) = today's law, byte for byte.
     {"HyundaiFca11StandstillClamp", {PERSISTENT | BACKUP, BOOL, "0"}},
     // fork (0057, TEST SETTING, default 0 = OFF): "Stronger Hold At Stops". 0 Off / 1 On / 2 Parked test. At a REAL
     // standstill (CarState.standstill AND vEgo <= 0.08 m/s), once the continuous FCA11 law already holds its own 30-step
@@ -308,9 +289,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // test; never after the car has been driven above 2 m/s that ignition), at +2 per sent frame (half the panda's +4
     // gate, so one lost frame cannot get the next one refused). The panda's own cap (46) and rate gate are unchanged. It
     // only ever ADDS braking at a standstill; once raised it steps aside on any launch request, eased ask, pedal, veto,
-    // motion >= 0.5 m/s or FCA_ACK drop. Inert unless HyundaiFca11Brake is ON and the continuous
-    // law runs (HyundaiFca11Shaping + HyundaiFca11DynamicBrakes). Read at CarParams build time => takes effect at the
-    // NEXT ignition. 0 (the default) = today's law, byte for byte.
+    // motion >= 0.5 m/s or FCA_ACK drop. Inert unless HyundaiFca11Brake is ON. Read at CarParams build time => takes effect
+    // at the NEXT ignition. 0 (the default) = today's law, byte for byte.
     {"HyundaiFca11StrongHold", {PERSISTENT | BACKUP, INT, "0"}},
     // fork (17c delivery, pedal lane): measured-inverse pedal law for NEGATIVE asks + a one-sided pedal-path ask filter.
     // The reader is MERGED in this tree: opendbc gas_interceptor.py applies get_delivery_pedal_command on the

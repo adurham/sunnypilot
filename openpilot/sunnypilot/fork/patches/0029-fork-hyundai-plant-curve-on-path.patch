@@ -8,7 +8,7 @@ index 7979e9682f1ebf0da569eea11eb8ba09c2a8b9e5..bf46824249e66c2a68665fa60c7d016b
  
 +# *** 2026-11-03 (routes 190/191, measured on THIS car): the real LSB -> decel curve ***
 +# Sustained plateaus decoded from the rlogs on disk, coast baseline ~0.0 m/s^2 at 10-35 m/s with no pedals (so these are
-+# brake, not coast): 4 LSB -> 1.14, 8 -> 1.27, 13 -> 1.49, 20 -> 1.57 m/s^2. The analytic fit (lsb = 100*(|a|-0.4)/9.9)
++# brake, not coast): 4 LSB -> 1.14, 8 -> 1.27, 13 -> 1.49, 20 -> 1.57 m/s^2. The analytic fit at lsb = 100*(|a|-0.4)/9.9
 +# predicts 0.80 at 4 and 2.38 at 20 - it OVER-brakes at low asks and UNDER-brakes at high ones, which is the owner's
 +# "brakes feel binary". This table is the level that MEASURABLY delivers the ask.
 +FCA11_PLANT_DECEL_MSS2 = (1.14, 1.27, 1.49, 1.57)

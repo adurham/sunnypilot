@@ -14,9 +14,11 @@ The model
   1  Comma pedal       comma pedal only                   (pedal=1, brake=0)
   2  Pedal + FCA11     comma pedal + FCA11 braking        (pedal=1, brake=1)
 
-Everything else is a modifier on the path the mode selects (pedal delivery, gas rise lag, brake
-shaping, dynamic brakes, drive-mode personality).  ``HyundaiGasInterceptorIDSet``
+Everything else is a modifier on the path the mode selects (pedal delivery, gas rise lag, the two
+stopped-car holds, drive-mode personality).  ``HyundaiGasInterceptorIDSet``
 stays a safety selector with no row: it is what refuses to command a pedal the car cannot hear.
+Mode 2 has ONE brake law.  The switches that used to pick between several (``HyundaiFca11Shaping``,
+its old name ``HyundaiFca11AffineGain``, ``HyundaiFca11DynamicBrakes``) are retired (FORK.md row 216).
 
 Migration (nothing changes a default)
 -------------------------------------
@@ -28,27 +30,19 @@ fresh device has neither legacy key and keeps the default mode 0, which is the o
 BACKUP``), but once the new key exists it is authoritative; a backup restore of the old keys can no
 longer silently re-enable a path the owner did not select.
 
-``HyundaiFca11Shaping`` (BOOL, default 0) replaces the historical misnomer ``HyundaiFca11AffineGain``
-as the user-facing brake-shaping key.  The shim reads the old key when the new one is absent, writes
-the new key once from it, and keeps the old key registered/readable.  The car layer still receives
-the value under the old key name because its dataclass field (``CarParamsSP.fca11AffineGain``,
-capnp ordinal @7) is a wire contract that must not move; only the user-facing key is renamed.
-
-No default is changed by this module: every new key defaults to the behaviour the old key had at its
-default, and the migration derives the mode/shaping from the values already stored on the device.
+No default is changed by this module: the new key defaults to the behaviour the old pair had at its
+default, and the migration derives the mode from the values already stored on the device.
 """
 from __future__ import annotations
 
 from typing import NamedTuple
 
 MODE_KEY = "HyundaiLongitudinalMode"
-SHAPING_KEY = "HyundaiFca11Shaping"
 
 # Legacy keys: registered, readable, and still the names the opendbc car layer consumes through
 # initialize_params().  Never delete them in this release.
 LEGACY_PEDAL_KEY = "HyundaiGasInterceptor"
 LEGACY_BRAKE_KEY = "HyundaiFca11Brake"
-LEGACY_SHAPING_KEY = "HyundaiFca11AffineGain"
 
 MODE_STOCK = 0
 MODE_PEDAL = 1
@@ -67,7 +61,6 @@ class HyundaiSettingsState(NamedTuple):
   mode: int
   pedal: bool
   brake: bool
-  shaping: bool
   mode_source: str
 
 
@@ -122,26 +115,9 @@ def resolve_mode(params) -> tuple[int, str]:
   return mode_from_legacy(pedal, brake), SOURCE_LEGACY
 
 
-def resolve_shaping(params) -> bool:
-  """The new shaping key wins; the historical key is the fallback until the shim has written the new
-  one.  Both default OFF, so a fresh device is unchanged."""
-  try:
-    raw = params.get(SHAPING_KEY, return_default=False)
-  except Exception:
-    raw = None
-  if raw is not None:
-    return _truthy(raw)
-  try:
-    old = params.get(LEGACY_SHAPING_KEY, return_default=False)
-  except Exception:
-    old = None
-  return _truthy(old)
-
-
 def resolve_state(params) -> HyundaiSettingsState:
   mode, source = resolve_mode(params)
-  return HyundaiSettingsState(mode=mode, pedal=mode >= MODE_PEDAL, brake=mode == MODE_PEDAL_FCA11,
-                              shaping=resolve_shaping(params), mode_source=source)
+  return HyundaiSettingsState(mode=mode, pedal=mode >= MODE_PEDAL, brake=mode == MODE_PEDAL_FCA11, mode_source=source)
 
 
 def _put(params, key, value) -> bool:
@@ -175,40 +151,13 @@ def migrate_mode(params) -> bool:
   return _put(params, MODE_KEY, int(mode_from_legacy(pedal, brake)))
 
 
-def migrate_shaping(params) -> bool:
-  """Write ``HyundaiFca11Shaping`` once, from ``HyundaiFca11AffineGain``, when the new key is absent.
-
-  The old key stays registered and readable for at least one release, so a rollback to a pre-0046
-  build still finds the value it wrote."""
-  try:
-    if params.get(SHAPING_KEY, return_default=False) is not None:
-      return False
-  except Exception:
-    return False
-  try:
-    old = params.get(LEGACY_SHAPING_KEY, return_default=False)
-  except Exception:
-    old = None
-  if old is None:
-    return False
-  return _put(params, SHAPING_KEY, _truthy(old))
-
-
-def migrate_hyundai_settings(params) -> bool:
-  """Both one-time migrations, in either order.  True when anything was written."""
-  wrote_mode = migrate_mode(params)
-  wrote_shaping = migrate_shaping(params)
-  return wrote_mode or wrote_shaping
-
-
 def car_layer_overrides(state: HyundaiSettingsState) -> dict[str, int]:
   """The values the single feed hands to opendbc's ``setup_interfaces``.
 
-  The keys are the LEGACY names the car layer reads; the values are the resolved mode/shaping.  This
+  The keys are the LEGACY names the car layer reads; the values are the resolved mode.  This
   is why the consolidation needs no opendbc or panda change: the model owns the pair, the car layer
   keeps its existing contract, and the wire is byte-identical for the same resolved state."""
   return {
     LEGACY_PEDAL_KEY: 1 if state.pedal else 0,
     LEGACY_BRAKE_KEY: 1 if state.brake else 0,
-    LEGACY_SHAPING_KEY: 1 if state.shaping else 0,
   }

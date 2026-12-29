@@ -46,10 +46,9 @@ def HOLD(v):
   return mg.hold_ask(v, COAST)
 
 
-def law_cp_sp(brake=True, pedal=True, affine=True, dynamic=True):
-  """The car's own configuration (2026-11-19 carParamsSP: all four True) unless told otherwise."""
-  return structs.CarParamsSP(fca11Brake=brake, enableGasInterceptor=pedal, fca11AffineGain=affine,
-                             fca11DynamicBrakes=dynamic)
+def law_cp_sp(brake=True, pedal=True):
+  """The car's own configuration (carParamsSP: both True) unless told otherwise."""
+  return structs.CarParamsSP(fca11Brake=brake, enableGasInterceptor=pedal)
 
 
 def capnp_cp_sp(**kw):
@@ -57,10 +56,9 @@ def capnp_cp_sp(**kw):
   return messaging.log_from_bytes(capnp_cp_sp_bytes(**kw), custom.CarParamsSP)
 
 
-def capnp_cp_sp_bytes(brake=True, pedal=True, affine=True, dynamic=True):
+def capnp_cp_sp_bytes(brake=True, pedal=True):
   m = custom.CarParamsSP.new_message()
-  m.fca11Brake, m.enableGasInterceptor, m.fca11AffineGain = brake, pedal, affine
-  m.fca11DynamicBrakes = dynamic
+  m.fca11Brake, m.enableGasInterceptor = brake, pedal
   return m.to_bytes()
 
 
@@ -186,19 +184,16 @@ class TestHoldOnTheCarsOwnLaw(OpenpilotTestCase):
       self.assertGreater(bn, 0.08, msg=f"v={v}")
       self.assertGreaterEqual(fl.fca11_cont_lsb(bn), 0.5, msg=f"v={v}")    # >= 1 LSB once a level is held
 
-  def test_with_the_continuous_law_off_the_hold_is_a_live_pedal(self):
-    """Why the dependency gate exists: without the continuous law the gas law is scale(v)*ask + hold(v), which is a live
+  def test_with_fca11_braking_off_the_hold_is_a_live_pedal(self):
+    """Why the dependency gate exists: without FCA11 braking the gas law is scale(v)*ask + hold(v), which is a live
     pedal at the hold ask (and at v2's -0.45) above a few m/s."""
     for v in np.arange(2.0, 10.01, 0.5):
       self.assertGreater(gi.get_pedal_command(HOLD(v), v), 0.0, msg=f"v={v}")
     for v in np.arange(4.0, 10.01, 0.5):
       self.assertGreater(gi.get_pedal_command(-0.45, v), 0.0, msg=f"v={v}")
 
-  CAR_FLAGS = {"HyundaiGasInterceptor": True, "HyundaiFca11Brake": True, "HyundaiFca11AffineGain": True,
-               "HyundaiFca11DynamicBrakes": True}          # the car's configuration (its carParamsSP, 2026-11-19)
-  LAW_OFF_FLAGS = ({"HyundaiGasInterceptor": True, "HyundaiFca11Brake": True, "HyundaiFca11AffineGain": True},
-                   {"HyundaiGasInterceptor": True, "HyundaiFca11Brake": True, "HyundaiFca11DynamicBrakes": True},
-                   {"HyundaiGasInterceptor": True})
+  CAR_FLAGS = {"HyundaiGasInterceptor": True, "HyundaiFca11Brake": True}          # the car's configuration (its carParamsSP)
+  LAW_OFF_FLAGS = ({"HyundaiGasInterceptor": True}, {"HyundaiGasInterceptor": True, "HyundaiFca11Brake": False})
 
   @staticmethod
   def _car_ci(flags):
@@ -242,8 +237,7 @@ class TestHoldOnTheCarsOwnLaw(OpenpilotTestCase):
   def test_law_status_matches_the_real_car_interface_for_each_configuration(self):
     for flags in (self.CAR_FLAGS,) + self.LAW_OFF_FLAGS:
       CI = self._car_ci(flags)
-      b = CI.CC.fca11_brake
-      want = mg.DEP_OK if (b.enabled and b.cont_law) else mg.DEP_LAW_OFF
+      want = mg.DEP_OK if CI.CC.fca11_brake.enabled else mg.DEP_LAW_OFF
       self.assertEqual(mg.law_status(CI.CP_SP, fl), want, msg=str(flags))
       self.assertEqual(want == mg.DEP_OK, flags is self.CAR_FLAGS, msg=str(flags))
 
@@ -252,7 +246,7 @@ class TestHoldOnTheCarsOwnLaw(OpenpilotTestCase):
     every pedal frame of the last 2 s is the all-zero ENABLE=0 frame."""
     for v in (2.0, 5.0, 9.0):
       CI, out = self._drive_real_car_layer(v, [-1.0] * 200 + [HOLD(v)] * 300)
-      self.assertTrue(CI.CC.fca11_brake.cont_law)
+      self.assertTrue(CI.CC.fca11_brake.enabled)
       self.assertGreater(max(lvl for _g, _e, lvl in out[:200]), 0, msg=f"v={v}: the BRAKE ask must brake")
       tail = out[300:]
       self.assertEqual({lvl for _g, _e, lvl in tail}, {0}, msg=f"v={v}: the hold must not brake")
@@ -270,8 +264,7 @@ class TestHoldOnTheCarsOwnLaw(OpenpilotTestCase):
     self.assertEqual({lvl for _g, _e, lvl in out[300:]}, {0})
 
   def test_with_the_law_off_the_real_gas_path_is_live_at_the_hold(self):
-    """Every other FCA11 configuration (no DynamicBrakes / no Shaping / FCA11 off): the hold ask is a LIVE pedal, i.e.
-    not zero throttle - which is why the floor refuses to arm there."""
+    """With FCA11 braking off the hold ask is a LIVE pedal, i.e. not zero throttle - which is why the floor refuses to arm there."""
     for flags in self.LAW_OFF_FLAGS:
       _CI, out = self._drive_real_car_layer(5.0, [0.0] * 100 + [HOLD(5.0)] * 200, flags=flags)
       self.assertGreater(min(g for g, _e, _l in out[150:]), 0.0, msg=str(flags))
@@ -279,26 +272,26 @@ class TestHoldOnTheCarsOwnLaw(OpenpilotTestCase):
 
 
 class TestDependencyGate(OpenpilotTestCase):
-  FLAGS = ("brake", "pedal", "affine", "dynamic")
+  FLAGS = ("brake", "pedal")
 
   def _combos(self):
-    for i in range(16):
+    for i in range(4):
       yield {k: bool(i >> j & 1) for j, k in enumerate(self.FLAGS)}
 
   def test_law_status_matches_the_real_fca11_class_for_every_flag_combination(self):
-    """law_status reads the CarParamsSP fields the car layer reads with the car layer's own helpers; pinned here against
-    the REAL Fca11LongBrake (enabled and cont_law), for both the dataclass and the capnp reader plannerd uses."""
+    """law_status reads the CarParamsSP fields the car layer reads; pinned here against the REAL Fca11LongBrake (enabled), for both the
+    dataclass and the capnp reader plannerd uses. If this drifts the floor turns itself off without a sign of it on the road."""
     prev = os.environ.get("FCA11_LOG_DIR")
     os.environ["FCA11_LOG_DIR"] = "0"
     try:
       n_ok = 0
       for kw in self._combos():
         b = fl.Fca11LongBrake(structs.CarParams(), law_cp_sp(**kw))
-        want = mg.DEP_OK if (b.enabled and b.cont_law) else mg.DEP_LAW_OFF
+        want = mg.DEP_OK if b.enabled else mg.DEP_LAW_OFF
         self.assertEqual(mg.law_status(law_cp_sp(**kw), fl), want, msg=str(kw))
         self.assertEqual(mg.law_status(capnp_cp_sp(**kw), fl), want, msg=str(kw))
         n_ok += want == mg.DEP_OK
-      self.assertEqual(n_ok, 1)                    # only brake + pedal + affine + dynamic
+      self.assertEqual(n_ok, 1)                    # only brake + pedal
     finally:
       if prev is None:
         os.environ.pop("FCA11_LOG_DIR", None)
@@ -306,7 +299,7 @@ class TestDependencyGate(OpenpilotTestCase):
         os.environ["FCA11_LOG_DIR"] = prev
 
   def test_law_off_never_arms(self):
-    for kw in ({"affine": False}, {"dynamic": False}, {"brake": False}, {"pedal": False}):
+    for kw in ({"brake": False}, {"pedal": False}):
       f = make(cp_sp=law_cp_sp(**kw))
       c = Ctx(f)
       self.assertFalse(f.enabled, msg=str(kw))
@@ -321,7 +314,7 @@ class TestDependencyGate(OpenpilotTestCase):
     self.assertFalse(f.enabled)
 
     class OldSchema:           # a CarParamsSP that predates a field the law reads: a real pycapnp-style AttributeError
-      fca11Brake = enableGasInterceptor = fca11AffineGain = True   # (no fca11DynamicBrakes)
+      fca11Brake = True   # (no enableGasInterceptor)
 
       def __getattr__(self, k):
         raise AttributeError(f"struct has no such member; name = {k}")
@@ -337,7 +330,7 @@ class TestDependencyGate(OpenpilotTestCase):
     c = Ctx(f)
     self.assertEqual(f.dependency, mg.DEP_OK)
     self.assertEqual(c.arm(30, d=2.0), mg.A_FLOOR)
-    p.cp_sp_raw = capnp_cp_sp_bytes(dynamic=False)          # the car layer now runs without the continuous law
+    p.cp_sp_raw = capnp_cp_sp_bytes(brake=False)            # the car layer now runs without FCA11 braking
     out = c.push(int(round(mg.POLL_S / DT)) + 1, d=2.0, ask=0.4)
     self.assertEqual(out, 0.4)
     self.assertFalse(f.enabled)
@@ -849,7 +842,7 @@ class TestContainmentOnRealMessages(OpenpilotTestCase):
     self.assertEqual(f.state, mg.OFF)
 
   def test_dependency_unmet_reads_no_message_either(self):
-    f = make(cp_sp=law_cp_sp(dynamic=False))
+    f = make(cp_sp=law_cp_sp(brake=False))
 
     class Tripwire(dict):
       def __getitem__(self, k):
@@ -1296,7 +1289,7 @@ class TestEnableMidDrive(OpenpilotTestCase):
 
   def test_switched_on_during_a_real_crawl_the_launch_grace_still_holds(self):
     cases = (('the param', FakeParams(enabled=False), lambda p: setattr(p, 'enabled', True)),
-             ('the car layer law', FakeParams(enabled=True, cp_sp_raw=capnp_cp_sp_bytes(dynamic=False)),
+             ('the car layer law', FakeParams(enabled=True, cp_sp_raw=capnp_cp_sp_bytes(brake=False)),
               lambda p: setattr(p, 'cp_sp_raw', capnp_cp_sp_bytes())))
     for name, p, on in cases:
       with self.subTest(enable=name):

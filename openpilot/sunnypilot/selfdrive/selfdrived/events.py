@@ -204,26 +204,6 @@ class EventsSP(EventsBase):
     return custom.OnroadEventSP.Event
 
 
-FCA11_CAMERA_PAUSE_ALERT = Alert("camera braking", "openpilot braking paused",
-                                 AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.none,
-                                 AudibleAlert.warningSoft, .2)
-FCA11_FOOT_PAUSE_ALERT = Alert("foot on throttle", "openpilot braking paused",
-                               AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.none,
-                               AudibleAlert.warningSoft, .2)
-
-
-def fca11_braking_paused_alert(CP, CS, sm, metric: bool, soft_disable_time: int, personality) -> Alert:
-  """fca11CameraBraking: the camera's pause, or (0074 v2, D5) the driver's light throttle's - worded by which
-  CarStateSP bit raised it (the camera wins when both are set). Anything unreadable words it as the camera's."""
-  try:
-    cs_sp = sm['carStateSP']
-    if bool(cs_sp.fca11DriverThrottle) and not bool(cs_sp.fca11CameraBraking):
-      return FCA11_FOOT_PAUSE_ALERT
-  except Exception:  # no SubMaster / no carStateSP (tests, replays): the camera's text, as before
-    pass
-  return FCA11_CAMERA_PAUSE_ALERT
-
-
 EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # sunnypilot
   EventNameSP.lkasEnable: {
@@ -422,8 +402,8 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # car's configuration (continuous law ON) through the COMPILED libsafety TX hook
   # (lane-X3/proof_release_compiled.py): the law sends NOTHING on 0x38D after the disengage (6 046/6 046 hold frames
   # accepted, 0 refused) and the panda stops blocking the camera's 0x38D at +90 ms, inside its 100 ms TX_STALE, so the
-  # ESC is on the camera's idle level 0. There is no host release ramp on this car (`dynamic_brakes` is False on the
-  # shaped instance). Raised from CarStateSP.holdNag (opendbc half: Fca11LongBrake.hold_nag, a pure observer of the
+  # ESC is on the camera's idle level 0. There is no host release ramp.
+  # Raised from CarStateSP.holdNag (opendbc half: Fca11LongBrake.hold_nag, a pure observer of the
   # SENT level - the law's wire is untouched, proved byte-identical on both configurations).
   #   1 soft     60 s  LOW, silent, MID - a notice that the bound exists. `mid`, not `small` (review D4 of 0041): the
   #                    renderer never draws a `small` alert's text_2, and the second line is the part that says when the
@@ -542,9 +522,9 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
     # AUDIBLE on purpose (review 2026-10-21): the hand-back pauses openpilot braking while the car may
     # still be cruising toward a lead, so the driver has to hear it, not just catch a small text line.
     # warningSoft (not warningImmediate) keeps it below a take-control alarm and it does not mask one.
-    # 0074 v2 (D5): the same pause, caused by the driver's light throttle (CarStateSP.fca11DriverThrottle without
-    # fca11CameraBraking), is worded for the foot - same status, size, priority and sound, no new event ordinal.
-    ET.WARNING: fca11_braking_paused_alert,
+    ET.WARNING: Alert("camera braking", "openpilot braking paused",
+                      AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.none,
+                      AudibleAlert.warningSoft, .2),
   },
 
   # fork (adurham), patch 0053: the panda refused FCA11 frames that only its camera hand-back can refuse while the car
@@ -552,30 +532,5 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # (pauses FCA11 braking); a third disagreement in one ignition withholds FCA11 until restart.
   EventNameSP.fca11Divergence: {
     ET.PERMANENT: NormalPermanentAlert("FCA11 Safety Mismatch", "openpilot braking paused - camera state disagrees"),
-  },
-
-  # fork (17c FEEDBACK): the TRANSIENT driver-mark confirmation. The owner marks a felt event with ONE bookmark press
-  # (good) or TWO rapid presses (bad); the car layer types the burst, writes the k="m" record and arms
-  # CarStateSP.driverMark for 2 s. This alert is the whole point: it proves the mark LANDED. The star-button experiment
-  # died because the owner pressed it and nothing happened anywhere. Separate ordinals from every FCA11 braking alert,
-  # and it cannot fire on a drive with no mark.
-  EventNameSP.driverMarkGood: {
-    ET.PERMANENT: NormalPermanentAlert("Marked GOOD", duration=2.0),
-  },
-  EventNameSP.driverMarkBad: {
-    ET.PERMANENT: NormalPermanentAlert("Marked BAD", duration=2.0),
-  },
-
-  # fork (lane L1, 2026-12-12): CurveSpeedPreview (fork/curve_speed.py, file switch /data/curve_speed_preview). Raised by
-  # the planner while, even braking at the stage's decel cap from now on, the model's curve ahead projects a lateral
-  # accel above 2.8 m/s^2 -- a curve seen too late; the driver hears it BEFORE the curve, not in it. Engaged-only
-  # (WARNING), one prompt chime, never a disengage. Priority.LOWEST (review D1): it must never hide a safety alert
-  # (Take Control / steerSaturated, camera braking, FCA11 Braking Unavailable / Safety Mismatch, DM level 1).
-  # AlertManager breaks a priority tie by the NEWER start, so LOWER would still hide the two LOWER FCA11 permanent
-  # alerts whenever they were raised first; LOWEST loses to every alert in either order. The subtitle does not claim
-  # braking (review D10: FCA11 braking may be unavailable or paused).
-  EventNameSP.curveSpeedTooFast: {
-    ET.WARNING: Alert("Too Fast for the Curve Ahead", "Slow down if needed",
-                      AlertStatus.userPrompt, AlertSize.mid, Priority.LOWEST, VisualAlert.none, AudibleAlert.prompt, 1.),
   },
 }

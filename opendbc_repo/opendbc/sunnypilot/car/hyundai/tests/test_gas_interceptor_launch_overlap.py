@@ -5,7 +5,7 @@ Restored for patch 0058: test_fca11_fast_launch_release.py builds its drives fro
 ruled out as a design, so its tests are not here.
 
 Everything runs through the REAL gas path, GasInterceptorCarController.create_gas_command on the car's own CarInterface
-(Elantra 2022 non-SCC, pedal + FCA11 with the car's switches: AffineGain, DynamicBrakes, StandstillClamp, GasRiseLag,
+(Elantra 2022 non-SCC, pedal + FCA11 with the car's switches: StandstillClamp, GasRiseLag,
 PedalHoldFit, PedalDeliveryLaw), and is judged by the CAN frames that come out:
 
   (a) with 0058's fast release OFF, every frame of eleven scenarios is the one the car's tree sent before 0058 (GOLDEN)
@@ -27,9 +27,8 @@ D = structs.CarState.GearShifter.drive
 PEDAL_ADDRS = (0x200, 0x700)
 
 # the car's own switches (drive initData, 2026-11-24): the configuration the deployed law runs in
-CAR_PARAMS = [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": True}, {"HyundaiFca11AffineGain": True},
-              {"HyundaiFca11DynamicBrakes": True}, {"HyundaiFca11StandstillClamp": True}, {"HyundaiGasRiseLag": True},
-              {"HyundaiPedalHoldFit": True}, {"HyundaiPedalDeliveryLaw": True}]
+CAR_PARAMS = [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": True}, {"HyundaiFca11StandstillClamp": True},
+              {"HyundaiGasRiseLag": True}, {"HyundaiPedalHoldFit": True}, {"HyundaiPedalDeliveryLaw": True}]
 
 
 def _ci():
@@ -45,7 +44,7 @@ def _ci():
   setup_interfaces(CarInterface, CP, CP_SP, list(CAR_PARAMS))
   CI = CarInterface(CP, CP_SP)
   b = CI.CC.fca11_brake
-  assert b.cont_law and b.ss_clamp and CI.CC.gas_rise_lag and CI.CC.hold_fit, "not the car's configuration"
+  assert b.enabled and b.ss_clamp and CI.CC.gas_rise_lag and CI.CC.hold_fit, "not the car's configuration"
   return CI
 
 

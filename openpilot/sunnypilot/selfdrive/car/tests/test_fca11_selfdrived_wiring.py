@@ -7,7 +7,7 @@ is on the gas), and MADS strips `pcmDisable` - and with it the disengage chime -
 argument a latch rising during a gas override dropped longitudinal with no sound at all (the reviewer measured it on the
 real objects). These tests drive the REAL `SelfdriveD.step()` - its real `update_events` (selfdrived.py), the real
 `CarEvents`, the real `CarSpecificEventsSP`, the real main `StateMachine`, the real MADS (`mads.update`) and the real
-`update_alerts` / `AlertManager` - on a bare instance (`object.__new__`, the scaffolding of test_stall_hardening.py);
+`update_alerts` / `AlertManager` - on a bare instance (`object.__new__`, the scaffolding of selfdrived_rig.py);
 only `data_sample` (the CarState socket), `publish_selfdriveState` (the PubMaster) and `Params` are doubled. Each of the
 adviser's four checks is a test:
   (a) ORDERING: `step()` runs `update_events` BEFORE `state_machine.update`, so the car layer sees the PRE-drop state:
@@ -31,11 +31,11 @@ from openpilot.selfdrive.selfdrived import selfdrived as selfdrived_mod
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.events import EventName, Events
 from openpilot.selfdrive.selfdrived.state import ENABLED_STATES, State, StateMachine
-from openpilot.selfdrive.selfdrived.tests.test_stall_hardening import _event_names, _make_selfdrived
 from openpilot.sunnypilot.mads import mads as mads_module
 from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem
 from openpilot.sunnypilot.selfdrive.car import car_specific as car_specific_mod
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
+from openpilot.sunnypilot.selfdrive.car.tests.selfdrived_rig import event_names, make_selfdrived
 from openpilot.sunnypilot.selfdrive.car.tests.test_fca11_hold_countdown import CONFIGS, FakeParams
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
@@ -64,8 +64,7 @@ class Sd:
     self.params = FakeParams(overrides)
     monkeypatch.setattr(mads_module, "Params", lambda: self.params)
     monkeypatch.setattr(selfdrived_mod, "REPLAY", False)
-    d = _make_selfdrived(self.params, cached=False)
-    d.rk.lagging, d.rk.remaining = False, 0.005   # a healthy 100 Hz loop (the stall tests' stub defaults to lagging)
+    d = make_selfdrived(self.params)
     CP = car.CarParams.new_message()
     CP.brand = "hyundai"
     CP.carFingerprint = "HYUNDAI_ELANTRA_2021"
@@ -125,7 +124,7 @@ class Sd:
     self.frame += 1
     a = d.AM.current_alert
     return {"prev": prev, "main": d.state_machine.state, "enabled": d.enabled, "mads": d.mads.enabled,
-            "ev": _event_names(d), "dropped": d.events_sp.has(EventNameSP.fca11LongDropped),
+            "ev": event_names(d), "dropped": d.events_sp.has(EventNameSP.fca11LongDropped),
             "banner": d.events_sp.has(EventNameSP.fca11Unavailable), "pcm_disable_left": d.events.has(EventName.pcmDisable),
             "refused": d.events_sp.has(EventNameSP.fca11EngageRefused),
             "text1": a.alert_text_1, "text2": a.alert_text_2, "sound": a.audible_alert}

@@ -63,15 +63,6 @@ class CarParamsSP:
   intelligentCruiseButtonManagementAvailable: bool = auto_field()
   enableGasInterceptor: bool = auto_field()
   fca11Brake: bool = auto_field()  # fork: production FCA11 longitudinal braking (HyundaiFca11Brake, default OFF)
-  # 0041: OPT-IN affine command law (HyundaiFca11AffineGain, default OFF). When ON the car layer inverts the fitted
-  # affine plant (extra = BITE + K*cmd_g, K~9.9 BITE~0.40) instead of the through-origin 0.67 gain, and the
-  # release-band floor drops from 8 to 4 LSB. OFF = byte-identical to 0040. Read once in Fca11LongBrake.__init__.
-  fca11AffineGain: bool = auto_field()
-  # 18x: DYNAMIC-RELEASE build (HyundaiFca11DynamicBrakes, default OFF). Written ONLY by setup_interfaces from that param;
-  # read ONCE by the car layer (getattr, so every un-wired CP_SP - old builds, test doubles - is OFF). ON = gentle 1 LSB
-  # onset, a decrease limit, a soft release ramp and the k="b" level trace, all on the FEEL path only. OFF = the deployed
-  # law plus the three unconditional 18x rules, byte-for-byte. Coupled with custom.capnp CarParamsSP.fca11DynamicBrakes @10.
-  fca11DynamicBrakes: bool = auto_field()
   # 17c delivery: OPT-IN measured-inverse pedal law for negative asks + a one-sided filter on the pedal-path ask
   # (param HyundaiPedalDeliveryLaw, default OFF). Written ONLY by setup_interfaces from that param; when unset the
   # pedal law is byte-for-byte the deployed linear one (gas_interceptor.get_pedal_command is still what runs).
@@ -103,13 +94,6 @@ class CarParamsSP:
   # only ever ADDS braking at a standstill. OFF = byte-for-byte today's law. Coupled with custom.capnp
   # CarParamsSP.fca11StrongHold @16 (UInt8).
   fca11StrongHold: int = auto_field()
-  # 0063: CRUISE DELIVERY MAP (switch file /data/cruise_delivery_map, default OFF). Written ONLY by setup_interfaces
-  # from that file (read once at CarParams build); it also records in the logged CarParamsSP whether the lane was active;
-  # read ONCE by the car layer (getattr, so every un-wired CP_SP - old builds, test doubles - is OFF) and by the planner
-  # (GasTrim forced off + the map's 0.35-cap accel ceiling). ON = the positive-ask pedal law above 8 m/s is the refitted
-  # 2-D (speed x ask) map with its gear term, NORMAL drive mode only. OFF = byte-for-byte today's law. Coupled with
-  # custom.capnp CarParamsSP.cruiseDeliveryMap @17.
-  cruiseDeliveryMap: bool = auto_field()
 
   neuralNetworkLateralControl: 'CarParamsSP.NeuralNetworkLateralControl' = field(default_factory=lambda: CarParamsSP.NeuralNetworkLateralControl())
 
@@ -253,10 +237,6 @@ class CarStateSP:
   # 0053: the panda refused passive FCA11 frames while the car layer believed the camera was not braking (a Python <->
   # panda disagreement). Coupled with custom.capnp CarStateSP.
   fca11Divergence: bool = auto_field()
-  # 0074 v2 (D5): TRANSIENT - the driver's light throttle withheld openpilot braking within the last 0.5 s (only with
-  # /data/fca11_driver_throttle set; default OFF never sets it). Raises the existing fca11CameraBraking event with its
-  # own text. Coupled with custom.capnp CarStateSP.fca11DriverThrottle (@25).
-  fca11DriverThrottle: bool = auto_field()
   # 0040: the three owner-approved FCA11 braking alerts. Set by GasInterceptorCarController.create_gas_command (the
   # same 1-frame pattern as fca11_unavailable) and read by the superproject (car_specific.py -> events.py). Coupled
   # with custom.capnp CarStateSP.
@@ -272,11 +252,6 @@ class CarStateSP:
   # controller from Fca11LongBrake.hold_nag (a pure observer of the SENT level - the wire is untouched) and read by
   # car_specific.py -> events.py. Coupled with custom.capnp CarStateSP.holdNag (@21).
   holdNag: int = auto_field()
-  # 17c FEEDBACK: transient driver-mark confirmation, 0 = none / 1 = "marked GOOD" / 2 = "marked BAD". Armed for 2 s by
-  # Fca11LongBrake.on_driver_mark (the single write path of the k="m" record), carried by the controller's 1-frame
-  # pattern through CarState, and raised as a 2 s alert by car_specific.py -> events.py. Coupled with custom.capnp
-  # CarStateSP.driverMark (@20).
-  driverMark: int = auto_field()
   # 0047: CLU13 CF_Clu_FuelLevel - fuel-tank level in percent (KDMLink-validated 16-bit sender
   # decode; see sunnypilot/car/hyundai/fuel_level.py); 0.0 = not decoded / no valid frame yet.
   # Coupled with custom.capnp CarStateSP.

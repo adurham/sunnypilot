@@ -5,7 +5,7 @@ On a positive plan ask from a stop, the FCA11 hold releases at the panda's own p
 ~0.5 s comfort ramp. OFF is byte-identical to the deployed path. The switch is read as a module
 constant; this build ships with it True.
 
-Tests use the car's own configuration (Elantra 2022 non-SCC, pedal + FCA11, AffineGain + DynamicBrakes +
+Tests use the car's own configuration (Elantra 2022 non-SCC, pedal + FCA11,
 StandstillClamp) and feed frames through GasInterceptorCarController.create_gas_command, exactly as
 the launch-overlap tests do.
 """

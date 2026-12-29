@@ -32,8 +32,6 @@ from opendbc.sunnypilot.car import create_gas_interceptor_command
 from opendbc.sunnypilot.car.hyundai.fca11_long import Fca11LongBrake, fca11_cont_coast
 from opendbc.sunnypilot.car.hyundai.drive_mode import DRIVE_MODE_NORMAL
 from opendbc.sunnypilot.car.hyundai.launch_style import LaunchStyleCar, style_ceiling, CAR_V_END
-from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_BLEND_HI_V, CRUISE_MAP_BLEND_LO_V, \
-  CRUISE_MAP_DRIVE_MODES, cruise_map_pedal
 from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP
 
 GAS_INTERCEPTOR_DBC = "hyundai_gas_interceptor_generated"
@@ -268,34 +266,6 @@ LAUNCH_RAMP_V_MAX = 3.0      # m/s; at or below this a launch from (near) rest i
 LAUNCH_RAMP_RATE_UP = 0.6   # pedal fraction per second; 0 -> the 0.12 rest ceiling in 0.2 s
 
 
-# *** LAUNCH CEILING OPENING (2026-11-29; code switch, OFF as shipped until the gas trim has a clean drive; False = byte-for-byte the shipped ceiling) ***
-# THE DEFECT (F-LAUNCH-2026-11-29; 31 system launches + 49 owner-foot launches, same car, same pedal law, all STANDARD personality):
-# the low-speed ceiling above (0.12 -> 0.20 over 0-5 m/s, the full 0.35 only by 11.2 m/s) lets the pedal express an ask of only
-# ~1.36-1.5 m/s^2 between 3 and 8 m/s ((ceiling - hold_fit) / scale = 1.36 @3, 1.37 @4, 1.38 @5, 1.45 @6, 1.66 @8). The planner asks up
-# to 1.7 (its e2e turn budget) + 0.25 (AccelBoostSP) = 1.95 on a launch, so in 16 of 30 logged launches the pedal the law wanted was above
-# the ceiling on 35 % or more of the 3-6 m/s frames (median launch: 76 %), and the car delivered 0.88 of what was asked there (0.99 at 6-10).
-# On the logged frames the delivered accel falls 0.92 m/s^2 per 1 m/s^2 of ask the ceiling removes (3-5 m/s), while on the frames the
-# ceiling does not touch it runs +0.18 m/s^2 ABOVE the (lagged) ask there. The owner's own foot is at 0.22 (median) in the same band.
-# THE CHANGE (STANDARD tier only): between LAUNCH_CEILING_V_LO and LAUNCH_CEILING_V_FULL the ceiling is blended up to
-#   min(LAUNCH_CEILING_KNEE, hold_fit(v) + scale(v) * LAUNCH_CEILING_ASK_BUDGET)
-# and is never lowered (max with the shipped value). ASK_BUDGET 1.7 = the planner's own e2e launch cap, so the pedal may express what
-# the planner already asks for up to that, not more (an ask of 1.95 still clips, at 1.7). KNEE 0.23 = the pedal above which the plant
-# steepens (the law's out-of-sample bias against the owner's foot is -0.2..+0.1 m/s^2 up to 0.23 pedal and +0.3..+1.1 above it), so the
-# opening never reaches where the law under-predicts what the car delivers. Below V_LO (2.5 m/s) nothing changes: the clip there is
-# shallow (mean 0.07 m/s^2 of ask) and the band over-delivers (delivered/asked 1.14: clutch slip + creep); above ~6.2 m/s the shipped
-# ceiling is already >= KNEE and nothing changes either.
-# Relaxed and aggressive are NOT changed: every logged launch ran standard, so the data say nothing about them (aggressive's shipped
-# ceiling already reaches the knee by 3.5 m/s; relaxed is the owner's deliberately gentle tier).
-# Scope: the PEDAL ceiling only. The planner's ask, no_close, the lead MPC, the FCA11 brake stream (0x38D), the rise lag, the hold
-# tables, the launch rate limit and the panda's 0.35 cap are untouched. With the switch False get_personality_ceiling() is the function
-# that shipped.
-LAUNCH_CEILING_OPEN_ENABLED = False
-LAUNCH_CEILING_ASK_BUDGET = 1.7     # m/s^2 of ask the opened ceiling lets the pedal express (the planner's e2e launch cap)
-LAUNCH_CEILING_KNEE = 0.23          # pedal fraction: the opening never goes above this (measured plant steepens above it)
-LAUNCH_CEILING_V_LO = 2.5           # m/s: no opening at/below this speed
-LAUNCH_CEILING_V_FULL = 3.5         # m/s: the full opening at/above this speed (linear blend between)
-
-
 def get_personality_ceiling(v_ego: float, personality=PERSONALITY_STANDARD, style_w: float = 0.) -> float:
   """Launch ceiling (pedal fraction) for this personality at this speed.
   style_w (lane launch-style 2026-12-21; opendbc .../hyundai/launch_style.py): the car layer's launch-style ceiling weight
@@ -316,16 +286,7 @@ def _personality_ceiling(v_ego: float, personality=PERSONALITY_STANDARD) -> floa
     tier = PERSONALITY_STANDARD   # unknown value: the standard row, exactly as before
   offset = LOW_SPEED_MAX_GAS_V_OFFSET[tier]
   vals = [LOW_SPEED_MAX_GAS_V[0] + offset[0], LOW_SPEED_MAX_GAS_V[1] + offset[1], LOW_SPEED_MAX_GAS_V[2]]
-  shipped = min(MAX_INTERCEPTOR_GAS, float(np.interp(v_ego, LOW_SPEED_MAX_GAS_BP, vals)))
-  if not LAUNCH_CEILING_OPEN_ENABLED or tier != PERSONALITY_STANDARD or v_ego <= LAUNCH_CEILING_V_LO:
-    return shipped
-  # the pedal the (fitted-hold) law needs to express LAUNCH_CEILING_ASK_BUDGET at this speed, capped at the knee and the pedal firmware cap
-  opened = min(LAUNCH_CEILING_KNEE, MAX_INTERCEPTOR_GAS,
-               get_hold_command(v_ego, PERSONALITY_STANDARD, hold_fit=True) + get_pedal_scale(v_ego, PERSONALITY_STANDARD) * LAUNCH_CEILING_ASK_BUDGET)
-  if opened <= shipped:
-    return shipped
-  w = min(max((v_ego - LAUNCH_CEILING_V_LO) / (LAUNCH_CEILING_V_FULL - LAUNCH_CEILING_V_LO), 0.), 1.)
-  return float(shipped + w * (opened - shipped))
+  return min(MAX_INTERCEPTOR_GAS, float(np.interp(v_ego, LOW_SPEED_MAX_GAS_BP, vals)))
 
 
 # lane launch-style: the envelope's last node is the SHIPPED standard ceiling at CAR_V_END (from the function itself, not a
@@ -352,74 +313,26 @@ def get_hold_command(v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: b
   return float(np.interp(v_ego, HOLD_FIT_BP, HOLD_FIT_V)) if hold_fit else float(np.interp(v_ego, HOLD_CMD_BP, HOLD_CMD_V))
 
 
-# *** 0060: POSITIVE-ASK PEDAL MAP (code switch PEDAL_MAP_FIT_ENABLED, default OFF) ***
-# MEASURED (lane F-PEDALMAP-2026-11-30; 122 routes / 1906 segments / 30.6 h, 18.4 h moving, 12.2 h engaged):
-# the deployed law pedal = scale(v)*ask + hold(v) is a STRAIGHT line through a plant that is not straight.
-# The local plant gain near the hold is 3.4-4.3 m/s^2 per unit pedal at 12-20 m/s, not the 5.0-6.1 the
-# deployed scale implies, and it rises with pedal: k = k0 + k1*(p-hold), k1 2.4-8.8. Measured steady
-# delivered/asked of the deployed map (pedal AND ask held): 0.85 (10-15), 0.74 (15-20), 1.24 (20-25),
-# 0.80 (25-30), 0.79 (30-45) m/s. Requiring the pedal itself to be held 1.5 s changes nothing, so the
-# error is a DC gain error, not a lag.
-#
-# THE LAW: invert the measured curve exactly. pedal = hold(v) + d, d >= 0 solving
-# k0(v)*d + k1(v)/2*d^2 = ask (the positive root; monotone in ask, smooth). Clipped to the personality
-# ceiling, which includes MAX_INTERCEPTOR_GAS 0.35. The offset d is personality-scaled (the feel dial
-# still works), the hold is not (it is physics). Below PEDAL_MAP_BLEND_LO_V the law is EXACTLY
-# get_pedal_command (the launch/creep band is ceiling-dominated and the plant is not identifiable
-# there), cross-faded over [LO, HI]. No brake path is touched: this is the positive branch only.
-#
-# PROVENANCE: hold = median pedal in steady-SPEED windows (|dv| < 0.2 m/s over 2 s, pedal held 1.5 s),
-# 2.4 h; k0/k1 = within-(segment, 3 s window) fixed-effects regression of aEgo on pedal over every
-# moving non-braking frame (18.4 h), so road grade cancels inside each window. aEgo integrates to dv on
-# all 1858 segments (bias 0.000 m/s^2); livePose pitch is not used (its +0.4 deg bias makes
-# aEgo + g*sin(pitch) 0.07 m/s^2 low). Route-held-out (80/20) the fit reproduces the measured
-# delivered/asked of the deployed map to 0.06-0.16 per band. Model: 1.00-1.10 at 10-25 m/s; 25-45 stays
-# 0.8-0.9 because the 0.35 cap, not the map, binds there.
-PEDAL_MAP_FIT_ENABLED = False       # code switch; OFF is byte-identical to the deployed law
-PEDAL_MAP_V = [0., 2., 5., 8., 10., 12., 14., 16., 18., 20., 22., 24., 26., 28., 30., 32., 35., 40.]
-PEDAL_MAP_HOLD_V = [0., 0.012, 0.061, 0.082, 0.085, 0.091, 0.098, 0.112, 0.122, 0.128, 0.135, 0.150,
-                    0.165, 0.176, 0.187, 0.192, 0.198, 0.210]
-PEDAL_MAP_K0_V = [5.299, 5.299, 5.389, 5.304, 5.304, 4.326, 4.326, 3.441, 3.441, 3.182, 3.182, 3.074,
-                  3.074, 2.899, 2.899, 2.784, 2.784, 2.784]
-PEDAL_MAP_K1_V = [8.817, 8.817, 5.718, 6.877, 6.877, 5.305, 5.305, 7.269, 7.269, 5.508, 5.508, 0.0,
-                  0.0, 0.0, 0.0, 2.399, 2.399, 2.399]
-PEDAL_MAP_BLEND_LO_V = 8.0
-PEDAL_MAP_BLEND_HI_V = 10.0
-PEDAL_MAP_DRIVE_MODES = (0, 1, 3)   # unknown / normal / sport; N (7) measured 37 % stronger -> keep deployed
-
-# *** 0060 runtime enable: no libparams rebuild, no reboot ***
-# The switch above is a BUILD constant: flipping it needs a new opendbc build on the car. The owner's car already runs
-# a param-fed car layer (HyundaiPedalHoldFit / HyundaiFca11StrongHold come from params at build time), but a NEW param
-# needs libparams_c.so rebuilt on the device (the key has to be registered) plus a CarParamsSP field, i.e. more work
-# than the feature. So the enable is a FILE FLAG, exactly the pattern the planner already uses for the roll-in hold
-# (/data/rollin_hold_off): `touch /data/pedal_map_on` arms the map, `rm` disarms it. Read once when the controller is
-# built and re-read every PEDAL_MAP_FILE_CHECK_FRAMES frames (2 s at 100 Hz) - never on every frame, and every read is
-# inside a try/except: a stat failure keeps the previous value, and the value starts at the shipped answer (OFF).
-# Absent file => the shipped law, byte for byte; that is what `test_absent_file_is_bit_identical_off` pins.
-# PEDAL_MAP_FILE_ARMS False makes the file inert even if some stale copy exists on /data (a build-time veto).
-PEDAL_MAP_ON_FILE = "/data/pedal_map_on"
-PEDAL_MAP_FILE_CHECK_FRAMES = 200
-PEDAL_MAP_FILE_ARMS = True
+# *** RUNTIME SWITCH FILE (what 0078 kept of 0060a when it retired the 0060 pedal map and the 0059 ceiling opening) ***
+# A file on /data arms a feature without a libparams rebuild or a reboot. Read once when the controller is built and re-read every
+# RUNTIME_FILE_CHECK_FRAMES frames (2 s at 100 Hz), never on every frame; an absent file or any failure reads as OFF. Its one
+# user is the launch rise-lag bypass (0075, LaunchLagBypassEnable below).
+RUNTIME_FILE_CHECK_FRAMES = 200
 
 
-def pedal_map_file_on(path: str = PEDAL_MAP_ON_FILE) -> bool:
-  """Does the runtime enable file exist? Never raises: any failure (bad path, EIO, no /data) reads as OFF."""
+def runtime_file_on(path: str) -> bool:
+  """Does the switch file exist? Never raises: any failure (bad path, EIO, no /data) reads as OFF."""
   try:
     return bool(path) and os.path.exists(path)
   except Exception:
     return False
 
 
-class PedalMapRuntimeEnable:
-  """Effective 0060 enable = build switch OR (runtime file AND the build allows the file to arm it).
+class RuntimeFileEnable:
+  """A switch file sampled from the controller's own frame counter. `update` is O(1) per frame. arms=False: the file is inert."""
 
-  Constructed once per controller (one read at build) and advanced from the controller's own frame counter.
-  `update` is O(1) per frame; the filesystem is touched only every PEDAL_MAP_FILE_CHECK_FRAMES frames.
-  """
-
-  def __init__(self, path: str = PEDAL_MAP_ON_FILE, build_on: bool | None = None, arms: bool = PEDAL_MAP_FILE_ARMS):
+  def __init__(self, path: str, arms: bool = True):
     self.path = path
-    self._build_on = build_on       # None = follow the module constant live (so tests/replay can monkeypatch it)
     self._arms = bool(arms)
     self._file_on = False
     self._tick = -10 ** 9
@@ -427,60 +340,17 @@ class PedalMapRuntimeEnable:
 
   def refresh(self) -> bool:
     if self._arms:
-      self._file_on = pedal_map_file_on(self.path)
+      self._file_on = runtime_file_on(self.path)
     return self.on()
 
   def on(self) -> bool:
-    build = PEDAL_MAP_FIT_ENABLED if self._build_on is None else bool(self._build_on)
-    return bool(build or (self._arms and self._file_on))
+    return bool(self._arms and self._file_on)
 
   def update(self, frame: int) -> bool:
-    if self._arms and (frame - self._tick) >= PEDAL_MAP_FILE_CHECK_FRAMES:
+    if self._arms and (frame - self._tick) >= RUNTIME_FILE_CHECK_FRAMES:
       self._tick = frame
-      try:
-        self._file_on = pedal_map_file_on(self.path)
-      except Exception:
-        pass                        # keep the previous value; the first value is the shipped one (OFF)
+      self._file_on = runtime_file_on(self.path)
     return self.on()
-
-
-
-def get_pedal_map_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD,
-                          hold_fit: bool = False, style_w: float = 0.) -> float:
-  """0060: the measured positive-ask inverse. Monotone in ask, clipped to the ceiling; exactly the
-  deployed law at/below PEDAL_MAP_BLEND_LO_V. style_w: the launch-style ceiling weight (0 = shipped)."""
-  deployed = get_pedal_command(accel, v_ego, personality, hold_fit, style_w)
-  x = min(max((v_ego - PEDAL_MAP_BLEND_LO_V) / (PEDAL_MAP_BLEND_HI_V - PEDAL_MAP_BLEND_LO_V), 0.), 1.)
-  w = x * x * (3. - 2. * x)
-  if w <= 0.:
-    return deployed
-  hold = float(np.interp(v_ego, PEDAL_MAP_V, PEDAL_MAP_HOLD_V))
-  k0 = float(np.interp(v_ego, PEDAL_MAP_V, PEDAL_MAP_K0_V))
-  k1 = float(np.interp(v_ego, PEDAL_MAP_V, PEDAL_MAP_K1_V))
-  a = max(float(accel), 0.) * personality_scale(personality)
-  d = (-k0 + float(np.sqrt(k0 * k0 + 2. * k1 * a))) / k1 if k1 > 1e-9 else a / k0
-  mapped = float(np.clip(hold + d, 0., get_personality_ceiling(v_ego, personality, style_w)))
-  if w >= 1.:
-    return mapped
-  return float((1. - w) * deployed + w * mapped)
-
-
-def get_cruise_delivery_command(accel: float, v_ego: float, personality=PERSONALITY_STANDARD, hold_fit: bool = False,
-                                engine_rpm=None, style_w: float = 0.) -> float:
-  """0063 (switch /data/cruise_delivery_map, default OFF): the refitted 2-D positive-ask map with its gear term (cruise_delivery.py),
-  anchored on this evaluation's own hold at ask 0, clipped to the personality ceiling (0.35 cap included) and blended to
-  the deployed law over CRUISE_MAP_BLEND_LO_V..HI_V: EXACTLY the deployed law at/below 8 m/s, so every launch is
-  untouched. The ask is personality-scaled like 0060's (standard = 1.0); the hold is not (physics)."""
-  deployed = get_pedal_command(accel, v_ego, personality, hold_fit, style_w)
-  w = _smoothstep((v_ego - CRUISE_MAP_BLEND_LO_V) / (CRUISE_MAP_BLEND_HI_V - CRUISE_MAP_BLEND_LO_V))
-  if w <= 0.:
-    return deployed
-  a = max(float(accel), 0.) * personality_scale(personality)
-  mapped = float(np.clip(cruise_map_pedal(a, v_ego, get_hold_command(v_ego, personality, hold_fit), engine_rpm),
-                         0., get_personality_ceiling(v_ego, personality, style_w)))
-  if w >= 1.:
-    return mapped
-  return float((1. - w) * deployed + w * mapped)
 
 
 def get_pedal_rate_up(v_ego: float, launching: bool = False) -> float:
@@ -613,7 +483,7 @@ def rate_limit_pedal_command(gas: float, gas_last: float, v_ego: float, launchin
   # single peak of 0.02-0.03 pedal (~5-8 LSB) - the hold level going down 5-8 LSB and straight back up. One frame of
   # that is an instant torque step; the rise limit then takes ~70 ms to walk it back, which is exactly what a blip
   # feels like. A fall of up to PEDAL_FALL_BLIP_LSB is now walked down at the mirror rate instead of dropping at once.
-  # Anything bigger - a real lift, an FCA11/cal/cam-brake zero, a disengage, the over-speed release - is untouched:
+  # Anything bigger - a real lift, an FCA11/cam-brake zero, a disengage, the over-speed release - is untouched:
   # those are either > 8 LSB or an exact zero, and a zero target still falls in one frame (safety direction).
   if small_falls and gas_out > 0. and gas_last > 0. and (gas_last - gas_out) <= PEDAL_FALL_BLIP_LSB / 255.:
     gas_out = max(gas_out, gas_last - get_pedal_rate_down(v_ego) * DT_CTRL)
@@ -687,7 +557,7 @@ def get_interceptor_gas(cp, sensor_msg: str = STANDARD_IDS.sensor_msg) -> float:
 # 0.09 s, only 3 longer than 0.6 s). With a correct gain that dither would reach the pedal, so the ask is passed
 # through a one-sided filter: a DEEPER ask is applied on the same frame (a lift is never delayed - the same rule as
 # the rate limiter below), a SHALLOWER ask is approached with a 0.8 s time constant. It advances on EVERY active
-# frame, including the frames on which the over-speed release, the FCA11 brake, the cal hold or the cam-brake force
+# frame, including the frames on which the over-speed release, the FCA11 brake or the cam-brake force
 # the pedal to zero, and it is cleared only when longitudinal is NOT active (disengage / a new episode). Three
 # deliberate consequences (review C4):
 #  - a positive ask does NOT re-seed it. The state is a running minimum-with-decay of the ask stream, so an ask that
@@ -701,7 +571,7 @@ def get_interceptor_gas(cp, sensor_msg: str = STANDARD_IDS.sensor_msg) -> float:
 #  - and a fall inside the shallow band is RATE-LIMITED (get_pedal_rate_down, the mirror of the rise limit) because
 #    the inverse is 3.5-4.7x steeper than the linear law near ask -0.09, so that dither would otherwise arrive as
 #    downward pedal steps (review C5: 423 -> 670 steps > 0.01 per slot over the 17c drive, +58 %). The exact-zero
-#    coast at |ask| >= 0.52, and every release / FCA11 / cal / cam-brake / disengage zero, still falls immediately.
+#    coast at |ask| >= 0.52, and every release / FCA11 / cam-brake / disengage zero, still falls immediately.
 DELIVERY_ACCEL_BP = [0., 0.05, 0.08, 0.11, 0.14, 0.18, 0.22, 0.27, 0.30]      # |accel ask|, m/s^2
 DELIVERY_PEDAL_DROP = [0.000, 0.021, 0.045, 0.086, 0.104, 0.108, 0.111, 0.115, 0.1344]  # pedal below hold(v)
 DELIVERY_PEDAL_HOLD_MEAS = 0.1414   # measured a=0 pedal on 17c (v >= 65 km/h) - the table's own hold anchor
@@ -864,8 +734,8 @@ def filter_gas_rise(accel: float, accel_prev: float, dt: float = DT_CTRL,
 # NOT touched: the planner's ask (NoClose, the standstill hold and its release), the FCA11 brake path (0x38D), the launch ceiling,
 # the hold tables, the rise-rate limiter and every fall. On a bypassed frame the pedal is exactly the deployed law of the planner's
 # own ask - the pre-0042-Z pedal - never more.
-# Switch: `touch /data/launch_lag_bypass_on` arms it (read at build and every PEDAL_MAP_FILE_CHECK_FRAMES = 2 s, the same file-flag
-# class as /data/pedal_map_on, never per frame, every read inside a try/except); absent file = B6 byte for byte.
+# Switch: `touch /data/launch_lag_bypass_on` arms it (read at build and every RUNTIME_FILE_CHECK_FRAMES = 2 s, never per frame,
+# every read inside a try/except); absent file = B6 byte for byte.
 LAUNCH_LAG_BYPASS_ON_FILE = "/data/launch_lag_bypass_on"
 LAUNCH_LAG_BYPASS_V_MAX = 6.0   # m/s: the bypass ends here (above it the lag is the deployed one again)
 # m/s^2 per controller frame (0.5 m/s^3 at DT_CTRL = 0.01 s): an ask MORE than this below the previous frame's ends the bypass for
@@ -873,12 +743,12 @@ LAUNCH_LAG_BYPASS_V_MAX = 6.0   # m/s: the bypass ends here (above it the lag is
 LAUNCH_LAG_BYPASS_FALL_EPS = 0.005
 
 
-class LaunchLagBypassEnable(PedalMapRuntimeEnable):
+class LaunchLagBypassEnable(RuntimeFileEnable):
   """Runtime file flag of the launch rise-lag bypass. Only the file can arm it (no build constant); any stat failure reads OFF.
   `path` None = the module's LAUNCH_LAG_BYPASS_ON_FILE resolved at construction (so a test or replay can redirect it)."""
 
   def __init__(self, path: str | None = None, arms: bool = True):
-    super().__init__(path=LAUNCH_LAG_BYPASS_ON_FILE if path is None else path, build_on=False, arms=arms)
+    super().__init__(path=LAUNCH_LAG_BYPASS_ON_FILE if path is None else path, arms=arms)
 
 
 def launch_lag_bypass_latch(prev: bool, enabled: bool, active: bool, ask: float, ask_prev: float, v_ego: float,
@@ -911,7 +781,7 @@ def launch_lag_bypass_latch(prev: bool, enabled: bool, active: bool, ask: float,
 # lane FU2 (2026-12-07, sign-off 16 SF3): the bypass's EVENTS in the route's own log. `carlog` is opendbc's logger; on the car
 # card.py forwards it to cloudlog, so every line lands in the rlog as a logMessage (JSON; msg.event == LAUNCH_LAG_BYPASS_LOG_EVENT;
 # INFO: published with the default LOGPRINT, never an errorLogMessage). Lines: "start" when the controller is built (the flag as
-# read at build); "flag" on each change of the sampled flag (re-read every PEDAL_MAP_FILE_CHECK_FRAMES: at most one per 2 s);
+# read at build); "flag" on each change of the sampled flag (re-read every RUNTIME_FILE_CHECK_FRAMES: at most one per 2 s);
 # "arm" / "end" on a latch transition with its frame, v, ask (and why it ended) - at most one per LAUNCH_LAG_BYPASS_LOG_MIN_FRAMES:
 # transitions closer together than that (a toggling input) are coalesced into the next line, which carries the latest transition's
 # own frame / v / ask / reason and `edges` = how many transitions it stands for. Never one per frame. Nothing the controller
@@ -1018,8 +888,8 @@ def get_delivery_pedal_command(accel: float, v_ego: float, personality=PERSONALI
 # *** 0047 REVISION 3: one frame of the pedal law as a PURE function of the state it is stepped from ***
 def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: float, accel_raw: float,
                   v_ego: float, personality: int, delivery_on: bool, delivery_ask: float,
-                  hand_over: bool, launching: bool, small_falls: bool, map_on: bool = False,
-                  cruise_map: bool = False, engine_rpm=None, style_w: float = 0.) -> float:
+                  hand_over: bool, launching: bool, small_falls: bool,
+                  style_w: float = 0.) -> float:
   """The pedal law's arithmetic for one frame, with NO state of its own: `gas_last` is the carried pedal the frame is
   stepped from, and every former `self.gas` read is that argument.
 
@@ -1038,14 +908,7 @@ def get_law_pedal(gas_last: float, hold_fit: bool, cont_branch: bool, accel: flo
     coast = fca11_cont_coast(v_ego)
     pedal_target = get_hold_command(v_ego, hold_fit=hold_fit) * max(0., 1. - (-accel) / coast) if coast > 1e-3 else 0.
     return rate_limit_pedal_command(pedal_target, gas_last, v_ego, small_falls=small_falls)
-  if cruise_map and accel >= 0.:
-    # 0063 (cruise delivery lane): the refitted 2-D map + gear term for a positive ask; anchored on THIS evaluation's hold
-    # at ask 0, so it meets the unchanged negative branches below exactly there; the deployed law below 8 m/s
-    pedal_target = get_cruise_delivery_command(accel, v_ego, personality, hold_fit, engine_rpm, style_w)
-  elif map_on and accel >= 0.:
-    # 0060: the measured positive-ask inverse, blended to the deployed law below PEDAL_MAP_BLEND_HI_V
-    pedal_target = get_pedal_map_command(accel, v_ego, personality, hold_fit, style_w)
-  elif delivery_on:
+  if delivery_on:
     weight = get_delivery_blend_weight(v_ego)
     ask = accel + weight * (delivery_ask - accel) if accel < 0. else accel
     pedal_target = get_delivery_pedal_command(ask, v_ego, personality, hold_fit, style_w)
@@ -1188,12 +1051,6 @@ class GasInterceptorCarController:
     self.interceptor_ids = get_interceptor_ids(CP_SP)
     self.interceptor_packer = CANPacker(dbc_names[GAS_INTERCEPTOR_BUS_KEY]) if CP_SP.enableGasInterceptor else None
     self.fca11_brake = Fca11LongBrake(CP, CP_SP, dbc_names)
-    # 0060 runtime enable (see PedalMapRuntimeEnable): one read at build, then re-read every 2 s from the frame counter.
-    self.pedal_map_enable = PedalMapRuntimeEnable()
-    # 0063 (switch /data/cruise_delivery_map, default OFF): the refitted 2-D positive-ask map + gear term. The flag is
-    # read once at build time (CP_SP, set from the file at CarParams build: a change takes effect at the NEXT card start);
-    # OFF = not one frame of the path below changes.
-    self.cruise_map = bool(getattr(CP_SP, 'cruiseDeliveryMap', False))
 
   def _coast_zero(self, accel: float, v_ego: float) -> bool:
     """0037/M5: True -> the pedal must be at EXACTLY 0 (ENABLE=0 pass-through) because the ask is at/past the coast.
@@ -1201,7 +1058,7 @@ class GasInterceptorCarController:
     Same `coast(v)` curve the brake law hands over at (engine braking first), with the crossing made QUANTIZED instead
     of raw: the continuous branch's own target `hold(v)·max(0, 1 − need/coast(v))` is computed here, the latch sets when
     that target would be below one GAS_COMMAND count (not representable as a live command) and releases only at two
-    counts - one pedal LSB of hysteresis, sized to the wire, no time delay. Inert on every non-continuous instance, on
+    counts - one pedal LSB of hysteresis, sized to the wire, no time delay. Inert with FCA11 braking off, on
     asks >= 0, and when the coast is ~0 (v ~ 0, where the hold band owns the frame).
 
     0047 REVISION 3: the latch is decided with the DEPLOYED hold in BOTH switch modes. Deciding it with the fitted
@@ -1209,7 +1066,7 @@ class GasInterceptorCarController:
     the frames this latch lets through, an ON-only coast-zero frame could hide a release OFF had latched (R1 +32.2 /
     R2 +8.2 LSB). The continuous branch's own TARGET still uses the selected hold - only the latch decision is deployed.
     """
-    if not (getattr(self.fca11_brake, "cont_law", False) and self.fca11_brake.enabled) or float(accel) >= 0.0:
+    if not self.fca11_brake.enabled or float(accel) >= 0.0:
       self.coast_zero_latched = False
       return False
     coast = fca11_cont_coast(v_ego)
@@ -1285,15 +1142,6 @@ class GasInterceptorCarController:
     # also clears any latched pedal fault (pedal firmware)
     # (no low-speed cut: a pause/resume engagement may start from a standstill; LOW_SPEED_MAX_GAS limits the launch)
     active = CC.longActive
-    # 0060: the measured positive-ask map runs only in the modes it was measured in (unknown/normal/sport;
-    # N measured 37 % stronger and keeps the deployed law), never on an inactive frame, and only while the runtime
-    # enable says so (build switch or /data/pedal_map_on; the file is re-read every 2 s, not per frame).
-    map_on = bool(active and int(drive_mode or 0) in PEDAL_MAP_DRIVE_MODES) and self.pedal_map_enable.update(frame)
-    # 0063: the cruise delivery map runs only with its param, on an active frame, in the drive mode it was measured in
-    # (NORMAL); the engine rpm for its gear term comes from CarStateExt (TCU_DCT13 Cluster_Engine_RPM, None if absent).
-    # It takes precedence over 0060 in get_law_pedal. OFF: cruise_on is False and engine_rpm is never read.
-    cruise_on = bool(self.cruise_map and active and int(drive_mode or 0) in CRUISE_MAP_DRIVE_MODES)
-    engine_rpm = getattr(CS, 'engine_rpm', None) if cruise_on else None
     # *** 185 HAND-OVER: gas must not dip at the driver -> openpilot hand-over ***
     # Route 185 (deployed build, measured at the 100 Hz pedal frames): the rise limiter below starts every episode from
     # 0 (the command is 0 while inactive), so the FIRST engaged frame commanded gas 0.0-1.9 % while the driver's foot
@@ -1314,7 +1162,7 @@ class GasInterceptorCarController:
     style_w = self._launch_style_step(frame, launch_style, active, personality, drive_mode, CS) \
       if self.launch_style.on else 0.
     # 17c delivery (opt-in): advance the pedal-path ask filter on EVERY active frame, ahead of the paths below that
-    # can zero or bypass the law (over-speed release, FCA11 brake, cal hold, cam-brake, gas override). It is cleared
+    # can zero or bypass the law (over-speed release, FCA11 brake, cam-brake, gas override). It is cleared
     # only by a disengage, so the hand-back from any of those zero states - and from a coast - is filtered as well
     # (review C4.2; it used to be re-armed by every exact-zero command, i.e. exactly never where it mattered).
     # fork (adurham): the delivery law is a MEASURED inverse of the pedal plant, and that plant is the accelerator MAP,
@@ -1328,7 +1176,7 @@ class GasInterceptorCarController:
 
     # 0042-Z (HyundaiGasRiseLag, default OFF): the rise-only ask lag, advanced on EVERY active frame and ahead of the
     # paths below that can zero or bypass the law - the same placement as the delivery filter above, so the hand-back
-    # from a zero state (over-speed release, FCA11 brake, cal hold, cam brake, coast) is filtered as well.
+    # from a zero state (over-speed release, FCA11 brake, cam brake, coast) is filtered as well.
     # It RE-SEEDS to the current ask whenever longitudinal is inactive, the driver is on the gas or the brake, the car
     # is at a standstill, OR this is the FIRST ACTIVE frame of an episode (`hand_over`). The last one matters: on an
     # inactive frame LongControl outputs 0 on the car, so re-seeding there left the state at 0 and the first active
@@ -1378,16 +1226,6 @@ class GasInterceptorCarController:
     # streak, probation, divergence guard) sees the camera state the panda had when it judged our frames.
     self.fca11_brake.ingest_camera(CS, frame)
     self.fca11_brake.observe_echo(getattr(CS, "fca11_echoes", None))
-    # 0034: STEERING-WHEEL consent. The CarState phase recognised a double-press on this frame's cruise
-    # buttons and (if it was a consent gesture for the rep parked on a PREVIOUS frame) dropped its taps
-    # from CS.buttonEvents. Register this brake so CarState can read the pending rep, consume the verdict,
-    # and let the sequencer write the SAME consent.json the mici UI writes -- consumed by the tick below
-    # (<= 1 send slot, ~20 ms), under the identical freshness/binding/re-verify rules as a touch tap.
-    if hasattr(CS, "register_wheel_brake") and self.fca11_brake.cal_seq is not None:
-      CS.register_wheel_brake(self.fca11_brake)
-      wheel = CS.consume_wheel_consent()
-      if wheel is not None:
-        self.fca11_brake.cal_seq.wheel_gesture(wheel, frame)
     brake_sends = self.fca11_brake.update(CC, CS, frame, personality)
     # 0030 (D1-b): publish the FCA11-long loss so the CarState side can surface it (CarStateSP.fca11Unavailable);
     # 0053: that PERMANENT alert is the pedal-fault latch / refusal wall only. The camera hand-back is the TRANSIENT
@@ -1398,8 +1236,6 @@ class GasInterceptorCarController:
     CS.fca11_latch_detail = int(self.fca11_brake.fca11_latch_detail)   # L5 C: the frame data behind it (qlog only)
     CS.fca11_camera_braking = bool(self.fca11_brake.camera_braking_alert)
     CS.fca11_divergence = bool(self.fca11_brake.fca11_divergence)
-    # 0074 v2 (D5): braking withheld under the driver's light throttle within the last 0.5 s - the driver cue
-    CS.fca11_driver_throttle = bool(self.fca11_brake.dt.cue_at(frame))
     # 0040: publish the three FCA11 braking alerts (read by CarStateExt -> CarStateSP, then car_specific.py -> events.py).
     CS.fca11_supervise_stop = bool(self.fca11_brake.supervise_stop)
     CS.fca11_stop_complete = bool(self.fca11_brake.stop_complete)
@@ -1410,16 +1246,6 @@ class GasInterceptorCarController:
     # design). 0 on every frame of a drive whose holds are
     # shorter than FCA11_HOLD_NAG_SOFT_FRAMES (60 s).
     CS.fca11_hold_nag = int(self.fca11_brake.hold_nag)
-    # 0029 CAL: publish the cal-hold state for this frame (read by CarStateExt.gasPressed on the NEXT
-    # CarState update -- a <= 10 ms / 1-frame lag, documented in DESIGN.md). The owner's foot must be
-    # off the pedal for a cal hold to be active (the production pedal-clear window), so this can only
-    # ever LOWER gasPressed toward the truth = 0.
-    CS.fca11_cal_active = bool(self.fca11_brake._cal_active)
-    # 17c FEEDBACK: the transient driver-mark confirmation (0 none / 1 "marked GOOD" / 2 "marked BAD") armed by
-    # Fca11LongBrake.on_driver_mark for 2 s. Same 1-frame pattern as the flags above: CarStateExt copies it into
-    # CarStateSP.driverMark on the NEXT frame and car_specific.py raises the alert. 0 on every frame of a drive in
-    # which the driver never marked anything.
-    CS.fca11_mark = self.fca11_brake.mark_alert_code(frame)
 
     # jerk-limited upward from the last computed command. The command is 0 while inactive, so the FIRST active frame
     # of an episode has nothing to ramp from - and ramping from 0 physically closed the engine throttle at every
@@ -1430,18 +1256,12 @@ class GasInterceptorCarController:
     # the pedal resumes the command right after a ~20 ms fault blip.
     # While the FCA11 brake is active the pedal command is EXACTLY zero for this frame (hard zero, not the law's
     # zero: the law would still add the hold feedforward at speed).
-    # 0029 CAL: while a scripted CAL hold is active the pedal is ALSO forced to 0, for the same reason (gas and
-    # brake are never commanded together). This is REQUIRED, not cosmetic: the cal brake is exogenous to the
-    # planner, so the planner sees the car slowing and asks for gas; a commanded gas press would set gas_pressed
-    # and the panda's driver-cut latch would cut the very episode we are measuring. Forcing the pedal to 0
-    # replicates the production condition (when the planner asks brake it never gases) and can only REDUCE
-    # actuation. Inert when cal mode is off (`_cal_active` is False).
     # 0053: while the CAMERA is braking (cam_brake), openpilot never throttles against it: the pedal command is forced to
     # exactly 0 (the panda refuses any non-zero GAS_COMMAND then too). The zero stream keeps flowing (fault-clear path).
     # 0037: ENGINE BRAKING FIRST on the continuous path. `cont_coast` is True when the planner's own ask is a decel the
     # measured coast at this speed already delivers: the pedal then goes to EXACTLY 0 (ENABLE=0, pass-through) instead of
     # holding the car's speed on hold_cmd(v). It is the same coast(v) curve the brake law hands over at, so gas and brake
-    # meet at one point (DESIGN.md lane-E §3). False on every non-continuous instance and every ask >= 0.
+    # meet at one point (DESIGN.md lane-E §3). False with FCA11 braking off and on every ask >= 0.
     # 0038-excl (lane F): the brake's own forced zero is the PANDA'S OWN WINDOW, mirrored off the wire - a non-zero
     # GAS_COMMAND is refused for 100 ms after any actuating 0x38D, so the pedal is commanded to exactly 0 for exactly
     # that window and no frame is ever stripped. A sub-bite level (1-3 LSB) never arms the window because it is never
@@ -1467,7 +1287,7 @@ class GasInterceptorCarController:
     fca11_latched = bool(self.fca11_brake.no_brakes)
     if self.fca11_brake.cam_brake or coast_zero or fca11_latched:
       self.gas_launching = False
-    elif active and not self.fca11_brake.gas_hold and not self.fca11_brake._cal_active:
+    elif active and not self.fca11_brake.gas_hold:
       # 0042-Z: the pedal law below consumes the (optionally) lagged ask; ALL THREE latch decisions (over-speed release
       # entry + hold, launch latch, soft re-entry) stay on the RAW plan ask so their meaning cannot change when the lag
       # is on (Opus defect 2: the over-speed pair had been left on the lagged ask, so above a real set speed ON
@@ -1482,7 +1302,7 @@ class GasInterceptorCarController:
                                   over_speed_release_held(active, accel_raw, CS.out.vEgo, CS.out.vCruise)))
       if self.overspeed_released:
         self.gas_launching = False
-      elif self.fca11_brake.cont_law and accel_raw < 0.:
+      elif self.fca11_brake.enabled and accel_raw < 0.:
         # 0037: the continuous negative branch. One straight line in the ASK domain from hold_cmd(v) at ask 0 to EXACTLY
         # 0 at ask = -coast(v), then 0 for every deeper ask: engine braking modulated, then the true coast, then the brake
         # law (which leaves 0 on the same curve). It replaces the deployed/delivery pair on this path - and with it the
@@ -1515,8 +1335,6 @@ class GasInterceptorCarController:
         # Positive asks - including exactly 0 - keep the RAW plan value, so that branch stays bit-identical to the
         # deployed law too. The target itself is computed in get_law_pedal (see the delivery/linear branch there).
         law = "pos"
-    elif self.fca11_brake.gas_hold or self.fca11_brake._cal_active:
-      self.gas_launching = False
     else:
       self.gas_launching = False
     # The DEPLOYED law, stepped from its own carried pedal in BOTH modes. With the switch OFF this IS the published
@@ -1529,22 +1347,22 @@ class GasInterceptorCarController:
       # BOTH evaluations, so the fitted one cannot clip the deployed one back to the shipped ceiling.
       self._gas_law = get_law_pedal(self._gas_law, False, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
                                     delivery_on, self.delivery_ask, hand_over, self.gas_launching,
-                                    small_falls=not self.gas_rise_lag, map_on=map_on,
-                                    cruise_map=cruise_on, engine_rpm=engine_rpm, style_w=style_w)
-      if self.hold_fit and not (map_on and CS.out.vEgo >= PEDAL_MAP_BLEND_HI_V):
+                                    small_falls=not self.gas_rise_lag,
+                                    style_w=style_w)
+      if self.hold_fit:
         # 0047: the fitted table only LOWERS the published pedal. Written as `fit if fit < deployed else deployed` so a
         # NaN (a broken table) falls back to the deployed value instead of NaN-ing onto the wire.
         fit = get_law_pedal(self.gas, True, law == "cont", accel, accel_raw, CS.out.vEgo, personality,
                             delivery_on, self.delivery_ask, hand_over, self.gas_launching,
-                            small_falls=not self.gas_rise_lag, map_on=map_on,
-                            cruise_map=cruise_on, engine_rpm=engine_rpm, style_w=style_w)
+                            small_falls=not self.gas_rise_lag,
+                            style_w=style_w)
         self.gas = fit if fit < self._gas_law else self._gas_law
       else:
         self.gas = self._gas_law
     if not active:
       self.overspeed_released = False
       # 17c delivery (opt-in): clear the pedal-path ask filter ONLY here - a disengage / new episode. It is
-      # deliberately NOT cleared when the command happens to be 0 (over-speed release, FCA11 brake, cal hold,
+      # deliberately NOT cleared when the command happens to be 0 (over-speed release, FCA11 brake,
       # cam-brake, deep-ask coast): those frames advance the filter above, and re-arming it there was the second hole
       # review C4 found (the coast -> live hand-back is exactly the transition that snaps the throttle).
       self.delivery_ask = 0.
@@ -1562,7 +1380,6 @@ class GasInterceptorCarController:
     if send_slot:
       can_sends.append(create_gas_interceptor_command(self.interceptor_packer, 0. if clear else self.gas, frame // 2,
                                                      self.interceptor_ids.command_msg))
-      self.fca11_brake.dt.note_pedal(frame, 0. if clear else self.gas)   # 0074 (F3): what our pedal frame carried
 
     # 0038-excl (lane F): a SUB-BITE brake frame is never offered alongside throttle. The pedal frame above is what the
     # panda judges first, so the value it will carry is already known here: if this slot commands gas and the brake

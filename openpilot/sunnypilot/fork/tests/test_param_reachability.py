@@ -73,18 +73,20 @@ class TestParamReachability(unittest.TestCase):
   def test_repo_tree_passes(self):
     rc, out = _run(REPO, _opendbc_root())
     self.assertEqual(0, rc, out)
-    self.assertIn("HyundaiFca11AffineGain", out)       # the key is now seen AND registered
-    self.assertNotIn("fca11Shadow", out)               # 0077: retired - no reader, no writer, no feed
+    self.assertIn("HyundaiFca11StandstillClamp", out)  # a car-layer switch is seen AND registered
+    for k in ("HyundaiFca11Shaping", "HyundaiFca11AffineGain", "HyundaiFca11DynamicBrakes", "fca11AffineGain", "fca11DynamicBrakes"):
+      self.assertNotIn(k, out)                         # 0090: retired - no reader, no writer, no feed
+    self.assertNotIn("fca11Shadow", out)               # 0077: the same
     self.assertNotIn("HyundaiFca11Shadow", out)
 
   def test_fork_keys_accepted_by_the_compiled_libparams(self):
     """DYNAMIC half: the real compiled registry (the libparams_c the Params wrapper loads) accepts every fork key the
-    production code uses. Before 0044 HyundaiFca11AffineGain raised UnknownKeyName here."""
+    production code uses. Before 0044 HyundaiFca11AffineGain (retired since, 0090) raised UnknownKeyName here."""
     os.environ.setdefault("PARAMS_ROOT", tempfile.mkdtemp(prefix="param-reachability-"))
     from openpilot.common.params import Params
     params = Params()
     keys = sorted({k for k, *_ in _collect(REPO, _opendbc_root()) if k.startswith(CPR.FORK_KEY_PREFIXES)})
-    self.assertIn("HyundaiFca11AffineGain", keys)
+    self.assertIn("HyundaiFca11StandstillClamp", keys)
     self.assertIn("HyundaiFca11Brake", keys)
     for k in keys:
       with self.subTest(key=k):
@@ -120,13 +122,15 @@ class TestParamReachability(unittest.TestCase):
       self.assertIn("FAIL env-ban", out)
       self.assertIn("FCA11_NEWFLAG", out)
 
-  def test_env_allowlist_is_operational_dirs_only(self):
+  def test_env_allowlist_is_empty(self):
+    """the log / calibration dirs left with their only readers (2026-12-29): reading one again is a finding"""
     with tempfile.TemporaryDirectory() as d:
       reader = 'import os\nD = os.environ.get("FCA11_LOG_DIR", "/data")\ndef on(CP_SP):\n  return bool(CP_SP.a)\n'
       t = _mini_tree(Path(d), ["HyundaiFca11X"], _IFACE_OK, reader)
       rc, out = _run(t, t)
-      self.assertEqual(0, rc, out)
-    self.assertEqual({"FCA11_LOG_DIR", "FCA11_CAL_DIR", "FCA11_VALIDITY_CSV"}, set(CPR.ENV_ALLOWLIST))
+      self.assertEqual(1, rc, out)
+      self.assertIn("FAIL env-ban", out)
+    self.assertEqual({}, CPR.ENV_ALLOWLIST)
 
   def test_clean_mini_tree_passes(self):
     with tempfile.TemporaryDirectory() as d:

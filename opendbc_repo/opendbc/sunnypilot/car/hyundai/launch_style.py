@@ -6,7 +6,7 @@ Today's pedal launch ceiling (gas_interceptor LOW_SPEED_MAX_GAS_V, standard 0.12
 counts below the owner's own pedal at every speed 0-5 m/s (F-LAUNCH-STYLE-2026-12-21.md §2), so even a perfect ask cannot
 reproduce his launch. Inside the latch the STANDARD-tier ceiling becomes max(shipped, his pedal envelope):
     interp(v, [0, 0.5, 1.5, 3, 6, 8], [0.15, 0.20, 0.22, 0.23, 0.23, shipped(8 m/s)])
-never above MAX_INTERCEPTOR_GAS (0.35; the panda's raw ceiling is unchanged). 0059's LAUNCH_CEILING_OPEN_ENABLED stays False.
+never above MAX_INTERCEPTOR_GAS (0.35; the panda's raw ceiling is unchanged). (0059's own opening: retired, 0078.)
 
 Latch ownership (planner and car layer are separate processes)
 -------------------------------------------------------------

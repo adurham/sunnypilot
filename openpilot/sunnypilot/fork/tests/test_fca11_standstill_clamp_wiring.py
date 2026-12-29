@@ -55,8 +55,7 @@ def _cp_sp(clamp_value):
   CarInterface = interfaces[car]
   CP = CarInterface.get_params(car, fp, [], alpha_long=False, is_release=False, docs=False)
   CP_SP = CarInterface.get_params_sp(CP, car, fp, [], alpha_long=False, is_release_sp=False, docs=False)
-  feed = initialize_params(FakeParams({"HyundaiLongitudinalMode": "2", "HyundaiFca11Shaping": "1", "HyundaiLongitudinalTuning": "0",
-                                       "HyundaiFca11DynamicBrakes": "1", KEY: clamp_value}))
+  feed = initialize_params(FakeParams({"HyundaiLongitudinalMode": "2", "HyundaiLongitudinalTuning": "0", KEY: clamp_value}))
   setup_interfaces(CarInterface, CP, CP_SP, feed)
   return CP_SP
 
@@ -102,7 +101,7 @@ class TestPanel(unittest.TestCase):
     self.assertIn(f'param="{KEY}"', src)
     m = re.search(r"self\.items = \[(.*?)\]", src, re.S)
     self.assertIn("self.fca11_standstill_clamp_toggle", m.group(1) if m else "")
-    self.assertIn("(self.fca11_standstill_clamp_toggle, self._clamp_desc)", src)   # same enable rule as its siblings
+    self.assertIn("self.fca11_standstill_clamp_toggle.action_item.set_enabled(path_toggle_state(brake, offroad).enabled)", src)
 
 
 if __name__ == "__main__":

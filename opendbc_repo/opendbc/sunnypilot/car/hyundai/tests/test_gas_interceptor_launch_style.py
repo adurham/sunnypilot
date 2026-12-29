@@ -26,7 +26,6 @@ def test_constants_are_pinned():
   assert lsc.CAR_TIMEOUT_S == 5.0 and lsc.CAR_BLEND_S == 1.0 and lsc.CAR_V_END == 8.0 and lsc.CAR_SLIP_MPS == 1.5
   assert lsc.CAR_FLAG_HARD_S == 3.9                      # review S1: younger flag drops are planner aborts (HARD)
   assert {"flag_abort", "esp"} <= lsc._HARD and "flag_off" not in lsc._HARD
-  assert gi.LAUNCH_CEILING_OPEN_ENABLED is False         # 0059 stays shipped-off
   assert gi.LAUNCH_STYLE_SHIPPED_AT_V_END == gi._personality_ceiling(8.0, STD)
 
 
@@ -71,7 +70,6 @@ def test_pedal_law_weight_zero_is_shipped_bit_for_bit():
     for hf in (False, True):
       assert gi.get_pedal_command(a, v, STD, hf) == gi.get_pedal_command(a, v, STD, hf, 0.)
       assert gi.get_delivery_pedal_command(a, v, STD, hf) == gi.get_delivery_pedal_command(a, v, STD, hf, 0.)
-      assert gi.get_pedal_map_command(a, v, STD, hf) == gi.get_pedal_map_command(a, v, STD, hf, 0.)
 
 
 # --- the car latch (pure) ---------------------------------------------------------------------------------------------------------

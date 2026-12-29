@@ -42,8 +42,8 @@ MAX_DEC = fl.HYUNDAI_FCA11_LONG_MAX_DEC
 SH_STEP = 2
 
 
-def _cp_sp(sh=None, clamp=None, aff=True, dyn=True, brake=True):
-  kw = dict(fca11Brake=brake, enableGasInterceptor=True, fca11AffineGain=aff, fca11DynamicBrakes=dyn)
+def _cp_sp(sh=None, clamp=None, brake=True):
+  kw = dict(fca11Brake=brake, enableGasInterceptor=True)
   if sh is not None:
     kw["fca11StrongHold"] = sh
   if clamp is not None:
@@ -51,8 +51,8 @@ def _cp_sp(sh=None, clamp=None, aff=True, dyn=True, brake=True):
   return structs.CarParamsSP(**kw)
 
 
-def _brake(sh=None, clamp=None, aff=True, dyn=True, cls=fl.Fca11LongBrake):
-  return cls(structs.CarParams(), _cp_sp(sh, clamp, aff, dyn))
+def _brake(sh=None, clamp=None, cls=fl.Fca11LongBrake):
+  return cls(structs.CarParams(), _cp_sp(sh, clamp))
 
 
 def _cc(accel, long_active=True):
@@ -76,7 +76,7 @@ class _Drive:
            cam_ok=True, ack=True, esc_ss=None):
     cs = _CS(v_ego=v, cam=_cam() if cam_ok else None, a_ego=a_ego, gear=gear, brake=brake, gas=gas)
     cs.out.standstill = standstill
-    cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = cs.fca11_lead_one = None
+    cs.fca11_lead_drel_m = cs.fca11_lead_vrel_mps = None
     cs.fca11_esc_ack = ack
     cs.fca11_esc_standstill = standstill if esc_ss is None else esc_ss
     self.inputs[self.f] = dict(accel=accel, v=v, standstill=standstill, gas=gas, brake=brake, gear=gear,
@@ -129,13 +129,11 @@ class TestWiring(unittest.TestCase):
     for raw, want in ((None, 0), (0, 0), (1, 1), (2, 2), (3, 0), (-1, 0), ("1", 0), (True, 0), (False, 0), (1.0, 0)):
       self.assertEqual(fl.fca11_strong_hold_mode(raw), want, raw)
 
-  def test_default_is_off_and_needs_the_continuous_law(self):
+  def test_default_is_off_and_needs_fca11_braking(self):
     self.assertEqual(_brake().sh_mode, 0)                    # field absent -> OFF
     self.assertEqual(_brake(sh=0).sh_mode, 0)
     self.assertEqual(_brake(sh=1).sh_mode, 1)
     self.assertEqual(_brake(sh=2).sh_mode, 2)
-    self.assertEqual(_brake(sh=1, aff=False).sh_mode, 0)    # no shaping -> feel/old law -> inert
-    self.assertEqual(_brake(sh=1, dyn=False).sh_mode, 0)    # no DynamicBrakes -> no continuous law -> inert
     cp = _cp_sp(sh=1, brake=False)
     self.assertEqual(fl.Fca11LongBrake(structs.CarParams(), cp).sh_mode, 0)   # FCA11 braking off -> inert
 
@@ -166,8 +164,7 @@ class TestWiring(unittest.TestCase):
     def written(extra):
       CP = CarInterface.get_params(car, fp, [], alpha_long=False, is_release=False, docs=False)
       CP_SP = CarInterface.get_params_sp(CP, car, fp, [], alpha_long=False, is_release_sp=False, docs=False)
-      setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11AffineGain": True},
-                                                 {"HyundaiFca11DynamicBrakes": True}] + extra)
+      setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}] + extra)
       return CP_SP.fca11StrongHold
 
     on = {"HyundaiFca11Brake": True}
@@ -549,7 +546,6 @@ class TestRealGasPath(unittest.TestCase):
     CP = CarInterface.get_params(car, fp, [], alpha_long=False, is_release=False, docs=False)
     CP_SP = CarInterface.get_params_sp(CP, car, fp, [], alpha_long=False, is_release_sp=False, docs=False)
     setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": True},
-                                               {"HyundaiFca11AffineGain": True}, {"HyundaiFca11DynamicBrakes": True},
                                                {"HyundaiFca11StandstillClamp": True}, {"HyundaiFca11StrongHold": sh}])
     return CarInterface(CP, CP_SP)
 
@@ -585,45 +581,6 @@ class TestRealGasPath(unittest.TestCase):
     self.assertTrue(held)
     self.assertEqual({_gas_word(d) for d in held}, {0})
     self.assertGreater(max(_gas_word(d) for f, d in out[1][0] if f >= 620), 0)   # the decoder does read the launch
-
-
-class TestLog(unittest.TestCase):
-  """the k="sh" trace: every sent frame above the law carries what the next drive needs to measure the ESC; OFF opens
-  no file at all."""
-
-  def _run(self, sh):
-    import json
-    import os
-    import tempfile
-    from unittest import mock
-    d = tempfile.mkdtemp(prefix="sh-log-")
-    with mock.patch.dict(os.environ, {"FCA11_LOG_DIR": d}):
-      drv = _Drive(sh=sh, clamp=True)
-      _stop_hold_launch(drv)
-    if drv.b._sh_log_w:
-      drv.b._sh_log_w.flush()                                 # the logger buffers in memory between flushes
-    path = os.path.join(d, "fca11-shadow.jsonl")
-    recs = [json.loads(line) for line in open(path)] if os.path.exists(path) else None
-    return drv, recs
-
-  def test_off_writes_nothing(self):
-    _, recs = self._run(0)
-    self.assertIsNone(recs)
-
-  def test_on_records_every_raised_frame(self):
-    drv, recs = self._run(1)
-    sh = [r for r in recs if r.get("k") == "sh"]
-    self.assertEqual(len(sh), drv.b.sh_frames)
-    self.assertGreater(len(sh), 100)
-    for r in sh:
-      for key in ("lvl", "law", "ack", "esc_standstill", "a_basis", "clutch_tq_nm", "wheel_max_kph", "whl", "v_ego",
-                  "a_ego", "ask", "standstill", "frame", "t_wall", "mode"):
-        self.assertIn(key, r)
-      self.assertGreater(r["lvl"], r["law"])
-      self.assertEqual(len(r["whl"]), 4)
-    self.assertEqual({r["lvl"] for r in sh}, {32, 34, 36, 38, 40})   # rev 2: the +2 climb, then 40
-    ends = [r for r in recs if r.get("k") == "sh_end"]
-    self.assertEqual([r["reason"] for r in ends], ["handback"])
 
 
 # ---------------------------------------------------------------------------------------------------------------------

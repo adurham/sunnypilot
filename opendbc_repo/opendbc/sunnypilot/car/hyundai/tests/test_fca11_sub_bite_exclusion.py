@@ -34,19 +34,15 @@ DT_US = 10_000          # 100 Hz controller frame
 GHOST = (30.0, -25.0)   # a vision ghost: 30 m ahead, closing at 25 m/s
 
 
-def _ci(cont: bool = True, fca11: bool = True):
-  """The car layer this car runs: gas interceptor + FCA11 long + affine gain + dynamic brakes."""
-  fl.FCA11_CONT_ENABLED = cont          # module constant, read once at construction (this is the ON/OFF switch)
+def _ci():
+  """The car layer this car runs: gas interceptor + FCA11 long."""
   fingerprint = {i: {} for i in range(8)}
   fingerprint[0] = {**BASE_FINGERPRINT, **STD}
   CarInterface = interfaces[CAR_UNDER_TEST]
   CP = CarInterface.get_params(CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release=False, docs=False)
   CP_SP = CarInterface.get_params_sp(CP, CAR_UNDER_TEST, fingerprint, [], alpha_long=False, is_release_sp=False,
                                      docs=False)
-  setup_interfaces(CarInterface, CP, CP_SP, [
-    {"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": fca11},
-    {"HyundaiFca11AffineGain": True}, {"HyundaiFca11DynamicBrakes": True},
-  ])
+  setup_interfaces(CarInterface, CP, CP_SP, [{"HyundaiGasInterceptor": True}, {"HyundaiFca11Brake": True}])
   return CarInterface(CP, CP_SP)
 
 
@@ -60,8 +56,8 @@ def _cc(accel):
 class _Replay:
   """The host at 100 Hz into the real panda TX hook, frame by frame, in the order the host appends the frames."""
 
-  def __init__(self, cont: bool = True, v: float = 20.0):
-    self.ci = _ci(cont)
+  def __init__(self, v: float = 20.0):
+    self.ci = _ci()
     import opendbc.safety.tests.test_hyundai as th
     self.tc = th.TestHyundaiFca11LongSafety_0("test_needs_controls_and_heartbeat")
     self.tc.setUp()
@@ -84,7 +80,6 @@ class _Replay:
     plan = [None] * frames_before + list(lead_frames) + [None] * 40
     for f, lead in enumerate(plan):
       self.cs.fca11_lead_drel_m, self.cs.fca11_lead_vrel_mps = lead if lead is not None else (None, None)
-      self.cs.fca11_lead_one = object() if lead is not None else None
       self.cs.fca11_now_nanos = f * DT_US * 1000
       self.cs.interceptor_state = 0
       sends = self.ci.CC.create_gas_command(_cc(ask), self.cs, f, 0)
@@ -116,10 +111,7 @@ def _actuating(rows, lo=1, hi=3):
 
 
 class TestSubBiteNeverRidesWithThrottle(unittest.TestCase):
-  """The law's side: below the bite the frame is withheld; at/above the bite nothing changed; OFF is inert."""
-
-  def tearDown(self):
-    fl.FCA11_CONT_ENABLED = True
+  """The law's side: below the bite the frame is withheld; at/above the bite nothing changed."""
 
   def test_sub_bite_frame_is_withheld_while_the_pedal_commands_gas(self):
     for mf in (1, 2, 3, 5):
@@ -156,17 +148,9 @@ class TestSubBiteNeverRidesWithThrottle(unittest.TestCase):
     self.assertTrue(bite, "the 500 ms phantom never reached the measured bite")
     self.assertTrue(all(r["gas"] == 0. for r in bite), "a >= 4 LSB frame did not force the throttle to exactly 0")
 
-  def test_off_path_never_withholds_a_frame(self):
-    rows = _Replay(cont=False).run(-0.20, [GHOST] * 25)
-    self.assertEqual(0, rows[-1]["muted"], "the OFF path withheld a frame")
-    self.assertTrue(all(r["lvl"] == 0 or r["gas"] == 0. for r in rows))
-
 
 class TestNoPedalFrameIsRefused(unittest.TestCase):
   """The panda's side, through the real TX hook: the refused-frame storm is gone and the pedal never dips."""
-
-  def tearDown(self):
-    fl.FCA11_CONT_ENABLED = True
 
   def test_phantom_refuses_no_pedal_frame(self):
     for mf in (1, 2, 3, 5, 10):
