@@ -23,7 +23,6 @@ from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_contro
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller import SmartCruiseControlVision
 
 VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
-MapState = custom.LongitudinalPlanSP.SmartCruiseControl.MapState
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 RoadType = custom.LiveMapDataSP.RoadType
 N = len(ModelConstants.T_IDXS)
@@ -99,7 +98,7 @@ class TestUpstreamHooks(OpenpilotTestCase):
     planner = LongitudinalPlanner(CP, CP_SP)
     self.assertIsInstance(planner.scc, fscc.ForkSmartCruiseControl)
     self.assertIsInstance(planner.scc.vision, fscc.ForkSCCVision)
-    self.assertIsInstance(planner.scc.map, fscc.ForkSCCMap)
+    self.assertIsInstance(planner.scc.map, SmartCruiseControlMap)
     self.assertFalse(planner.scc.throttle_only)  # Honda: has brakes, guard inert
 
 
@@ -307,137 +306,6 @@ class TestVisionMergeExclusion(OpenpilotTestCase):
     self.assertIn('merging', inspect.signature(fscc.ForkSmartCruiseControl.update).parameters)
 
 
-class TestMap(OpenpilotTestCase):
-  def setup_method(self):
-    self.params = Params()
-    # the controller reads MapTargetVelocities from the SHM store on Linux (map_controller.py:77); mapd writes it
-    # there. Upstream's own test uses this same handle (test_map_controller.py:27) - writing the disk store is why
-    # these 8 used to fail on Linux only (the Darwin branch collapses the two handles).
-    self.mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else self.params
-    self.params.put_bool("SmartCruiseControlMap", True, block=True)
-
-  def _run(self, cls, n, v=20.7, live_map=None, v_cruise=30., sm=None):
-    c = cls()
-    if live_map is not None:
-      c.live_map = live_map
-    sm = gps_sm(live_map=live_map) if sm is None else sm
-    states = []
-    for _ in range(n):
-      c.update(sm, True, False, v, 0., v_cruise)
-      states.append((c.state, c.output_v_target))
-    return c, states
-
-  def test_positive_control_near_matched_path_turns(self):
-    put_path(self.mem_params, 3., RAMP_PATH)
-    c, st = self._run(fscc.ForkSCCMap, 5, live_map=matched_map())
-    self.assertEqual(c.state, MapState.turning)
-    self.assertAlmostEqual(st[-1][1], 14.93, places=2)
-    self.assertLess(c.nearest_dist, 5.)
-
-  def test_far_path_ignored(self):
-    put_path(self.mem_params, 60., RAMP_PATH)
-    _, st_up = self._run(SmartCruiseControlMap, 5)  # upstream: binds on a path 60 m away (min_dist never checked)
-    self.assertEqual(st_up[-1][0], MapState.turning)
-    c, st = self._run(fscc.ForkSCCMap, 5, live_map=matched_map())
-    self.assertTrue(all(s == MapState.enabled for s, _ in st[1:]))
-    self.assertEqual(c.reject_reason, "far")
-    self.assertGreater(c.nearest_dist, fscc.MAP_MAX_NEAREST_DIST)
-
-  def test_gate_boundary(self):
-    for off, turning in ((20., True), (30., False)):
-      put_path(self.mem_params, off, RAMP_PATH)
-      c, _ = self._run(fscc.ForkSCCMap, 5, live_map=matched_map())
-      self.assertEqual(c.state == MapState.turning, turning, off)
-
-  def test_unmatched_ignored(self):
-    # 12f 682.5-705.5: roadType unknown, no name, no valid speed limit
-    put_path(self.mem_params, 3., RAMP_PATH)
-    unmatched = messaging.new_message('liveMapDataSP').liveMapDataSP
-    c, st = self._run(fscc.ForkSCCMap, 5, live_map=unmatched)
-    self.assertTrue(all(s == MapState.enabled for s, _ in st[1:]))
-    self.assertEqual(c.reject_reason, "unmatched")
-    # any one of a name / road type / speed limit counts as matched
-    for setup in (lambda m: setattr(m, 'roadName', 'E 181st Ave'), lambda m: setattr(m, 'roadType', RoadType.urban),
-                  lambda m: setattr(m, 'speedLimitValid', True)):
-      m = messaging.new_message('liveMapDataSP').liveMapDataSP
-      setup(m)
-      self.assertFalse(fscc.map_unmatched(m))
-
-  def test_active_rejection_needs_hold(self):
-    # mid-curve, a 1-sample match/GPS blip must not snap the target back to cruise; 1 s of rejection does
-    put_path(self.mem_params, 3., RAMP_PATH)
-    c, _ = self._run(fscc.ForkSCCMap, 5, live_map=matched_map())
-    self.assertEqual(c.state, MapState.turning)
-    unmatched = messaging.new_message('liveMapDataSP').liveMapDataSP
-    hold = int(round(fscc.MAP_REJECT_HOLD_S / DT_MDL))
-    for i in range(hold + 1):
-      c.live_map = unmatched
-      c.update(gps_sm(live_map=unmatched), True, False, 20.7, 0., 30.)
-      if i < hold - 1:
-        self.assertEqual(c.state, MapState.turning, i)
-    self.assertEqual(c.state, MapState.enabled)
-    self.assertEqual(c.output_v_target, V_CRUISE_UNSET)
-    # a blip shorter than the hold is ignored
-    c2, _ = self._run(fscc.ForkSCCMap, 5, live_map=matched_map())
-    for live in [unmatched] * 3 + [matched_map()] * 30:
-      c2.live_map = live
-      c2.update(gps_sm(live_map=live), True, False, 20.7, 0., 30.)
-      self.assertEqual(c2.state, MapState.turning)
-
-  def test_diagnostics_logged(self):
-    put_path(self.mem_params, 60., RAMP_PATH)
-    with mock.patch.object(fscc.cloudlog, "event") as ev:
-      self._run(fscc.ForkSCCMap, int(3. / DT_MDL), live_map=matched_map())
-    diags = [c.kwargs for c in ev.call_args_list if c.args and c.args[0] == "scc_map_diag"]
-    self.assertGreaterEqual(len(diags), 3)  # >= 1 Hz while engaged
-    self.assertLessEqual(len(diags), 3 + 5)  # rate-capped
-    d = diags[-1]
-    for k in ("points", "nearest_m", "nearest_idx", "target_lat", "target_lon", "reject", "road_type", "road_name", "state"):
-      self.assertIn(k, d)
-    self.assertEqual(d["points"], len(RAMP_PATH))
-    self.assertEqual(d["reject"], "far")
-    self.assertAlmostEqual(d["nearest_m"], 60., delta=1.)
-    # not engaged -> no diagnostics
-    with mock.patch.object(fscc.cloudlog, "event") as ev:
-      c = fscc.ForkSCCMap()
-      for _ in range(50):
-        c.update(gps_sm(), False, False, 20., 0., 30.)
-    self.assertFalse([x for x in ev.call_args_list if x.args and x.args[0] == "scc_map_diag"])
-
-
-  def test_map_path_logged_when_it_changes(self):
-    """Route data: MapTargetVelocities is only in /dev/shm params; scc_map_path puts it in the rlog (engaged or not),
-    only when its content changes, rate-capped."""
-    put_path(self.mem_params, 0., RAMP_PATH)
-    with mock.patch.object(fscc.cloudlog, "event") as ev:
-      c = fscc.ForkSCCMap()
-      for _ in range(int(5. / DT_MDL)):
-        c.update(gps_sm(), False, False, 20., 0., 30.)
-    paths = [x.kwargs for x in ev.call_args_list if x.args and x.args[0] == "scc_map_path"]
-    self.assertEqual(len(paths), 1)  # unchanged path -> logged once
-    self.assertEqual(paths[0]["n"], len(RAMP_PATH))
-    self.assertEqual(len(paths[0]["points"]), len(RAMP_PATH))
-    self.assertEqual([p[2] for p in paths[0]["points"]], [v for _, v in RAMP_PATH])
-    # a new path is logged again, but not faster than MAP_PATH_MIN_GAP_S
-    with mock.patch.object(fscc.cloudlog, "event") as ev:
-      for i in range(int(4. / DT_MDL)):
-        put_path(self.mem_params, float(i % 7), RAMP_PATH)  # content changes every cycle
-        c.update(gps_sm(), False, False, 20., 0., 30.)
-    paths = [x for x in ev.call_args_list if x.args and x.args[0] == "scc_map_path"]
-    self.assertGreaterEqual(len(paths), 1)
-    self.assertLessEqual(len(paths), int(4. / fscc.MAP_PATH_MIN_GAP_S) + 1)
-
-  def test_map_path_capped(self):
-    big = [{"latitude": LAT0 + i * 1e-5, "longitude": LON0, "velocity": 20.} for i in range(fscc.MAP_PATH_MAX_POINTS + 50)]
-    self.mem_params.put("MapTargetVelocities", json.dumps(big), block=True)
-    with mock.patch.object(fscc.cloudlog, "event") as ev:
-      c = fscc.ForkSCCMap()
-      c.update(gps_sm(), False, False, 20., 0., 30.)
-    p = [x.kwargs for x in ev.call_args_list if x.args and x.args[0] == "scc_map_path"][0]
-    self.assertEqual(p["n"], len(big))
-    self.assertTrue(p["truncated"])
-    self.assertEqual(len(p["points"]), fscc.MAP_PATH_MAX_POINTS)
-
 class TestGuardUnit(OpenpilotTestCase):
   def _feed(self, g, n, **kw):
     a = {"long_enabled": True, "v_ego": 20.7, "a_prev": -1.2, "raw_v_targets": (V_CRUISE_UNSET, 14.93),
@@ -579,11 +447,4 @@ class TestEndToEndPlanner(OpenpilotTestCase):
     self.assertFalse(any(o[3] for o in out))
     self.assertLess(max(a for a, *_ in out[int(3. / DT_MDL):]), -0.3)
 
-  def test_unmatched_ramp_never_binds(self):
-    # 12f @698 as logged: mapd unmatched -> SCC-M ignored outright, no coast at all, guard not needed
-    put_path(self.mem_params, 3., RAMP_PATH)
-    out = self._drive(True, messaging.new_message('liveMapDataSP').liveMapDataSP, seconds=4.)
-    self.assertTrue(all(src != 'sccMap' for _, src, _, _ in out))
-    self.assertFalse(any(o[3] for o in out))
-    base = self._baseline(4.)
-    self.assertEqual([round(a, 6) for a, *_ in out], [round(a, 6) for a, *_ in base])  # identical to no SCC path
+
