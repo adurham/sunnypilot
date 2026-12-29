@@ -180,6 +180,7 @@ FCA11_REFUSED_STREAK_CUT = 3
 FCA11_CUT_SOURCE_NONE = 0      # not unavailable
 FCA11_CUT_SOURCE_PEDAL = 1     # the pedal-fault latch (_pedal_cut): pedal STATE not in {0,4,5}
 FCA11_CUT_SOURCE_REFUSED = 2   # the echo-confirmed refusal wall (_refused_cut)
+FCA11_CUT_SOURCE_DIVERGED = 4  # 0083: the 0053 divergence latch (_div_latched): no 0x38D of ours until the next ignition
 
 # *** L5 C (2026-12-12): the LATCH REASON (observability only) ***
 # fca11CutSource says which SOURCE holds the latch now; this says which BRANCH raised it and with what frame data, so a
@@ -187,13 +188,15 @@ FCA11_CUT_SOURCE_REFUSED = 2   # the echo-confirmed refusal wall (_refused_cut)
 # Published as CarStateSP.fca11LatchReason / fca11LatchDetail, written at the raise / clear EDGES only (it keeps its
 # value in between, so the qlog's 0.1 Hz sampling still sees it), and logged once per edge (carlog -> cloudlog). It
 # gates no send and changes no byte on the wire. The braking alerts that are NOT this latch (brakeNow: ESC
-# non-response; fca11Divergence: a Python <-> panda disagreement) keep their own flags and never set a reason here.
+# non-response; fca11Divergence: a Python <-> panda disagreement) keep their own flags and never set a reason here
+# (0083: except the disagreement that latches for the ignition, which IS this latch now: reason 6).
 FCA11_LATCH_REASON_NONE = 0
 FCA11_LATCH_REASON_PEDAL = 1           # pedal STATE fault, the deployed any-frame rule. detail = STATE << 8 | fault frames
 FCA11_LATCH_REASON_PEDAL_GUARDED = 2   # pedal STATE fault through a 0045 guard. detail = STATE << 8 | trailing run
 FCA11_LATCH_REASON_REFUSED = 3         # echo-confirmed refusal wall. detail = consecutive refused actuating echoes
 FCA11_LATCH_REASON_PROBATION = 4       # 0053 probation: cumulative refusals after a resume. detail = refused count
 FCA11_LATCH_REASON_RESTORED = 5        # re-raised in a card restarted inside the session. detail = the stored cut source
+FCA11_LATCH_REASON_DIVERGED = 6        # 0083: the 0053 divergence guard latched. detail = its events this ignition
 FCA11_LATCH_REASON_CAMERA = 0x20       # OR-ed in on the clear: the wall was the panda's camera hand-back (divergence)
 FCA11_LATCH_REASON_HEALED = 0x40       # OR-ed in on the clear: an accepted actuating echo proved the panda clear
 FCA11_LATCH_REASON_REQUALIFIED = 0x80  # OR-ed in on the clear: the L5 panda re-arm was acknowledged
@@ -2360,6 +2363,15 @@ class Fca11LongBrake:
     return bool(self._actuating)
 
   @property
+  def no_brakes(self) -> bool:
+    """0083 (2026-12-29, review H1): True while a LATCH holds back every brake frame of ours, whatever the planner asks:
+    fca11_unavailable (until the next ignition) or the driver cut (until the next engage). The pedal must then be at 0
+    (create_gas_command). The driver cut used to be missing there: engaged in S/M, or after the lever had left D for as
+    little as 20 ms, openpilot kept the throttle and sent 0 brake frames behind a closing lead, with no alert.
+    The vetoes that end by themselves (driver's gas, camera braking, a stale frame) are not latches and not in here."""
+    return bool(self.fca11_unavailable or self.blocked_until_resume)
+
+  @property
   def brake_level(self) -> int:
     """The level of the 0x38D that is on the wire for the state `braking` describes: the last level actually SENT
     (0 once the episode has closed - the release path zeroes the reference with the passive close frame). Read by the
@@ -2865,6 +2877,11 @@ class Fca11LongBrake:
     self.wall_bursts.clear()
     return out
 
+  def _cut_source(self) -> int:
+    """The FCA11_CUT_SOURCE_* bits that hold fca11_unavailable right now (0 = none)."""
+    return ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) | (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0) |
+            (FCA11_CUT_SOURCE_DIVERGED if self._div_latched else 0))
+
   def restore_session_latch(self, cut_source: int = FCA11_CUT_SOURCE_PEDAL) -> bool:
     """L5 A (2026-12-12): re-raise the latch in a NEW controller instance of the SAME onroad session - card restarted
     while the panda's hyundai_fca11_long_cut (cleared only by hyundai_init, i.e. the next onroad session) may still be
@@ -2875,15 +2892,16 @@ class Fca11LongBrake:
     ever ADDS a latch; a feature-off instance ignores it. Returns True when the latch was raised."""
     if not self.enabled:
       return False
-    src = int(cut_source) & (FCA11_CUT_SOURCE_PEDAL | FCA11_CUT_SOURCE_REFUSED)
+    src = int(cut_source) & (FCA11_CUT_SOURCE_PEDAL | FCA11_CUT_SOURCE_REFUSED | FCA11_CUT_SOURCE_DIVERGED)
     if src & FCA11_CUT_SOURCE_REFUSED:
       self._refused_cut = True
       self._wall_sticky = True           # L5 X5: it had surfaced in the earlier card: sticky here too
+    if src & FCA11_CUT_SOURCE_DIVERGED:
+      self._div_latched = True           # 0083: and, like the original, nothing clears it before the next ignition
     if src & FCA11_CUT_SOURCE_PEDAL or not src:
       self._pedal_cut = True
     self.fca11_unavailable = True
-    self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
-                             (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
+    self.fca11_cut_source = self._cut_source()
     # L5 C: the reason says it was restored (not raised by a frame of this instance); no second edge on the first update
     self.fca11_latch_reason = FCA11_LATCH_REASON_RESTORED
     self.fca11_latch_detail = int(cut_source) & 0xFFFF
@@ -2904,6 +2922,8 @@ class Fca11LongBrake:
         else:
           reason, n = FCA11_LATCH_REASON_PEDAL, int(getattr(CS, "interceptor_fault_frames", 0) or 0) or 1
         detail = ((state & 0xF) << 8) | min(max(n, 0), 0xFF)
+      elif self._div_latched:
+        reason, detail = FCA11_LATCH_REASON_DIVERGED, min(int(self._div_events), 0xFFFF)
       elif self._probation_cut:
         reason, detail = FCA11_LATCH_REASON_PROBATION, min(int(self._probation_refused), 0xFFFF)
       else:
@@ -4913,19 +4933,19 @@ class Fca11LongBrake:
     self._gas_prev = gas_now
     self.dt.step(CS, frame, CC.actuators.accel, self)   # 0074 (F3 v2): the driver's light throttle, for fca11_ok
     # 0042: surface the fail-closed loss. _pedal_cut (pedal fault) is the hyundai_fca11_long_cut latch source and
-    # _refused_cut (B) is the echo-confirmed refusal wall. 0053: these two - and ONLY these two - own the PERMANENT
-    # "unavailable until restart" alert; the camera owns the transient camera_braking_alert instead.
+    # _refused_cut (B) is the echo-confirmed refusal wall. 0053: the camera's own braking is NOT one: it owns the
+    # transient camera_braking_alert instead. 0083 (2026-12-29, review H1): the divergence LATCH is one. It withholds
+    # every 0x38D until the next ignition just like the other two, but openpilot stayed engaged on it with the throttle
+    # live and a banner that said "paused". _driver_cut stays out: a RES press clears it, and every brake press sets it
+    # (selfdrived handles its two causes itself: pedalPressed, and the lever in car_specific.py). See no_brakes.
     if self._wall_sticky:
       self._refused_cut = True   # L5 X5: no heal path (echo, divergence, probation close) clears a wall that has surfaced
-    self.fca11_unavailable = bool(self.enabled and (self._pedal_cut or self._refused_cut))
-    # 0044: the SOURCE bitfield, at the same write site so the two can never disagree. 1 = pedal-fault latch,
-    # 2 = echo-confirmed refusal wall, 3 = both (0 = not unavailable). Published as CarStateSP.fca11CutSource so the
-    # NEXT occurrence is answerable from a qlog alone - route 1a0 needed the rlog + a safety replay to tell these
-    # apart, because both surface through the same boolean. Observability only: no send reads it.
-    self.fca11_cut_source = FCA11_CUT_SOURCE_NONE
-    if self.fca11_unavailable:
-      self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
-                               (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
+    self.fca11_unavailable = bool(self.enabled and (self._pedal_cut or self._refused_cut or self._div_latched))
+    # 0044: the SOURCE bitfield, at the same write site so the two can never disagree: 1 = pedal-fault latch,
+    # 2 = echo-confirmed refusal wall, 4 = divergence latch, OR-ed (0 = not unavailable). Published as
+    # CarStateSP.fca11CutSource so the NEXT occurrence is answerable from a qlog alone - route 1a0 needed the rlog + a
+    # safety replay to tell these apart, because all surface through the same boolean. Observability only: no send reads it.
+    self.fca11_cut_source = self._cut_source() if self.fca11_unavailable else FCA11_CUT_SOURCE_NONE
     self._latch_edges(CC, CS, frame)   # L5 C: the latch reason (log-only)
     # L5 X5: a wall that surfaces is sticky from this frame (the takeover fires on it); its burst is logged once
     if self.fca11_unavailable and self._refused_cut and not self._wall_sticky:

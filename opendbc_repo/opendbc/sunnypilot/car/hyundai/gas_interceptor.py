@@ -1463,7 +1463,8 @@ class GasInterceptorCarController:
     # (car_specific.py) has dropped longitudinal - not only through the engagement state machine. The panda's own cut
     # never refuses GAS_COMMAND (compiled-libsafety probe: 20/20 non-zero GAS_COMMAND accepted while latched), so this
     # is the only throttle gate. The zero stream keeps flowing (fault-clear path).
-    fca11_latched = bool(self.fca11_brake.fca11_unavailable)
+    # 0083 (2026-12-29, review H1): the same for the driver cut, i.e. the lever is or was out of D (no_brakes).
+    fca11_latched = bool(self.fca11_brake.no_brakes)
     if self.fca11_brake.cam_brake or coast_zero or fca11_latched:
       self.gas_launching = False
     elif active and not self.fca11_brake.gas_hold and not self.fca11_brake._cal_active:

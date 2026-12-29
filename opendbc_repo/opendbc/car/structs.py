@@ -237,8 +237,9 @@ class CarStateSP:
   # fails silently while openpilot keeps planning stops it cannot execute). Coupled with custom.capnp CarStateSP.
   fca11Unavailable: bool = auto_field()
   # 0044: WHY it is unavailable, so a qlog alone answers it: bitfield 1 = pedal-fault latch (_pedal_cut),
-  # 2 = echo-confirmed refusal wall (_refused_cut), 3 = both; 0 = not unavailable. Written at the SAME site as
-  # fca11Unavailable (fca11_long.update). Observability ONLY — it gates no send and changes no byte on the wire.
+  # 2 = echo-confirmed refusal wall (_refused_cut), 4 = divergence latch (0083, _div_latched); 0 = not unavailable.
+  # Written at the SAME site as fca11Unavailable (fca11_long.update). Observability ONLY — it gates no send and changes
+  # no byte on the wire.
   # Coupled with custom.capnp CarStateSP.fca11CutSource (@22).
   fca11CutSource: int = auto_field()
   # L5 C: WHICH branch raised fca11Unavailable and the frame data behind it (fca11_long FCA11_LATCH_REASON_*), written

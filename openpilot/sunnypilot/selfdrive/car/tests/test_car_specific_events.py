@@ -109,6 +109,13 @@ class TestFca11CameraHandbackEvents:
     assert ev.has(EventNameSP.fca11Divergence)
     assert not ev.has(EventNameSP.fca11CameraBraking)
 
+  def test_a_latched_divergence_shows_the_remedy_not_paused(self):
+    # 2026-12-29 (review H1): the car layer reports the third disagreement as fca11Unavailable too (opendbc 0083). Both
+    # banners have the same priority, so the "openpilot braking paused" one must step aside, or it could stay on top
+    ev = self._run(divergence=True, unavailable=True)
+    assert ev.has(EventNameSP.fca11Unavailable) and ev.has(EventNameSP.fca11LongDropped)
+    assert not ev.has(EventNameSP.fca11Divergence)
+
   def test_unavailable_still_raised_for_its_own_causes(self):
     ev = self._run(unavailable=True)
     assert ev.has(EventNameSP.fca11Unavailable)

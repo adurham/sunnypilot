@@ -475,8 +475,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     fca11HoldNagLoud @39;  # fork (0043): hold countdown 2/4 - audible and CONTINUOUS from 90 s (soundd loops warningSoft)
     fca11HoldExpired @40;  # fork (0043): hold countdown 4/4 - 120 s: the brakes ARE released (PERMANENT + NO_ENTRY until brake)
     fca11HoldNagFinal @41;  # fork (0043): hold countdown 3/4 - warningImmediate at 110 s ("brakes release in 10 s")
-    fca11LongDropped @42;  # fork (L5): the FCA11 braking-unavailable latch dropped an ENGAGED longitudinal - long-only takeover
-    fca11EngageRefused @43;  # fork (L5): an engage request refused while FCA11 braking is unavailable (the reason + what to do)
+    fca11LongDropped @42;  # fork (L5): the FCA11 braking-unavailable latch (or the lever leaving D) dropped an ENGAGED longitudinal - long-only takeover
+    fca11EngageRefused @43;  # fork (L5): an engage request refused while FCA11 braking is unavailable or the lever is in S / M (the reason + what to do)
     fca11UnavailableReminder @44;  # fork (L5): the braking-unavailable banner re-announced when the car leaves Park
     curveSpeedTooFast @45;  # fork (lane L1): CurveSpeedPreview - even braking at its cap the curve ahead projects > 2.8 m/s^2
   }
@@ -643,18 +643,18 @@ struct CarStateSP @0xb86e6369214c01c8 {
                                  # on the gas is not left under a permanent red alert); the counter itself is a pure
                                  # observer of the SENT level
   fca11CutSource @22 :UInt8;     # fork (0044): WHY fca11Unavailable is up, so a qlog alone answers it - bitfield
-                                 # 1 = pedal-fault latch, 2 = echo-confirmed refusal wall, 3 = both; 0 = not unavailable.
-                                 # Written at the SAME site as fca11Unavailable; observability only, it changes no
-                                 # byte on the wire.
+                                 # 1 = pedal-fault latch, 2 = echo-confirmed refusal wall, 4 = divergence latch (0083);
+                                 # 0 = not unavailable. Written at the SAME site as fca11Unavailable; observability
+                                 # only, it changes no byte on the wire.
   fca11LatchReason @23 :UInt8;   # fork (L5 C): WHICH branch raised fca11Unavailable (fca11_long FCA11_LATCH_REASON_*):
                                  # 1 pedal STATE fault (deployed any-frame rule), 2 pedal fault through a 0045 guard,
-                                 # 3 echo-confirmed refusal wall, 4 0053 probation, 5 restored in a restarted card; on
-                                 # the clear 0x20 (camera hand-back) / 0x40 (healed: accepted actuating echo) /
-                                 # 0x80 (requalified: the L5 panda re-arm ACK) is OR-ed in. Written at the edges only and
-                                 # kept in between; 0 = never latched. Observability only.
+                                 # 3 echo-confirmed refusal wall, 4 0053 probation, 5 restored in a restarted card,
+                                 # 6 divergence latch (0083); on the clear 0x20 (camera hand-back) / 0x40 (healed:
+                                 # accepted actuating echo) / 0x80 (requalified: the L5 panda re-arm ACK) is OR-ed in.
+                                 # Written at the edges only and kept in between; 0 = never latched. Observability only.
   fca11LatchDetail @24 :UInt16;  # fork (L5 C): the frame data behind it: pedal = STATE nibble << 8 | fault frames (or
                                  # the trailing run with a guard); refusal wall / probation = refused echoes; restored
-                                 # = the stored cut source. Observability only.
+                                 # = the stored cut source; divergence = its events. Observability only.
   fca11DriverThrottle @25 :Bool; # fork (0074 v2, D5): TRANSIENT - the driver's light throttle withheld openpilot
                                  # braking within the last 0.5 s (driver_throttle.py; only with the
                                  # /data/fca11_driver_throttle switch on, default OFF). car_specific.py raises the

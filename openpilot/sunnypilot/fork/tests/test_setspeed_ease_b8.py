@@ -377,6 +377,77 @@ class TestWindowBoundaries(OpenpilotTestCase):
     self.assertTrue(all(states[:first_off]) and not any(states[first_off:]))
 
 
+class TestHazardDuringTheCoast(OpenpilotTestCase):
+  """2026-12-29 (review finding H2), closed loop through the REAL planner: 70 mph, one DOWN press, and 0.5 s later something
+  needs the car slower. The coast used to hold the cruise request at 0 until the car had reached the pressed speed by itself:
+  first ask <= -0.5 after 7.65 s instead of 0.65 s, and never on a descent the car does not slow on at zero pedal."""
+  COAST = -0.30                                      # m/s^2 at zero pedal, flat road (the module's measured coast)
+  DESCENT = +0.02                                    # a grade that holds the speed
+
+  def _drive(self, sets, hazard=None, coast=COAST, seconds=12., curve=45 * MPH):
+    """sets = [(time, set speed mph)]; hazard at 0.5 s: 'force' (driver monitoring) or 'curve' (SCC-Map's target)"""
+    v = 70 * MPH
+    planner = make_planner(v)
+    settle(planner, v, 70 * KPH)
+    out = []
+    for i in range(int(round(seconds / DT_MDL))):
+      t = i * DT_MDL
+      sm = planner_sm(v, [mph for at, mph in sets if t >= at - 1e-6][-1] * KPH)
+      on = hazard is not None and t >= 0.5 - 1e-6
+      if on and hazard == 'force':
+        sm['controlsState'].forceDecel = True
+      if on and hazard == 'curve':
+        scc_update = planner.scc.update
+
+        def with_curve(*a, _update=scc_update, **k):
+          _update(*a, **k)
+          planner.scc.map.output_v_target = curve
+        with mock.patch.object(planner.scc, 'update', side_effect=with_curve):
+          planner.update(sm)
+      else:
+        planner.update(sm)
+      a = float(planner.output_a_target)
+      out.append((t, v, a))
+      v = max(0., v + (coast if a == 0. else min(a, coast) if a < 0. else a) * DT_MDL)   # the car follows the ask
+    return out
+
+  @staticmethod
+  def _first_brake(run, ask=-0.45):
+    return next((t for t, _, a in run if a <= ask), None)
+
+  def test_control_one_press_still_coasts(self):
+    run = self._drive([(0., 65)], seconds=6.)
+    self.assertTrue(all(a == 0. for t, _, a in run if t >= 0.5), "no hazard: nothing but the coast")
+
+  def test_a_forced_stop_or_a_curve_brakes_as_if_nobody_had_pressed(self):
+    for hazard in ('force', 'curve'):
+      for coast in (self.COAST, self.DESCENT):
+        with self.subTest(hazard=hazard, coast=coast):
+          ref = self._first_brake(self._drive([(0., 70)], hazard, coast))
+          got = self._first_brake(self._drive([(0., 65)], hazard, coast))
+          self.assertIsNotNone(ref)
+          self.assertIsNotNone(got, "the coast hid the hazard for the whole run")
+          self.assertLessEqual(abs(got - ref), 0.1 + 1e-6, (got, ref))
+          self.assertLess(got, 1.5)
+
+  def test_a_forced_stop_stops_the_car_on_a_descent(self):
+    pressed = self._drive([(0., 65)], 'force', self.DESCENT, seconds=40.)
+    self.assertLess(pressed[-1][1], 1.0)                                       # was still doing 71 mph
+
+  def test_presses_one_after_the_other_are_obeyed(self):
+    # 5 mph taps 0.4 s apart: the second one ends the coast of the first, and no later one (the odd ones!) starts another
+    for n in (2, 3, 4, 5):
+      for coast in (self.COAST, self.DESCENT):
+        with self.subTest(taps=n, coast=coast):
+          run = self._drive([(0.4 * k, 65 - 5 * k) for k in range(n)], coast=coast, seconds=25.)
+          first = self._first_brake(run, -0.3)
+          self.assertIsNotNone(first)
+          self.assertLess(first, 1.0)
+          until = next((t for t, v, _ in run if v <= (70 - 5 * n + 1.5) * MPH), run[-1][0])
+          self.assertTrue(all(a <= -0.3 for t, _, a in run if first <= t < until), "braking all the way, no coast in between")
+          self.assertLess(run[-1][1], max(70 - 5 * n + 1.5, 47.) * MPH)
+
+
 def leash_bound(planner, personality, v):
   e = planner.setspeed_ease
   return se.get_rate(personality, v) * se.bump_rate_scale(e._bump) * se.LEASH_S

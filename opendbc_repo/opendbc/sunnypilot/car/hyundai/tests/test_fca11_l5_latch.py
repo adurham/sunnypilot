@@ -395,6 +395,132 @@ class TestActuatorGate(unittest.TestCase):
     self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, cs.fca11_cut_source)
 
 
+class TestLeverOutOfD(unittest.TestCase):
+  """0083 (2026-12-29, review H1), through the REAL create_gas_command: a lever out of D holds back every brake frame until
+  the next engage (_driver_cut, like the panda), so the pedal must be at 0 for just as long. It kept throttling: engaged
+  in S/M, or after 20 ms out of D, with 0 brake frames behind a closing lead. (selfdrived's half, the drop, the alert
+  and the refused engage, is in the superproject's test_fca11_unavailable_interlock.py / test_fca11_selfdrived_wiring.py.)"""
+  G = structs.CarState.GearShifter
+  OUT = (G.sport, G.manumatic, G.neutral, G.unknown, G.reverse, G.park)
+
+  def setUp(self):
+    self.f = 0
+
+  def _step(self, ci, cs, accel, n, engaged=True, gear=None, brake=False):
+    """n frames at 100 Hz; returns (pedal commands, actuating 0x38D frames sent, pedal frames sent)"""
+    cs.out.gearShifter = self.G.drive if gear is None else gear
+    cs.out.brakePressed = brake
+    cc = structs.CarControl()
+    cc.enabled = cc.latActive = cc.longActive = engaged
+    cc.actuators.accel = accel
+    gas, brakes, pedal = [], 0, 0
+    for _ in range(n):
+      sends = ci.CC.create_gas_command(cc.as_reader(), cs, self.f, 0)
+      self.f += 1
+      gas.append(ci.CC.gas)
+      pedal += len(_pedal_frames(sends))
+      brakes += sum(1 for s in sends if s[0] == fl.FCA11_ADDR and s[1][1] != 0)
+    return gas, brakes, pedal
+
+  def _engaged(self):
+    ci, cs = _get_ci_fca11(), _GasCS()
+    self.assertGreater(min(self._step(ci, cs, 1.0, 200)[0][100:]), 0., "control: throttle in D")
+    self.assertGreater(self._step(ci, cs, -2.5, 100)[1], 20, "control: brakes in D")
+    self._step(ci, cs, 1.0, 200)
+    return ci, cs
+
+  def test_no_throttle_from_the_first_frame_out_of_d_until_the_next_engage(self):
+    for gear in self.OUT:
+      for frames in (1, 2, 300):
+        with self.subTest(gear=gear, frames=frames):
+          ci, cs = self._engaged()
+          f0 = self.f
+          gas, _, pedal = self._step(ci, cs, 1.0, frames, gear=gear)
+          self.assertEqual({0.}, set(gas), "the very first frame out of D carries no throttle")
+          gas, _, back = self._step(ci, cs, 1.0, 300)
+          self.assertEqual({0.}, set(gas), "back in D: still nothing")
+          self.assertEqual(sum(f % 2 == 0 for f in range(f0, self.f)), pedal + back, "the pedal stream keeps flowing (zero frames)")
+          self.assertEqual(0, self._step(ci, cs, -2.5, 100)[1], "because there are still no brakes")
+          self.assertFalse(ci.CC.fca11_brake.fca11_unavailable, "nothing is broken: this is not the until-restart latch")
+          # the driver disengages and engages again, in D: both are back
+          self._step(ci, cs, 0., 5, engaged=False)
+          self.assertGreater(min(self._step(ci, cs, 1.0, 200)[0][100:]), 0.)
+          self.assertGreater(self._step(ci, cs, -2.5, 100)[1], 20)
+
+  def test_engaged_with_the_lever_already_out_of_d(self):
+    """selfdrived refuses this engage now; the pedal does not rely on it."""
+    ci, cs = _get_ci_fca11(), _GasCS()
+    gas, brakes, _ = self._step(ci, cs, 1.0, 300, gear=self.G.sport)
+    self.assertEqual(({0.}, 0), (set(gas), brakes))
+    self.assertEqual(0, self._step(ci, cs, -2.5, 100, gear=self.G.sport)[1])
+
+  def test_a_driver_brake_is_the_same_cut(self):
+    """for the frames until selfdrived has disengaged (pedalPressed), and no longer: the next engage has its throttle at once"""
+    ci, cs = self._engaged()
+    self.assertEqual({0.}, set(self._step(ci, cs, 1.0, 3, brake=True)[0]))
+    self._step(ci, cs, 0., 50, engaged=False)
+    self.assertGreater(self._step(ci, cs, 1.0, 1)[0][0], 0., "the first engaged frame")
+
+  def test_feature_off_keeps_the_throttle(self):
+    """pedal-only longitudinal has no FCA11 brakes to lose: out of D it does what it always did"""
+    ci, cs = _get_ci_fca11("0"), _GasCS()
+    self._step(ci, cs, 1.0, 200)
+    self.assertGreater(min(self._step(ci, cs, 1.0, 100, gear=self.G.sport)[0]), 0.)
+
+
+class TestDivergenceLatch(unittest.TestCase):
+  """0083: the third camera disagreement of an ignition withholds every 0x38D until the next one. Same consequence as the
+  other latches, so it goes through the same flag now: pedal at 0, engagement interlock, the banner with the remedy. It had
+  only the "openpilot braking paused" notice, with the throttle live."""
+
+  def _diverge(self, b, f, n, step=None):
+    """n divergence events, each with its hand-back run out; returns the next frame"""
+    for _ in range(n):
+      b._divergence_event()
+      for _ in range(2 * fl.FCA11_CAM_RESUME_FRAMES + 4):
+        step(f) if step is not None else b.update(_cc(), _CS(cam=_cam()), f)
+        f += 1
+      self.assertFalse(b.cam_brake, "control: the hand-back is over")
+    return f
+
+  def test_only_the_latching_event_makes_braking_unavailable(self):
+    b = _brake()
+    f = self._diverge(b, 0, fl.FCA11_DIVERGENCE_LATCH_EVENTS - 1)
+    self.assertEqual((False, fl.FCA11_CUT_SOURCE_NONE), (b.fca11_unavailable, b.fca11_cut_source), "a resync is not a latch")
+    self.assertTrue(b._actuating, "control: and braking came back")
+    f = self._diverge(b, f, 1)
+    self.assertEqual((True, fl.FCA11_CUT_SOURCE_DIVERGED), (b.fca11_unavailable, b.fca11_cut_source))
+    self.assertEqual((fl.FCA11_LATCH_REASON_DIVERGED, fl.FCA11_DIVERGENCE_LATCH_EVENTS), (b.fca11_latch_reason, b.fca11_latch_detail))
+    for g in range(f, f + 200):
+      self.assertEqual([], b.update(_cc(), _CS(cam=_cam()), g), "no 0x38D of ours any more")
+      self.assertTrue(b.fca11_unavailable)
+
+  def test_the_pedal_is_zero_and_it_surfaces_on_carstate(self):
+    ci, cs = _get_ci_fca11(), _GasCS()
+    b = ci.CC.fca11_brake
+
+    def step(f):
+      ci.CC.create_gas_command(_gcc(1.5), cs, f, 0)
+    f = self._diverge(b, 0, fl.FCA11_DIVERGENCE_LATCH_EVENTS - 1, step=step)
+    for g in range(f, f + 200):
+      step(g)
+    self.assertGreater(ci.CC.gas, 0., "control: throttle after a resync")
+    f = self._diverge(b, f + 200, 1, step=step)
+    for g in range(f, f + 300):
+      step(g)
+      self.assertEqual(0., ci.CC.gas, f"frame {g}")
+    self.assertEqual((True, fl.FCA11_CUT_SOURCE_DIVERGED), (cs.fca11_unavailable, cs.fca11_cut_source))
+
+  def test_a_restarted_card_gets_it_back_as_itself(self):
+    b = _brake()
+    self.assertTrue(b.restore_session_latch(fl.FCA11_CUT_SOURCE_DIVERGED))
+    self.assertEqual((False, False, True), (b._pedal_cut, b._refused_cut, b._div_latched))
+    self.assertEqual(fl.FCA11_CUT_SOURCE_DIVERGED, b.fca11_cut_source)
+    for f in range(200):
+      self.assertEqual([], b.update(_cc(), _CS(cam=_cam()), f), "the original sends nothing either")
+      self.assertEqual(fl.FCA11_CUT_SOURCE_DIVERGED, b.fca11_cut_source)
+
+
 def _ci_remapped(fca11="1", extra=None):
   """The car's own pedal dialect (GAS_SENSOR_R 0x701) through the REAL CarInterface.update -> CarState -> CarStateExt."""
   fingerprint = {i: {} for i in range(8)}

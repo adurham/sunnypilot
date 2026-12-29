@@ -25,7 +25,8 @@ from openpilot.sunnypilot.selfdrive.car.tests.test_fca11_hold_countdown import F
 from openpilot.sunnypilot.selfdrive.car.tests.test_fca11_unavailable_interlock import L5Rig
 from openpilot.common.basedir import BASEDIR
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP, EventNameSP, ET, FCA11_REMEDY_TEXT, \
-  FCA11_LONG_DROPPED_ALL_ALERT, FCA11_LONG_DROPPED_LATERAL_ALERT
+  FCA11_LONG_DROPPED_ALL_ALERT, FCA11_LONG_DROPPED_LATERAL_ALERT, FCA11_LEVER_DROPPED_ALL_ALERT, FCA11_LEVER_DROPPED_LATERAL_ALERT, \
+  FCA11_LEVER_REFUSED_ALERT
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import Alert, Priority
 from openpilot.sunnypilot.mads import mads as mads_module
 
@@ -178,11 +179,17 @@ def test_leaving_park_unlatched_says_nothing(rig):
   assert not r.events_sp.has(EventNameSP.fca11UnavailableReminder)
 
 
+def _alert(event, CS=None, sm=None):
+  """the alert selfdrived would build (2026-12-29: the refusal is worded by its cause, so it is a function now)"""
+  a = EVENTS_SP[event][ET.PERMANENT]
+  return a if isinstance(a, Alert) else a(SimpleNamespace(alternativeExperience=0), CS, sm or {}, False, 0, None)
+
+
 def test_the_banner_the_refusal_and_the_reminder_name_the_remedy():
   """L5 X6: the remedy is the ignition cycle the logs prove is enough (grace/REPORT.md section d), not the Settings
   Reboot, which answers "Disengage to Reboot" while MADS is paused in Park; the P -> D reminder carries it too."""
   for e in (EventNameSP.fca11Unavailable, EventNameSP.fca11EngageRefused, EventNameSP.fca11UnavailableReminder):
-    a = EVENTS_SP[e][ET.PERMANENT]
+    a = _alert(e)
     assert isinstance(a, Alert), e
     assert a.alert_text_2 == FCA11_REMEDY_TEXT, e
   assert FCA11_REMEDY_TEXT == "To restore: stop in P, turn the car off and on"
@@ -204,17 +211,32 @@ def _width(weight, size, text):
 
 
 def test_every_l5_text_fits_the_onroad_renderer():
-  mids = [EVENTS_SP[e][ET.PERMANENT] for e in (EventNameSP.fca11Unavailable, EventNameSP.fca11EngageRefused,
-                                                  EventNameSP.fca11UnavailableReminder)]
-  for a in mids:
+  mids = [_alert(e) for e in (EventNameSP.fca11Unavailable, EventNameSP.fca11EngageRefused, EventNameSP.fca11UnavailableReminder)]
+  for a in mids + [FCA11_LEVER_REFUSED_ALERT]:
     assert isinstance(a, Alert)
     assert a.alert_size == log.SelfdriveState.AlertSize.mid
     assert _width("Bold", 88, a.alert_text_1) <= MID_LIMIT_PX, a.alert_text_1
     assert _width("Regular", 66, a.alert_text_2) <= MID_LIMIT_PX, a.alert_text_2
-  for a in (FCA11_LONG_DROPPED_LATERAL_ALERT, FCA11_LONG_DROPPED_ALL_ALERT):
+  for a in (FCA11_LONG_DROPPED_LATERAL_ALERT, FCA11_LONG_DROPPED_ALL_ALERT, FCA11_LEVER_DROPPED_LATERAL_ALERT, FCA11_LEVER_DROPPED_ALL_ALERT):
     assert a.alert_size == log.SelfdriveState.AlertSize.full
     assert _width("Bold", 132 if len(a.alert_text_1) > 15 else 177, a.alert_text_1) <= FULL_LIMIT_PX, a.alert_text_1
     assert _width("Regular", 88, a.alert_text_2) <= FULL_LIMIT_PX, a.alert_text_2
+
+
+@pytest.mark.parametrize("gear", [GearShifter.sport, GearShifter.manumatic, GearShifter.neutral, GearShifter.unknown])
+def test_the_lever_words_the_drop_and_the_refusal(gear):
+  """2026-12-29 (review H1): the same two events, raised by the lever alone, name the lever and NOT the ignition cycle; the
+  latch keeps its own words, whatever the lever does. Same look and sound (test_fca11_selfdrived_wiring.py: when)."""
+  CS, clear, latched = (SimpleNamespace(gearShifter=gear), {"carStateSP": SimpleNamespace(fca11Unavailable=False)},
+                        {"carStateSP": SimpleNamespace(fca11Unavailable=True)})
+  for e, by_lever in ((EventNameSP.fca11LongDropped, FCA11_LEVER_DROPPED_ALL_ALERT), (EventNameSP.fca11EngageRefused, FCA11_LEVER_REFUSED_ALERT)):
+    by_latch = _alert(e, CS, latched)
+    assert _alert(e, CS, clear) is by_lever
+    assert " D" in by_lever.alert_text_2 and FCA11_REMEDY_TEXT not in by_lever.alert_text_2
+    assert by_latch is not by_lever and by_latch is _alert(e, SimpleNamespace(gearShifter=GearShifter.drive), latched)
+    assert by_latch is _alert(e), "unreadable inputs: the latch's words"
+    for k in ("alert_text_1", "alert_status", "alert_size", "priority", "visual_alert", "audible_alert", "duration"):
+      assert getattr(by_lever, k) == getattr(by_latch, k), k
 
 
 def test_the_new_events_carry_no_state_machine_type():

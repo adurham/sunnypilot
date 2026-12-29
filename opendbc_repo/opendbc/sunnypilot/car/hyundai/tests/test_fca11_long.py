@@ -3455,12 +3455,14 @@ class Test0053CameraHandback(unittest.TestCase):
       self._step(b, idle, 10 * ev)
       self.assertTrue(b.fca11_divergence)
       self.assertEqual(ev >= fl.FCA11_DIVERGENCE_LATCH_EVENTS, b._div_latched)
+      # 0083 (2026-12-29, review H1): only the latch is "unavailable" (pedal 0, longitudinal dropped); a resync is not
+      self.assertEqual(b._div_latched, b.fca11_unavailable)
       while b.cam_brake:
         self._step(b, idle, 10 * ev + 2)
       if ev < fl.FCA11_DIVERGENCE_LATCH_EVENTS:
         self.assertFalse(b.fca11_divergence, "a resync clears with the hand-back it adopted")
     self.assertEqual([], self._step(b, idle, 1000), "latched: no 0x38D for the rest of the ignition")
-    self.assertFalse(b.fca11_unavailable)
+    self.assertTrue(b.fca11_unavailable)
 
   def test_refused_passive_while_camera_brakes_is_not_divergence(self):
     from opendbc.sunnypilot.car.hyundai.tests import fca11_cam_vectors as cv

@@ -276,6 +276,127 @@ class TestDownEase(OpenpilotTestCase):
     e2.step(30., 30., P.standard, True, 0., v_set=30.)
     self.assertEqual(e2.step(tgt, 30., P.standard, True, 0., merging=True, v_set=tgt), tgt)  # a merge passes through
 
+  # What ends a coast that is already running (2026-12-29). Only a rise of the set speed and reaching the new one did, so
+  # one DOWN press hid every later stop, curve, limit and press until the car had coasted down by itself.
+  V, TGT = 31.3, 31.3 - 5 * MPH          # 70 mph, one press
+
+  def _coasting(self, n=10):
+    """70 mph, one DOWN press, n ticks later: still coasting (the control of every test below)"""
+    e = engaged(se.SetSpeedEase(), self.V)
+    e.step(self.V, self.V, P.standard, True, 0., v_set=self.V)
+    for i in range(n):
+      self.assertEqual(e.step(self.TGT, self.V, P.standard, True, 0., v_set=self.TGT), self.V, i)
+    return e
+
+  def test_a_harder_target_ends_the_coast_on_the_same_tick(self):
+    for name, target, v_set in (("stop / forceDecel", 0., 0.), ("curve", 20., self.TGT), ("limit just below", self.TGT - 0.5, self.TGT)):
+      with self.subTest(name):
+        e = self._coasting()
+        self.assertEqual(e.step(target, self.V, P.standard, True, 0., v_set=v_set), target)
+        self.assertIsNone(e._down_target)
+        for _ in range(20):              # and as long as it binds, exactly the target (upstream's request)
+          self.assertEqual(e.step(target, self.V, P.standard, True, 0., v_set=v_set), target)
+
+  def _press(self, e, v_set, v_ego, n=8):
+    """hold the set speed at v_set for n ticks (0.4 s); True = the speed handed on is the car's own, a coast"""
+    out = {e.step(v_set, v_ego, P.standard, True, 0., v_set=v_set) for _ in range(n)}
+    self.assertEqual(len(out), 1)
+    self.assertIn(out := out.pop(), (v_set, v_ego))
+    return out == v_ego
+
+  def test_presses_add_up_until_the_car_has_caught_up(self):
+    # two presses are the 10 mph change the module passes through, also when they come one after the other - and the third
+    # must not start a coast of its own 14 mph above its target (measured press by press, every odd one did)
+    e = self._coasting()
+    for n in range(2, 7):
+      self.assertFalse(self._press(e, self.V - n * 5 * MPH, self.V), f"press {n}")
+    # slowing down, still above the set speed: a further press is still part of the same change
+    self.assertFalse(self._press(e, self.V - 7 * 5 * MPH, self.V - 5 * 5 * MPH))
+    # the car has caught up (within DOWN_SETTLED_GAP): one press is one press again
+    v = self.V - 7 * 5 * MPH + 0.9 * se.DOWN_SETTLED_GAP
+    self.assertFalse(self._press(e, self.V - 7 * 5 * MPH, v))
+    self.assertTrue(self._press(e, self.V - 8 * 5 * MPH, v))
+
+  def test_a_small_press_does_not_undo_a_big_one(self):
+    # 70 -> 55 in one step (passed through: braking), then one more 5 mph press: it must not turn the braking into a coast
+    e = engaged(se.SetSpeedEase(), self.V)
+    e.step(self.V, self.V, P.standard, True, 0., v_set=self.V)
+    self.assertFalse(self._press(e, self.V - 15 * MPH, self.V))
+    self.assertFalse(self._press(e, self.V - 20 * MPH, self.V))
+
+  def test_small_steps_coast_up_to_the_same_total(self):
+    # CustomAccShortPressIncrement = 1 mph: five presses are one 5 mph drop and coast, all the way to the LAST set speed
+    # (each press used to be ignored until the first one's speed was reached); past the coast budget they pass through
+    e = engaged(se.SetSpeedEase(), self.V)
+    e.step(self.V, self.V, P.standard, True, 0., v_set=self.V)
+    got = [self._press(e, self.V - n * MPH, self.V) for n in range(1, 9)]
+    self.assertEqual(got[:5], [True] * 5)
+    self.assertEqual(got[-2:], [False] * 2)
+    self.assertEqual(got, sorted(got, reverse=True))                          # once it brakes it does not coast again
+    e = engaged(se.SetSpeedEase(), self.V)
+    e.step(self.V, self.V, P.standard, True, 0., v_set=self.V)
+    for n in range(1, 4):
+      self._press(e, self.V - n * MPH, self.V)
+    self.assertEqual(e._down_target, self.V - 3 * MPH)
+
+  def test_the_coast_does_not_come_back_after_the_hazard(self):
+    # the curve is over, the set speed is still the pressed one: upstream's correction, no new coast without a new press
+    e = self._coasting()
+    e.step(20., self.V, P.standard, True, 0., v_set=self.TGT)
+    self.assertFalse(self._press(e, self.TGT, self.V))
+
+  def test_an_unknown_set_speed_ends_the_coast(self):
+    # v_set None = the caller does not say -> never ease down (the fail-safe direction, as for the start of a coast)
+    e = self._coasting()
+    self.assertEqual(e.step(self.TGT, self.V, P.standard, True, 0.), self.TGT)
+
+  def test_the_count_starts_where_the_car_is_after_an_engage_or_a_gas_override(self):
+    for name, v_ego, v_set, press, coasts in (("at the set speed", self.TGT, self.TGT, 5 * MPH, True),
+                                              ("a little above it", self.TGT + 0.4, self.TGT, 5 * MPH, True),
+                                              ("1 m/s above it, a small press", self.TGT + 1., self.TGT, 1 * MPH, True),
+                                              ("10 mph above it", self.V, self.V - 10 * MPH, 5 * MPH, False)):
+      with self.subTest(name):
+        e = self._coasting()             # whatever was pressed before the override is forgotten ...
+        e.step(v_set, v_ego, P.standard, False, 0., v_set=v_set)
+        self.assertFalse(e.step(v_set, v_ego, P.standard, True, 0., v_set=v_set) > v_set)
+        # ... and openpilot is slowing a car that is well above its set speed: a press must not stop that
+        self.assertEqual(self._press(e, v_set - press, v_ego), coasts)
+
+  def test_when_a_coast_may_run(self):
+    # any history of presses, curves / limits and stops, judged from the inputs alone: the speed handed on is above the
+    # target (a coast) only if the set speed itself is the target AND is at most one coast budget below the set speed the
+    # car was last at. So a request that is not the driver's own small drop is never softer than upstream's.
+    rng = np.random.default_rng(29)
+    n_hazard = n_ended = n_coast = n_series = 0
+    for _ in range(600):
+      e = se.SetSpeedEase()
+      v = v_set = float(rng.uniform(18., 35.))
+      last_at, prev = v_set, v_set
+      e.step(v_set, v, P.standard, True, 0., v_set=v_set)
+      for _ in range(160):
+        if rng.random() < 0.06:
+          v_set = float(np.clip(v_set + rng.choice([-1, -1, 1]) * 5 * MPH, 10., 40.))
+        r = rng.random()
+        set_now = 0. if r < 0.03 else v_set                                   # forceDecel zeroes the set speed
+        target = min(set_now, float(rng.uniform(5., 40.))) if r < 0.15 else set_now
+        coasting = e._down_target is not None
+        out = e.step(target, v, P.standard, True, 0., v_set=set_now)
+        if set_now >= prev and v <= set_now + se.DOWN_SETTLED_GAP:
+          last_at = set_now
+        prev = set_now
+        if target < set_now - se.SET_EPS or set_now <= 0.:
+          n_hazard += 1
+          n_ended += coasting
+          self.assertLessEqual(out, target)
+        if out > target:
+          n_coast += 1
+          self.assertLessEqual(last_at - set_now, se.DOWN_COAST_DROP)
+        elif v > target == set_now > 0. and last_at - set_now > se.DOWN_COAST_DROP:
+          n_series += 1
+        v = max(3.5, v + float(rng.uniform(-0.05, 0.03)))
+    self.assertGreater(min(n_ended, n_coast, n_series), 200)                  # each case really occurred
+    self.assertGreater(n_hazard, 1000)
+
 
 class TestLaunch(OpenpilotTestCase):
   def test_launch_from_stop_not_eased(self):

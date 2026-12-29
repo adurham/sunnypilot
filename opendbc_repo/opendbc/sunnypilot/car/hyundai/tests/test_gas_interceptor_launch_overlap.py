@@ -175,13 +175,19 @@ def _gen_launch(rng, n):
   return seq[:n]
 
 
-def _run(seq, fast_release, ci=None):
+# the pedal gate as it was before 0083: it did not follow the driver cut (see _run's driver_cut_gate)
+_GATE_BEFORE_0083 = property(lambda brake: brake.fca11_unavailable)
+
+
+def _run(seq, fast_release, ci=None, driver_cut_gate=True):
   """Feed seq through create_gas_command with 0058's switch at fast_release; return per-frame records and the digest of
-  every CAN frame sent."""
+  every CAN frame sent. driver_cut_gate=False takes 0083's part of the pedal gate out: the recordings are older. (Three
+  scenarios brake or shift and stay engaged, which selfdrived never does, so their driver cut lasts to the end.)"""
   CI = ci or _ci()
   h = hashlib.blake2b(digest_size=16)
   rec = []
-  with mock.patch.object(fl, "FCA11_FAST_LAUNCH_RELEASE_ENABLED", fast_release):
+  gate = fl.Fca11LongBrake.no_brakes if driver_cut_gate else _GATE_BEFORE_0083
+  with mock.patch.object(fl, "FCA11_FAST_LAUNCH_RELEASE_ENABLED", fast_release), mock.patch.object(fl.Fca11LongBrake, "no_brakes", gate):
     for f, s in enumerate(seq):
       if s["cam"] == "ok":
         cam = (0, _fca11_cam_frame(alive=f % 16))
@@ -201,7 +207,7 @@ def _run(seq, fast_release, ci=None):
           ped = bytes(d)
         elif a == 0x38D:
           b38 = bytes(d)
-      rec.append(dict(f=f, s=s, ped=ped, b38=b38))
+      rec.append(dict(f=f, s=s, ped=ped, b38=b38, cut=CI.CC.fca11_brake.blocked_until_resume))
   return rec, h.hexdigest()
 
 
@@ -248,7 +254,22 @@ class TestBeforeTheFastRelease(unittest.TestCase):
     self.assertEqual(set(sc), set(GOLDEN))
     for name, seq in sc.items():
       with self.subTest(name):
-        self.assertEqual(_run(seq, fast_release=False)[1], GOLDEN[name])
+        self.assertEqual(_run(seq, fast_release=False, driver_cut_gate=False)[1], GOLDEN[name])
+
+  def test_0083_changes_the_recorded_frames_only_to_a_zero_pedal_while_the_driver_cut_holds(self):
+    """what the comparison above leaves out: the same scenarios with 0083's gate in, frame by frame"""
+    zeroed = {}
+    for name, seq in _scenarios().items():
+      with self.subTest(name):
+        for old, new in zip(_run(seq, fast_release=False, driver_cut_gate=False)[0], _run(seq, fast_release=False)[0], strict=True):
+          self.assertEqual((old["b38"], old["cut"]), (new["b38"], new["cut"]), f"frame {new['f']}: braking is not touched")
+          if new["cut"] and new["ped"] is not None:
+            self.assertEqual(0, _word(new["ped"]), f"frame {new['f']}: pedal with the brakes cut")
+          if old["ped"] != new["ped"]:
+            self.assertTrue(new["cut"], f"frame {new['f']}")
+            zeroed[name] = zeroed.get(name, 0) + 1
+    self.assertEqual({"driver_tail", "random_clamp_gen", "random_launch"}, set(zeroed))
+    self.assertGreater(min(zeroed.values()), 20)
 
   def test_the_digests_see_the_switch(self):
     """ON changes the launches and nothing else, so the comparison above can fail."""

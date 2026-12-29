@@ -172,11 +172,12 @@ def _adapter_class():
     KEYS = Keys(**KEYS._asdict())
     # MADS's state rides on carControlSP
     IN_CONTROL_SERVICES = ('carState', 'carControl', 'carControlSP')
-
-    def chestnut_present(self) -> bool:
-      # modeld's own test, the one it runs the big model on: a chestnut whose firmware names itself
-      from openpilot.selfdrive.modeld.helpers import chestnut_present
-      return chestnut_present()
+    # chestnut_present() is Stock's on purpose (2026-12-29): do not override it with modeld's own test. That one reads
+    # `product` of every USB device, a read that waits for the device's lock, and the kernel holds a hub's lock while it
+    # handles a plug, an unplug or an adapter drop. Jetlink asks from selfdrived's 100 Hz loop (swap_events), hardwared's
+    # publish thread (reason) and manager's loop (should_run), so one USB event stopped all three: route 000001c5 seg 15,
+    # selfdrived 348 ms, engaged, "TAKE CONTROL IMMEDIATELY". Stock's reads idVendor and idProduct only, which take no
+    # lock. The one difference: a chestnut whose firmware does not name itself keeps the link off too, as in jetlinkd
 
     def model_constants(self):
       # modeld_tinygrad reads modeld_v2's off the model
