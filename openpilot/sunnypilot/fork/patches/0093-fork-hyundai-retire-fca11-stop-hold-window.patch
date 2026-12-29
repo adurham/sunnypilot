@@ -1,0 +1,638 @@
+0093 fork hyundai: retire the panda's FCA11 stop-hold window (0033 / 0036, FORK rows 118, 129, 130, 137, 146; review G6)
+A RETIRE patch. SAFETY C: takes effect with a panda reflash. The car layer stopped sending the pair HBACmd 1 + StopReq in 0044 (the
+clutch does not read 0x38D), the panda still accepted it at a standstill. Now HBACmd, StopReq and the seat-belt field BeltCmd (never
+checked before, review L8) are refused on every openpilot frame, in every state. On the camera's own frames they keep their meaning: it is
+braking and gets the ESC back at once. The inputs only the window read (fastest wheel, TCS13 FCA_ACK / StandStill) are gone from the
+panda; the car layer keeps its own copies, the strong hold and the hold countdown use them.
+The window's tests now pin the refusal, in the exact states the window used to accept.
+
+diff --git a/opendbc/car/hyundai/carstate.py b/opendbc/car/hyundai/carstate.py
+index 04a1a73e..997b3f62 100644
+--- a/opendbc/car/hyundai/carstate.py
++++ b/opendbc/car/hyundai/carstate.py
+@@ -120,9 +120,8 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
+     if self.CP_SP.fca11Brake:
+       self.fca11_wheel_min_kph = min(cp.vl["WHL_SPD11"]["WHL_SPD_FL"], cp.vl["WHL_SPD11"]["WHL_SPD_FR"],
+                                      cp.vl["WHL_SPD11"]["WHL_SPD_RL"], cp.vl["WHL_SPD11"]["WHL_SPD_RR"])
+-      # 0036: the stop-hold lane's inputs, the same observables the panda's window judges. Until 0036 NOTHING wrote
+-      # fca11_wheel_max_kph, so the lane's fail-closed gate refused every frame and the toggle could never put the pair
+-      # on the wire. FASTEST wheel (km/h), and TCS13's FCA_ACK (the ESC executes our FCA11 brake) + StandStill.
++      # 0036: FASTEST wheel (km/h), and TCS13's FCA_ACK (the ESC executes our FCA11 brake) + StandStill. Read by the strong
++      # hold and the hold countdown (fca11_long.py).
+       self.fca11_wheel_max_kph = max(cp.vl["WHL_SPD11"]["WHL_SPD_FL"], cp.vl["WHL_SPD11"]["WHL_SPD_FR"],
+                                      cp.vl["WHL_SPD11"]["WHL_SPD_RL"], cp.vl["WHL_SPD11"]["WHL_SPD_RR"])
+       self.fca11_esc_ack = bool(cp.vl["TCS13"]["FCA_ACK"])
+diff --git a/opendbc/safety/declarations.h b/opendbc/safety/declarations.h
+index 9c329019..b13e2e11 100644
+--- a/opendbc/safety/declarations.h
++++ b/opendbc/safety/declarations.h
+@@ -396,7 +396,6 @@ typedef struct {
+   uint32_t hyundai_fc_ems16_ts;                     // time of the latest bus-0 EMS16 (lamp freshness)
+   // FCA11-long arm (hyundai.h)
+   uint32_t hyundai_fca11_long_seen;                 // HYUNDAI_LONG_SEEN_* bits
+-  uint32_t hyundai_fca11_long_speed_max;            // raw, FASTEST wheel (stop-hold walking-pace bound)
+   uint32_t hyundai_fca11_long_ts_speed;
+   uint32_t hyundai_fca11_long_ts_gear;
+   uint32_t hyundai_fca11_long_ts_brake;
+@@ -429,8 +428,6 @@ typedef struct {
+   // FCA11-long arm (hyundai.h)
+   bool hyundai_fca11_long_cut;                      // LATCHED (pedal fault): no further actuation until the next init
+   bool hyundai_fca11_long_gear_d;
+-  bool hyundai_fca11_long_esc_ack;                  // TCS13 FCA_ACK of the last frame
+-  bool hyundai_fca11_long_esc_standstill;           // TCS13 StandStill of the last frame
+   bool hyundai_fca11_long_cam_brake;                // camera braking-class 0x38D within the last CAM_QUIET_FRAMES camera frames
+   bool hyundai_fca11_long_tx_seen;                  // an accepted 0x38D since this arm
+   bool hyundai_fca11_long_driver_cut;               // LATCHED (brake / gear != D) until a clean frame after a resume edge
+diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
+index 559f7d08..338599fd 100644
+--- a/opendbc/safety/modes/hyundai.h
++++ b/opendbc/safety/modes/hyundai.h
+@@ -4,12 +4,6 @@
+ #include "opendbc/safety/declarations.h"
+ #include "opendbc/safety/modes/hyundai_common.h"
+ 
+-// sunnypilot fork (0064): helper for the removed SAFETY_MAX macro. Wheel speeds are raw uint32_t (no signed/unsigned
+-// mixing).
+-static uint32_t hyundai_u32_max(uint32_t a, uint32_t b) {
+-  return (a > b) ? a : b;
+-}
+-
+ #define HYUNDAI_LIMITS(steer, rate_up, rate_down) { \
+   .max_torque = (steer), \
+   .max_rate_up = (rate_up), \
+@@ -153,41 +147,6 @@ static const CanMsg HYUNDAI_TX_MSGS[] = {
+ #define HYUNDAI_FCA11_LONG_TX_STALE_US 100000U
+ #define HYUNDAI_FCA11_LONG_GEAR_D 5U  // LVR12 CF_Lvr_Gear (hyundai_can.dbc VAL_ 871): 5 = D
+ 
+-// *** 0033: the ESC STOP-HOLD request (FCA_StopReq + CF_VSM_HBACmd), allowed NARROWLY ***
+-// MEASURED (route 190, 3,994 standstill frames): under our FCA11 hold the DCT clutch keeps +26 Nm (creeping); under the
+-// driver's foot it is 0.0 Nm. The CR_VSM_DecCmd pressure is injected downstream of the master-cylinder sensor, so the car
+-// never learns it is braked. FCA11 has the camera's own stop-hold lane - FCA_StopReq (bit 21) + CF_VSM_HBACmd (bits 1-2) -
+-// which asks the ESC for ITS OWN hold. Until 0033 the production hook refused both bits unconditionally. They are now
+-// accepted ONLY as the exact pair (HBACmd == 1 AND StopReq == 1) on a frame that satisfies every one of:
+-//   (1) it is already a legal ACTUATING variant-B frame: Warn == 3, FCA_CmdAct == 1, CF_VSM_DecCmdAct == 0, and it passes
+-//       the unchanged cap (46), rise gate, window/clock/cut/freshness, controls+heartbeat and host-liveness rules;
+-//   (2) it is a REAL hold: CR_VSM_DecCmd >= HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC (7 LSB = the measured clutch-open level,
+-//       FCA11_CRAWL_MIN_LSB in the law). A stop request with no pressure behind it is refused;
+-//   (3) EVERY wheel is at or below walking pace: the FASTEST wheel (hyundai_fca11_long_speed_max, fresh <= 100 ms via the
+-//       window) <= 160 raw = 5 km/h. The fastest wheel, not the slowest: one stuck/zero
+-//       wheel must never make a road-speed frame look stopped. A stop hold is never legal at road speed;
+-//   (4) the camera does not own FCA11 (hyundai_fca11_long_cam_brake keeps absolute priority: while the camera is braking
+-//       every host 0x38D is refused, so this lane can never mask or race a real camera AEB/stop).
+-// Everything else stays a violation: HBA 2/3, HBA or StopReq alone, either bit on a passive frame, Warn != 3,
+-// DecCmdAct set, a decel under the hold level, any wheel above 5 km/h, a stale/unseen speed, the camera braking, a stale
+-// host. The bits add NO authority over CR_VSM_DecCmd (cap and +RATE_STEP rise gate are unchanged); what they add is the
+-// ESC's own standstill hold, which the panda can only cut by the same means as any of our frames (refuse -> stale ->
+-// camera's own idle FCA11 forwarded within TX_STALE).
+-#define HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC 7
+-#define HYUNDAI_FCA11_LONG_STOP_HOLD_HBA 1
+-// *** 0036: the stop-hold window narrowed to a TRUE standstill with OUR brake held (owner 2026-11-04: "only at standstill
+-// with the brake held") ***
+-// (3') the FASTEST wheel <= HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED (32 raw = 1.0 km/h) instead of 5 km/h. Measured over every
+-//      standstill hold in the archive (185 holds, 104,213 WHL_SPD11 frames at >= 7 LSB): fastest wheel max 18 raw (0.56 km/h),
+-//      and carstate's own standstill is FL/RR <= 12 raw - 5 km/h admitted a car still rolling at walking pace.
+-// (5)  the ESC itself reports the hold, on TCS13 (0x394, the same frame the window already requires fresh):
+-//      FCA_ACK (bit 18) == 1 - the ESC is EXECUTING our FCA11 brake request (1 on 104,213/104,213 hold frames; 0 under
+-//      the driver's own pedal at a stop, 555/555 frames on route 194), and
+-//      StandStill (bit 47) == 1 - the ESC's own standstill flag (1 on 99.97 % of hold frames).
+-//      Both are latched from the last TCS13 frame and cleared on every hyundai_init (fail-closed until a frame says so).
+-// Everything in (1)-(4) is unchanged; (3') replaces (3) and (5) is an extra AND, so this can only refuse more frames.
+-#define HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED 32U   // raw WHL_SPD11 (0.03125 km/h/LSB) = 1.0 km/h, fastest wheel
+-
+ // *** 0053: NON-LATCHING camera hand-back (owner policy 2026-10-21) ***
+ // "A camera WARNING must not stop openpilot braking. If the camera starts sending actual BRAKE messages, hand back -
+ // but do not latch until the next ignition: when the camera stops braking, openpilot resumes."
+@@ -335,9 +294,6 @@ static void hyundai_fca11_long_reset(void) {
+   safety.hyundai_fca11_long_host_brake_active_ts = 0U;
+   safety.hyundai_fca11_long_seen = 0U;
+   safety.hyundai_fca11_long_gear_d = false;
+-  safety.hyundai_fca11_long_speed_max = 0xFFFFU;  // fail-closed until a real WHL_SPD11 lands (above any raw wheel value)
+-  safety.hyundai_fca11_long_esc_ack = false;          // 0036: fail-closed until a TCS13 frame reports them
+-  safety.hyundai_fca11_long_esc_standstill = false;
+   safety.hyundai_fca11_long_ts_speed = 0U;
+   safety.hyundai_fca11_long_ts_gear = 0U;
+   safety.hyundai_fca11_long_ts_brake = 0U;
+@@ -382,11 +338,7 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+   }
+   if (msg->bus == 0U) {
+     if (msg->addr == 0x386U) {
+-      uint32_t fl = GET_BYTES_LE(msg, 0, 2) & 0x3FFFU;
+-      uint32_t fr = GET_BYTES_LE(msg, 2, 2) & 0x3FFFU;
+-      uint32_t rl = GET_BYTES_LE(msg, 4, 2) & 0x3FFFU;
+-      uint32_t rr = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
+-      safety.hyundai_fca11_long_speed_max = hyundai_u32_max(hyundai_u32_max(fl, fr), hyundai_u32_max(rl, rr));
++      // only its freshness counts: braking is allowed at any speed (0040)
+       safety.hyundai_fca11_long_ts_speed = ts;
+       safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_SPEED;
+     }
+@@ -398,8 +350,6 @@ static void hyundai_fca11_long_rx(const CANPacket_t *msg) {
+     if (msg->addr == 0x394U) {
+       safety.hyundai_fca11_long_ts_brake = ts;
+       safety.hyundai_fca11_long_seen |= HYUNDAI_LONG_SEEN_BRAKE;
+-      safety.hyundai_fca11_long_esc_ack = GET_BIT(msg, 18U);         // 0036: TCS13 FCA_ACK
+-      safety.hyundai_fca11_long_esc_standstill = GET_BIT(msg, 47U);  // 0036: TCS13 StandStill
+     }
+     if (msg->addr == 0x260U) {
+       safety.hyundai_fca11_long_ts_gas = ts;
+@@ -790,12 +740,12 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+       // PRODUCTION FCA11 long braking (bit 256, on top of the gas interceptor). Openpilot is ENGAGED: every frame
+       // (actuating or passive) requires controls_allowed AND the openpilot heartbeat engaged, on top of the
+       // window/cap/rate rules. Allowed shapes:
+-      //   * ACTUATING: the car layer's mirror of the camera frame (variant B) with CR_VSM_DecCmd 1..30 (0.01 g/LSB),
++      //   * ACTUATING: the car layer's mirror of the camera frame (variant B) with CR_VSM_DecCmd 1..46 (0.01 g/LSB),
+       //     CF_VSM_Prefill (bit 0), CF_VSM_Warn = 3 (bits 3-4), FCA_CmdAct (bit 20), CF_VSM_DecCmdAct = 0;
+       //   * PASSIVE: the camera's own idle shape (all brake fields 0, Warn = 0) - the clean release/hand-back frame,
+       //     byte-identical to what the ESC sees from the camera every idle frame.
+-      // Always blocked: decel above the cap, CF_VSM_HBACmd (bits 1-2) / FCA_StopReq (bit 21) OUTSIDE the 0033 stop-hold
+-      // window (see HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC), CF_VSM_DecCmdAct,
++      // Always blocked: decel above the cap, the camera-only requests CF_VSM_HBACmd (bits 1-2, brake assist),
++      // CF_VSM_BeltCmd (bits 5-7, seat belt) and FCA_StopReq (bit 21, the ESC's own stop hold), CF_VSM_DecCmdAct,
+       // Warn 1/2 (never a shape this car answered), Warn 3 on a passive frame (a warning we have no reason to send),
+       // any ACTUATION outside the window / after a cut / while the camera owns FCA11 / from a host
+       // that has gone silent past HOST_HB_TIMEOUT_US (0038 liveness watchdog). 0040: there is NO speed floor any more
+@@ -803,6 +753,7 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+       int CF_VSM_HBACmd = (msg->data[0] >> 1) & 0x3U;
+       bool CF_VSM_Prefill = GET_BIT(msg, 0U);
+       int CF_VSM_Warn = (msg->data[0] >> 3) & 0x3U;
++      int CF_VSM_BeltCmd = (msg->data[0] >> 5) & 0x7U;
+       bool FCA_StopReq = GET_BIT(msg, 21U);
+       bool actuation = (CR_VSM_DecCmd != 0U) || FCA_CmdAct || CF_VSM_DecCmdAct || CF_VSM_Prefill;
+ 
+@@ -813,28 +764,9 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+       }
+ 
+       bool violation = ((int)CR_VSM_DecCmd > HYUNDAI_FCA11_LONG_MAX_DEC);
+-      // 0033: the stop-hold pair is legal ONLY in the narrow standstill window (block comment at
+-      // HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC). This only decides whether the two bits are acceptable; the frame must
+-      // STILL pass every rule below (cap, DecCmdAct, Warn shape, camera-owns, controls/heartbeat, window, liveness, rise
+-      // gate) - none of those is relaxed here.
+-      if ((CF_VSM_HBACmd != 0) || FCA_StopReq) {
+-        bool stop_hold_ok = (CF_VSM_HBACmd == HYUNDAI_FCA11_LONG_STOP_HOLD_HBA) && FCA_StopReq;
+-        stop_hold_ok = stop_hold_ok && FCA_CmdAct && !CF_VSM_DecCmdAct && (CF_VSM_Warn == 3);
+-        stop_hold_ok = stop_hold_ok && ((int)CR_VSM_DecCmd >= HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC);
+-        stop_hold_ok = stop_hold_ok && ((safety.hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_SPEED) != 0U) &&
+-                       hyundai_fca11_long_fresh(safety_ts, safety.hyundai_fca11_long_ts_speed) &&
+-                       (safety.hyundai_fca11_long_speed_max <= HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED);
+-        // 0036: the ESC reports the hold itself - executing our brake AND at its own standstill (TCS13, fresh via the
+-        // window's ts_brake; repeated here so this predicate alone states the whole stop-hold window)
+-        stop_hold_ok = stop_hold_ok && ((safety.hyundai_fca11_long_seen & HYUNDAI_LONG_SEEN_BRAKE) != 0U) &&
+-                       hyundai_fca11_long_fresh(safety_ts, safety.hyundai_fca11_long_ts_brake) &&
+-                       safety.hyundai_fca11_long_esc_ack && safety.hyundai_fca11_long_esc_standstill;
+-        // defence in depth: cam_brake, the Warn shape and speed freshness are ALSO enforced by the outer rules below
+-        // (cam_brake on every frame, Warn 3 on actuation, the window's 100 ms freshness); repeated here so this
+-        // predicate alone is a complete statement of the stop-hold window.
+-        stop_hold_ok = stop_hold_ok && !safety.hyundai_fca11_long_cam_brake;
+-        violation |= !stop_hold_ok;
+-      }
++      // Only the camera may ask for these, never openpilot, whatever the speed (0093 removed the stop-hold window that let
++      // HBACmd 1 + StopReq through at a standstill; the car layer stopped sending that pair in 0044).
++      violation |= (CF_VSM_HBACmd != 0) || (CF_VSM_BeltCmd != 0) || FCA_StopReq;
+       violation |= CF_VSM_DecCmdAct;           // variant B: FCA_CmdAct carries the command, not DecCmdAct
+       violation |= actuation ? (CF_VSM_Warn != 3) : (CF_VSM_Warn != 0);
+       // 0053: while the camera is BRAKING (braking-class frame within the last HYUNDAI_FCA11_CAM_QUIET_FRAMES camera
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index a21ffbe0..7d5de9f2 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -1884,8 +1884,8 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self.safety.set_controls_allowed(controls)
+     self.safety.safety_heartbeat(heartbeat)
+ 
+-  # 0036: TCS13 FCA_ACK (18) / StandStill (47) on every TCS13 this class sends. (0, 0) by default, so every pre-0036 test
+-  # sends exactly the frame it always did; the stop-hold tests set (1, 1) = the ESC executing our brake at its standstill.
++  # TCS13 FCA_ACK (18) / StandStill (47) on every TCS13 this class sends: (0, 0) by default. The retired stop-hold tests set
++  # (1, 1) = the ESC executing our brake at its standstill, the state in which the old window accepted the pair.
+   esc_hold = (0, 0)
+ 
+   def _user_brake_msg(self, brake):
+@@ -1917,10 +1917,10 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self.safety.set_timer(1000000)
+     self._engage(True, True)
+ 
+-  def _fca11(self, dec=0, prefill=0, hba=0, cmd_act=0, dec_cmd_act=0, stop_req=0, warn=0, bus=0):
++  def _fca11(self, dec=0, prefill=0, hba=0, cmd_act=0, dec_cmd_act=0, stop_req=0, warn=0, bus=0, belt=0):
+     values = {"CR_VSM_DecCmd": (dec + 0.25) * 0.01 if dec else 0, "CF_VSM_Prefill": prefill, "CF_VSM_HBACmd": hba,
+               "FCA_CmdAct": cmd_act, "CF_VSM_DecCmdAct": dec_cmd_act, "FCA_StopReq": stop_req, "FCA_Status": 2,
+-              "CF_VSM_Warn": warn}
++              "CF_VSM_Warn": warn, "CF_VSM_BeltCmd": belt}
+     return self.packer.make_can_msg_safety("FCA11", bus, values)
+ 
+   def _brake_cmd(self, dec):
+@@ -2154,8 +2154,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self.assertEqual(self.DEC_CAP, HYUNDAI_FCA11_LONG_MAX_DEC)
+ 
+   def test_hba_stopreq_dec_cmd_act_blocked(self):
+-    # 0033: OUTSIDE the stop-hold window (here: 20 km/h, dec 1) every HBA / StopReq combination is still refused, and
+-    # DecCmdAct stays refused everywhere (variant B).
++    # every HBA / StopReq combination is refused, and DecCmdAct is refused everywhere (variant B)
+     self._open_window()
+     for hba in (1, 2, 3):
+       self.assertFalse(self._tx(self._fca11(dec=1, prefill=1, warn=3, hba=hba, cmd_act=1)))
+@@ -2163,15 +2162,13 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self.assertFalse(self._tx(self._fca11(dec=1, prefill=1, warn=3, cmd_act=1, hba=1, stop_req=1)))
+     self.assertFalse(self._tx(self._fca11(dec=1, prefill=1, warn=3, cmd_act=1, dec_cmd_act=1)))  # variant B: DecCmdAct stays 0
+ 
+-  # *** 0033: the narrow ESC stop-hold window (FCA_StopReq + CF_VSM_HBACmd == 1) ***
++  # *** 0093: the ESC stop-hold window (0033 / 0036) is gone: only the camera may set HBACmd, BeltCmd or StopReq ***
+ 
+-  STOP_HOLD_MIN_DEC = 7     # == HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC (the law's FCA11_CRAWL_MIN_LSB)
+-  WALK_RAW = 5 * 32         # 160 raw = 5 km/h: the 0033 bound, REPLACED in 0036 (now refused)
+-  STOP_RAW = 32             # 0036: == HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED (1.0 km/h), the fastest-wheel bound
++  STOP_HOLD_MIN_DEC = 7     # the old window's hold level
++  STOP_RAW = 32             # the old window's fastest-wheel bound, 1.0 km/h
+ 
+-  def _hold_cmd(self, dec, hba=1, stop_req=1, warn=3, cmd_act=1, dec_cmd_act=0, prefill=1):
+-    return self._fca11(dec=dec, prefill=prefill, warn=warn, cmd_act=cmd_act, dec_cmd_act=dec_cmd_act, hba=hba,
+-                       stop_req=stop_req)
++  def _hold_cmd(self, dec, hba=1, stop_req=1, belt=0):
++    return self._fca11(dec=dec, prefill=1, warn=3, cmd_act=1, hba=hba, stop_req=stop_req, belt=belt)
+ 
+   def _hold_ready(self, speed_raw=0, dec=8, esc=(1, 1)):
+     """Fresh arm, window open at `speed_raw` with TCS13 reporting `esc` = (FCA_ACK, StandStill), a legal plain variant-B
+@@ -2181,221 +2178,73 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self._open_window(speed_raw)
+     self.assertTrue(self._tx_brake(dec), "precondition: the plain ramp is accepted")
+ 
+-  def test_stop_hold_constants_pinned(self):
+-    from opendbc.sunnypilot.car.hyundai import fca11_long as fl
+-    self.assertEqual(self.STOP_HOLD_MIN_DEC, fl.FCA11_CRAWL_MIN_LSB)
+-    h = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "modes", "hyundai.h")
+-    with open(h) as f:
++  def test_stop_hold_window_is_gone_from_the_header(self):
++    with open(HYUNDAI_H) as f:
+       src = f.read()
+-    self.assertRegex(src, r"#define HYUNDAI_FCA11_LONG_STOP_HOLD_MIN_DEC %d\b" % self.STOP_HOLD_MIN_DEC)
+-    # 0036: the narrowed bound, pinned against values.py
+-    from opendbc.sunnypilot.car.hyundai.values import HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED_KPH
+-    self.assertEqual(self.STOP_RAW, round(HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED_KPH * self.RAW_PER_KPH))
+-    self.assertRegex(src, r"#define HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED %dU\b" % self.STOP_RAW)
+-
+-  def test_stop_hold_accepted_at_standstill(self):
+-    """(a) the narrow window ACCEPTS: standstill, a valid actuating variant-B frame, a hold level >= 7 LSB. FALSIFIABLE
+-    CONTRAST: refused on the 32-patch tree (HBA/StopReq were unconditionally a violation)."""
+-    for raw in (0, 1, self.STOP_RAW):
+-      with self.subTest(raw=raw):
+-        self._hold_ready(raw, dec=8)
+-        self.assertTrue(self._tx(self._hold_cmd(8)), f"raw {raw}: stop-hold frame must be accepted")
+-    # exactly the hold level, and a long hold at the cap, all accepted
+-    self._hold_ready(0, dec=self.STOP_HOLD_MIN_DEC)
+-    self.assertTrue(self._tx(self._hold_cmd(self.STOP_HOLD_MIN_DEC)))
+-    self._hold_ready(0, dec=self.DEC_CAP)
+-    for i in range(250):
+-      self.safety.set_timer(1000000 + (i + 1) * self.PERIOD_MS * 1000)
+-      self._feed_inputs(speed_raw=0)
+-      self.assertTrue(self._tx(self._hold_cmd(self.DEC_CAP)), f"hold frame {i}")
+-    # releasing the bits again (plain frame) and then a passive close are accepted: the lane never wedges
+-    self.assertTrue(self._tx(self._brake_cmd(self.DEC_CAP)))
+-    self.assertTrue(self._tx(self._fca11()))
+-
+-  def test_stop_hold_keeps_cap_and_rise_gate(self):
+-    # the bits add NO decel authority: the 46 LSB cap and the +RATE_STEP rise gate apply unchanged
+-    self._hold_ready(0, dec=self.DEC_CAP)
+-    self.assertFalse(self._tx(self._hold_cmd(self.DEC_CAP + 1)), "cap")
+-    self._rearm()
+-    self._open_window(0)
+-    self.assertFalse(self._tx(self._hold_cmd(8)), "onset: 0 -> 8 exceeds RATE_STEP even with the hold bits")
+-    self._hold_ready(0, dec=8)
+-    self.assertFalse(self._tx(self._hold_cmd(8 + HYUNDAI_FCA11_LONG_RATE_STEP + 1)), "rise gate")
+-    self.assertTrue(self._tx(self._hold_cmd(8 + HYUNDAI_FCA11_LONG_RATE_STEP)))
+-
+-  def test_stop_hold_refused_below_hold_level(self):
+-    # StopReq without a real hold behind it is refused (the plain frame at the same level is fine)
+-    for dec in (1, 4, self.STOP_HOLD_MIN_DEC - 1):
+-      with self.subTest(dec=dec):
+-        self._hold_ready(0, dec=dec)
+-        self.assertFalse(self._tx(self._hold_cmd(dec)))
+-        self.assertTrue(self._tx(self._brake_cmd(dec)))
+-
+-  def test_stop_hold_refused_above_walking_pace(self):
+-    """(b) the same bits are refused above walking pace, judged on the FASTEST wheel (one slow/stuck wheel can never
+-    make a moving car look stopped). The plain frame at the same speed and level stays accepted."""
+-    for wheels in ([self.STOP_RAW + 1] * 4, [self.WALK_RAW] * 4, [self.WALK_RAW + 1] * 4, [self.IN_WINDOW_RAW] * 4,
+-                   [100 * self.RAW_PER_KPH] * 4, [0, 0, 0, self.STOP_RAW + 1], [self.IN_WINDOW_RAW, 0, 0, 0],
+-                   [0, self.IN_WINDOW_RAW, 0, 0]):
+-      with self.subTest(wheels=wheels):
+-        self._hold_ready(0, dec=8)
+-        self._rx(self._wheel_msg(*wheels))
+-        self.assertFalse(self._tx(self._hold_cmd(8)), f"{wheels}: stop hold at road speed must be refused")
+-        self.assertTrue(self._tx(self._brake_cmd(8)), f"{wheels}: the plain frame is unaffected")
+-
+-  def test_stop_hold_refused_on_stale_speed(self):
+-    self._hold_ready(0, dec=8)
+-    self.safety.set_timer(1000000 + 100001)   # every input stale, speed included
+-    self.assertFalse(self._tx(self._hold_cmd(8)))
+-    self._feed_inputs(speed_raw=0)
+-    # our stream also went stale (> TX_STALE), so the 0035 onset rule restarts the ramp from 0: hold bits or not
+-    self.assertFalse(self._tx(self._hold_cmd(8)), "onset after a stale stream is still capped at RATE_STEP")
+-    self.assertTrue(self._tx(self._brake_cmd(4)))
+-    self.assertTrue(self._tx(self._hold_cmd(8)))
+-
+-  def test_stop_hold_refused_hba_2_3_and_partial_pairs(self):
+-    """(c) refused at HBA 2/3, and either bit alone is refused (only the exact HBA 1 + StopReq pair is a hold)."""
+-    for hba, stop_req in ((2, 1), (3, 1), (2, 0), (3, 0), (1, 0), (0, 1)):
+-      with self.subTest(hba=hba, stop_req=stop_req):
+-        self._hold_ready(0, dec=8)
+-        self.assertFalse(self._tx(self._hold_cmd(8, hba=hba, stop_req=stop_req)))
+-        self.assertTrue(self._tx(self._hold_cmd(8)))
++    for name in ("STOP_HOLD", "stop_hold", "esc_ack", "esc_standstill", "speed_max"):
++      self.assertNotIn(name, src)
+ 
+-  def test_stop_hold_refused_on_bad_frame_shape(self):
+-    """(d) refused when Warn is passive / not 3, when DecCmdAct is set, when FCA_CmdAct is clear, and on a passive frame."""
+-    for kw in ({"warn": 0}, {"warn": 1}, {"warn": 2}, {"dec_cmd_act": 1}, {"cmd_act": 0}, {"cmd_act": 0, "dec_cmd_act": 1}):
+-      with self.subTest(**kw):
+-        self._hold_ready(0, dec=8)
+-        self.assertFalse(self._tx(self._hold_cmd(8, **kw)))
+-    self._hold_ready(0, dec=8)
+-    self.assertFalse(self._tx(self._hold_cmd(0, prefill=0, cmd_act=0, warn=0)), "bits on a passive frame")
+-    self.assertFalse(self._tx(self._hold_cmd(0, prefill=0, cmd_act=0, warn=3)))
+-
+-  def test_stop_hold_refused_while_camera_brakes(self):
+-    """(e) refused while the camera is braking (camera-owns keeps priority), including the camera's OWN stop hold."""
+-    for cam in ({"CR_VSM_DecCmd": 0.10}, {"FCA_StopReq": 1}, {"CF_VSM_HBACmd": 1}, {"FCA_CmdAct": 1}):
++  def test_stop_hold_pair_refused_where_the_old_window_accepted_it(self):
++    """the exact state 0033 / 0036 allowed: engaged, a true standstill, the ESC acknowledging our brake, at a hold level.
++    The pair is refused, and the plain hold frame at the same level goes through."""
++    for raw in (0, 1, self.STOP_RAW):
++      for dec in (self.STOP_HOLD_MIN_DEC, 8, 30, self.DEC_CAP):
++        with self.subTest(raw=raw, dec=dec):
++          self._hold_ready(raw, dec=dec)
++          self.assertFalse(self._tx(self._hold_cmd(dec)))
++          self.assertTrue(self._tx(self._brake_cmd(dec)))
++
++  def test_camera_only_bits_refused_in_every_state(self):
++    """every HBACmd / StopReq / BeltCmd value, on actuating and passive frames, at a stop and rolling, whatever the ESC
++    says. A refused frame does not move the rate reference or our ownership of FCA11."""
++    bits = [(hba, stop, belt) for hba in range(4) for stop in (0, 1) for belt in range(8) if hba or stop or belt]
++    for raw in (0, self.STOP_RAW, self.STOP_RAW + 1, self.IN_WINDOW_RAW):
++      for esc in ((0, 0), (1, 1)):
++        with self.subTest(raw=raw, esc=esc):
++          self._hold_ready(raw, dec=8, esc=esc)
++          for hba, stop, belt in bits:
++            self.assertFalse(self._tx(self._hold_cmd(8, hba=hba, stop_req=stop, belt=belt)), (hba, stop, belt))
++            self.assertFalse(self._tx(self._fca11(hba=hba, stop_req=stop, belt=belt)), ("passive", hba, stop, belt))
++          self.assertTrue(self._tx(self._brake_cmd(8)))
++          self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x38D))
++
++  def test_camera_only_bits_still_hand_over_from_the_camera(self):
++    # the same bits on the CAMERA's frame keep their meaning: it is braking, so it gets the ESC back at once
++    for cam in ({"FCA_StopReq": 1}, {"CF_VSM_HBACmd": 1}, {"CF_VSM_BeltCmd": 1}):
+       with self.subTest(cam=cam):
+         self._hold_ready(0, dec=8)
++        self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x38D))
+         self._rx(self._cam_fca11(**cam))
+-        self.assertFalse(self._tx(self._hold_cmd(8)))
+-        self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x38D), "the camera's frame is forwarded")
+-    # ...and a camera WARNING (non-braking class) does not take FCA11 away (0053 policy unchanged)
+-    self._hold_ready(0, dec=8)
+-    self._rx(self._cam_fca11(CF_VSM_Warn=2, CF_VSM_Prefill=1))
+-    self.assertTrue(self._tx(self._hold_cmd(8)))
+-
+-  def test_stop_hold_refused_outside_window(self):
+-    # every other actuation gate still refuses the hold frame: disengaged, stale heartbeat, driver brake, gear != D,
+-    # gas pressed, pedal fault, stale host
+-    def disengaged():
+-      self._engage(False, True)
+-    def hb_stale():
+-      self._engage(True, False)
+-    def brake():
+-      self._rx(self._user_brake_msg(True))
+-    def gear():
+-      self._rx(self._gear_msg(4))
+-    def gas():
+-      self._rx(self._interceptor_user_gas(self.INTERCEPTOR_THRESHOLD + 1))
+-    def fault():
+-      self._rx(self._interceptor_user_gas(0, state=1))
+-    def host_stale():
+-      self.safety.set_timer(1000000 + HYUNDAI_FCA11_LONG_HOST_HB_TIMEOUT_US + 100000)
+-      self._feed_inputs(speed_raw=0)
+-    for name, fault_fn in (("disengaged", disengaged), ("hb_stale", hb_stale), ("brake", brake), ("gear", gear),
+-                           ("gas", gas), ("fault", fault), ("host_stale", host_stale)):
+-      with self.subTest(name):
+-        self._hold_ready(0, dec=8)
+-        fault_fn()
+-        self.assertFalse(self._tx(self._hold_cmd(8)), name)
+-
+-  # *** 0036: the window narrowed to a true standstill with the ESC reporting OUR brake held ***
+-
+-  def test_0036_refused_between_1_and_5_kph(self):
+-    """FAIL-BEFORE: the 0033 window accepted the pair anywhere up to 5 km/h (raw 160) - a car still rolling at walking
+-    pace. 0036 refuses everything above 1.0 km/h on the fastest wheel; the plain frame is untouched."""
+-    for raw in (self.STOP_RAW + 1, 64, 96, self.WALK_RAW):
+-      with self.subTest(raw=raw):
+-        self._hold_ready(raw, dec=8)
+-        self.assertFalse(self._tx(self._hold_cmd(8)), f"raw {raw}: the pair above 1 km/h must be refused")
+-        self.assertTrue(self._tx(self._brake_cmd(8)))
+-
+-  def test_0036_refused_unless_the_esc_reports_the_hold(self):
+-    """FAIL-BEFORE: 0033 never read the ESC's own state. 0036 needs TCS13 FCA_ACK (the ESC executing our brake) AND
+-    StandStill; either one missing refuses the pair, the plain hold frame is untouched."""
+-    for esc in ((0, 0), (0, 1), (1, 0)):
+-      with self.subTest(esc=esc):
+-        self._hold_ready(0, dec=8, esc=esc)
+-        self.assertFalse(self._tx(self._hold_cmd(8)), f"esc {esc}")
+-        self.assertTrue(self._tx(self._brake_cmd(8)))
+-
+-    # the ack dropping mid-hold refuses the very next pair frame
+-    self._hold_ready(0, dec=8)
+-    self.assertTrue(self._tx(self._hold_cmd(8)))
+-    self.esc_hold = (0, 1)
+-    self._rx(self._user_brake_msg(False))
+-    self.assertFalse(self._tx(self._hold_cmd(8)), "FCA_ACK fell: refused on the next frame")
+-    self.esc_hold = (1, 1)
+-    self._rx(self._user_brake_msg(False))
+-    self.assertTrue(self._tx(self._hold_cmd(8)))
++        self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x38D))
++        self.assertFalse(self._tx(self._brake_cmd(8)))
+ 
+-  def test_0039_accepts_the_logged_route_195_hold_frame(self):
+-    """0039: the panda accepts the pair frame the car NOW produces, at the route-195 hold inputs, proven from the wire.
++  def test_long_standstill_hold_without_the_pair(self):
++    # what the car really sends at a stop: the plain frame at a constant level, for as long as it wants
++    self._hold_ready(0, dec=30)
++    for i in range(500):
++      self.safety.set_timer(1000000 + (i + 1) * self.PERIOD_MS * 1000)
++      self._feed_inputs(speed_raw=0)
++      self.assertTrue(self._tx(self._brake_cmd(30)), f"hold frame {i}")
++    self.assertTrue(self._tx(self._fca11()))
+ 
+-    The camera's own 0x38D on bus 2 at t=9851.314 was `00 00 08 00 d0 7f fe 94`; the production builder turns it into the
+-    host frame the car sent 8 ms later, `19 1e 18 00 d8 7f fe d7` (Prefill 1, DecCmd 30, Warn 3, CmdAct 1, DecCmdAct 0,
+-    HBA 0, StopReq 0) - reproduced here byte for byte. Adding the pair at that same level changes ONLY CF_VSM_HBACmd,
+-    FCA_StopReq and the checksum. The harness encodes exactly those field values, so `_hold_cmd(30)` IS that frame; the
+-    inputs are the logged ones (standstill, fastest wheel 0.00-0.31 km/h = raw 0, TCS13 FCA_ACK = StandStill = 1)."""
++  def test_logged_route_195_hold_frame_accepted_and_its_pair_variant_refused(self):
++    """The camera's own 0x38D on bus 2 at t=9851.314 was `00 00 08 00 d0 7f fe 94`; the production builder turns it into the
++    host frame the car sent 8 ms later, `19 1e 18 00 d8 7f fe d7` (Prefill 1, DecCmd 30, Warn 3, CmdAct 1). Those raw bytes
++    are accepted at the logged hold inputs; the same bytes with HBACmd 1 + StopReq 1 are refused."""
+     from opendbc.sunnypilot.car.hyundai import fca11_long as fl
+     cam = bytes.fromhex("00000800d07ffe94")
+     logged = bytes.fromhex("191e1800d87ffed7")
+     base = fl.Fca11MirrorFrame(dec_cmd=30, prefill=True, warn=3, cmd_act=True, dec_cmd_act=False)
+     self.assertEqual(logged, fl.build_fca11_frame(cam, 11, base), "the builder must reproduce the logged host frame")
+-    # The host no longer builds this frame - the pair is retired (patch 0044) - so the pair bits are written here
+-    # directly, and this test now pins the PANDA's still-open window rather than the retired builder path.
+-    held = bytearray(logged)
+-    for start, length, val in ((1, 2, 1), (21, 1, 1)):
+-      for i in range(length):
+-        pos = start + i
+-        held[pos // 8] &= (~(1 << (pos % 8))) & 0xFF
+-        held[pos // 8] |= ((int(val) >> i) & 1) << (pos % 8)
+-    held[7] = fl.hyundai_checksum(bytes(held[:7]))
+-    held = bytes(held)
+-    self.assertEqual((1, 1), (fl._get_bits(held, 1, 2), fl._get_bits(held, 21, 1)))
+-    # only the two pair fields (and the checksum that covers them) move
+-    self.assertEqual(logged[0] & ~0x06, held[0] & ~0x06)     # byte 0 bits 1-2 = CF_VSM_HBACmd
+-    self.assertEqual(logged[2] & ~0x20, held[2] & ~0x20)     # byte 2 bit 5  = FCA_StopReq
+-    self.assertEqual(logged[1], held[1])
+-    self.assertEqual(logged[3:7], held[3:7])
+-    self.assertNotEqual(logged[7], held[7])
+-    for raw in (0, 1, self.STOP_RAW):                        # logged fastest wheel 0.00-0.31 km/h, bound 1.0
++    pair = bytearray(logged)
++    pair[0] |= 0x02                                          # CF_VSM_HBACmd = 1 (bits 1-2)
++    pair[2] |= 0x20                                          # FCA_StopReq (bit 21)
++    pair[7] = fl.hyundai_checksum(bytes(pair[:7]))
++    for raw in (0, 1, 10):                                   # logged fastest wheel 0.00-0.31 km/h
+       with self.subTest(raw=raw):
+         self._hold_ready(raw, dec=30)
+-        self.assertTrue(self._tx(self._hold_cmd(30)), f"raw {raw}: the logged hold frame carrying the pair is accepted")
+-
+-  def test_0036_esc_flags_reset_on_init_and_need_a_fresh_tcs13(self):
+-    self._hold_ready(0, dec=8)
+-    self.assertTrue(self._tx(self._hold_cmd(8)))
+-    self._rearm()                                  # a new arm forgets the ESC flags (fail-closed)
+-    self.esc_hold = (0, 0)
+-    self._open_window(0)
+-    self.esc_hold = (1, 1)
+-    self._rx(self._wheel_msg(0))
+-    self.assertTrue(self._tx(self._brake_cmd(4)))
+-    self.assertTrue(self._tx(self._brake_cmd(8)))
+-    self.assertFalse(self._tx(self._hold_cmd(8)), "no TCS13 with the flags since the arm")
+-    self._rx(self._user_brake_msg(False))
+-    self.assertTrue(self._tx(self._hold_cmd(8)))
+-    # a stale TCS13 (the flags are only as good as the frame) refuses the pair even though the wheels stay fresh
+-    t = 1000000 + HYUNDAI_FCA11_LONG_TX_STALE_US // 2
+-    self.safety.set_timer(t)
+-    self._rx(self._wheel_msg(0)); self._rx(self._gear_msg(5)); self._rx(self._user_gas_msg(0))
+-    self._rx(self._interceptor_user_gas(0))
+-    self.safety.set_timer(t + 60000)
+-    self._rx(self._wheel_msg(0)); self._rx(self._gear_msg(5)); self._rx(self._user_gas_msg(0))
+-    self._rx(self._interceptor_user_gas(0))
+-    self.assertFalse(self._tx(self._hold_cmd(8)), "TCS13 older than 100 ms")
++        self.assertTrue(self._tx(libsafety_py.make_CANPacket(0x38D, 0, logged)))
++        self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x38D, 0, bytes(pair))))
+ 
+   def test_warn_shape_policed(self):
+     self._open_window()
+diff --git a/opendbc/safety/tests/test_hyundai_dual.py b/opendbc/safety/tests/test_hyundai_dual.py
+index eb16f193..272a6228 100644
+--- a/opendbc/safety/tests/test_hyundai_dual.py
++++ b/opendbc/safety/tests/test_hyundai_dual.py
+@@ -144,8 +144,8 @@ class HyundaiDualBase(SafetyTestBase):
+   def ems16(self, main=0, active=0, gas=0):
+     return self.packer.make_can_msg_safety("EMS16", 0, {"CF_Ems_AclAct": gas, "CRUISE_LAMP_M": main, "CRUISE_LAMP_S": active})
+ 
+-  def tcs13(self, brake=False, ack=0, standstill=0):
+-    return self.packer.make_can_msg_safety("TCS13", 0, {"DriverOverride": 2 if brake else 0, "FCA_ACK": ack, "StandStill": standstill})
++  def tcs13(self, brake=False):
++    return self.packer.make_can_msg_safety("TCS13", 0, {"DriverOverride": 2 if brake else 0})
+ 
+   def wheels(self, raw):
+     return self.packer.make_can_msg_safety("WHL_SPD11", 0, {f"WHL_SPD_{k}": raw * 0.03125 for k in ("FL", "FR", "RL", "RR")})
+@@ -196,7 +196,7 @@ class HyundaiDualBase(SafetyTestBase):
+   # ---- scenarios (shared by the family tests and the coverage test) ----------------------------------------------
+   def scenario_init_and_reinit(self):
+     t_init = self.arm(PEDAL_LONG)
+-    for n, v in (("hyundai_init_ts", t_init), ("hyundai_pause_released_cnt", 3), ("hyundai_fca11_long_speed_max", 0xFFFF),
++    for n, v in (("hyundai_init_ts", t_init), ("hyundai_pause_released_cnt", 3),
+                  ("hyundai_fca11_long_cam_quiet", HYUNDAI_FCA11_CAM_QUIET_FRAMES), ("hyundai_fca11_long_dec_last", -1),
+                  ("hyundai_fca11_long_driver_cut", True)):
+       self.both(n, v)
+@@ -222,16 +222,13 @@ class HyundaiDualBase(SafetyTestBase):
+     self.arm(PEDAL_LONG)
+     self.engage()
+     t = 1_100_000
+-    self.assertTrue(self.rx(t, self.tcs13(ack=1, standstill=1)))
++    self.assertTrue(self.rx(t, self.tcs13()))
+     self.both("hyundai_fca11_long_ts_brake", self._ts(t))
+-    self.both("hyundai_fca11_long_esc_ack", True)
+-    self.both("hyundai_fca11_long_esc_standstill", True)
+     # first clean frame after the controls_allowed rising edge clears the seeded driver cut, in both copies, once
+     self.both("hyundai_fca11_long_driver_cut", False)
+     self.both("hyundai_fca11_long_controls_prev", True)
+     t = self.feed_window(1_200_000)
+     self.both("hyundai_fca11_long_seen", 15)
+-    self.both("hyundai_fca11_long_speed_max", WINDOW_RAW)
+     self.both("hyundai_fca11_long_ts_speed", self._ts(1_204_000))
+     self.both("hyundai_fca11_long_ts_gear", self._ts(1_203_000))
+     self.both("hyundai_fca11_long_ts_gas", self._ts(1_201_000))
+@@ -415,9 +412,9 @@ class HyundaiDualBase(SafetyTestBase):
+ 
+ class TestHyundaiDualStepBase(HyundaiDualBase):
+   def test_layout_pinned(self):
+-    # the D-TX slot (12 B, no padding) + 41 state fields, 6 config flags; slot, then the 4-byte block, then the 1-byte
++    # the D-TX slot (12 B, no padding) + 38 state fields, 6 config flags; slot, then the 4-byte block, then the 1-byte
+     # block (no padding anywhere: the 4-byte block starts on a 4-byte boundary)
+-    self.assertEqual(42, len(FORK_STATE))
++    self.assertEqual(39, len(FORK_STATE))
+     self.assertEqual("pending_tx", FORK_STATE[0])
+     self.assertEqual(6, len(FORK_SETUP))
+     self.assertNotIn("hyundai_fca11_long_speed_min", FORK_STATE)
+diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+index 31af9c86..5e6ef94d 100644
+--- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
++++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+@@ -74,7 +74,8 @@ class CarStateExt:
+     # 0040: the slowest WHEEL speed (km/h) of the current frame, written by the base CarState (carstate.py) when the
+     # feature is armed. Read by the launch style's slip check (launch_style.py). None = not published this frame.
+     self.fca11_wheel_min_kph: float | None = None
+-    # 0036: the stop-hold lane's inputs (carstate.py, armed only). None / False = not published -> the lane stays off.
++    # the fastest wheel and the ESC's own brake / standstill flags (carstate.py, armed only), read by the strong hold and the
++    # hold countdown. None / False = not published -> both stay off.
+     self.fca11_wheel_max_kph: float | None = None
+     self.fca11_esc_ack = False
+     self.fca11_esc_standstill = False
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 60c9c4dd..5216eaf1 100644
+--- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
++++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+@@ -330,8 +330,7 @@ FCA11_CRAWL_MIN_LSB = 7                   # LSB: first level with an unambiguous
+ # to buy is not needed: the FCA11 decel hold alone holds the car at 30 LSB for 103.1 s (measured, FORK row 142).
+ # FORK.md row 143 carries the reasoning and the evidence; do not re-open this without a new measurement that the TCU
+ # reads 0x38D at all (it does not: 0x421/0x081/0x490 never appear in 2,690 segments).
+-# The PANDA side (safety/modes/hyundai.h HYUNDAI_FCA11_LONG_STOP_HOLD_* window) is deliberately untouched: with no
+-# host frame carrying the pair it is unreachable, and removing it would cost a firmware rebuild for no wire change.
++# The PANDA side went too, with the next reflash (0093): it refuses HBACmd, BeltCmd and StopReq from openpilot everywhere.
+ 
+ # *** 0043-CD: STANDSTILL HOLD COUNTDOWN v2 + RELEASE ON EXPIRY (owner decision, 2026-11-06) ***
+ # Owner's words: "move it to 2 mins / a silent banner after 1 min / an audio alert after 1:30 / release the
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
+index 143502de..9bc3b93d 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
+@@ -2085,9 +2085,8 @@ class TestNoStopHoldBits(unittest.TestCase):
+   ours any more, because there is no longer a field, a param, a gate or a code path that can write them. Every frame
+   the law sends carries exactly the camera's value (the camera is idle -> 0), across a full stop-and-hold.
+   FORK.md row 143 is the reasoning (the TCU releases the clutch on the driver's pedal
+-  brake, not on 0x38D, and the FCA11 decel hold alone holds the car for 103.1 s). The PANDA window is untouched and
+-  is still pinned in opendbc/safety/tests/test_hyundai.py - a frame carrying the pair is accepted there even though
+-  this host can no longer build one."""
++  brake, not on 0x38D, and the FCA11 decel hold alone holds the car for 103.1 s). The panda's window for the pair is
++  gone as well (0093): opendbc/safety/tests/test_hyundai.py pins that a frame carrying it is refused in every state."""
+ 
+   CAM = _real_camera_frame(alive=3)
+ 
+diff --git a/opendbc/sunnypilot/car/hyundai/values.py b/opendbc/sunnypilot/car/hyundai/values.py
+index 75eda04b..5c285c90 100644
+--- a/opendbc/sunnypilot/car/hyundai/values.py
++++ b/opendbc/sunnypilot/car/hyundai/values.py
+@@ -52,9 +52,6 @@ HYUNDAI_FCA11_LONG_MAX_DEC = 46
+ # HYUNDAI_FCA11_LONG_MIN_SPEED and the planner's FCA11_BRAKE_MIN_KPH. Actuation is legal at any speed, through zero.
+ # Decel growth rate limit per camera period (20 ms), raw LSB: +0.04 g -> 2.0 g/s. Must equal HYUNDAI_FCA11_LONG_RATE_STEP.
+ HYUNDAI_FCA11_LONG_RATE_STEP = 4
+-# 0036: the stop-hold pair's fastest-wheel bound, km/h. Must equal HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED (raw / 32) in
+-# safety/modes/hyundai.h (a unit test pins both).
+-HYUNDAI_FCA11_LONG_STOP_HOLD_MAX_SPEED_KPH = 1.0
+ # 0053: the camera hand-back masks over the bus-2 0x38D's first 4 bytes read little-endian (= DBC start bits 0..31).
+ # BRAKING class (hand back): CF_VSM_HBACmd 1-2, CF_VSM_BeltCmd 5-7, CR_VSM_DecCmd 8-15, FCA_CmdAct 20, FCA_StopReq 21,
+ # CF_VSM_DecCmdAct 31. WARNING class (keep braking): CF_VSM_Prefill 0, CF_VSM_Warn 3-4. Must equal

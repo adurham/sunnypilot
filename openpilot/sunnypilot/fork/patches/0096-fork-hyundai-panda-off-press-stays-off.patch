@@ -1,0 +1,410 @@
+0096 fork hyundai: a pause press made while openpilot is engaged stays off in the panda until the next resume (review M10)
+SAFETY C: takes effect with a panda reflash. The release of EVERY pause press used to grant controls, so 60 ms after the driver switched
+openpilot off the panda allowed full throttle again; if openpilot missed the press, for as long as it kept driving. Now a press that starts
+while openpilot's heartbeat says engaged grants nothing. Gas and brakes stay refused until a press made with openpilot disengaged, and
+pressing again because openpilot ignored the first press does not switch them back on.
+The heartbeat trails openpilot by up to 100 ms: for 200 ms after the panda itself last had controls allowed an "engaged" heartbeat does not
+count, so a quick off - on double press resumes. A stale grant (route 128) still does not turn a resume into an off.
+Car layer: comments only. TestPandaLockstep now feeds the heartbeat at pandad's rate.
+
+diff --git a/opendbc/safety/declarations.h b/opendbc/safety/declarations.h
+index db162664..71648f27 100644
+--- a/opendbc/safety/declarations.h
++++ b/opendbc/safety/declarations.h
+@@ -411,10 +411,12 @@ typedef struct {
+   uint32_t hyundai_init_ts;                         // time of the last hyundai_init (grace-window anchor)
+   uint32_t hyundai_interceptor_pedal_fault_ts;      // time of the last pedal-fault observation
+   uint32_t hyundai_interceptor_pedal_fault_run;     // consecutive pedal-fault frames
++  // pause/resume button (gas interceptor, hyundai_common.h)
++  uint32_t hyundai_controls_ts;                     // last RX message with controls_allowed set (0 = none this arm)
+   // -- 1-byte fields --
+   // factory MAIN lockout and pause/resume debounce (gas interceptor, hyundai_common.h)
+   bool hyundai_factory_main_on;                     // EMS16 CRUISE_LAMP_M, latest sample (lockout)
+-  bool hyundai_pause_armed;                         // the current/last press will resume on its debounced release
++  bool hyundai_pause_armed;                         // the current/last press grants controls on its debounced release
+   uint8_t hyundai_pause_released_cnt;               // consecutive NONE samples since the button was last 4
+   // fake-cruise CANCEL episode (hyundai_common.h)
+   bool hyundai_fc_active;                           // EMS16 CRUISE_LAMP_S, latest bus-0 sample
+diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
+index cd84263e..72caf7f0 100644
+--- a/opendbc/safety/modes/hyundai_common.h
++++ b/opendbc/safety/modes/hyundai_common.h
+@@ -69,17 +69,25 @@ enum {
+ // only change openpilot's set speed and never grant or clear controls here (buttons-v3; openpilot's buttonEnable mirrors
+ // this: opendbc/car/hyundai/carstate.py update_button_enable).
+ // Holding pause/resume clears controls (the disengage). Its debounced release (HYUNDAI_PAUSE_RELEASE_SAMPLES consecutive
+-// NONE samples) grants controls_allowed, but ONLY when the press started with the brake released and the factory MAIN
+-// off, the brake was not pressed at any sample of the press or its debounce, and MAIN is still off at the release. The
+-// grant is a PERMISSION superset of openpilot: openpilot itself only engages on it when it was disengaged at the press
+-// start (pause_resume.py); after a disengage press openpilot stays off, sends zero gas, and the 1 Hz heartbeat clears the
+-// unused grant. Deliberately NOT conditioned on controls_allowed (route 00000128 @139.2 s: a stale grant made panda judge
+-// a press 'disengage' while openpilot judged it 'resume'). Gas may be held (engages into override). Speed is not checked:
+-// there is no engage floor at all (green-light resume from standstill). Nothing else grants controls: no timer, brake
+-// release, speed recovery or up/down press.
++// NONE samples) grants controls_allowed, but ONLY when the press started with openpilot disengaged, the brake released and
++// the factory MAIN off, the brake was not pressed at any sample of the press or its debounce, and MAIN is still off at the
++// release. Gas may be held (engages into override). Speed is not checked: there is no engage floor at all (green-light
++// resume from standstill). Nothing else grants controls: no timer, brake release, speed recovery or up/down press.
+ // MUST equal PAUSE_RELEASE_SAMPLES in opendbc/sunnypilot/car/hyundai/pause_resume.py (a unit test enforces this).
+ #define HYUNDAI_PAUSE_RELEASE_SAMPLES 3U  // CLU11 is 50 Hz: 60 ms
+-// SafetyState.{hyundai_pause_armed, hyundai_pause_released_cnt} (declarations.h): one per copy of the dual computation
++// 0096: a press that starts while openpilot is ENGAGED is the driver's OFF, and it stays off: its release grants nothing, so
++// gas and brakes are refused until a new press made with openpilot disengaged. Until 0096 every release granted, and 60 ms
++// after an OFF press the panda allowed full throttle again: harmless while openpilot saw the press, but the panda is there
++// for the time it did not.
++// "openpilot is engaged" is what its heartbeat says, the same question openpilot's own tracker asks (pause_resume.py), and
++// not controls_allowed: a stale grant that openpilot never took must not turn a resume into an OFF (route 00000128
++// @139.2 s), and a press repeated because openpilot ignored the first one must not switch the permission back on.
++// The heartbeat trails openpilot by one 100 ms period, so for HEARTBEAT_LAG after the panda itself last had controls allowed
++// (brake, MAIN or the OFF press took them) an 'engaged' heartbeat is old news and does not count: a quick OFF - ON double
++// press resumes, as in openpilot. Measured on 30 h of drives: heartbeats at most 139 ms apart, and a disengagement reaches
++// the panda within 99 ms.
++#define HYUNDAI_PAUSE_HEARTBEAT_LAG_US 200000U
++// SafetyState.{hyundai_pause_armed, hyundai_pause_released_cnt, hyundai_controls_ts} (declarations.h): one per copy of the dual computation
+ 
+ // ********** Gas interceptor: timed factory-cruise CANCEL (the ONLY CLU11 this panda ever transmits in pedal mode) **********
+ // Safety net for the MAIN lockout: if the factory (non-adaptive) cruise reports ACTIVE (EMS16 CRUISE_LAMP_S) while
+@@ -347,6 +355,7 @@ static void hyundai_common_init(uint16_t param) {
+   safety.hyundai_factory_main_on = false;
+   safety.hyundai_pause_armed = false;
+   safety.hyundai_pause_released_cnt = HYUNDAI_PAUSE_RELEASE_SAMPLES;
++  safety.hyundai_controls_ts = 0U;
+   hyundai_fc_cancel_reset();
+   safety.hyundai_interceptor_pedal_fault = false;
+   safety.hyundai_acc_main_on_prev = false;
+@@ -402,10 +411,21 @@ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
+ // Gas interceptor: called on every RX message (hyundai_rx_hook), so a brake press is caught even when it falls
+ // between two CLU11 samples. Brake during a pause/resume press (or its release debounce) cancels that resume.
+ // FCA11 long (bit 256) also reads hyundai_interceptor_pedal_fault (defined above, before hyundai_common_init).
++// Also stamps when controls were last allowed (0096).
+ static void hyundai_gas_interceptor_pedal_check(void) {
+   if (safety.brake_pressed) {
+     safety.hyundai_pause_armed = false;
+   }
++  if (safety.controls_allowed) {
++    safety.hyundai_controls_ts = safety_ts;
++  }
++}
++
++// does openpilot say it is engaged? (0096, see HYUNDAI_PAUSE_HEARTBEAT_LAG_US)
++static bool hyundai_gas_interceptor_host_engaged(void) {
++  const bool heartbeat_current = safety.controls_allowed ||
++                                 (safety_get_ts_elapsed(safety_ts, safety.hyundai_controls_ts) > HYUNDAI_PAUSE_HEARTBEAT_LAG_US);
++  return safety.heartbeat_engaged && heartbeat_current;
+ }
+ 
+ // pause/resume button state machine, gas interceptor only. Must run BEFORE the CANCEL-held clear below: a new press
+@@ -413,8 +433,9 @@ static void hyundai_gas_interceptor_pedal_check(void) {
+ static void hyundai_gas_interceptor_pause_button_check(const uint8_t cruise_button) {
+   if (cruise_button == HYUNDAI_BTN_CANCEL) {
+     if (safety.hyundai_pause_released_cnt >= HYUNDAI_PAUSE_RELEASE_SAMPLES) {
+-      // new press (not a bounce of the previous one): may grant on its release if the brake is up and MAIN is off
+-      safety.hyundai_pause_armed = !safety.brake_pressed && !safety.hyundai_factory_main_on;
++      // new press (not a bounce of the previous one): may grant on its release if openpilot is disengaged (else it is the
++      // driver's OFF), the brake is up and MAIN is off
++      safety.hyundai_pause_armed = !hyundai_gas_interceptor_host_engaged() && !safety.brake_pressed && !safety.hyundai_factory_main_on;
+     }
+     safety.hyundai_pause_released_cnt = 0U;
+   } else if (cruise_button != 0U) {
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index b8cf599d..c826f6b7 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -914,19 +914,135 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+     self.assertTrue(self.safety.get_controls_allowed())  # exactly on the 3rd released sample
+ 
+   def test_pause_button_disengages_when_engaged(self):
+-    # held: controls cleared immediately (the disengage). The debounced release re-grants the PERMISSION only: openpilot
+-    # stays disengaged after a disengage press (pause_resume.py: no resumeCruise when engaged at the press start), sends
+-    # zero gas, and the heartbeat clears the unused grant. Panda can't tell a stale grant from an engagement, so it may not
+-    # condition on controls_allowed (route 00000128 @139.2 s divergence).
++    # held: controls cleared immediately (the disengage). 0096: and the release of that press grants nothing, however long the
++    # button stays up. Only the next press, made with openpilot disengaged, does.
+     self.safety.set_controls_allowed(True)
++    self.safety.safety_heartbeat(True)
+     self._release()
+     self._press(Buttons.CANCEL, 1)
+     self.assertFalse(self.safety.get_controls_allowed())
+     self._press(Buttons.CANCEL)
+     self.assertFalse(self.safety.get_controls_allowed())
+-    self._release(HYUNDAI_PAUSE_RELEASE_SAMPLES - 1)
++    for _ in range(50):
++      self._release(1)
++      self.assertFalse(self.safety.get_controls_allowed())
++    self.safety.safety_heartbeat(False)
++    self._press(Buttons.CANCEL)
++    self._release(HYUNDAI_PAUSE_RELEASE_SAMPLES)
++    self.assertTrue(self.safety.get_controls_allowed())
++
++  # *** 0096 (review M10): a press that starts while openpilot is engaged is OFF, and stays off until the next resume ***
++
++  CLU11_US = 20_000   # 50 Hz
++
++  def _clu(self, btn, n=1):
++    """n CLU11 samples at the cluster's real rate"""
++    for _ in range(n):
++      self._t += self.CLU11_US
++      self.safety.set_timer(self._t)
++      self._rx(self._button_msg(btn))
++
++  def _engaged_at(self, t=5_000_000):
++    """openpilot engaged on both sides, some seconds into an arm"""
++    self._t = t
++    self.safety.set_timer(t)
++    self._rx(self._user_brake_msg(False))
++    self._rx(self._speed_msg(500))
++    self._rx(self._interceptor_user_gas(0))
++    self.safety.set_controls_allowed(True)
++    self.safety.safety_heartbeat(True)
++    self._clu(Buttons.NONE, 5)
++    self.assertTrue(self._tx(self._interceptor_gas_cmd(GAS_ON)))
++
++  def test_off_press_stays_off_when_openpilot_misses_it(self):
++    """FAIL-BEFORE: openpilot misses the press (heartbeat still engaged, it keeps sending throttle). The panda refused it
++    only while the button was held and allowed full throttle again 60 ms after the release."""
++    self._engaged_at()
++    for held in (1, 5, 50):
++      self.safety.set_controls_allowed(True)
++      self._clu(Buttons.NONE, 5)
++      self._clu(Buttons.CANCEL, held)
++      for k in range(500):                                   # 10 s
++        self._clu(Buttons.NONE)
++        self.assertFalse(self.safety.get_controls_allowed(), (held, k))
++        self.assertFalse(self._tx(self._interceptor_gas_cmd(GAS_ON)), (held, k))
++        self.assertTrue(self._tx(self._interceptor_gas_cmd(0)), (held, k))
++
++  def test_pressing_again_does_not_switch_it_back_on(self):
++    # the driver sees openpilot still engaged and presses again, and again: every press is an OFF while the heartbeat says engaged
++    self._engaged_at()
++    for n in range(6):
++      self._clu(Buttons.CANCEL, 6)
++      self._clu(Buttons.NONE, 25)
++      self.assertFalse(self.safety.get_controls_allowed(), n)
++    self.safety.safety_heartbeat(False)                      # openpilot is off at last: the next press resumes
++    self._clu(Buttons.CANCEL, 6)
++    self._clu(Buttons.NONE, HYUNDAI_PAUSE_RELEASE_SAMPLES)
++    self.assertTrue(self.safety.get_controls_allowed())
++
++  def test_off_press_after_the_panda_dropped_controls_itself(self):
++    # a bad frame made the panda drop controls while openpilot still thinks it is engaged (it notices after up to 2 s): the
++    # driver's press in between is an OFF, not a grant
++    self._engaged_at()
++    self.safety.set_controls_allowed(False)
++    self._clu(Buttons.NONE, 25)                              # 0.5 s
++    self._clu(Buttons.CANCEL, 5)
++    self._clu(Buttons.NONE, 50)
++    self.assertFalse(self.safety.get_controls_allowed())
++
++  def test_quick_off_on_double_press_resumes(self):
++    # the heartbeat runs at 10 Hz: right after the OFF press it still says engaged. A second press within that lag is a
++    # resume in openpilot (it knows it is disengaged) and must be one here
++    for gap in (3, 4, 5):                                    # NONE samples between the presses (3 = the debounce)
++      with self.subTest(gap=gap):
++        self._engaged_at()
++        self._clu(Buttons.CANCEL, 3)
++        self._clu(Buttons.NONE, gap)
++        self.assertFalse(self.safety.get_controls_allowed())
++        self._clu(Buttons.CANCEL, 3)                         # starts 120-160 ms after the first one
++        self.safety.safety_heartbeat(False)                  # the disengagement arrives during the second press
++        self._clu(Buttons.NONE, HYUNDAI_PAUSE_RELEASE_SAMPLES)
++        self.assertTrue(self.safety.get_controls_allowed())
++
++  def test_heartbeat_lag_boundary(self):
++    lag = _c_define(HYUNDAI_COMMON_H, "HYUNDAI_PAUSE_HEARTBEAT_LAG_US")
++    self.assertEqual(200_000, lag)
++    for since, grants in ((1_000, True), (lag, True), (lag + 1, False), (10 * lag, False)):
++      with self.subTest(us_since_controls=since):
++        self._engaged_at()
++        self._rx(self._speed_msg(500))                       # the last message with controls allowed is at self._t
++        self.safety.set_controls_allowed(False)
++        self._t += since - self.CLU11_US
++        self._clu(Buttons.CANCEL)                            # this sample arrives `since` after it
++        self._clu(Buttons.CANCEL, 4)
++        self._clu(Buttons.NONE, HYUNDAI_PAUSE_RELEASE_SAMPLES)
++        self.assertEqual(grants, self.safety.get_controls_allowed())
++
++  def test_brake_tap_then_resume_within_the_heartbeat_lag(self):
++    # the brake took controls away 60 ms ago, the heartbeat has not caught up: the press is a resume
++    self._engaged_at()
++    self._rx(self._user_brake_msg(True))
+     self.assertFalse(self.safety.get_controls_allowed())
+-    self._release(1)
++    self._t += 40_000
++    self.safety.set_timer(self._t)
++    self._rx(self._user_brake_msg(False))
++    self._clu(Buttons.CANCEL, 5)
++    self._clu(Buttons.NONE, HYUNDAI_PAUSE_RELEASE_SAMPLES)
++    self.assertTrue(self.safety.get_controls_allowed())
++
++  def test_off_press_verdict_is_taken_at_the_press_start(self):
++    # openpilot's disengagement arriving during the OFF press (the normal case) does not turn its release into a resume, and
++    # a heartbeat that says engaged only after a resume press began does not cancel the resume
++    self._engaged_at()
++    self._clu(Buttons.CANCEL, 1)
++    self.safety.safety_heartbeat(False)
++    self._clu(Buttons.CANCEL, 20)
++    self._clu(Buttons.NONE, 20)
++    self.assertFalse(self.safety.get_controls_allowed())
++    self._clu(Buttons.CANCEL, 1)
++    self.safety.safety_heartbeat(True)
++    self._clu(Buttons.CANCEL, 4)
++    self._clu(Buttons.NONE, HYUNDAI_PAUSE_RELEASE_SAMPLES)
+     self.assertTrue(self.safety.get_controls_allowed())
+ 
+   def test_pause_button_bounce_grants_once(self):
+diff --git a/opendbc/safety/tests/test_hyundai_dual.py b/opendbc/safety/tests/test_hyundai_dual.py
+index ddec8d7f..1247c555 100644
+--- a/opendbc/safety/tests/test_hyundai_dual.py
++++ b/opendbc/safety/tests/test_hyundai_dual.py
+@@ -342,6 +342,17 @@ class HyundaiDualBase(SafetyTestBase):
+     self.rx(t + 200_000, self.ems16(main=1))
+     self.both("hyundai_factory_main_on", True)
+     self.assertFalse(self.safety.get_controls_allowed())
++    self.both("hyundai_controls_ts", self._ts(t + 70_000))              # the last message with controls allowed: the grant
++    # 0096: with openpilot engaged the same press is an OFF: controls go, and three released samples grant nothing
++    self.rx(t + 210_000, self.ems16())
++    self.engage()
++    self.rx(t + 220_000, self.clu11(btn=0))
++    self.both("hyundai_controls_ts", self._ts(t + 220_000))
++    self.rx(t + 240_000, self.clu11(btn=4))
++    self.both("hyundai_pause_armed", False)
++    for k in range(1, 5):
++      self.rx(t + 240_000 + k * 20_000, self.clu11(btn=0))
++      self.assertFalse(self.safety.get_controls_allowed())
+ 
+   def fc_episode_start(self):
+     self.arm(PEDAL)
+@@ -413,9 +424,9 @@ class HyundaiDualBase(SafetyTestBase):
+ 
+ class TestHyundaiDualStepBase(HyundaiDualBase):
+   def test_layout_pinned(self):
+-    # the D-TX slot (12 B, no padding) + 39 state fields, 6 config flags; slot, then the 4-byte block, then the 1-byte
++    # the D-TX slot (12 B, no padding) + 40 state fields, 6 config flags; slot, then the 4-byte block, then the 1-byte
+     # block (no padding anywhere: the 4-byte block starts on a 4-byte boundary)
+-    self.assertEqual(40, len(FORK_STATE))
++    self.assertEqual(41, len(FORK_STATE))
+     self.assertEqual("pending_tx", FORK_STATE[0])
+     self.assertEqual(6, len(FORK_SETUP))
+     self.assertNotIn("hyundai_fca11_long_speed_min", FORK_STATE)
+@@ -763,10 +774,11 @@ class HyundaiG4Base(HyundaiDualBase):
+       ctx["t"] = t
+     elif name == "pause_released_cnt":
+       t = 1_100_000
+-      self.safety.safety_heartbeat(True)                               # the host is ready; only the release grants
+       self.rx(t, self.tcs13())
+       self.rx(t + 1000, self.ems16())
+-      self.rx(t + 10_000, self.clu11(btn=4))                           # the pause press
++      self.rx(t + 10_000, self.clu11(btn=4))                           # the pause press, openpilot disengaged: a resume
++      self.both("hyundai_pause_armed", True)
++      self.safety.safety_heartbeat(True)                               # the host is ready; only the release grants
+       self.rx(t + 30_000, self.clu11(btn=0))                           # first NONE sample of its release
+       self.both("hyundai_pause_released_cnt", 1)
+       self.assertFalse(self.safety.get_controls_allowed())
+diff --git a/opendbc/sunnypilot/car/hyundai/pause_resume.py b/opendbc/sunnypilot/car/hyundai/pause_resume.py
+index 2ecf7535..4d073c7b 100644
+--- a/opendbc/sunnypilot/car/hyundai/pause_resume.py
++++ b/opendbc/sunnypilot/car/hyundai/pause_resume.py
+@@ -13,10 +13,12 @@ re-engage pedal-long after a brake press.
+ 
+ Mirror of hyundai_gas_interceptor_pause_button_check() in opendbc/safety/modes/hyundai_common.h. The panda grant is a
+ PERMISSION and must be a superset of openpilot's engage: every resumeCruise emitted here coincides with a panda grant on
+-the same CLU11 sample (TestPandaLockstep), so openpilot can never be engaged while panda refuses the pedal.
++the same CLU11 sample (TestPandaLockstep), so openpilot can never be engaged while panda refuses the pedal. Both sides ask
++the same question at the start of a press, "is openpilot engaged?": here CarControl.enabled, in the panda the heartbeat.
+ 
+-  * Press while engaged: emits `cancel`, which disengages (unchanged). Panda clears controls while it is held; it may
+-    re-grant on the release, but openpilot stays disengaged (sends zero gas) and the heartbeat clears the unused grant.
++  * Press while engaged: emits `cancel`, which disengages (unchanged). It is the driver's OFF in the panda as well (0096):
++    controls are cleared while it is held and its release grants nothing, so even if openpilot missed the press, gas and
++    brakes stay refused until the next press made with openpilot disengaged.
+   * Press while disengaged: emits `resumeCruise` (pressed + released in the same frame) only if ALL of these hold:
+       - the press started with the brake released and the factory cruise MAIN off;
+       - the brake was not pressed at any sample during the press or its release debounce, and MAIN is still off;
+@@ -44,7 +46,7 @@ PAUSE_RELEASE_SAMPLES = 3
+ 
+ class PauseResumeTracker:
+   def __init__(self):
+-    self.armed = False                      # panda mirror: the current/last press grants on its debounced release
++    self.armed = False                      # the brake / MAIN half of the panda's arming rule for the current/last press
+     self.resume_press = False               # the current/last press started while disengaged
+     self.cancel_press = False               # the current/last press is a disengage (cancel) press
+     self.released_cnt = PAUSE_RELEASE_SAMPLES
+@@ -59,7 +61,7 @@ class PauseResumeTracker:
+     for b in samples:
+       if b == PAUSE_BUTTON:
+         if self.released_cnt >= PAUSE_RELEASE_SAMPLES:
+-          # a new press: panda arms its grant on brake/MAIN only; openpilot resumes only if it was disengaged
++          # a new press: a resume only if openpilot was disengaged, the brake up and MAIN off (the panda arms on the same three)
+           self.armed = not brake and not factory_main
+           self.cancel_press = engaged
+           self.resume_press = not engaged
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
+index afea4a8d..1643516b 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor.py
+@@ -1190,7 +1190,9 @@ class TestPauseResumeButton:
+ class TestPandaLockstep:
+   """Randomized: the car-side tracker (CarState buttonEnable) and panda safety (controls_allowed grants) must agree on
+   every engagement, sample for sample. Either one granting alone would be a divergence. buttons-v3: up/down (1/2) are in
+-  the stimulus and must never produce a grant on either side; every grant is a pause/resume (4) release."""
++  the stimulus and must never produce a grant on either side; every grant is a pause/resume (4) release. 0096: the panda
++  gets openpilot's engagement from the heartbeat, at pandad's real 10 Hz, and a press that starts while it says engaged
++  must never grant."""
+   @pytest.mark.parametrize("seed", range(6))
+   def test_grants_agree(self, seed):
+     from opendbc.car.structs import CarParams
+@@ -1215,7 +1217,14 @@ class TestPandaLockstep:
+     btn, brake, gas, main = 0, False, False, False
+     grants_panda, grants_car, trace = [], [], []
+     pause_rel, pause_started_engaged = pr.PAUSE_RELEASE_SAMPLES, False  # shadow of the press boundaries
+-    for k in range(3000):
++    pause_started_hb, off_presses, hb = False, 0, False
++    safety.safety_heartbeat(False)
++    for k in range(9000):
++      # one pass = one CLU11 sample (20 ms); pandad's heartbeat every 5th, so it trails openpilot by up to 100 ms
++      safety.set_timer(1_000_000 + k * 20_000)
++      if k % 5 == 0:
++        hb = car.engaged
++        safety.safety_heartbeat(hb)
+       if rng.random() < 0.15:
+         btn = int(rng.choice([0, 0, 0, 1, 2, 4, 4, 4]))
+       brake = bool(rng.random() < 0.06) if rng.random() < 0.3 else brake
+@@ -1236,17 +1245,21 @@ class TestPandaLockstep:
+       if btn == 4:
+         if pause_rel >= pr.PAUSE_RELEASE_SAMPLES:
+           pause_started_engaged = car.engaged
++          pause_started_hb = car.engaged and hb
++          off_presses += pause_started_hb
+         pause_rel = 0
+       elif btn != 0:
+         pause_rel = pr.PAUSE_RELEASE_SAMPLES
+       elif pause_rel < pr.PAUSE_RELEASE_SAMPLES:
+         pause_rel += 1
+       if after and not mid:
+-        # a panda-only grant is allowed ONLY on the debounced release of a press that began while openpilot was engaged
+-        # (a disengage press: openpilot stays off, the unused permission is cleared by the heartbeat)
++        # a panda-only grant is allowed ONLY on the debounced release of a press that began in the first 100 ms of an
++        # engagement, before the heartbeat could say so (openpilot stays off, the heartbeat clears the unused permission)
+         grants_panda.append((k, btn == 0 and pause_rel == pr.PAUSE_RELEASE_SAMPLES and pause_started_engaged))
+-        # every panda grant, taken or not, is a pause/resume release (never an up/down edge)
++        # every panda grant, taken or not, is a pause/resume release (never an up/down edge) ...
+         assert btn == 0 and pause_rel == pr.PAUSE_RELEASE_SAMPLES, trace[-25:]
++        # ... and never the release of an OFF press the panda could know about (0096)
++        assert not pause_started_hb, trace[-25:]
+       was_engaged = car.engaged
+       rets = car.step(btn=btn, brake=brake, gas=gas, main=main)
+       # an engage request only counts while disengaged (re-pressing SET while engaged is a set-speed change)
+@@ -1265,11 +1278,11 @@ class TestPandaLockstep:
+     panda_k = {k for k, _ in grants_panda}
+     benign = {k for k, ok in grants_panda if ok}
+     # 1. every openpilot engagement coincides with a panda grant on the same sample (never engaged-but-refused)
+-    # 2. every panda grant openpilot didn't take is the release of a disengage press
++    # 2. every panda grant openpilot didn't take is the release of a disengage press the heartbeat had not reported yet
+     bad = sorted((set(grants_car) - panda_k) | (panda_k - set(grants_car) - benign))
+     first = bad[0] if bad else None
+     assert not bad, "\n".join(str(t) for t in trace if first - 25 <= t[0] <= first)
+-    assert benign, "fuzz never exercised a disengage-press release"
++    assert off_presses > 10, "fuzz never exercised an OFF press"
+ 
+ 
+ def _hyundai_checksum(msg):

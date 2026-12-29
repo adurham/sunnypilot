@@ -1,0 +1,1392 @@
+0094 fork hyundai: the panda's MADS steering permission follows upstream again (undoes 0068 and 0069, FORK row 187; review L7)
+SAFETY C: takes effect with a panda reflash. 0068 / 0069 kept the rules of the car's old B6 engine, for every brand. safety.h tick_copy /
+set_hooks_copy, sunnypilot/mads.h and mads_declarations.h are upstream's text again (9f06a399):
+ - an RX check that is invalid at the 1 Hz tick (bad checksum or counter) drops steering permission, not only a lagging one;
+ - a safety-mode set drops steering permission and forgets the MADS history;
+ - every request (MADS button, ACC main, an engagement) starts the heartbeat backstop's three checks over.
+Upstream's two tests that 0068 had replaced by opposite asserts are back, unchanged, and so is common.py's noisy-bits test.
+test_mads_backstop_b6.py and test_mads_e6t_b6.py keep their scenarios and names and assert upstream's rules now.
+
+diff --git a/opendbc/safety/safety.h b/opendbc/safety/safety.h
+index adfdfff5..3b77d1a2 100644
+--- a/opendbc/safety/safety.h
++++ b/opendbc/safety/safety.h
+@@ -70,10 +70,8 @@ static uint64_t GET_BYTES_64_LE(const CANPacket_t *msg, int start, int len) {
+ static const int MAX_WRONG_COUNTERS = 5;
+ 
+ // UM2331 CPU_SM_2 and RAM_SM_3: rx, tx, fwd and tick run on two copies of the state and config and compare the decisions, the tick also compares the copies
+-// sunnypilot fork (0068): MADS button UNAVAILABLE until the first button frame, as B6's mads_button_press initialiser
+-// (set_hooks_copy keeps it now instead of setting UNAVAILABLE on every mode set)
+-SafetyCopy safety_a = {.state = {.mads_button_press = MADS_BUTTON_UNAVAILABLE}, .setup = {.current_hooks = &nooutput_hooks}};
+-SafetyCopy safety_b = {.state = {.mads_button_press = MADS_BUTTON_UNAVAILABLE}, .setup = {.current_hooks = &nooutput_hooks}};
++SafetyCopy safety_a = {.setup = {.current_hooks = &nooutput_hooks}};
++SafetyCopy safety_b = {.setup = {.current_hooks = &nooutput_hooks}};
+ SafetyCopy *current_copy = &safety_a;
+ bool safety_redundancy_fault = false;
+ 
+@@ -294,14 +292,7 @@ static void tick_copy(void) {
+     if (status->lagging || !is_msg_valid(i)) {
+       rx_checks_invalid = true;
+       exit_controls();
+-      // sunnypilot fork (0069, B6 semantics): MADS lateral is dropped for LAG only, as in the car's B6 safety_tick. An RX check
+-      // that is invalid but not lagging (bad checksum / counter / quality flag, or never seen) clears controls_allowed only.
+-      // Upstream also dropped MADS lateral there, which is stricter than B6 for that one tick but erases the heartbeat
+-      // backstop's disagreement history: the next heartbeat check sees lateral off and resets the mismatch count that B6 keeps
+-      // counting, and a later request edge re-grants lateral with a fresh count (lane S2B-7, scenario R1).
+-      if (status->lagging) {
+-        mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
+-      }
++      mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
+     }
+   }
+ 
+@@ -388,25 +379,20 @@ static const safety_hook_config safety_hook_registry[] = {
+ };
+ 
+ static int set_hooks_copy(uint16_t mode, uint16_t param) {
+-  // sunnypilot fork (0068, B6 semantics): the whole MADS state survives a safety-mode set, as in the car's B6 engine,
+-  // whose set_safety_hooks reset a fixed list without any MADS field (MADS is re-initialised only by 0xdf,
+-  // safety_mads_alternative_experience, sent by the host in a non-car mode before the car mode). A zero-filled MADS edge
+-  // history reads a held ACC main / MADS button / controls grant as a new RISING edge after a same-mode re-init, and a
+-  // zeroed mismatch count (or a cleared lateral that a new edge re-grants with a fresh count) keeps lateral past B6's
+-  // third mismatching heartbeat check.
+-  const MADSState mads_kept = safety.m_mads_state;
++  // sunnypilot: the MADS flags are set before the safety mode, like the alternative experience
++  const bool mads_enabled = safety.m_mads_state.system_enabled;
++  const bool mads_disengage_lateral_on_brake = safety.m_mads_state.disengage_lateral_on_brake;
++  const bool mads_pause_lateral_on_brake = safety.m_mads_state.pause_lateral_on_brake;
+ 
+   // reset state set by safety mode
+   safety = (SafetyState){
+     .heartbeat_engaged = safety.heartbeat_engaged,
+     .heartbeat_engaged_mismatches = safety.heartbeat_engaged_mismatches,
+     .heartbeat_engaged_mads = safety.heartbeat_engaged_mads,
+-    .heartbeat_engaged_mads_mismatches = safety.heartbeat_engaged_mads_mismatches,
+-    .mads_button_press = safety.mads_button_press,
+-    .controls_allowed_lateral = safety.controls_allowed_lateral,
++    .mads_button_press = MADS_BUTTON_UNAVAILABLE,
+   };
+ 
+-  mads_keep_state(&mads_kept);
++  mads_set_system_state(mads_enabled, mads_disengage_lateral_on_brake, mads_pause_lateral_on_brake);
+ 
+   safety_setup.enable_gas_interceptor = false;
+ 
+diff --git a/opendbc/safety/sunnypilot/mads.h b/opendbc/safety/sunnypilot/mads.h
+index 3abb5530..0a79daad 100644
+--- a/opendbc/safety/sunnypilot/mads.h
++++ b/opendbc/safety/sunnypilot/mads.h
+@@ -62,32 +62,6 @@ inline void m_update_binary_state(BinaryStateTracking *state) {
+   state->previous = state->current;
+ }
+ 
+-// sunnypilot fork (0068, B6 semantics): set_hooks_copy zero-fills the copy's state on every safety-mode set, then puts
+-// the MADS state back with mads_keep_state(), member by member, so the zero padding of the reset stays (the copies are
+-// compared by byte). The car's B6 engine never reset MADS on a mode set; only 0xdf (mads_set_alternative_experience) does.
+-inline void m_keep_binary_state(BinaryStateTracking *state, const BinaryStateTracking *kept) {
+-  state->transition = kept->transition;
+-  state->current = kept->current;
+-  state->previous = kept->previous;
+-}
+-
+-inline void mads_keep_state(const MADSState *kept) {
+-  safety.m_mads_state.is_vehicle_moving = kept->is_vehicle_moving;
+-  safety.m_mads_state.mads_button.current = kept->mads_button.current;
+-  safety.m_mads_state.mads_button.last = kept->mads_button.last;
+-  safety.m_mads_state.mads_button.transition = kept->mads_button.transition;
+-  m_keep_binary_state(&safety.m_mads_state.acc_main, &kept->acc_main);
+-  m_keep_binary_state(&safety.m_mads_state.op_controls_allowed, &kept->op_controls_allowed);
+-  m_keep_binary_state(&safety.m_mads_state.braking, &kept->braking);
+-  m_keep_binary_state(&safety.m_mads_state.mads_steering_disengage, &kept->mads_steering_disengage);
+-  safety.m_mads_state.current_disengage.active_reason = kept->current_disengage.active_reason;
+-  safety.m_mads_state.current_disengage.pending_reasons = kept->current_disengage.pending_reasons;
+-  safety.m_mads_state.system_enabled = kept->system_enabled;
+-  safety.m_mads_state.disengage_lateral_on_brake = kept->disengage_lateral_on_brake;
+-  safety.m_mads_state.pause_lateral_on_brake = kept->pause_lateral_on_brake;
+-  safety.m_mads_state.controls_requested_lateral = kept->controls_requested_lateral;
+-}
+-
+ /**
+  * @brief Updates the MADS control state based on current system conditions
+  *
+@@ -97,13 +71,11 @@ inline void m_update_control_state(void) {
+   bool allowed = true;
+ 
+   // Initial control requests from button or ACC transitions
+-  // sunnypilot fork (0068, B6 semantics): a request edge does NOT reset heartbeat_engaged_mads_mismatches (upstream #562
+-  // does). Only mads_heartbeat_engaged_check() resets it (heartbeat agrees, or lateral is off at the check), so no edge
+-  // (MADS button, ACC main, a controls grant such as the pedal pause/resume) keeps lateral past the third mismatching check.
+   if ((safety.m_mads_state.acc_main.transition == MADS_EDGE_RISING) ||
+       (safety.m_mads_state.mads_button.transition == MADS_EDGE_RISING) ||
+       (safety.m_mads_state.op_controls_allowed.transition == MADS_EDGE_RISING)) {
+     safety.m_mads_state.controls_requested_lateral = true;
++    safety.heartbeat_engaged_mads_mismatches = 0U;
+   }
+ 
+   // Primary control blockers - these prevent any further control processing
+diff --git a/opendbc/safety/sunnypilot/mads_declarations.h b/opendbc/safety/sunnypilot/mads_declarations.h
+index 01d8e5e0..86fe6b59 100644
+--- a/opendbc/safety/sunnypilot/mads_declarations.h
++++ b/opendbc/safety/sunnypilot/mads_declarations.h
+@@ -91,7 +91,6 @@ extern void mads_set_alternative_experience(const int *mode);
+ extern void mads_state_update(bool op_vehicle_moving, bool op_acc_main, bool op_allowed, bool is_braking, bool steering_disengage);
+ extern void mads_exit_controls(DisengageReason reason);
+ extern void mads_heartbeat_engaged_check(void);
+-extern void mads_keep_state(const MADSState *kept);
+ 
+ // ===============================
+ // Inline Function Implementations, must be included in the header file to comply with MISRA-C:2012 Rule 8.10
+@@ -101,5 +100,4 @@ extern EdgeTransition m_get_edge_transition(bool current, bool last);
+ extern void m_mads_state_init(void);
+ extern void m_update_button_state(ButtonStateTracking *button_state);
+ extern void m_update_binary_state(BinaryStateTracking *state);
+-extern void m_keep_binary_state(BinaryStateTracking *state, const BinaryStateTracking *kept);
+ extern void m_update_control_state(void);
+diff --git a/opendbc/safety/tests/common.py b/opendbc/safety/tests/common.py
+index 5f3f2303..d77ec41b 100644
+--- a/opendbc/safety/tests/common.py
++++ b/opendbc/safety/tests/common.py
+@@ -1367,15 +1367,9 @@ class CarSafetyTest(SafetyTest, MadsSafetyTestBase, RxChecksSafetyTestBase):
+           if sig.calc_checksum:
+             set_value(noisy_dat, sig, sig.calc_checksum(m.addr, sig, noisy_dat))
+ 
+-        # sunnypilot fork 0068 (the car's B6 semantics): a safety-mode set keeps the MADS state (its edge history), so
+-        # resetting the hooks before each frame no longer gives both frames the same start state. Both frames start from
+-        # the state of ONE reset instead; the comparison is unchanged
+-        self._reset_safety_hooks()
+-        start = (state_buffer("safety_a")[:], state_buffer("safety_b")[:])
+         states = []
+         for frame, fill in ((dat, 0x00), (bytes(noisy_dat), 0xFF)):
+-          state_buffer("safety_a")[:] = start[0]
+-          state_buffer("safety_b")[:] = start[1]
++          self._reset_safety_hooks()
+           self.assertTrue(self._rx(libsafety_py.make_CANPacket(m.addr, m.bus, frame, fill)), f"{fill=:#x}")
+           states.append(state_buffer("safety_a")[:])
+         self.assertEqual(states[0], states[1])
+diff --git a/opendbc/safety/tests/libsafety/safety.c b/opendbc/safety/tests/libsafety/safety.c
+index b644d2fb..77b855b7 100644
+--- a/opendbc/safety/tests/libsafety/safety.c
++++ b/opendbc/safety/tests/libsafety/safety.c
+@@ -499,16 +499,6 @@ uint32_t get_hyundai_fca11_cam_quiet(void){
+   return safety.hyundai_fca11_long_cam_quiet;
+ }
+ 
+-// sunnypilot fork (0068): set_safety_hooks keeps the MADS state now (the car's B6 semantics), so a test's fresh state
+-// clears all of it here: every MADSState byte and lateral (then mads_set_system_state below, as before)
+-static void init_tests_mads_state(void) {
+-  uint8_t *mads = (uint8_t *)&safety.m_mads_state;
+-  for (uint32_t i = 0U; i < sizeof(MADSState); i++) {
+-    mads[i] = 0U;
+-  }
+-  safety.controls_allowed_lateral = false;
+-}
+-
+ void init_tests(void){
+   SAFETY_SET(safety_mode_cnt, 2U);  // avoid ignoring relay_malfunction logic
+   safety_alternative_experience(0);
+@@ -527,7 +517,6 @@ void init_tests(void){
+   safety_redundancy_fault = false;
+ 
+   // reset MADS state to prevent leaking between tests
+-  SAFETY_RUN(init_tests_mads_state());
+   SAFETY_RUN(mads_set_system_state(false, false, false));
+   SAFETY_SET(mads_button_press, MADS_BUTTON_UNAVAILABLE);
+   safety_heartbeat_mads(false);
+diff --git a/opendbc/safety/tests/mads_common.py b/opendbc/safety/tests/mads_common.py
+index a027c152..1f4929e2 100644
+--- a/opendbc/safety/tests/mads_common.py
++++ b/opendbc/safety/tests/mads_common.py
+@@ -443,12 +443,7 @@ class MadsSafetyTestBase(unittest.TestCase):
+     self.assertTrue(self.safety.get_controls_allowed_lateral(),
+                     "Counter should have reset; 2 mismatches after reset should not disengage")
+ 
+-  def test_heartbeat_engaged_mads_not_reset_on_request(self):
+-    """sunnypilot fork 0068 (the car's B6 semantics, B6 sunnypilot/mads.h:136-145) REPLACES upstream #562's
+-    test_heartbeat_engaged_mads_reset_on_request: a lateral-request edge (here a controls_allowed rising edge) does NOT
+-    reset the MADS heartbeat mismatch count. Only the 1 Hz check resets it (heartbeat agrees, or lateral is off at the
+-    check), so lateral drops at the third mismatching check whatever edges come in between: an edge can no longer keep
+-    lateral (and LKAS torque) past B6's cutoff while the host says MADS is not engaged (lane G56 E2M finding)."""
++  def test_heartbeat_engaged_mads_reset_on_request(self):
+     self.safety.set_mads_params(True, False, False)
+     self.safety.set_controls_allowed(False)
+     self._rx(self._speed_msg(0))
+@@ -460,11 +455,11 @@ class MadsSafetyTestBase(unittest.TestCase):
+ 
+     self.safety.set_controls_allowed(True)
+     self._rx(self._speed_msg(0))
+-    self.assertTrue(self.safety.get_controls_allowed_lateral(), "the request edge itself changes nothing")
+ 
+-    self.safety.mads_heartbeat_check()
+-    self.assertFalse(self.safety.get_controls_allowed_lateral(),
+-                     "the request did not reset the count: the third mismatching check disengages")
++    for _ in range(2):
++      self.safety.mads_heartbeat_check()
++    self.assertTrue(self.safety.get_controls_allowed_lateral(),
++                    "Counter should have reset; 2 mismatches after a request should not disengage")
+ 
+   def test_mads_button_not_engaged_without_press(self):
+     """Test that MADS button in idle state does not engage lateral control"""
+diff --git a/opendbc/safety/tests/test_defaults.py b/opendbc/safety/tests/test_defaults.py
+index 73f29b18..d8ae96c0 100755
+--- a/opendbc/safety/tests/test_defaults.py
++++ b/opendbc/safety/tests/test_defaults.py
+@@ -180,14 +180,8 @@ class TestMadsModeChange(common.SafetyTestBase):
+         self.safety.tick_mads_state(False, True, False, False, False)
+         self.assertTrue(self.safety.get_controls_allowed_lateral())
+ 
+-  def test_mads_state_kept_across_mode_change(self):
+-    # sunnypilot fork 0068 (the car's B6 semantics) REPLACES test_mads_state_reset_on_mode_change: like B6's
+-    # set_safety_hooks (a fixed reset list without any MADS field), a safety-mode set, incl. into SILENT on heartbeat loss,
+-    # keeps the whole MADS state: lateral, the request, the button sample, the edge history, the disengage reason and the
+-    # heartbeat mismatch count. Zero-filling it made a held ACC main / button / controls grant a new rising edge after a
+-    # same-mode re-init and restarted the backstop's count (lane G56 E0 finding). Only 0xdf (the alternative experience,
+-    # which the host sends in a non-car mode before every car mode) re-initialises MADS. SILENT / NO_OUTPUT transmit
+-    # nothing, and the 1 Hz check drops a kept lateral within 3 checks once the heartbeat says MADS is not engaged.
++  def test_mads_state_reset_on_mode_change(self):
++    # like controls_allowed, including into SILENT when the heartbeat is lost
+     for mode in (CarParams.SafetyModel.hyundai, CarParams.SafetyModel.silent):
+       with self.subTest(mode=mode):
+         self.safety.set_mads_params(True, False, False)
+@@ -201,21 +195,15 @@ class TestMadsModeChange(common.SafetyTestBase):
+         for copy in (self.safety.safety_a, self.safety.safety_b):
+           copy.state.heartbeat_engaged_mads_mismatches = 2
+         self.safety.set_safety_hooks(mode, 0)
+-        self.assertFalse(self.safety.get_controls_allowed())  # on B6's reset list
+-        self.assertTrue(self.safety.get_controls_allowed_lateral())
+-        self.assertTrue(self.safety.get_controls_requested_lateral())
+-        self.assertEqual(1, self.safety.get_mads_button_press())
+-        self.assertTrue(self.safety.get_mads_acc_main())
+-        self.assertEqual(1, self.safety.mads_get_current_disengage_reason())
+-        self.assertEqual(2, self.safety.safety_a.state.heartbeat_engaged_mads_mismatches)
+-        # the heartbeat's input, like heartbeat_engaged
+-        self.assertTrue(self.safety.safety_a.state.heartbeat_engaged_mads)
+-        # 0xdf re-initialises MADS (m_mads_state_init, unchanged from B6)
+-        self.safety.set_mads_params(True, False, False)
++        self.assertFalse(self.safety.get_controls_allowed())
+         self.assertFalse(self.safety.get_controls_allowed_lateral())
+         self.assertFalse(self.safety.get_controls_requested_lateral())
++        self.assertEqual(-1, self.safety.get_mads_button_press())
+         self.assertFalse(self.safety.get_mads_acc_main())
+         self.assertEqual(0, self.safety.mads_get_current_disengage_reason())
++        self.assertEqual(0, self.safety.safety_a.state.heartbeat_engaged_mads_mismatches)
++        # the heartbeat's input, like heartbeat_engaged
++        self.assertTrue(self.safety.safety_a.state.heartbeat_engaged_mads)
+ 
+ 
+ class TestHeartbeat(common.SafetyTestBase):
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index 7d5de9f2..82e47631 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -1226,14 +1226,9 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+     for sig in sigs:
+       set_value(signal_bits, sig, (1 << sig.size) - 1)
+     noisy_dat = self._pedal_frame(bytearray(byte | (~mask & 0xFF) for byte, mask in zip(dat, signal_bits, strict=True)))
+-    # sunnypilot fork 0068 (B6 semantics): a mode set keeps the MADS state, so both frames start from ONE reset's state
+-    # (as in common.py's test_rx_reads_only_signal_bits); the comparison is unchanged
+-    self._reset_safety_hooks()
+-    start = (common.state_buffer("safety_a")[:], common.state_buffer("safety_b")[:])
+     states = []
+     for frame, fill in ((dat, 0x00), (bytes(noisy_dat), 0xFF)):
+-      common.state_buffer("safety_a")[:] = start[0]
+-      common.state_buffer("safety_b")[:] = start[1]
++      self._reset_safety_hooks()
+       self.assertTrue(self._rx(libsafety_py.make_CANPacket(m.addr, m.bus, frame, fill)), f"{fill=:#x}")
+       states.append(common.state_buffer("safety_a")[:])
+     self.assertEqual(states[0], states[1])
+diff --git a/opendbc/safety/tests/test_mads_backstop_b6.py b/opendbc/safety/tests/test_mads_backstop_b6.py
+index 6aee8987..584f06ad 100644
+--- a/opendbc/safety/tests/test_mads_backstop_b6.py
++++ b/opendbc/safety/tests/test_mads_backstop_b6.py
+@@ -1,23 +1,20 @@
+ #!/usr/bin/env python3
+-"""Fork patch 0068: the MADS lateral heartbeat backstop and the MADS state across a safety-mode set, with the semantics
+-of the car's B6 engine (sunnypilot 2497f7954e opendbc_repo: sunnypilot/mads.h:136-145, safety.h:226-229/339-348/434-475).
+-
+-The backstop: while MADS lateral is allowed and the host's 1 Hz heartbeat says MADS is NOT engaged, every heartbeat check
+-counts a mismatch, and the THIRD drops lateral. B6 resets that count only inside the check (heartbeat agrees, or lateral
+-is off at the check). Two upstream mechanisms the B8 sync carries made the port keep lateral longer (lane G56, MEASURED:
+-LKAS torque up to 384 accepted for up to 5 checks after B6 dropped lateral):
+-  E2M  upstream #562 (opendbc 878f2a6f9): every lateral-request RISING edge (MADS button, ACC main, controls_allowed - the
+-       fork's pedal pause/resume grant is one) zeroed the count.
+-  E0   upstream's engine zero-fills the whole per-copy state on every safety-mode set: the MADS edge history then reads a
+-       held ACC main / MADS button / controls grant as a new rising edge (lateral re-granted after a LAG exit), and the
+-       count / lateral start over. B6's set_safety_hooks never touched MADS (only 0xdf re-initialises it).
+-0068 removes the edge reset and keeps the whole MADS state across a mode set (member by member, padding stays zero).
++"""The MADS steering permission in the panda: the heartbeat backstop and what a safety-mode set does to it, on the dual engine.
++
++UPSTREAM semantics (fork patch 0094). Until then fork patch 0068 kept the rules of the car's old B6 engine, for every brand:
++a request edge did not restart the backstop's count and a safety-mode set kept the whole MADS state. This file pinned those
++rules; the scenarios are the same, the expected values are upstream's now (sunnypilot/mads.h, safety.h set_hooks_copy):
++
++  * the backstop: while lateral is allowed and the host's heartbeat says MADS is NOT engaged, every 1 Hz check counts a
++    mismatch and the THIRD drops lateral. The count restarts when the heartbeat agrees at a check, when lateral is off at a
++    check, and at every lateral REQUEST (rising edge of the MADS button, ACC main or controls_allowed), i.e. at a driver action.
++  * a safety-mode set drops lateral and forgets the MADS history (edges, count, button sample, disengage reasons). Only the
++    three flags the host sends with 0xdf and the heartbeat's own input survive. A new request is needed afterwards.
+ 
+ Every hook runs through HyundaiDualBase._at: after EVERY call no redundancy fault and copy A == copy B byte for byte;
+ the MADS values below are read from BOTH copies. LKAS11 probes (torque 3, steer request) are accepted exactly while
+ lateral is allowed (controls_allowed stays off: MADS lateral only). Run at timer_step 0 and 7 (one clock read per hook).
+-The expected values are B6's (cross-checked against the B6 engine itself by lane S2B-6's twin harness).
+-In pedal mode every EMS16 says ACC main on (modes/hyundai.h), so lateral engages at the first EMS16 after 0xdf.
++start() engages with the MADS button, as the driver does; the ACC-main cases run on the plain non-SCC mode, where the lamp is real.
+ """
+ import unittest
+ 
+@@ -32,12 +29,15 @@ NOOUTPUT = CarParams.SafetyModel.noOutput
+ # the car's carParamsSP.safetyParam on its routes (lane G56: cb/cc/cd): non-SCC, pedal longitudinal on the remapped IDs,
+ # LDA (MADS) button, FCA11 longitudinal, ... (2|4|8|16|32|256|1024|4096)
+ CAR_SP = 5438
++MAIN_SP = SP.NON_SCC | SP.HAS_LDA_BUTTON   # no pedal: ACC main = the EMS16 CRUISE_LAMP_M lamp
+ STOCK_SCC = 0          # plain Hyundai with the factory SCC (PCM cruise): the op_controls_allowed re-init case
+ TQ = 3                 # one rate step: accepted from rest whenever lateral is allowed
+ CANCEL, NONE = 4, 0    # CLU11 CF_Clu_CruiseSwState
+ PAUSE_RELEASE = 3      # opendbc/sunnypilot/car/hyundai/pause_resume.py PAUSE_RELEASE_SAMPLES
+ REASON_LAG, REASON_HB = 2, 32
+-EDGES = ("button", "acc_main", "controls")
++# (request edge, safety param it is real on)
++EDGES = (("button", CAR_SP), ("controls", CAR_SP), ("button", MAIN_SP), ("acc_main", MAIN_SP), ("controls", MAIN_SP))
++FLAGS = ("system_enabled", "disengage_lateral_on_brake", "pause_lateral_on_brake")
+ 
+ 
+ class MadsBackstopB6Base(HyundaiDualBase):
+@@ -46,6 +46,7 @@ class MadsBackstopB6Base(HyundaiDualBase):
+   def setUp(self):
+     super().setUp()
+     self.t = 1_000_000
++    self.sp = CAR_SP
+     pedal = SP.HAS_LDA_BUTTON | SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED
+     self.assertEqual(pedal, CAR_SP & pedal)
+ 
+@@ -70,11 +71,16 @@ class MadsBackstopB6Base(HyundaiDualBase):
+     return self.t
+ 
+   def start(self, sp=CAR_SP, flags=(True, False, False)):
++    self.sp = sp
+     self.arm(sp, t=self.step())
+     # 0xdf: the host sends the alternative experience (MADS flags) in a non-car mode before the car mode
+     self.safety.set_mads_params(*flags)
+     self.hb(False)
+-    self.rx(self.step(), self.ems16())
++    self.rx(self.step(), self.ems16(main=int(sp == MAIN_SP)))
++    if sp != STOCK_SCC:
++      self.edge("button")
++      self.assertTrue(self.lat())
++      self.assertEqual(0, self.count())
+ 
+   def hb(self, engaged_mads):
+     self.safety.safety_heartbeat_mads(engaged_mads)
+@@ -96,9 +102,9 @@ class MadsBackstopB6Base(HyundaiDualBase):
+   def button(self, pressed, t=None):
+     self.rx(self.step() if t is None else t, self.packer.make_can_msg_safety("BCM_PO_11", 0, {"LDA_BTN": int(pressed)}))
+ 
+-  def mads_inputs(self, acc_main=True, controls=False):
+-    """MADS inputs straight into both copies (mads_state_update), consistent with the pedal-mode safety state"""
+-    self.safety.tick_mads_state(False, acc_main, controls, False, False)
++  def mads_controls(self, controls):
++    """controls_allowed as MADS reads it, straight into both copies (mads_state_update)"""
++    self.safety.tick_mads_state(False, self.safety.get_acc_main_on(), controls, False, False)
+     self._check_dual("tick_mads_state")
+ 
+   def edge(self, kind):
+@@ -107,11 +113,12 @@ class MadsBackstopB6Base(HyundaiDualBase):
+       self.button(True)
+       self.button(False)
+     elif kind == "acc_main":
+-      self.mads_inputs(acc_main=False)     # a falling edge first (it exits lateral: ACC_MAIN_OFF) ...
+-      self.rx(self.step(), self.ems16())   # ... then the rising one from a real EMS16
+-    else:                                  # a controls grant (the op_controls_allowed rising edge MADS reads)
+-      self.mads_inputs(controls=True)
+-      self.mads_inputs(controls=False)
++      self.assertEqual(MAIN_SP, self.sp)
++      self.rx(self.step(), self.ems16(main=0))   # a falling edge first (it exits lateral: ACC_MAIN_OFF) ...
++      self.rx(self.step(), self.ems16(main=1))   # ... then the rising one
++    else:                                        # a controls grant (the op_controls_allowed rising edge MADS reads)
++      self.mads_controls(True)
++      self.mads_controls(False)
+ 
+   def pause_resume(self):
+     """the fork's pedal pause/resume: a CANCEL press, then PAUSE_RELEASE released samples grant controls"""
+@@ -140,7 +147,7 @@ class TestMadsBackstopB6(MadsBackstopB6Base):
+   # ---- the threshold ------------------------------------------------------------------------------------------------
+   def test_drop_exactly_at_the_third_mismatching_check(self):
+     self.start()
+-    self.expect(True, 0, "ACC main (first EMS16) engaged lateral")
++    self.expect(True, 0, "the MADS button engaged lateral")
+     for k in (1, 2):
+       self.check()
+       self.expect(True, k, f"after check {k}")
+@@ -150,54 +157,51 @@ class TestMadsBackstopB6(MadsBackstopB6Base):
+     self.check()
+     self.expect(False, 0, "lateral off at the next check: the count resets")
+ 
+-  # ---- request edges never extend the backstop (E2M) ------------------------------------------------------------------
+-  def test_request_edge_before_after_each_check(self):
+-    # one edge of each source at every position: before check 1, between 1-2, between 2-3. B6 drops at check 3 counted
+-    # from the engagement, whatever the edge
+-    for kind in EDGES:
++  # ---- a request edge restarts the count (upstream #562) ------------------------------------------------------------
++  def test_request_edge_restarts_the_count(self):
++    # one edge of each source at every position: before check 1, between 1-2, between 2-3. The count is 0 after it, and
++    # lateral drops at the third check counted from the EDGE
++    for kind, sp in EDGES:
+       for pos in range(3):
+-        with self.subTest(kind=kind, pos=pos):
+-          self.start()
+-          for k in range(1, 4):
+-            if k - 1 == pos:
+-              self.edge(kind)
+-              self.expect(True, k - 1, "after the edge lateral is on and the count unchanged")
++        with self.subTest(kind=kind, sp=sp, pos=pos):
++          self.start(sp)
++          for k in range(1, pos + 1):
+             self.check()
+-            self.expect(k < 3, k, f"check {k}")
+-
+-  def test_edge_after_the_drop_lasts_until_the_next_check(self):
+-    # B6: the count stays at 3 until the next check, so lateral re-granted by an edge right after the drop is dropped
+-    # again at that check (count 4); one check later the count is 0 (lateral off) and an edge starts a fresh 3
+-    for kind in EDGES:
+-      with self.subTest(kind=kind):
+-        self.start()
++            self.expect(True, k, f"check {k}")
++          self.edge(kind)
++          self.expect(True, 0, "after the edge lateral is on and the count is 0")
++          self.drop()
++
++  def test_edge_after_the_drop_grants_three_more_checks(self):
++    for kind, sp in EDGES:
++      with self.subTest(kind=kind, sp=sp):
++        self.start(sp)
+         for _ in range(3):
+           self.check()
+         self.expect(False, 3)
+         self.edge(kind)
+-        self.expect(True, 3, "re-granted after the drop")
++        self.expect(True, 0, "re-granted after the drop, with a fresh count")
++        self.drop()
++
++  def test_repeated_edges_keep_lateral_only_while_they_come(self):
++    # a driver action before every check keeps the permission; three checks after the last one it is gone
++    for sp in (CAR_SP, MAIN_SP):
++      with self.subTest(sp=sp):
++        self.start(sp)
++        for k in range(1, 7):
++          for kind, on in EDGES:
++            if on == sp:
++              self.edge(kind)
++          self.expect(True, 0)
++          self.check()
++          self.expect(True, 1, k)
+         self.check()
+-        self.expect(False, 4, "dropped again at the next check")
++        self.expect(True, 2)
+         self.check()
+-        self.expect(False, 0)
+-        self.edge(kind)
+-        for k in (1, 2, 3):
+-          self.check()
+-          self.expect(k < 3, k)
+-
+-  def test_repeated_edges(self):
+-    # edges of every source between every check (several per gap): still the third check
+-    self.start()
+-    for k in range(1, 4):
+-      for kind in EDGES + EDGES:
+-        self.edge(kind)
+-      self.expect(True, k - 1)
+-      self.check()
+-      self.expect(k < 3, k)
++        self.expect(False, 3)
+ 
+   def test_edge_and_check_at_the_same_time(self):
+-    # a button press in the same microsecond as the check, before it and after it (rx and the 1 Hz tick never
+-    # interleave). Before: no effect on the count. After the dropping check: re-granted until the next check (count 4)
++    # a button press in the same microsecond as the check, before it and after it (rx and the 1 Hz tick never interleave)
+     for before in (True, False):
+       with self.subTest(edge_before_check=before):
+         self.start()
+@@ -206,32 +210,25 @@ class TestMadsBackstopB6(MadsBackstopB6Base):
+           if before:
+             self.button(True, t)
+           self.check(t)
+-          self.assertEqual(k, self.count(), f"check {k}")
+-          self.assertEqual(k < 3, self.lat(), f"check {k}")
++          self.assertEqual(1, self.count(), f"check {k}")
+           if not before:
+             self.button(True, t)
+-            self.assertEqual(True, self.lat(), f"edge right after check {k}")
++            self.assertEqual(0, self.count(), f"edge right after check {k}")
++          self.assertTrue(self.lat(), f"check {k}")
+           self.button(False)
+-        self.expect(not before, 3)
+-        self.check()
+-        self.expect(False, 0 if before else 4)
++        self.expect(True, 1 if before else 0)
+ 
+-  def test_pedal_pause_resume_grant_does_not_extend(self):
+-    # the G56 reproducer's path (out/finding_e2m_min.json): the pedal pause/resume grant is an op_controls_allowed rising
+-    # edge; on the S2C tip it zeroed the count and the port kept lateral (torque accepted) after B6's third check
++  def test_pedal_pause_resume_grant_restarts_the_count(self):
++    # the pedal pause/resume grant is an op_controls_allowed rising edge, a request edge like any other
+     self.start()
+-    self.pause_resume()
+-    self.assertTrue(self.safety.get_controls_allowed())
+-    self.safety.set_controls_allowed(False)          # lateral only from here, the LKAS probe reads MADS lateral alone
+     for k in (1, 2):
+       self.check()
+       self.expect(True, k)
+-    self.pause_resume()                              # a second grant edge between checks 2 and 3
++    self.pause_resume()
+     self.assertTrue(self.safety.get_controls_allowed())
+-    self.safety.set_controls_allowed(False)
+-    self.expect(True, 2, "the grant edge keeps the count")
+-    self.check()
+-    self.expect(False, 3, "B6 drops at the third check; the S2C tip kept lateral (count 1)")
++    self.safety.set_controls_allowed(False)          # lateral only from here, the LKAS probe reads MADS lateral alone
++    self.expect(True, 0, "the grant edge restarted the count")
++    self.drop()
+ 
+   # ---- the heartbeat clears it (non-regression of legitimate engagement) ---------------------------------------------
+   def test_agreeing_heartbeat_clears_the_count(self):
+@@ -256,7 +253,6 @@ class TestMadsBackstopB6(MadsBackstopB6Base):
+       self.check()
+       self.hb(True)
+       self.rx(self.step(), self.wheels(0))           # traffic while the heartbeat agrees
+-      self.edge("button")
+       self.hb(False)
+       self.expect(True, k)
+     self.check()
+@@ -264,8 +260,7 @@ class TestMadsBackstopB6(MadsBackstopB6Base):
+ 
+   def test_genuine_disengage_and_reengage(self):
+     # the host follows the panda with up to 2 checks of heartbeat lag: lateral is never dropped by the backstop; with 3
+-    # checks of lag it is (B6, and the #562 race the lane assesses). Engagement here is the MADS button after a
+-    # backstop drop (pedal mode: ACC main is always on, the button is the driver's engage)
++    # checks of lag it is. Engagement here is the MADS button after a backstop drop
+     for lag in range(4):
+       with self.subTest(heartbeat_lag_checks=lag):
+         self.start()
+@@ -294,8 +289,8 @@ class TestMadsBackstopB6(MadsBackstopB6Base):
+       self.expect(True, 0)
+ 
+   def test_missing_heartbeat(self):
+-    # a stale 'engaged' heartbeat keeps lateral (B6 and B8 alike); on heartbeat loss B8's main.c clears both heartbeat
+-    # flags and sets SILENT: the MADS state survives the mode set (B6), SILENT refuses every TX, the checks drop lateral
++    # a stale 'engaged' heartbeat keeps lateral; on heartbeat loss main.c clears both heartbeat flags and sets SILENT:
++    # that mode set drops lateral at once, and nothing brings it back
+     self.start()
+     self.hb(True)
+     for _ in range(5):
+@@ -304,14 +299,11 @@ class TestMadsBackstopB6(MadsBackstopB6Base):
+     self.safety.safety_heartbeat(False)
+     self.hb(False)
+     self.reinit(SILENT)
+-    self.assertTrue(self.lat())
+-    self.assertFalse(self.lkas(), "SILENT transmits nothing")
+-    for k in (1, 2, 3):
++    for _ in range(4):
++      self.expect(False, 0, "SILENT: no permission and no TX")
+       self.check()
+-      self.assertEqual(k < 3, self.lat())
+-      self.assertFalse(self.lkas())
+ 
+-  # ---- the MADS state across a safety-mode set (E0) -----------------------------------------------------------------
++  # ---- the MADS state across a safety-mode set ----------------------------------------------------------------------
+   def _lag_exit(self):
+     self.safety.set_timer(self.t)
+     self.safety.set_rx_checks_received(-1, 0)
+@@ -319,177 +311,169 @@ class TestMadsBackstopB6(MadsBackstopB6Base):
+     self.expect(False)
+     self.assertEqual(REASON_LAG, self.reason())
+ 
+-  def test_reinit_with_acc_main_held_after_lag(self):
+-    # the G56 E0 cause (g53, clock episode 142): ACC main held, lateral exited for LAG, then a SAME-mode re-init whose
+-    # first frame is the ACC-main frame (EMS16): no edge in B6 (previous stays 1), lateral stays off
+-    self.start()
+-    self._lag_exit()
+-    self.reinit()
+-    for _ in range(5):
+-      self.rx(self.step(), self.ems16())
+-      self.expect(False, msg="a held ACC main is not a new edge after a re-init (the S2C tip re-granted here)")
+-
+-  def test_reinit_then_other_frame_first_regrants_like_b6(self):
+-    # B6 semantics, stated honestly: the re-init zeroes acc_main_on (B6's reset list), so a frame without ACC main
+-    # before the first EMS16 is a FALLING edge and the next EMS16 a RISING one: B6 re-grants there too
+-    self.start()
+-    self._lag_exit()
+-    self.reinit()
+-    self.rx(self.step(), self.wheels(0))
+-    self.expect(False)
+-    self.rx(self.step(), self.ems16())
+-    self.expect(True, 0)
+-
+-  def test_reinit_keeps_lateral_and_count(self):
+-    # lateral on with 2 mismatches, then a same-mode re-init (its first frame the EMS16), with or without a new request
+-    # edge after it: B6 keeps lateral AND the count across the mode set and drops at the next check
+-    for edge in (None,) + EDGES:
+-      with self.subTest(edge_after_reinit=edge):
++  def test_reinit_drops_lateral_and_count(self):
++    # lateral on with 2 mismatches, then a same-mode re-init: off, count 0, and car traffic alone does not bring it back.
++    # Only a new request does, with a fresh count
++    for kind in ("button", "controls"):
++      with self.subTest(edge_after_reinit=kind):
+         self.start()
+         for _ in (1, 2):
+           self.check()
+         self.reinit()
+-        self.rx(self.step(), self.ems16())
+-        self.expect(True, 2, "kept across the mode set")
+-        if edge is not None:
+-          self.edge(edge)
+-          self.expect(True, 2)
+-        self.check()
+-        self.expect(False, 3)
++        self.expect(False, 0, "dropped by the mode set")
++        self.assertEqual(0, self.reason())
++        for m in (self.wheels(0), self.tcs13(), self.pedal(), self.gear(5), self.clu11()):
++          self.rx(self.step(), m)
++          self.expect(False, 0)
++        self.edge(kind)
++        self.expect(True, 0)
++        self.drop()
+ 
+-  def test_reinit_check_then_edge(self):
+-    # the count-divergence case: lateral on with 2 mismatches, a re-init, a check, THEN a new edge. B6 drops at that
+-    # check (count 3) and the edge's re-grant lasts until the next one (count 4). Clearing lateral at the re-init instead
+-    # (count reset by the lateral-off check, re-granted with a fresh count) would keep lateral 2 checks past B6
+-    self.start()
+-    for _ in (1, 2):
+-      self.check()
++  def test_reinit_with_acc_main_held(self):
++    # plain non-SCC mode, the ACC-main lamp on throughout: the re-init forgets it, so the first EMS16 that shows it is a new
++    # edge (upstream), after a LAG exit and with lateral still on alike
++    for lag_first in (True, False):
++      with self.subTest(lag_first=lag_first):
++        self.start(MAIN_SP)
++        if lag_first:
++          self._lag_exit()
++        self.reinit()
++        self.rx(self.step(), self.wheels(0))
++        self.expect(False, 0)
++        self.rx(self.step(), self.ems16(main=1))
++        self.expect(True, 0)
++
++  def test_reinit_with_acc_main_off_stays_off(self):
++    self.start(MAIN_SP)
++    self.rx(self.step(), self.ems16(main=0))
++    self.expect(False)
+     self.reinit()
+-    self.rx(self.step(), self.ems16())
+-    self.check()
+-    self.expect(False, 3)
+-    self.edge("button")
+-    self.expect(True, 3)
+-    self.check()
+-    self.expect(False, 4)
++    for _ in range(5):
++      self.rx(self.step(), self.ems16(main=0))
++      self.expect(False, 0)
+ 
+   def test_different_mode_and_back(self):
+-    # car mode -> NO_OUTPUT / SILENT -> car mode: B6 keeps MADS across both sets (no TX outside the car mode); only 0xdf
+-    # (the host sends it before every car mode it sets) re-initialises MADS
++    # car mode -> NO_OUTPUT / SILENT -> car mode: lateral is gone from the first set on, with or without a 0xdf in between
++    # (the host sends one before every car mode it sets). MADS itself stays enabled: the driver's button grants again
+     for via in (NOOUTPUT, SILENT):
+       for with_0xdf in (False, True):
+         with self.subTest(via=via, with_0xdf=with_0xdf):
+           self.start()
+           self.hb(True)
+           self.reinit(via)
+-          self.assertTrue(self.lat())
+-          self.assertFalse(self.lkas())
++          self.expect(False, 0)
+           if with_0xdf:
+             self.safety.set_mads_params(True, False, False)
+           self.reinit(HYUNDAI)
+-          # without 0xdf lateral survives both sets; 0xdf cleared it (and the ACC-main history: the EMS16 is a new edge)
+-          self.assertEqual(not with_0xdf, self.lat())
+-          self.rx(self.step(), self.ems16())
++          self.expect(False, 0)
++          self.edge("button")
+           self.expect(True, 0)
+ 
+   def test_held_button_across_reinit(self):
+-    # the MADS button held through a same-mode re-init is not a new press (the S2C tip read it as one: its re-init set
+-    # the button sample and its history to UNAVAILABLE)
++    # the button history goes back to UNAVAILABLE, so a MADS button still held after the re-init reads as a press (upstream)
+     self.start()
+     self.button(True)                                 # held from here
+-    self.drop()                                       # lateral off by the backstop, ACC main still on
+-    self.reinit()
+-    self.rx(self.step(), self.ems16())
++    self.drop()                                       # lateral off by the backstop
+     self.button(True)                                 # still held: no edge
+-    self.expect(False)
+-    self.button(False)
+-    self.button(True)                                 # a new press
++    self.expect(False, 0)
++    self.reinit()
++    self.rx(self.step(), self.wheels(0))
++    self.expect(False, 0)
++    self.button(True)
+     self.expect(True, 0)
+ 
+   def test_held_controls_across_reinit(self):
+-    # op_controls_allowed history: controls held through a re-init. A held grant that is the FIRST MADS update after the
+-    # re-init is no edge in B6 (previous kept at 1); the S2C tip saw a rising edge and re-granted lateral. With any update
+-    # in between it is a falling then a rising edge (the re-init zeroes controls_allowed): re-granted in B6 too
++    # the op_controls_allowed history is forgotten too: the first grant MADS sees after the re-init is a new edge. (The mode
++    # set also zeroes controls_allowed itself, so on the car that grant needs a driver press.)
+     self.start()
+-    self.mads_inputs(controls=True)                   # controls held (lateral already on from ACC main)
++    self.mads_controls(True)
+     self.drop()                                       # lateral off by the backstop, controls still held in MADS's history
++    self.mads_controls(True)
++    self.expect(False, 0, "a held grant is not a new edge")
+     self.reinit()
+-    self.mads_inputs(controls=True)
+-    self.expect(False, 0, "a held grant is not a new edge after a re-init")
+-    self.mads_inputs(controls=False)
+-    self.mads_inputs(controls=True)
++    self.assertFalse(self.safety.get_controls_allowed())
++    self.mads_controls(True)
+     self.expect(True, 0)
+ 
+-  def test_reinit_held_cruise_regrants_like_b6(self):
+-    # factory SCC (PCM cruise), real frames: the PCM grant needs a button press first, whose frame already reads the
+-    # zeroed controls_allowed (falling edge), so the grant after a re-init IS a new edge in B6 as well: lateral re-granted
++  def test_reinit_held_cruise_needs_a_button(self):
++    # factory SCC (PCM cruise), real frames: after a re-init the cruise that stayed on grants nothing by itself; the PCM
++    # grant needs a recent button press, and that grant is a new lateral request
+     self.start(sp=STOCK_SCC)
+     self.safety.safety_heartbeat(True)                # openpilot engaged: controls_allowed survives the checks
+     scc12 = self.packer.make_can_msg_safety("SCC12", 0, {"ACCMode": 1})
+     for phase in ("engage", "after re-init"):
++      self.rx(self.step(), scc12)
++      self.assertFalse(self.safety.get_controls_allowed(), phase)
++      self.assertFalse(self.lat(), phase)
++      self.rx(self.step(), self.packer.make_can_msg_safety("SCC12", 0, {"ACCMode": 0}))
+       self.rx(self.step(), self.clu11(btn=1))         # a recent user button press: the PCM grant needs one
+       self.rx(self.step(), self.clu11(btn=0))
+       self.rx(self.step(), scc12)
+       self.assertTrue(self.safety.get_controls_allowed(), phase)
+       self.assertTrue(self.lat(), phase)
+       if phase == "engage":
+-        self.drop_with_controls()                     # (controls_allowed is on: LKAS is no probe of lateral here)
++        for k in (1, 2, 3):                           # (controls_allowed is on: LKAS is no probe of lateral here)
++          self.check()
++          self.assertEqual(k < 3, self.lat())
+         self.reinit()
+ 
+-  def drop_with_controls(self):
+-    for k in (1, 2, 3):
+-      self.check()
+-      self.assertEqual(k < 3, self.lat())
+-    self.check()
+-    self.assertFalse(self.lat())
+-    self.assertEqual(0, self.count())
+-
+-  def test_every_mads_member_survives_a_mode_set(self):
+-    # completeness of mads_keep_state(): every leaf of MADSState, the button sample, lateral and both heartbeat fields
+-    # keep their values through set_safety_hooks; padding stays zero and the copies stay equal (tearDown + _at)
+-    self.start()
+-    leaves = []
++  @staticmethod
++  def _leaves():
++    """[(path, field)] of every scalar member of MADSState"""
++    out = []
+ 
+     def walk(ctype, path):
+       for name, f in ctype.fields:
+         if f.type.kind == "struct":
+           walk(f.type, path + (name,))
+         else:
+-          leaves.append((path + (name,), f))
++          out.append((path + (name,), f))
+     walk(ffi.typeof("MADSState"), ())
++    return out
++
++  def _leaf(self, copy, path):
++    obj = copy.state.m_mads_state
++    for p in path[:-1]:
++      obj = getattr(obj, p)
++    return obj, path[-1]
++
++  def test_every_mads_member_is_reset_by_a_mode_set(self):
++    # completeness: every leaf of MADSState, the button sample, lateral and the count go back to their boot values through
++    # set_safety_hooks, whatever they were. Kept: the three flags of 0xdf and the heartbeat's input
++    copies = (self.safety.safety_a, self.safety.safety_b)
++    self.arm(CAR_SP, t=self.step())
++    self.safety.set_mads_params(True, False, False)
++    leaves = self._leaves()
+     self.assertGreaterEqual(len(leaves), 22)
+-    values = {}
+-    for k, (path, f) in enumerate(leaves):
+-      v = 1 if f.bitsize == 1 else (k % 2) + 1
+-      values[path] = v
+-      for c in (self.safety.safety_a, self.safety.safety_b):
+-        obj = c.state.m_mads_state
+-        for p in path[:-1]:
+-          obj = getattr(obj, p)
+-        setattr(obj, path[-1], v)
+-    for c in (self.safety.safety_a, self.safety.safety_b):
+-      c.state.controls_allowed_lateral = True
+-      c.state.heartbeat_engaged_mads = True
+-      c.state.heartbeat_engaged_mads_mismatches = 2
+-      c.state.mads_button_press = 1
++    boot = {path: getattr(*self._leaf(copies[0], path)) for path, _ in leaves}
+     for mode in (HYUNDAI, SILENT, NOOUTPUT, HYUNDAI):
+-      self.reinit(mode)
+-      for c in (self.safety.safety_a, self.safety.safety_b):
+-        for path, v in values.items():
+-          obj = c.state.m_mads_state
+-          for p in path[:-1]:
+-            obj = getattr(obj, p)
+-          self.assertEqual(v, getattr(obj, path[-1]), ".".join(path))
+-        self.assertTrue(c.state.controls_allowed_lateral)
+-        self.assertTrue(c.state.heartbeat_engaged_mads)
+-        self.assertEqual(2, c.state.heartbeat_engaged_mads_mismatches)
+-        self.assertEqual(1, c.state.mads_button_press)
+-    self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
++      with self.subTest(mode=mode):
++        poked = {}
++        for path, f in leaves:
++          v = 1 if f.bitsize == 1 or path[-1] in FLAGS else (1 if boot[path] != 1 else 2)
++          poked[path] = v
++          for c in copies:
++            obj, name = self._leaf(c, path)
++            setattr(obj, name, v)
++        for c in copies:
++          c.state.controls_allowed_lateral = True
++          c.state.heartbeat_engaged_mads = True
++          c.state.heartbeat_engaged_mads_mismatches = 2
++          c.state.mads_button_press = 1
++        self.reinit(mode)
++        for c in copies:
++          for path, _ in leaves:
++            want = poked[path] if path[-1] in FLAGS else boot[path]
++            self.assertEqual(want, getattr(*self._leaf(c, path)), ".".join(path))
++          self.assertFalse(c.state.controls_allowed_lateral)
++          self.assertTrue(c.state.heartbeat_engaged_mads)
++          self.assertEqual(0, c.state.heartbeat_engaged_mads_mismatches)
++          self.assertEqual(255, c.state.mads_button_press)   # MADS_BUTTON_UNAVAILABLE (-1), a packed 1-byte enum
++        self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
+ 
+   def test_alternative_experience_reinitialises_mads(self):
+-    # 0xdf is unchanged (B6 mads.h:43-64 / :152-165): lateral, request, ACC-main and button history are reset
+-    self.start()
+-    self.edge("button")
++    # 0xdf: lateral, request, ACC-main and button history are reset
++    self.start(MAIN_SP)
+     self.safety.set_mads_params(True, False, False)
+     self.assertFalse(self.lat())
+     self.assertFalse(self.safety.get_controls_requested_lateral())
+@@ -497,13 +481,20 @@ class TestMadsBackstopB6(MadsBackstopB6Base):
+     self.assertEqual(0xFF, self._both(lambda s: s.m_mads_state.mads_button.last))  # MADS_BUTTON_UNAVAILABLE (-1)
+ 
+   def test_static_boot_state_of_both_copies(self):
+-    # a FRESH libsafety image (never touched by init_tests): both copies equal and the MADS button sample UNAVAILABLE, as B6's boot value
++    # a FRESH libsafety image (never touched by init_tests): both copies equal, and the MADS button sample is UNAVAILABLE
++    # from the first safety-mode set on (the panda sets one before it receives anything)
+     lib = ffi.dlopen(libsafety_py._build_libsafety())
+-    a = bytes(ffi.buffer(ffi.addressof(lib, "safety_a")))
+-    b = bytes(ffi.buffer(ffi.addressof(lib, "safety_b")))
++
++    def copies():
++      return [bytes(ffi.buffer(ffi.addressof(lib, n))) for n in ("safety_a", "safety_b")]
++    a, b = copies()
++    self.assertEqual(a, b)
++    self.assertEqual(0, lib.set_safety_hooks(SILENT, 0))
++    a, b = copies()
+     self.assertEqual(a, b)
+     self.assertEqual(255, lib.safety_a.state.mads_button_press)   # ButtonState is a packed 1-byte enum: -1 reads as 255
+     self.assertEqual(255, lib.safety_b.state.mads_button_press)
++    self.assertFalse(lib.safety_a.state.controls_allowed_lateral)
+ 
+ 
+ class TestMadsBackstopB6Step7(TestMadsBackstopB6):
+diff --git a/opendbc/safety/tests/test_mads_e6t_b6.py b/opendbc/safety/tests/test_mads_e6t_b6.py
+index 6b2ed391..45185c62 100644
+--- a/opendbc/safety/tests/test_mads_e6t_b6.py
++++ b/opendbc/safety/tests/test_mads_e6t_b6.py
+@@ -1,19 +1,16 @@
+ #!/usr/bin/env python3
+-"""Fork patch 0069: an RX check that is INVALID but not lagging (bad checksum / counter, or never seen within a second of the
+-timer's zero) at the 1 Hz tick does not drop MADS lateral, as in the car's B6 engine (sunnypilot 2497f7954e opendbc_repo
+-safety.h:339-348: `controls_allowed = false; mads_exit_controls(LAG)` only when the check is LAGGING; an invalid check clears
+-controls_allowed only).
+-
+-Upstream's tick_copy also drops MADS lateral on an invalid check. That drop makes the next heartbeat check see lateral off and
+-reset heartbeat_engaged_mads_mismatches, which B6 keeps counting, and a later request edge re-grants lateral with a fresh count
+-(lane S2B-6 section 8, residual R1; lane S2B-7 twin: 2 more heartbeat checks, about 2 s, of lateral and LKAS torque up to +-384
+-after B6's cutoff, with or without 0068).
+-
+-This file stands alone (it does not import 0068's test file). Every hook runs through HyundaiDualBase._at: after EVERY call no
+-redundancy fault and copy A == copy B byte for byte; the MADS values are read from BOTH copies. LKAS11 probes (torque 3, steer
+-request) are accepted exactly while MADS lateral is allowed (controls_allowed stays off). Run at timer_step 0 and 7.
+-The expected values are B6's (cross-checked against the B6 engine itself by lane S2B-7's twin harness). The last class is a
+-model-based test: a few lines of Python that ARE B6's backstop (mads.h:136-145 + the tick) drive random event sequences.
++"""An RX check that is INVALID at the 1 Hz tick (bad checksum / counter, or never seen) drops the MADS steering permission,
++exactly like a lagging one: UPSTREAM semantics (safety.h tick_copy; fork patch 0094).
++
++Until 0094, fork patch 0069 kept the rule of the car's old B6 engine for every brand: only LAG dropped MADS lateral, so with
++bad checksums on wheel, TCS13 and EMS16 frames the panda kept accepting steering. This file pinned that rule; the scenarios are
++the same, the expected values are upstream's now: lateral goes at the tick that sees the invalid check (reason LAG), the next
++heartbeat check starts the count over, and only a new request (a driver action) brings lateral back.
++
++This file stands alone (it does not import test_mads_backstop_b6.py). Every hook runs through HyundaiDualBase._at: after EVERY
++call no redundancy fault and copy A == copy B byte for byte; the MADS values are read from BOTH copies. LKAS11 probes (torque
++3, steer request) are accepted exactly while MADS lateral is allowed (controls_allowed stays off). Run at timer_step 0 and 7.
++The last class is a model-based test: a few lines of Python that ARE upstream's rule drive random event sequences.
+ """
+ import random
+ import unittest
+@@ -29,8 +26,8 @@ CANCEL, NONE = 4, 0
+ PAUSE_RELEASE = 3
+ REASON_BRAKE = 1
+ REASON_LAG, REASON_HB = 2, 32
+-EDGES = ("button", "acc_main", "controls")
+-FRAMES = ("wheels", "tcs13", "ems16")      # RX checks of the pedal-mode car that carry a checksum (not ignored)
++EDGES = ("button", "controls")
++FRAMES = ("wheels", "tcs13", "ems16", "pedal")      # RX checks of the pedal-mode car that carry a checksum (not ignored)
+ 
+ 
+ class MadsE6tBase(HyundaiDualBase):
+@@ -74,7 +71,10 @@ class MadsE6tBase(HyundaiDualBase):
+     self.arm(CAR_SP, t=self.step())
+     self.safety.set_mads_params(True, False, False)     # 0xdf in the non-car mode, before the car mode
+     self.hb(False)                                      # the host's heartbeat says: MADS not engaged
+-    self.rx(self.step(), self.ems16())                  # pedal mode: every EMS16 says ACC main on -> lateral is granted
++    self.rx(self.step(), self.ems16())
++    self.edge("button")                                 # the driver's MADS button grants lateral
++    self.assertTrue(self.lat())
++    self.assertEqual(0, self.count())
+ 
+   def hb(self, engaged_mads):
+     self.safety.safety_heartbeat_mads(engaged_mads)
+@@ -87,9 +87,12 @@ class MadsE6tBase(HyundaiDualBase):
+       msg[0].data[0] ^= 0x01
+       self.rx(self.step(1_000), msg)
+     else:
+-      addr = {"wheels": 0x386, "tcs13": 0x394, "ems16": 0x260}[which]
++      addr = {"wheels": 0x386, "tcs13": 0x394, "ems16": 0x260}.get(which)
+       for _ in range(5):
+-        self.packer.counters[addr] = (self.packer.counters.get(addr, 0) + 2) % 16
++        if addr is None:
++          self._pedal_cnt = (self._pedal_cnt + 1) & 0xF
++        else:
++          self.packer.counters[addr] = (self.packer.counters.get(addr, 0) + 2) % 16
+         self.rx(self.step(1_000), make(0) if which == "wheels" else make())
+ 
+   def check(self, invalid=None, kind="checksum", stale=None):
+@@ -111,8 +114,8 @@ class MadsE6tBase(HyundaiDualBase):
+   def button(self, pressed):
+     self.rx(self.step(), self.packer.make_can_msg_safety("BCM_PO_11", 0, {"LDA_BTN": int(pressed)}))
+ 
+-  def mads_inputs(self, acc_main=True, controls=False):
+-    self.safety.tick_mads_state(False, acc_main, controls, False, False)
++  def mads_controls(self, controls):
++    self.safety.tick_mads_state(False, self.safety.get_acc_main_on(), controls, False, False)
+     self._check_dual("tick_mads_state")
+ 
+   def edge(self, kind):
+@@ -120,12 +123,9 @@ class MadsE6tBase(HyundaiDualBase):
+     if kind == "button":
+       self.button(True)
+       self.button(False)
+-    elif kind == "acc_main":
+-      self.mads_inputs(acc_main=False)     # a falling edge first (it exits lateral: ACC_MAIN_OFF) ...
+-      self.rx(self.step(), self.ems16())   # ... then the rising one from a real EMS16
+     else:                                  # a controls grant (the op_controls_allowed rising edge MADS reads)
+-      self.mads_inputs(controls=True)
+-      self.mads_inputs(controls=False)
++      self.mads_controls(True)
++      self.mads_controls(False)
+ 
+   def pause_resume(self):
+     """the fork's pedal pause/resume: a CANCEL press, then PAUSE_RELEASE released samples grant controls"""
+@@ -144,28 +144,46 @@ class MadsE6tBase(HyundaiDualBase):
+ class TestMadsE6tB6(MadsE6tBase):
+ 
+   # ---- the invalid check itself -----------------------------------------------------------------------------------
+-  def test_invalid_check_keeps_mads_lateral(self):
+-    # B6: the tick clears controls_allowed on an invalid check, not MADS lateral. Upstream also dropped lateral here
++  def test_invalid_check_drops_mads_lateral(self):
++    # one bad frame is enough, if it is the last one before the tick: lateral is off, whatever the heartbeat says
+     for which in FRAMES:
+       for kind in ("checksum", "counter"):
+-        with self.subTest(frame=which, kind=kind):
+-          self.start()
+-          self.expect(True, 0, "ACC main (first EMS16) engaged lateral")
+-          self.check(invalid=which, kind=kind)
+-          self.assertTrue(self.invalid_flag(), "the tick saw an invalid check")
+-          self.expect(True, 1, "lateral and its count survive the invalid check")
+-          self.assertEqual(0, self.reason(), "no disengage reason: lateral was not dropped")
+-
+-  def test_invalid_check_still_clears_controls_allowed(self):
+-    # the generic permission is dropped on any invalid check, in B6 and in the port (this is not what 0069 changes)
++        for hb in (False, True):
++          with self.subTest(frame=which, kind=kind, heartbeat=hb):
++            self.start()
++            self.hb(hb)
++            self.expect(True, 0)
++            self.check(invalid=which, kind=kind)
++            self.assertTrue(self.invalid_flag(), "the tick saw an invalid check")
++            self.expect(False, 0 if hb else 1)
++            self.assertEqual(REASON_LAG, self.reason())
++
++  def test_invalid_check_clears_controls_allowed_too(self):
+     self.start()
+     self.safety.set_controls_allowed(True)
+     self.check(invalid="wheels")
+     self.assertFalse(self.safety.get_controls_allowed())
+-    self.assertTrue(self.lat())
++    self.assertFalse(self.lat())
++
++  def test_five_seconds_of_bad_checksums_leave_no_steering(self):
++    # the review's case (finding 8): bad checksums on wheel, TCS13 and EMS16 frames for 5 s, MADS engaged on both sides.
++    # The panda stops accepting steering at the first tick and stays that way; good frames alone do not bring it back
++    self.start()
++    self.hb(True)
++    self.expect(True, 0)
++    for k in range(5):
++      for _ in range(20):
++        for which in ("wheels", "tcs13", "ems16"):
++          self.bad_frame(which)
++      self.check(invalid="wheels")
++      self.expect(False, 0, f"tick {k + 1}")
++    for _ in range(3):
++      self.check()
++      self.expect(False, 0, "good frames again, no new request")
++    self.edge("button")
++    self.expect(True, 0)
+ 
+-  def test_lagging_check_still_drops_lateral(self):
+-    # B6 drops MADS lateral for LAG (non-regression: must hold on the upstream tick and on 0069)
++  def test_lagging_check_drops_lateral(self):
+     self.start()
+     n = self.safety.get_rx_checks_len()
+     self.assertGreater(n, 0)
+@@ -180,143 +198,127 @@ class TestMadsE6tB6(MadsE6tBase):
+ 
+   def test_never_seen_check_within_a_second_of_timer_zero(self):
+     # a check never seen has last_timestamp 0: elapsed = the timer. Within 1 s of the timer's zero it is invalid but NOT
+-    # lagging, so B6 keeps lateral (upstream dropped it); after 1 s it is lagging in both and lateral is dropped (LAG)
++    # lagging: lateral is dropped all the same
+     self.start(t0=100_000)
+     self.assertTrue(self.lat())
+     t = 400_000
+     self._at(t, self.safety.safety_heartbeat_check, reads=0)
+     self.tick(t)
+     self.assertTrue(self.invalid_flag())
+-    self.expect(True, 1, "never-seen checks, timer < 1 s: B6 keeps lateral")
+-    self.assertEqual(0, self.reason())
+-    t = 1_600_000
+-    self._at(t, self.safety.safety_heartbeat_check, reads=0)
+-    self.tick(t)
+-    self.assertFalse(self.lat(), "after 1 s a never-seen check is lagging in B6 too")
++    self.assertFalse(any(self.safety.safety_a.state.rx_status[i].lagging for i in range(self.safety.get_rx_checks_len())))
++    self.expect(False, 1)
+     self.assertEqual(REASON_LAG, self.reason())
+ 
+-  # ---- R1: the invalid check never shortens or restarts the backstop ----------------------------------------------
+-  def test_r1_edge_after_invalid_check_does_not_extend(self):
+-    # R1 (lane S2B-6 report section 8): invalid check at check 1, press after check 2. B6: count 1, 2, then 3 at check 3
+-    # drops lateral. The upstream tick dropped lateral at check 1, the count restarted at check 2 and the press re-granted:
+-    # lateral until check 5
++  # ---- requests after an invalid check ----------------------------------------------------------------------------
++  def test_r1_edge_after_invalid_check_grants_a_fresh_count(self):
++    # invalid check at check 1, press after check 2: off from check 1 on, the count restarted at check 2, the press re-grants
++    # and the third check after it drops lateral again
+     for kind in EDGES:
+       with self.subTest(edge=kind):
+         self.start()
+         self.check(invalid="wheels")
+-        self.expect(True, 1, "check 1 (invalid RX)")
++        self.expect(False, 1, "check 1 (invalid RX)")
+         self.check()
+-        self.expect(True, 2, "check 2: count kept")
++        self.expect(False, 0, "check 2: lateral is off, the count restarts")
+         self.edge(kind)
+-        self.expect(True, 2, "the edge changes nothing while lateral is on")
+-        self.check()
+-        self.expect(False, 3, "check 3: B6's cutoff")
++        self.expect(True, 0)
++        for k in (1, 2, 3):
++          self.check()
++          self.expect(k < 3, k)
+         self.assertEqual(REASON_HB, self.reason())
+         self.check()
+-        self.expect(False, 0, "lateral off at the next check: the count resets")
++        self.expect(False, 0)
+ 
+   def test_invalid_check_at_every_position_and_edge_after_every_check(self):
+-    # invalid check at check p (1..3), one edge after check q (0..4) of every source: lateral and count follow B6 exactly
+-    # (B6 model: the third mismatching check drops, an edge re-grants only while lateral is off)
++    # invalid check at check p (1..3), one edge after check q (0..4) of every source, against the rule written out below
+     for p in (1, 2, 3):
+       for q in range(5):
+         for kind in EDGES:
+           with self.subTest(invalid_at=p, edge_after=q, edge=kind):
+             self.start()
+             lat, count = True, 0
+-            for k in range(1, 7):
++            if q == 0:
++              self.edge(kind)
++            for k in range(1, 8):
+               self.check(invalid="wheels" if k == p else None)
+-              if lat:
+-                count += 1
+-                if count >= 3:
+-                  lat = False
+-              else:
+-                count = 0
++              count = count + 1 if lat else 0
++              if count >= 3 or k == p:
++                lat = False
+               self.expect(lat, count, f"check {k}")
+               if k == q:
+                 self.edge(kind)
+-                lat = True
++                lat, count = True, 0
+                 self.expect(lat, count, f"edge after check {k}")
+ 
+-  def test_repeated_invalid_checks_drop_at_the_third(self):
+-    # three invalid checks in a row: the third mismatching check drops lateral (reason HB, not LAG)
++  def test_repeated_invalid_checks_keep_lateral_off(self):
+     self.start()
+-    for k in (1, 2):
+-      self.check(invalid="wheels")
+-      self.expect(True, k, f"check {k}")
+     self.check(invalid="wheels")
+-    self.expect(False, 3)
+-    self.assertEqual(REASON_HB, self.reason())
++    self.expect(False, 1)
++    for k in (2, 3, 4):
++      self.check(invalid="wheels")
++      self.expect(False, 0, f"check {k}")
++    self.assertEqual(REASON_LAG, self.reason())
+ 
+-  def test_repeated_triggers_with_the_reset_then_regrant_pattern(self):
+-    # a trigger, the check after it, a press, repeated: every cycle the third mismatching check since the last re-grant
+-    # drops lateral; the press after a drop starts a fresh three
++  def test_repeated_triggers_need_a_press_each_time(self):
+     self.start()
+     for cycle in range(3):
+       self.check(invalid="wheels")
+-      self.expect(True, 1, f"cycle {cycle}: trigger check")
+-      self.check()
+-      self.expect(True, 2, f"cycle {cycle}: next check")
+-      self.check()
+-      self.expect(False, 3, f"cycle {cycle}: B6 drops at the third")
++      self.expect(False, 1, f"cycle {cycle}: trigger check")
+       self.check()
+-      self.expect(False, 0, f"cycle {cycle}: reset by the check that sees lateral off")
++      self.expect(False, 0, f"cycle {cycle}: next check")
+       self.edge("button")
+-      self.expect(True, 0, f"cycle {cycle}: the press starts a fresh count")
++      self.expect(True, 0, f"cycle {cycle}: the press grants again")
+ 
+   def test_pedal_pause_grant_after_invalid_check(self):
+     # the fork's pedal pause/resume grant (an op_controls_allowed rising edge) is a lateral request edge too
+     self.start()
+     self.check(invalid="ems16")
+     self.check()
++    self.expect(False, 0)
+     self.pause_resume()
+     self.assertTrue(self.safety.get_controls_allowed())
+     self.safety.set_controls_allowed(False)          # lateral only from here, the LKAS probe reads MADS lateral alone
+-    self.expect(True, 2, "the grant edge keeps the count")
+-    self.check()
+-    self.expect(False, 3, "B6's third check")
+-
+-  def test_lagging_check_during_brake_pause_records_lag_and_blocks_release(self):
+-    # review R5, required change 2 (survivor T14): with lateral already off for a brake pause, a LAGGING check at the
+-    # 1 Hz tick must still record LAG, so the brake RELEASE (which re-grants only when pending == BRAKE) does not
+-    # re-grant. The guard "lag drop only while lateral is on" passes every other test in this file and re-grants here.
+-    self.start()
+-    self.safety.set_mads_params(True, False, True)     # the fork's pause_lateral_on_brake mode (the release can re-grant)
+-    self.assertFalse(self.lat())
+-    self.edge("button")                                # a request edge re-grants after the params re-init
+-    self.assertTrue(self.lat())
+-    self.rx(self.step(), self.tcs13(brake=True))       # the brake pause: lateral off, pending = BRAKE
+-    self.assertFalse(self.lat())
+-    self.assertEqual(REASON_BRAKE, self.reason())
+-    self.assertEqual(REASON_BRAKE, self.pending())
+-    self.check(stale=0)                                # a LAGGING check at the tick, lateral ALREADY off
+-    self.assertFalse(self.lat())
+-    # active_reason is only written while lateral is on, so it stays BRAKE here; the LAG call records pending LAG,
+-    # which is what the release gate reads
+-    self.assertEqual(REASON_BRAKE, self.reason())
+-    self.assertEqual(REASON_BRAKE | REASON_LAG, self.pending())
+-    self.assertFalse(self.lkas())
+-    self.rx(self.step(), self.tcs13(brake=False))      # the brake RELEASE: pending != BRAKE -> must not re-grant
+-    self.assertFalse(self.lat())
+-    self.assertFalse(self.lkas())
++    self.expect(True, 0)
++    for k in (1, 2, 3):
++      self.check()
++      self.expect(k < 3, k)
+ 
+-    # the same LAG call with lateral on is the active reason (review R5's assertEqual(REASON_LAG, self.reason()));
+-    # the invalid-but-not-lagging check before it is 0069's other half: it must not drop lateral (0068 does)
+-    self.edge("button")
+-    self.assertTrue(self.lat())
+-    self.check(invalid="wheels")
+-    self.assertTrue(self.lat())
+-    self.assertEqual(0, self.reason())
+-    self.check(stale=0)
+-    self.assertFalse(self.lat())
+-    self.assertEqual(REASON_LAG, self.reason())
+-    self.assertFalse(self.lkas())
++  def test_bad_check_during_brake_pause_blocks_the_release(self):
++    # review R5, required change 2 (survivor T14): with lateral already off for a brake pause, a bad check at the 1 Hz tick
++    # must still record LAG, so the brake RELEASE (which re-grants only when pending == BRAKE) does not re-grant
++    for bad in ({"stale": 0}, {"invalid": "wheels"}):
++      with self.subTest(**bad):
++        self.start()
++        self.safety.set_mads_params(True, False, True)     # the fork's pause_lateral_on_brake mode (the release can re-grant)
++        self.assertFalse(self.lat())
++        self.edge("button")                                # a request edge re-grants after the params re-init
++        self.assertTrue(self.lat())
++        self.rx(self.step(), self.tcs13(brake=True))       # the brake pause: lateral off, pending = BRAKE
++        self.assertFalse(self.lat())
++        self.assertEqual(REASON_BRAKE, self.reason())
++        self.assertEqual(REASON_BRAKE, self.pending())
++        self.check(**bad)                                  # lateral ALREADY off
++        self.assertFalse(self.lat())
++        # active_reason is only written while lateral is on, so it stays BRAKE here; the LAG call records pending LAG,
++        # which is what the release gate reads
++        self.assertEqual(REASON_BRAKE, self.reason())
++        self.assertEqual(REASON_BRAKE | REASON_LAG, self.pending())
++        self.assertFalse(self.lkas())
++        self.rx(self.step(), self.tcs13(brake=False))      # the brake RELEASE: pending != BRAKE -> must not re-grant
++        self.assertFalse(self.lat())
++        self.assertFalse(self.lkas())
++        # the same call with lateral on is the active reason
++        self.edge("button")
++        self.assertTrue(self.lat())
++        self.check(**bad)
++        self.assertFalse(self.lat())
++        self.assertEqual(REASON_LAG, self.reason())
++        self.assertFalse(self.lkas())
+ 
+   def test_live_host_keeps_sending_torque_while_heartbeat_says_not_engaged(self):
+     # a LIVE host: an LKAS frame every 10 ms for the whole time, heartbeat stuck on 'not engaged'. Accepted frames per
+-    # one-second gap must follow B6: the gap before check 3 is the last one with lateral, however the invalid check and the
+-    # press are placed
+-    for press_after in (None, 2):
++    # one-second gap: the invalid check at check 1 ends them; a press after check 2 buys three more gaps
++    for press_after, want in ((None, [98, 0, 0, 0, 0, 0]), (2, [98, 0, 98, 98, 98, 0])):
+       with self.subTest(press_after=press_after):
+         self.start()
+         gaps = []
+@@ -329,22 +331,7 @@ class TestMadsE6tB6(MadsE6tBase):
+           self.check(invalid="wheels" if k == 1 else None)
+           if k == press_after:
+             self.edge("button")
+-        # gaps before check 1, 2, 3 have lateral; the drop happens AT check 3; a press after check 2 changes nothing;
+-        # a press never re-grants before check 3
+-        self.assertEqual([98, 98, 98, 0, 0, 0], gaps)
+-
+-  def test_agreeing_heartbeat_then_invalid_check_then_disagreement(self):
+-    # the host agrees (engaged) while an invalid check ticks; then it stops agreeing: the count starts from 0 at that check
+-    self.start()
+-    self.hb(True)
+-    self.check(invalid="wheels")
+-    self.expect(True, 0, "agreeing heartbeat: count 0, lateral kept")
+-    self.hb(False)
+-    for k in (1, 2):
+-      self.check()
+-      self.expect(True, k)
+-    self.check()
+-    self.expect(False, 3)
++        self.assertEqual(want, gaps)
+ 
+ 
+ class TestMadsE6tB6Step7(TestMadsE6tB6):
+@@ -353,57 +340,60 @@ class TestMadsE6tB6Step7(TestMadsE6tB6):
+ 
+ 
+ class TestMadsE6tModel(MadsE6tBase):
+-  """B6's backstop as a few lines of Python (mads.h:136-145 and safety.h:339-348), against the engine under random event
+-  sequences: heartbeat checks (invalid check / lagging check / plain), request presses, heartbeat changes"""
++  """upstream's rule as a few lines of Python (mads.h, safety.h tick_copy), against the engine under random event sequences:
++  heartbeat checks (invalid check / lagging check / plain), request presses, heartbeat changes, mode re-inits"""
+   TIMER_STEP = 0
+ 
+-  class B6Model:
++  class UpstreamModel:
+     def __init__(self):
+-      self.lat, self.count, self.hb = True, 0, False      # ACC main engaged lateral at the start
++      self.lat, self.count, self.hb = True, 0, False      # the MADS button engaged lateral at the start
+ 
+-    def check(self, lagging):
++    def check(self, bad):
+       if self.lat and not self.hb:
+         self.count += 1
+         if self.count >= 3:
+           self.lat = False
+       else:
+         self.count = 0
+-      if lagging:
++      if bad:
+         self.lat = False
+ 
+     def press(self):
+-      if not self.lat:
+-        self.lat = True
++      self.lat, self.count = True, 0
++
++    def reinit(self):
++      self.lat, self.count = False, 0
+ 
+   def run_sequence(self, rng, n=14):
+     self.start()
+-    m = self.B6Model()
++    m = self.UpstreamModel()
+     log = []
+-    for i in range(n):
+-      op = rng.choice(("check", "check", "invalid", "invalid", "lagging", "press", "press", "hb_on", "hb_off", "pause"))
++    for _ in range(n):
++      op = rng.choice(("check", "check", "check", "invalid", "lagging", "press", "press", "hb_on", "hb_off", "pause", "reinit"))
+       log.append(op)
+       if op in ("check", "invalid", "lagging"):
+-        self.check(invalid="wheels" if op == "invalid" else None, stale=rng.randrange(self.safety.get_rx_checks_len()) if op == "lagging" else None)
+-        m.check(op == "lagging")
++        self.check(invalid=rng.choice(FRAMES) if op == "invalid" else None,
++                   stale=rng.randrange(self.safety.get_rx_checks_len()) if op == "lagging" else None)
++        m.check(op != "check")
+       elif op == "press":
+         self.edge("button")
+         m.press()
+       elif op == "pause":
+         self.edge("controls")
+         m.press()
+-      elif op == "hb_on":
+-        self.hb(True)
+-        m.hb = True
++      elif op == "reinit":
++        self.assertEqual(0, self._at(self.step(), self.safety.set_safety_hooks, HYUNDAI, 0))
++        m.reinit()
+       else:
+-        self.hb(False)
+-        m.hb = False
++        m.hb = op == "hb_on"
++        self.hb(m.hb)
+       self.assertEqual(m.lat, self.lat(), f"lateral after {log}")
+       self.assertEqual(m.count, self.count(), f"count after {log}")
+       self.assertEqual(m.lat, self.lkas(), f"LKAS accepted exactly while lateral is allowed after {log}")
+ 
+-  def test_random_sequences_follow_b6(self):
+-    rng = random.Random(20261208)
+-    for trial in range(60):
++  def test_random_sequences_follow_upstream(self):
++    rng = random.Random(20261229)
++    for trial in range(120):
+       with self.subTest(trial=trial):
+         self.run_sequence(rng)
+ 

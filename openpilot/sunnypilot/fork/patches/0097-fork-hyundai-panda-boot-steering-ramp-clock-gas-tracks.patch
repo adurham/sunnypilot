@@ -1,0 +1,617 @@
+0097 fork hyundai: no steering permission at boot, a clock on the brake ramp, both gas tracks gated (review L8)
+SAFETY C: takes effect with a panda reflash.
+ - Boot: pedal mode forced acc_main_on true on every EMS16, so the first one after a start was an "ACC main on" edge and steering was
+   allowed for up to 3 s with no driver action. acc_main_on stays false now. Permission comes from the LKAS button or from engaging, the
+   only two ways openpilot turns steering on here.
+ - Ramp: +4 per accepted frame had no clock, twelve frames back to back went 0 -> 46 in 3 ms. Each raise now owes 20 ms and at most
+   120 ms may be owed: 6 raises at once, then one per 20 ms, 0 -> 46 in 120 ms at best. 120 ms = the longest gap our stream survives
+   (100 ms) + one period: a queue that a stalled sender delivers in one go is never refused. Less would be: with 60 ms a stall in the
+   middle of a stop dropped the level from 21 to 4. A minimum gap between raises, as the review first suggested, would refuse real
+   frames too (as little as 9 ms apart).
+ - Gas: with controls off a frame with track A = 0 and track B up to 612 was accepted. Either track needs permission now.
+
+diff --git a/opendbc/safety/declarations.h b/opendbc/safety/declarations.h
+index 71648f27..129483c5 100644
+--- a/opendbc/safety/declarations.h
++++ b/opendbc/safety/declarations.h
+@@ -404,6 +404,8 @@ typedef struct {
+   uint32_t hyundai_fca11_long_cam_quiet;            // non-braking camera 0x38D frames, saturating at HYUNDAI_FCA11_CAM_QUIET_FRAMES
+   uint32_t hyundai_fca11_long_ts_tx;                // time of the last accepted 0x38D
+   int hyundai_fca11_long_dec_last;                  // last ACCEPTED CR_VSM_DecCmd (rate-limit reference; -1 = none this arm)
++  uint32_t hyundai_fca11_long_ramp_ts;              // time of the last accepted raise
++  uint32_t hyundai_fca11_long_ramp_owed_us;         // raise time owed right after it (0097, one camera period per raise)
+   uint32_t hyundai_fca11_long_gas_released_ts;      // time of the last gas release edge
+   uint32_t hyundai_fca11_long_host_hb_ts;           // time of the previous host TX hook call (0 = none yet this arm)
+   uint32_t hyundai_fca11_long_host_brake_active_ts; // last host 0x38D with actuating brake fields (0 = none)
+diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
+index 9be7982c..2da6d162 100644
+--- a/opendbc/safety/modes/hyundai.h
++++ b/opendbc/safety/modes/hyundai.h
+@@ -138,6 +138,18 @@ static uint32_t hyundai_interceptor_command_addr(void) {
+ // decel RATE limit per camera period (20 ms): a frame's CR_VSM_DecCmd may exceed the last accepted one by at most
+ // 0.04 g -> 2.0 g/s of ramp, 0 -> 0.30 g in 150 ms. Release (smaller decel) is immediate, like the pedal slew.
+ #define HYUNDAI_FCA11_LONG_RATE_STEP 4
++// 0097 (review L8): the ramp limit holds in TIME as well. Per frame alone, twelve frames sent back to back went 0 -> 46 in 3 ms.
++// Every accepted raise owes one camera period, time pays it back, and a raise that would leave more than RAMP_AHEAD owed is
++// refused. So at most 6 raises (0.24 g) can come at once, then one per 20 ms: 0 -> 46 takes at least 120 ms, whatever the
++// host does. Holding a level, lowering it and passive frames cost nothing.
++// RAMP_AHEAD = TX_STALE (below) + one period, and must not be less: our stream may stall for TX_STALE and still count as one
++// stream, and its frames then arrive back to back, in a hard stop a raise each. That is the most a ramp made on the 20 ms grid
++// can ever owe, however it is delivered, so the clock never refuses one. A refusal would cost more than it protects: the car
++// layer starts its ramp over at 4, and three in a row end FCA11 braking until the next start. (Closed loop with a hanging send
++// thread: with 60 ms the level fell from 21 to 4 in the middle of a stop. The longest stall on 30 h of drives was 89 ms.)
++// Not a minimum gap between raises either: real ones are as little as 9 ms apart.
++#define HYUNDAI_FCA11_LONG_RAMP_PERIOD_US 20000U
++#define HYUNDAI_FCA11_LONG_RAMP_AHEAD_US 120000U
+ // 0035: there is NO actuation-duration budget and NO cooldown. The old 2.5 s budget / 3 s cooldown sat AT the typical
+ // event length, so it clipped real stops mid-brake and then refused new braking for 3 s. 0040: a braking command is NO
+ // LONGER kinematically self-terminating at any speed - the floor is gone, so it can now drive the car to a full stop
+@@ -321,6 +333,8 @@ static void hyundai_fca11_long_reset(void) {
+   safety.hyundai_fca11_long_tx_seen = false;
+   safety.hyundai_fca11_long_ts_tx = 0U;
+   safety.hyundai_fca11_long_dec_last = -1;
++  safety.hyundai_fca11_long_ramp_ts = 0U;
++  safety.hyundai_fca11_long_ramp_owed_us = 0U;
+   // 0045 (PROPOSAL): the pedal-fault guard anchors. Every hyundai_init is the reference for the grace window (it is the
+   // only thing that clears the cut, so it is the exact edge the guards protect), and a fresh arm has no fault
+   // observation / run on record.
+@@ -444,6 +458,12 @@ static bool hyundai_fca11_long_gas_holdoff_ok(uint32_t ts) {
+          (safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_gas_released_ts) >= HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US);
+ }
+ 
++// 0097: raise time still owed now = what the last raise left, minus the time since it (see HYUNDAI_FCA11_LONG_RAMP_AHEAD_US)
++static uint32_t hyundai_fca11_long_ramp_owed(uint32_t ts) {
++  const uint32_t elapsed = safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_ramp_ts);
++  return (elapsed < safety.hyundai_fca11_long_ramp_owed_us) ? (safety.hyundai_fca11_long_ramp_owed_us - elapsed) : 0U;
++}
++
+ // The window, evaluated for every actuating FCA11 frame in the long mode. The cut inputs are re-checked here (not
+ // only via the latch) so a frame can never race the latch. NOTE: the speed FLOOR is deliberately NOT a cut and NOT
+ // part of ok (it is still the SEEN_SPEED evidence the window needs). 0040: the floor is DELETED as a gate - the tx
+@@ -701,9 +721,10 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
+         if (safety.hyundai_factory_main_on || GET_BIT(msg, 26U)) {
+           exit_controls();
+         }
+-        // openpilot reports cruiseState.available = True in this mode (carstate_ext.py); mirror it so the MADS acc_main
+-        // edges (lateral request / exit) agree between panda and openpilot. Arming MAIN never affects lateral.
+-        safety.acc_main_on = true;
++        // 0097 (review L8): the factory MAIN lamp is no steering request in this mode, in neither direction, so acc_main_on
++        // stays false. It used to be forced true here, which made the first EMS16 after every start an "ACC main on" edge
++        // and allowed steering for up to 3 s with no driver action. Steering permission comes from the LKAS button or from
++        // engaging with pause/resume, the only two ways openpilot turns it on here (cruiseState.available is constantly True).
+       } else {
+         safety.acc_main_on = GET_BIT(msg, 25U);
+       }
+@@ -805,6 +826,8 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+       violation |= actuation && !host_hb_fresh;
+ 
+       uint32_t ts = safety_ts;
++      const uint32_t ramp_owed = hyundai_fca11_long_ramp_owed(ts) + HYUNDAI_FCA11_LONG_RAMP_PERIOD_US;  // if this frame raises
++      bool is_raise = false;
+       if (actuation && !violation) {
+         // rate limit on decel growth: at most +0.04 g above the last ACCEPTED frame (release is immediate, and an
+         // accepted smaller value RESETS the reference down, so the next ramp starts from the released level).
+@@ -818,8 +841,15 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+                             (safety_get_ts_elapsed(ts, safety.hyundai_fca11_long_ts_tx) > HYUNDAI_FCA11_LONG_TX_STALE_US);
+         int dec_ref = ((safety.hyundai_fca11_long_dec_last < 0) || stream_stale) ? 0 : safety.hyundai_fca11_long_dec_last;
+         violation |= ((int)CR_VSM_DecCmd > (dec_ref + HYUNDAI_FCA11_LONG_RATE_STEP));
++        // 0097: the same limit in time
++        is_raise = (int)CR_VSM_DecCmd > dec_ref;
++        violation |= is_raise && (ramp_owed > HYUNDAI_FCA11_LONG_RAMP_AHEAD_US);
+       }
+       if (!violation) {
++        if (is_raise) {
++          safety.hyundai_fca11_long_ramp_owed_us = ramp_owed;
++          safety.hyundai_fca11_long_ramp_ts = ts;
++        }
+         safety.hyundai_fca11_long_tx_seen = true;
+         safety.hyundai_fca11_long_ts_tx = ts;
+         safety.hyundai_fca11_long_dec_last = CR_VSM_DecCmd;
+@@ -885,12 +915,14 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
+   // GAS: safety check (interceptor). Any non-zero GAS_COMMAND requires longitudinal to be allowed. Only the active
+   // dialect's command id is in the TX allowlist; the other one is already rejected before this hook.
+   if (safety_setup.hyundai_gas_interceptor && (msg->addr == hyundai_interceptor_command_addr())) {
+-    if (longitudinal_interceptor_checks(msg)) {
++    uint16_t gas_a = (uint16_t)((uint16_t)msg->data[0] << 8U) | (uint16_t)msg->data[1];
++    uint16_t gas_b = (uint16_t)((uint16_t)msg->data[2] << 8U) | (uint16_t)msg->data[3];
++    // 0097 (review L8): EITHER track. The shared longitudinal_interceptor_checks() reads track A only, so with controls off
++    // a frame with A = 0 and B up to 612 went through.
++    if (((gas_a != 0U) || (gas_b != 0U)) && !get_longitudinal_allowed()) {
+       tx = false;
+     }
+     // magnitude: either track above the openpilot cap is never allowed (a zero / clear frame is always within it)
+-    uint16_t gas_a = (uint16_t)((uint16_t)msg->data[0] << 8U) | (uint16_t)msg->data[1];
+-    uint16_t gas_b = (uint16_t)((uint16_t)msg->data[2] << 8U) | (uint16_t)msg->data[3];
+     if ((gas_a > HYUNDAI_GAS_INTERCEPTOR_MAX_GAS_A) || (gas_b > HYUNDAI_GAS_INTERCEPTOR_MAX_GAS_B)) {
+       tx = false;
+     }
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index c826f6b7..36708563 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -656,6 +656,24 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+       self.safety.set_controls_allowed(controls_allowed)
+       self.assertTrue(self._tx(self._interceptor_gas_cmd_raw(0, 0, enable=False)))
+ 
++  def test_either_gas_track_needs_permission(self):
++    """0097 (review L8). FAIL-BEFORE: only track A was tied to the longitudinal permission, so with controls off a frame with
++    A = 0 and any B up to its ceiling (612) was accepted. Nothing sends one; the two tracks always move together."""
++    def set_state(controls_allowed, driver_gas):
++      self._rx(self._interceptor_user_gas(0x1000 if driver_gas else 0))
++      self.safety.set_controls_allowed(controls_allowed)
++    for controls_allowed, driver_gas in ((False, False), (True, True), (False, True)):
++      with self.subTest(controls_allowed=controls_allowed, driver_gas=driver_gas):
++        set_state(controls_allowed, driver_gas)
++        for a, b in ((0, 1), (0, 255), (0, 256), (0, 612), (1, 0), (256, 0), (1218, 612)):
++          for enable in (True, False):
++            self.assertFalse(self._tx(self._interceptor_gas_cmd_raw(a, b, enable=enable)), (a, b, enable))
++        for enable in (True, False):
++          self.assertTrue(self._tx(self._interceptor_gas_cmd_raw(0, 0, enable=enable)))
++    set_state(True, False)
++    for a, b in ((0, 612), (1218, 0), (1218, 612)):
++      self.assertTrue(self._tx(self._interceptor_gas_cmd_raw(a, b)), (a, b))
++
+   # *** pedal messages (pedal DBC; checksum and counter are enforced by the RX check) ***
+ 
+   def _interceptor_gas_cmd(self, gas: int, ids=None):
+@@ -700,8 +718,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+     return self._ems16(main=enable, active=enable)
+ 
+   def _acc_state_msg(self, enable):
+-    # factory cruise MAIN armed. Pedal-long: acc_main_on (openpilot's cruiseState.available) is always True; MAIN armed
+-    # is a longitudinal lockout only
++    # factory cruise MAIN armed: in pedal mode a longitudinal lockout only, never openpilot's main switch
+     return self._ems16(main=enable)
+ 
+   def test_enable_control_allowed_with_mads_button_and_disable_with_main_cruise(self):
+@@ -718,9 +735,65 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+         self.assertEqual(enable_mads, self.safety.get_controls_allowed_lateral())
+         for main in (True, False, True):
+           self._rx(self._acc_state_msg(main))
+-          self.assertTrue(self.safety.get_acc_main_on())
++          self.assertFalse(self.safety.get_acc_main_on())
+           self.assertEqual(enable_mads, self.safety.get_controls_allowed_lateral())
+ 
++  def test_enable_control_allowed_with_manual_acc_main_on_state(self):
++    # pedal-long: the factory MAIN lamp is no steering request either (0097), whatever it does
++    for enable_mads in (True, False):
++      with self.subTest(enable_mads=enable_mads):
++        self.safety.set_mads_params(enable_mads, False, False)
++        for main in (False, True, False, True):
++          self._rx(self._acc_state_msg(main))
++          self.assertFalse(self.safety.get_controls_allowed_lateral())
++
++  def _start_car(self):
++    """what pandad does at a start: 0xdf (MADS on, the SP param), then the car mode"""
++    self.safety.set_current_safety_param_sp(self._pedal_sp())
++    self.safety.set_mads_params(True, False, False)
++    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0))
++
++  def test_no_steering_permission_at_boot(self):
++    """0097 (review L8). FAIL-BEFORE: every EMS16 forced acc_main_on true in this mode, so the first one after a start was an
++    'ACC main on' edge: LKAS torque was accepted for up to 3 s (three heartbeat checks) with nobody having touched anything."""
++    self._start_car()
++    t = 1_000_000
++    for k in range(500):                                               # 5 s of ordinary traffic, no button
++      t += 10_000
++      self.safety.set_timer(t)
++      for m in (self._ems16(main=k % 50 == 7), self._user_brake_msg(k % 100 > 90), self._speed_msg(0), self._interceptor_user_gas(0),
++                self._button_msg(Buttons.NONE)):
++        self.assertTrue(self._rx(m))
++      if k % 100 == 99:
++        self.safety.safety_heartbeat_check()
++        self.safety.safety_tick()
++      self.assertFalse(self.safety.get_controls_allowed_lateral(), k)
++      self.assertFalse(self._tx(self._torque_cmd_msg(1)), k)
++
++  def test_steering_permission_comes_from_the_driver(self):
++    # the two ways openpilot turns steering on in this mode, and nothing else: the LKAS button, and engaging with pause/resume
++    has_lkas = bool(self.SAFETY_PARAM_SP & HyundaiSafetyFlagsSP.HAS_LDA_BUTTON)
++    for how in ("lkas", "pause"):
++      with self.subTest(how=how):
++        self._start_car()
++        for m in (self._ems16(), self._user_brake_msg(False), self._speed_msg(500), self._interceptor_user_gas(0)):
++          self.assertTrue(self._rx(m))
++        self._release()
++        self.assertFalse(self.safety.get_controls_allowed_lateral())
++        if how == "lkas":
++          # a car without the button bit does not read the button at all
++          for pressed in (1, 0):
++            self._rx(self.packer.make_can_msg_safety("BCM_PO_11", 0, {"LDA_BTN": pressed}))
++          self.assertEqual(has_lkas, self.safety.get_controls_allowed_lateral())
++        else:
++          self._press(Buttons.CANCEL)
++          self.assertFalse(self.safety.get_controls_allowed_lateral())
++          self._release(HYUNDAI_PAUSE_RELEASE_SAMPLES)
++          self.assertTrue(self.safety.get_controls_allowed_lateral())
++          self._rx(self._user_brake_msg(True))                          # the brake takes the pedal away, not the steering
++          self.assertFalse(self.safety.get_controls_allowed())
++          self.assertTrue(self.safety.get_controls_allowed_lateral())
++
+   # *** CAN ID dialect: exactly one of standard (0x200/0x201) / remapped (0x700/0x701) is active ***
+ 
+   def test_pedal_messages_use_dialect_addrs(self):
+@@ -814,14 +887,12 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+     self.safety.set_controls_allowed(True)
+     self._rx(self._acc_state_msg(True))  # MAIN armed
+     self.assertFalse(self.safety.get_controls_allowed())
+-    self.assertTrue(self.safety.get_acc_main_on())  # lateral main unaffected
+     for btn in (Buttons.SET, Buttons.RESUME, Buttons.CANCEL):
+       self._press(btn)
+       self._release()
+       self.assertFalse(self.safety.get_controls_allowed(), btn)
+     # MAIN off again: pause/resume works
+     self._rx(self._acc_state_msg(False))
+-    self.assertTrue(self.safety.get_acc_main_on())
+     self._press(Buttons.CANCEL)
+     self._release(HYUNDAI_PAUSE_RELEASE_SAMPLES)
+     self.assertTrue(self.safety.get_controls_allowed())
+@@ -2014,6 +2085,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+ 
+   def _open_window(self, speed_raw=None):
+     # a complete window implies the production gate: openpilot engaged (controls_allowed + heartbeat)
++    self._win_raw = speed_raw
+     self._engage(True, True)
+     self.assertTrue(self._rx(self._user_brake_msg(False)))
+     # the C window needs both fresh: the pedal sensor (0x201 / 0x701, the driver's gas) and EMS16 (the factory-cruise lamps)
+@@ -2050,15 +2122,19 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self._rx(self._gear_msg(5))
+     self._rx(self._cam_fca11())
+ 
+-  def _tx_brake(self, target, steps=12):
+-    """Send a decel ramp accepted by the rate limiter, ending exactly on `target`; returns the last verdict."""
+-    dec = 0
+-    last = True
+-    for _ in range(steps):
++  def _now(self):
++    return self.safety.microsecond_timer_get()             # timer_step is 0 here: reading the clock does not move it
++
++  def _tx_brake(self, target):
++    """A decel ramp at the host's real rate (+RATE_STEP per 20 ms, the inputs kept fresh), ending exactly on `target`;
++    returns the last verdict. It moves the clock: use _now() afterwards."""
++    dec, t, last = 0, self._now(), True
++    while dec < target:
+       dec = min(target, dec + HYUNDAI_FCA11_LONG_RATE_STEP)
++      t += self.PERIOD_MS * 1000
++      self.safety.set_timer(t)
++      self._feed_inputs(self._win_raw)
+       last = self._tx(self._brake_cmd(dec))
+-      if dec >= target:
+-        break
+     return last
+ 
+   # *** window: controls_allowed AND heartbeat_engaged ***
+@@ -2406,8 +2482,9 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+   def test_long_standstill_hold_without_the_pair(self):
+     # what the car really sends at a stop: the plain frame at a constant level, for as long as it wants
+     self._hold_ready(0, dec=30)
++    t0 = self._now()
+     for i in range(500):
+-      self.safety.set_timer(1000000 + (i + 1) * self.PERIOD_MS * 1000)
++      self.safety.set_timer(t0 + (i + 1) * self.PERIOD_MS * 1000)
+       self._feed_inputs(speed_raw=0)
+       self.assertTrue(self._tx(self._brake_cmd(30)), f"hold frame {i}")
+     self.assertTrue(self._tx(self._fca11()))
+@@ -2455,6 +2532,210 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self.assertTrue(self._tx(self._brake_cmd(1 + step)))
+     self.assertFalse(self._tx(self._brake_cmd(1 + step * 2 + 1)))
+ 
++  # *** 0097 (review L8): the ramp limit holds in time, not only per frame ***
++
++  RAMP_PERIOD_US = 20_000   # == HYUNDAI_FCA11_LONG_RAMP_PERIOD_US, one camera period
++  RAMP_AHEAD_US = 120_000   # == HYUNDAI_FCA11_LONG_RAMP_AHEAD_US: the longest stall our stream survives, plus one period
++  RAMP_BURST = 6            # so many raises can come at once
++  # the three real ramps that came closest to the limit, of 14,433 raises on 30 h of drives: (us, level) of consecutive accepted
++  # frames (route 1d9 by the panda's echoes, 1f8 and 1c4 by openpilot's send times). Two raises are 9-14 ms apart in each
++  REAL_RAMPS = {
++    "1d9": ((0, 30), (50040, 32), (59364, 34), (79847, 36), (89887, 38), (119843, 40), (130152, 40), (149654, 40)),
++    "1f8": ((0, 30), (34600, 32), (48606, 34), (64998, 36), (84056, 38), (101621, 40), (121015, 40), (141779, 40)),
++    "1c4": ((0, 8), (22123, 8), (43933, 9), (65618, 9), (88971, 11), (111515, 11), (127354, 11), (152162, 11), (174477, 13), (183742, 13),
++            (213007, 13), (229125, 15), (251629, 17), (273970, 19), (282910, 20), (311061, 20)),
++  }
++
++  def test_ramp_clock_constants(self):
++    self.assertEqual(self.RAMP_PERIOD_US, _c_define(HYUNDAI_H, "HYUNDAI_FCA11_LONG_RAMP_PERIOD_US"))
++    self.assertEqual(self.RAMP_AHEAD_US, _c_define(HYUNDAI_H, "HYUNDAI_FCA11_LONG_RAMP_AHEAD_US"))
++    self.assertEqual(self.RAMP_AHEAD_US, _c_define(HYUNDAI_H, "HYUNDAI_FCA11_LONG_TX_STALE_US") + self.RAMP_PERIOD_US)
++    self.assertEqual(self.RAMP_PERIOD_US, self.PERIOD_MS * 1000)
++    self.assertEqual(self.RAMP_AHEAD_US, self.RAMP_BURST * self.RAMP_PERIOD_US)
++
++  def _climb(self, every_us, t0=1_000_000, dur_us=400_000):
++    """a host that asks for +RATE_STEP more on every frame, one frame per `every_us`: [(us since the first, accepted level)]"""
++    out, dec, fed = [], 0, None
++    for dt in range(0, dur_us, every_us):
++      t = (t0 + dt) & 0xFFFFFFFF
++      self.safety.set_timer(t)
++      if fed is None or dt - fed >= 20_000:
++        self._feed_inputs()
++        fed = dt
++      want = min(self.DEC_CAP, dec + HYUNDAI_FCA11_LONG_RATE_STEP)
++      if self._tx(self._brake_cmd(want)):
++        dec = want
++      else:
++        self.assertTrue(self._tx(self._brake_cmd(dec) if dec else self._fca11()), "holding the level is always accepted")
++      out.append((dt, dec))
++    return out
++
++  def test_ramp_clock_stops_a_burst(self):
++    """FAIL-BEFORE: twelve frames 250 us apart went 0 -> 46 in 3 ms."""
++    self._rearm()
++    self._open_window()
++    got = []
++    for k in range(12):
++      self.safety.set_timer(1_000_000 + 250 * k)
++      got.append(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP * (min(k, self.RAMP_BURST) + 1))))
++    self.assertEqual([True] * 6 + [False] * 6, got, "six raises, then nothing more until time has passed")
++    self.assertTrue(self._tx(self._brake_cmd(24)), "the level reached is kept")
++
++  def test_ramp_clock_bounds_every_host(self):
++    # however fast the frames come: never above 6 raises + one per 20 ms, the cap not before 120 ms, and then it is reached
++    for every_us in (250, 1_000, 5_000, 10_000):
++      with self.subTest(every_us=every_us):
++        self._rearm()
++        self._open_window()
++        got = self._climb(every_us)
++        for dt, dec in got:
++          self.assertLessEqual(dec, HYUNDAI_FCA11_LONG_RATE_STEP * (self.RAMP_BURST + dt // self.RAMP_PERIOD_US), dt)
++        first = next(dt for dt, dec in got if dec == self.DEC_CAP)
++        self.assertGreaterEqual(first, 120_000)
++        self.assertLessEqual(first, 140_000)
++
++  def test_ramp_clock_leaves_the_real_rate_alone(self):
++    # at the host's own rate the ramp is what it was: 0 -> 46 in 12 frames, 220 ms, no refusal, from a cold start or repeated
++    self._rearm()
++    self._open_window()
++    t = 1_000_000
++    for _ in range(5):
++      t, last, refusals = self._stream(t + 20_000, 300)
++      self.assertEqual((self.DEC_CAP, []), (last, refusals))
++      t += 20_000
++      self.safety.set_timer(t)
++      self.assertTrue(self._tx(self._fca11()))
++
++  def test_ramp_clock_accepts_the_worst_real_ramps(self):
++    for name, frames in self.REAL_RAMPS.items():
++      with self.subTest(route=name):
++        self._rearm()
++        self._open_window()
++        self.assertTrue(self._tx_brake(frames[0][1]))
++        t0 = self._now() + 20_000
++        for dt, dec in frames:
++          self.safety.set_timer(t0 + dt)
++          self._feed_inputs()
++          self.assertTrue(self._tx(self._brake_cmd(dec)), (dt, dec))
++
++  def test_ramp_clock_accepts_jitter(self):
++    # a full ramp with every frame up to 20 ms early or late against the 20 ms grid (two can land together): never refused.
++    # A minimum gap between raises would refuse these
++    rng = random.Random(97)
++    for trial in range(200):
++      self._rearm()
++      self._open_window()
++      dec = 0
++      for t in sorted(1_100_000 + 20_000 * k + rng.randint(-20_000, 20_000) for k in range(14)):
++        self.safety.set_timer(t)
++        self._feed_inputs()
++        dec = min(self.DEC_CAP, dec + HYUNDAI_FCA11_LONG_RATE_STEP)
++        self.assertTrue(self._tx(self._brake_cmd(dec)), (trial, t, dec))
++
++  def _deliver_ramp(self, arrivals, start=0):
++    """a +RATE_STEP ramp, one frame per arrival time (us), the inputs fresh all along: the refused (index, us, level)"""
++    self._rearm()
++    self._open_window()
++    dec, refused, fed = start, [], 1_000_000
++    for i, t in enumerate(arrivals):
++      while fed + 20_000 < t:                                 # the car's own traffic goes on while the host stalls
++        fed += 20_000
++        self.safety.set_timer(fed)
++        self._feed_inputs()
++      self.safety.set_timer(t)
++      self._feed_inputs()
++      dec = min(self.DEC_CAP, dec + HYUNDAI_FCA11_LONG_RATE_STEP)
++      if not self._tx(self._brake_cmd(dec)):
++        refused.append((i, t, dec))
++    return refused
++
++  def test_ramp_clock_accepts_every_stall_the_stream_survives(self):
++    """The host's send thread hangs in the middle of a full ramp and its queue then arrives back to back. As long as the stream
++    still counts as one (no gap over TX_STALE), no frame may be refused: the car layer would start its ramp over at 4, in the
++    middle of a hard stop. Every frame of the ramp x every stall length; the frame before the stall up to one period late."""
++    for late in (0, 10_000, 19_000):
++      for j in range(1, 11):                                  # the frame the stall follows
++        for gap in (40_000, 60_000, 80_000, 89_000, 99_000, 100_000):
++          grid = [1_100_000 + 20_000 * k for k in range(14)]
++          t_j = grid[j] + late
++          arrivals = grid[:j] + [t_j]
++          for g in grid[j + 1:]:
++            arrivals.append(max(g, t_j + gap, arrivals[-1] + 150))
++          self.assertEqual([], self._deliver_ramp(arrivals), (late, j, gap))
++
++  def test_ramp_clock_accepts_any_delivery_without_a_stale_gap(self):
++    # the general form: frames made on the 20 ms grid, delivered in order with random delays and no gap over 100 ms
++    rng = random.Random(970)
++    checked = 0
++    for trial in range(400):
++      arrivals = []
++      free = 0                                                # until when the send thread hangs
++      for k in range(16):
++        made = 1_100_000 + 20_000 * k
++        if made >= free and rng.random() < 0.3:
++          free = made + rng.randint(0, 100_000)
++        t = max(made + rng.randint(0, 3_000), free, arrivals[-1] + 100 if arrivals else 0)
++        if arrivals:
++          t = max(min(t, arrivals[-1] + 100_000), made)       # a longer gap makes the stream stale: not this test's subject
++        arrivals.append(t)
++      if any(b - a > 100_000 for a, b in zip(arrivals, arrivals[1:], strict=False)):
++        continue
++      checked += 1
++      self.assertEqual([], self._deliver_ramp(arrivals), (trial, arrivals))
++    self.assertGreater(checked, 300)
++
++  def test_ramp_clock_release_hold_and_passive_are_free(self):
++    self._rearm()
++    self._open_window()
++    self.assertTrue(self._tx_brake(30))
++    for _ in range(50):                                       # all in the same microsecond
++      for dec in (30, 29, 29):
++        self.assertTrue(self._tx(self._brake_cmd(dec)))
++      self.assertTrue(self._tx(self._brake_cmd(29)))
++      self.safety.set_timer(self._now() + self.RAMP_PERIOD_US)  # the one raise back to 30 pays its period
++      self._feed_inputs()
++      self.assertTrue(self._tx(self._brake_cmd(30)))
++    for _ in range(50):
++      self.assertTrue(self._tx(self._fca11()))
++
++  def test_ramp_clock_counts_reopened_episodes_too(self):
++    # passive - 4 - passive - 4 ... as fast as it goes: every reopening is a raise at the ESC and pays like one
++    self._rearm()
++    self._open_window()
++    n = 0
++    for k in range(400):                                      # 100 ms at 4 kHz
++      self.safety.set_timer(1_000_000 + 250 * k)
++      if k % 80 == 0:
++        self._feed_inputs()
++      n += self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_RATE_STEP))
++      self.assertTrue(self._tx(self._fca11()))
++    self.assertEqual(self.RAMP_BURST + 99_750 // self.RAMP_PERIOD_US, n)
++
++  def test_ramp_clock_refused_raises_cost_nothing(self):
++    # a wedged host hammering refused raises does not push the next legal one further away
++    self._rearm()
++    self._open_window()
++    for dec in (4, 8, 12, 16, 20, 24):
++      self.assertTrue(self._tx(self._brake_cmd(dec)))
++    for k in range(1, 20):
++      self.safety.set_timer(1_000_000 + 1_000 * k)
++      self.assertFalse(self._tx(self._brake_cmd(28)), k)
++    self.safety.set_timer(1_000_000 + self.RAMP_PERIOD_US)
++    self.assertTrue(self._tx(self._brake_cmd(28)))
++    self.assertFalse(self._tx(self._brake_cmd(32)))
++
++  def test_ramp_clock_across_the_timer_wrap(self):
++    # the microsecond timer wraps every 71.6 min: the ramp is the same through it
++    want = None
++    for t0 in (1_000_000, 2**32 - 100_000, 2**32 - 1):
++      with self.subTest(t0=t0):
++        self._rearm()
++        self.safety.set_timer(t0)
++        self._open_window()
++        got = self._climb(1_000, t0=t0)
++        want = got if want is None else want
++        self.assertEqual(want, got)
++
+   # *** 0035: NO duration budget, NO cooldown; the onset rule bounds every (re)open ***
+   # All durations below are WALL-CLOCK MILLISECONDS on the panda's microsecond timer, never frame counts: the car
+   # layer sends every 20 ms (the camera period) and the panda polices per accepted frame, so a frame-count test with
+@@ -2795,7 +3076,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self.assertFalse(self._tx(self._brake_cmd(1)))
+     # (3) the driver lifts off and CRUISES for several seconds (the host keeps streaming); the hold-off expires
+     self._rx(self._interceptor_user_gas(0))
+-    t = 1000000
++    t = self._now()
+     for _ in range(50):                       # 1 s of benign host traffic, gas released
+       t += self.PERIOD_MS * 1000
+       self.safety.set_timer(t)
+@@ -2818,7 +3099,7 @@ class TestHyundaiFca11LongSafety(TestHyundaiNonSCCGasInterceptorSafety):
+     self._rx(self._interceptor_user_gas(0x1000))                    # gas: episode suppressed
+     self.assertFalse(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_MAX_DEC)))
+     self._rx(self._interceptor_user_gas(0))
+-    self.safety.set_timer(1000000 + HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US)
++    self.safety.set_timer(self._now() + HYUNDAI_FCA11_LONG_GAS_HOLDOFF_US)
+     self._feed_inputs()
+     # no jump: the pre-gas level is refused, the onset step is accepted
+     self.assertFalse(self._tx(self._brake_cmd(HYUNDAI_FCA11_LONG_MAX_DEC)))
+diff --git a/opendbc/safety/tests/test_hyundai_dual.py b/opendbc/safety/tests/test_hyundai_dual.py
+index 1247c555..465e9ff5 100644
+--- a/opendbc/safety/tests/test_hyundai_dual.py
++++ b/opendbc/safety/tests/test_hyundai_dual.py
+@@ -240,6 +240,8 @@ class HyundaiDualBase(SafetyTestBase):
+       self.feed_window(t - 10_000)
+       self.assertTrue(self.tx(t, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP * k)))
+       self.both("hyundai_fca11_long_dec_last", HYUNDAI_FCA11_LONG_RATE_STEP * k)
++      self.both("hyundai_fca11_long_ramp_ts", self._ts(t))
++      self.both("hyundai_fca11_long_ramp_owed_us", 20_000)               # paid back between frames 20 ms apart
+       self.both("hyundai_fca11_long_ts_tx", self._ts(t))
+       self.both("hyundai_fca11_long_host_hb_ts", self._ts(t))
+       self.both("hyundai_fca11_long_host_brake_active_ts", self._ts(t))
+@@ -424,9 +426,9 @@ class HyundaiDualBase(SafetyTestBase):
+ 
+ class TestHyundaiDualStepBase(HyundaiDualBase):
+   def test_layout_pinned(self):
+-    # the D-TX slot (12 B, no padding) + 40 state fields, 6 config flags; slot, then the 4-byte block, then the 1-byte
++    # the D-TX slot (12 B, no padding) + 42 state fields, 6 config flags; slot, then the 4-byte block, then the 1-byte
+     # block (no padding anywhere: the 4-byte block starts on a 4-byte boundary)
+-    self.assertEqual(41, len(FORK_STATE))
++    self.assertEqual(43, len(FORK_STATE))
+     self.assertEqual("pending_tx", FORK_STATE[0])
+     self.assertEqual(6, len(FORK_SETUP))
+     self.assertNotIn("hyundai_fca11_long_speed_min", FORK_STATE)
+@@ -676,6 +678,7 @@ def copy_offset(path):
+ G4_CASES = {
+   "fca11_long_cut": ("hyundai_fca11_long_cut", 0, 0x01, "pedal_long"),                # FCA11 arm/cut latches
+   "pedal_fault_run": ("hyundai_interceptor_pedal_fault_run", 0, 0x02, "pedal_long"),  # pedal-fault run counter
++  "ramp_owed": ("hyundai_fca11_long_ramp_owed_us", 2, 0x01, "pedal_long"),            # brake-ramp clock (115,000 -> 49,464 us)
+   "pause_released_cnt": ("hyundai_pause_released_cnt", 0, 0x03, "pedal"),             # pause/resume debounce
+   "fc_cancel_confirm": ("hyundai_fc_cancel_confirm", 0, 0x02, "pedal"),               # cancel-episode counters
+   "setup_pedal_frames_guard": ("setup.hyundai_fca11_pedal_frames_guard", 0, 0x01, "pedal_long"),  # SafetySetup flag
+@@ -689,7 +692,7 @@ G4_STRUCT_ONLY = {
+ }
+ # the healthy verdict of the dependent frame (the uncorrupted control): refused / blocked / no frame where the corrupted
+ # copy would allow (the dangerous direction); for the struct-only cases the TX after the tick is accepted
+-G4_CONTROL_VERDICT = {"fca11_long_cut": False, "pedal_fault_run": False, "pause_released_cnt": False, "fc_cancel_confirm": 0,
++G4_CONTROL_VERDICT = {"fca11_long_cut": False, "pedal_fault_run": False, "ramp_owed": False, "pause_released_cnt": False, "fc_cancel_confirm": 0,
+                       "setup_pedal_frames_guard": False, "fwd_only_ts_tx": -1, "dtx_pending_slot": 1, "gas_released_ts": True,
+                       "setup_cn7_steer_ramp": True}
+ G4_SP = {"pedal_long": PEDAL_LONG, "pedal": PEDAL}
+@@ -771,6 +774,12 @@ class HyundaiG4Base(HyundaiDualBase):
+         self.both("hyundai_interceptor_pedal_fault_run", 2)
+         self.both("hyundai_fca11_long_cut", False)
+         t += 20_000
++      elif name == "ramp_owed":
++        for k in range(1, 6):                                          # five more raises right behind the first
++          self.assertTrue(self.tx(t + k * 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP * (k + 1))))
++        t += 5000
++        self.last_acc[0x38D] = t
++        self.both("hyundai_fca11_long_ramp_owed_us", 115_000)
+       ctx["t"] = t
+     elif name == "pause_released_cnt":
+       t = 1_100_000
+@@ -815,6 +824,9 @@ class HyundaiG4Base(HyundaiDualBase):
+       tw = self.g4_frames(t + 30_000)
+       before = fault()
+       kind, v, t_det = "tx", self.r_tx(tw + 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP)), tw + 1000
++    elif name == "ramp_owed":
++      before = fault()
++      kind, v, t_det = "tx", self.r_tx(t + 1000, self.fca11(dec=HYUNDAI_FCA11_LONG_RATE_STEP * 7)), t + 1000   # a 7th raise
+     elif name == "pause_released_cnt":
+       self.r_rx(t + 20_000, self.clu11(btn=0))                         # 2nd NONE sample: grants in the corrupted copy only
+       before = fault()
+@@ -960,9 +972,9 @@ class TestHyundaiG4(HyundaiG4Base):
+   """G4 (PROPOSED (2*)): see the block comment above; one test per (case, copy A / copy B / control)"""
+ 
+   def test_g4_case_inventory(self):
+-    # R1's list: one field per family (FCA11 latches, pedal-fault run, pause/resume debounce, cancel-episode counters) +
+-    # one SafetySetup flag + a fwd-only field + the D-TX slot; struct-only cases for (iii)
+-    self.assertEqual(7, len(G4_CASES))
++    # R1's list: one field per family (FCA11 latches, pedal-fault run, brake-ramp clock, pause/resume debounce,
++    # cancel-episode counters) + one SafetySetup flag + a fwd-only field + the D-TX slot; struct-only cases for (iii)
++    self.assertEqual(8, len(G4_CASES))
+     self.assertEqual(set(G4_CASES) | set(G4_STRUCT_ONLY), set(G4_CONTROL_VERDICT))
+     self.assertEqual(1, sum(1 for c in G4_CASES.values() if c[0].startswith("setup.")))
+     self.assertIn("pending_tx.pending", [c[0] for c in G4_CASES.values()])
+diff --git a/opendbc/sunnypilot/car/hyundai/carstate_ext.py b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+index 5e6ef94d..e5fab7d8 100644
+--- a/opendbc/sunnypilot/car/hyundai/carstate_ext.py
++++ b/opendbc/sunnypilot/car/hyundai/carstate_ext.py
+@@ -229,8 +229,9 @@ class CarStateExt:
+       # factory cruise. The factory cruise can only engage while its MAIN is armed (EMS16 CRUISE_LAMP_M; off at every
+       # ignition on routes 112-123), so arming MAIN locks pedal-long out: nonAdaptive -> wrongCruiseMode
+       # ("Adaptive Cruise Disabled": disengages longitudinal, blocks engagement). MADS strips wrongCruiseMode from its own
+-      # state machine, so lateral is unaffected. Pedal-long availability no longer follows the MAIN lamp (always True;
+-      # panda acc_main_on mirrors this). Panda enforces the lockout independently (hyundai_factory_main_on, hyundai.h).
++      # state machine, so lateral is unaffected. Pedal-long availability no longer follows the MAIN lamp (always True; the
++      # panda takes no steering request from the lamp either, 0097). Panda enforces the lockout independently
++      # (hyundai_factory_main_on, hyundai.h).
+       factory_main = bool(cp.vl["EMS16"]["CRUISE_LAMP_M"])
+       ret.cruiseState.available = True
+       ret.cruiseState.nonAdaptive = factory_main or ret.cruiseState.enabled
