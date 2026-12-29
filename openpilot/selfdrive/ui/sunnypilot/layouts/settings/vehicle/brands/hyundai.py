@@ -13,8 +13,7 @@ from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.widgets.list_view import multiple_button_item_sp, toggle_item_sp
 from openpilot.system.ui.widgets.label import Label
 from openpilot.sunnypilot.fork.fca11_settings import mode_toggle_state, path_toggle_state, tuning_toggle_state
-from openpilot.sunnypilot.fork.hyundai_settings import (MODE_KEY, MODE_LABELS, SHAPING_KEY,
-                                                       migrate_hyundai_settings, resolve_state)
+from openpilot.sunnypilot.fork.hyundai_settings import MODE_KEY, MODE_LABELS, migrate_mode, resolve_state
 from opendbc.car.hyundai.values import CAR, UNSUPPORTED_LONGITUDINAL_CAR
 
 
@@ -86,16 +85,10 @@ class HyundaiSettings(BrandSettings):
 
     # ---- FCA11 braking ------------------------------------------------------------------------
     self.fca11_header = _section(tr("FCA11 braking"))
-    self._shaping_desc = tr("Builds and releases the FCA11 brake request smoothly instead of stepping it.")
-    self._dynamic_desc = tr("Adds a gentle start, a rate limit and a soft release to FCA11 braking.")
-    self.fca11_shaping_toggle = toggle_item_sp(tr("Smooth FCA11 Braking"), self._shaping_desc,
-                                               callback=self._on_shaping_changed)
-    self.fca11_dynamic_release_toggle = toggle_item_sp(tr("Smooth Brake Release"), self._dynamic_desc,
-                                                       param="HyundaiFca11DynamicBrakes", callback=self._on_toggle_changed)
     # Test setting (off by default): the stopped-car hold is applied in about a tenth of a second instead of about
-    # seven tenths. Needs both smooth switches above (it lives in the law they select).
+    # seven tenths.
     self._clamp_desc = tr("Test setting, off by default: when the car comes to a stop, applies the full stopped-car hold "
-                          "at once instead of over about 0.7 seconds. Needs both switches above.")
+                          "at once instead of over about 0.7 seconds.")
     self.fca11_standstill_clamp_toggle = toggle_item_sp(tr("Firm Hold At Stops"), self._clamp_desc,
                                                         param="HyundaiFca11StandstillClamp", callback=self._on_toggle_changed)
     # Test setting (off by default): once the car is stopped and the hold is at its usual 30 steps, ask the brakes for
@@ -103,8 +96,7 @@ class HyundaiSettings(BrandSettings):
     # write is guarded (like the mode selector) so a stale libparams without the key cannot take the page down.
     self._strong_hold_desc = tr("Test setting, off by default. On: once the car is stopped and holding, asks the brakes "
                                 "for a little more (0.40 g instead of 0.30 g) so the car does not creep. Parked test: "
-                                "runs the step test from the test sheet once, only while parked, never after driving. "
-                                "Needs both smooth switches above.")
+                                "runs the step test from the test sheet once, only while parked, never after driving.")
     self.fca11_strong_hold_item = multiple_button_item_sp(
       tr("Stronger Hold At Stops"), self._strong_hold_desc, [tr(label) for label in STRONG_HOLD_LABELS],
       button_width=250, callback=self._on_strong_hold_selected, inline=False)
@@ -121,8 +113,7 @@ class HyundaiSettings(BrandSettings):
     self.items = [
       self.longitudinal_header, self.mode_item, self.drive_mode_personality_toggle, self.longitudinal_tuning_item,
       self.follow_header, self.elastic_follow_toggle, self.no_close_toggle, self.stop_approach_toggle,
-      self.fca11_header, self.fca11_shaping_toggle, self.fca11_dynamic_release_toggle, self.fca11_standstill_clamp_toggle,
-      self.fca11_strong_hold_item,
+      self.fca11_header, self.fca11_standstill_clamp_toggle, self.fca11_strong_hold_item,
       self.pedal_header, self.pedal_delivery_toggle, self.gas_rise_lag_toggle,
     ]
 
@@ -149,13 +140,6 @@ class HyundaiSettings(BrandSettings):
     except Exception:
       pass
 
-  def _on_shaping_changed(self, state):
-    try:
-      ui_state.params.put(SHAPING_KEY, bool(state))
-    except Exception:
-      pass
-    self.update_settings()
-
   def _on_toggle_changed(self, _state):
     self.update_settings()
 
@@ -175,10 +159,10 @@ class HyundaiSettings(BrandSettings):
       self.alpha_long_available = ui_state.CP.alphaLongitudinalAvailable
 
     offroad = ui_state.is_offroad()
-    # One-time migration: writes only when the new keys are absent, only offroad.  initialize_params()
+    # One-time migration: writes only when the new key is absent, only offroad.  initialize_params()
     # has already done the same at ignition, so the page never depends on this write for behaviour.
     if offroad:
-      migrate_hyundai_settings(ui_state.params)
+      migrate_mode(ui_state.params)
 
     state = resolve_state(ui_state.params)
     pedal = state.pedal
@@ -219,14 +203,10 @@ class HyundaiSettings(BrandSettings):
     # ---- FCA11 braking ----------------------------------------------------------------------
     self.fca11_header.set_visible(True)
     fca11_hint = "" if brake else tr("Needs Pedal + FCA11. ") + "<br><br>"
-    for item, desc in ((self.fca11_shaping_toggle, self._shaping_desc),
-                       (self.fca11_dynamic_release_toggle, self._dynamic_desc),
-                       (self.fca11_standstill_clamp_toggle, self._clamp_desc)):
-      item.action_item.set_enabled(path_toggle_state(brake, offroad).enabled)
-      item.set_description(fca11_hint + self._offroad_hint(desc, offroad))
-      item.show_description(True)
-      item.set_visible(True)
-    self.fca11_shaping_toggle.action_item.set_state(state.shaping)
+    self.fca11_standstill_clamp_toggle.action_item.set_enabled(path_toggle_state(brake, offroad).enabled)
+    self.fca11_standstill_clamp_toggle.set_description(fca11_hint + self._offroad_hint(self._clamp_desc, offroad))
+    self.fca11_standstill_clamp_toggle.show_description(True)
+    self.fca11_standstill_clamp_toggle.set_visible(True)
     self.fca11_strong_hold_item.action_item.set_enabled(path_toggle_state(brake, offroad).enabled)
     self.fca11_strong_hold_item.action_item.set_selected_button(strong_hold_index(_read_strong_hold()))
     self.fca11_strong_hold_item.set_description(fca11_hint + self._offroad_hint(self._strong_hold_desc, offroad))

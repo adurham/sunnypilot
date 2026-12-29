@@ -25,19 +25,12 @@ from openpilot.sunnypilot.fork.stop_commit import StopCommit
 from openpilot.sunnypilot.fork.no_close import NoCloseCap
 from openpilot.sunnypilot.fork.min_gap_floor import MinGapFloor
 from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold, finite_or_none, LAUNCH_CONFIRM_FRAMES
-from opendbc.sunnypilot.car.hyundai.cruise_delivery import CRUISE_MAP_DRIVE_MODES, cruise_delivery_ceiling
-from openpilot.sunnypilot.fork.curve_speed import CurveSpeedPreview
 from openpilot.sunnypilot.fork.launch_style import LaunchStyle, LaunchInputs, nearest_lead_d, plan_speed_at, PLAN_T4, \
   EXIT_REASONS, IDLE as LS_IDLE
 from openpilot.sunnypilot.fork.lead_forecast import lead_forecast_enabled
 from openpilot.sunnypilot.fork.nolead_stop_hold import NoLeadStopHold
 
 DRIVER_GO_BUTTONS = ('resumeCruise', 'accelCruise')  # fork (lane G1): RES / SET+ = "go" (selfdrive/car/cruise.py:220)
-# fork (0063, review D2): LOG-ONLY telemetry of the cruise-delivery ceiling binding (cloudlog, no message field). An
-# episode ends after CEIL_EPISODE_END unbound planner ticks in a row (1 s at 20 Hz) and is logged once when it ends, at
-# most one event per CEIL_LOG_MIN_GAP ticks (10 s); suppressed episodes are counted into the next event.
-CEIL_EPISODE_END = 20
-CEIL_LOG_MIN_GAP = 200
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -193,10 +186,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.min_gap_floor = MinGapFloor(cp_sp=CP_SP)
     # fork (lane C, route 194 #8): a held standstill releases only on a sustained go (fork/standstill_launch.py)
     self.standstill_launch = StandstillBlinkerHold()  # fork (lane G1): + the blinker hold (output filter, see the file)
-    # fork (lane L1, 2026-12-12): slow down before a curve the model can see (fork/curve_speed.py; file switch
-    # /data/curve_speed_preview = 1|2, read once here, default OFF). SCC-V yields only while the stage holds a curve.
-    # (named curve_preview since the 7875c7bb3a sync: self.curve_speed is upstream's own CurveSpeed, set above)
-    self.curve_preview = CurveSpeedPreview(scc_vision=self.scc.vision)
     # fork (lane launch-style, 2026-12-21): the owner's no-lead take-off as a floor on the e2e candidate after a released
     # held stop (fork/launch_style.py; FILE switch /data/launch_style_on, read once here, default OFF). OFF: no message
     # field is read for it and the e2e candidate is passed through as the same object.
@@ -219,16 +208,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self._log_e2e_gate = False      # the gate's state this frame
     self._log_lead_present = False  # radarState.leadOne.present
     self._log_fill_failed = False   # the publish guard already logged its one error (see publish_fork_plan_log)
-    # fork (0063, switch /data/cruise_delivery_map, default OFF; read once, from CarParamsSP, the flag the car layer set):
-    # the refitted pedal map runs in the car layer and the positive ask gets the map's 0.35-cap ceiling below.
-    self.cruise_delivery = bool(getattr(CP_SP, 'cruiseDeliveryMap', False))
-    # fork (0063, review D2): LOG-ONLY ceiling-bind counters (see _note_cruise_ceiling); never read by the ask
-    self.cruise_ceiling_bound_ticks = 0    # planner ticks on which the ceiling lowered the ask (lane ON, NORMAL)
-    self.cruise_ceiling_episodes = 0       # bind episodes that ended
-    self._ceil_ep = None                   # the open episode: [first tick, bound ticks, unbound run, v at start, max cut]
-    self._ceil_tick = 0
-    self._ceil_last_log = -CEIL_LOG_MIN_GAP
-    self._ceil_suppressed = 0
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -449,9 +428,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # (any optional post-cap stage, the standstill-launch hold, the ACCEL_MIN/MAX clip), so it is NOT
     # longitudinalPlan.aTarget on a frame where one of those changes the ask
     self._log_post_cap = float(output_a_target)
-    # fork (lane L1): the curve-speed candidate joins by min() AFTER the no_close cap (a min() only lowers the ask, so the
-    # cap's input and frame set are untouched). OFF: returns the ask object itself and reads no message field.
-    output_a_target = self.curve_preview.apply(sm, output_a_target, v_ego, not reset_state, self.events_sp)
     # fork: low-speed minimum-gap brake floor (fork/min_gap_floor.py, param MinGapBrakeFloor, default OFF). The last
     # resort for when every lead-SPEED rule is blinded (2026-11-19: vision read a trailer as pulling away while the gap
     # shrank): keys on the 0.5 s median GAP alone and only ever deepens the ask. CONTAINED: with the param OFF it reads
@@ -503,14 +479,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                               output_a_target_e2e < _ls_e2e_pre_commit, not reset_state)
     self.launch_style.log_mpc = output_a_target_mpc     # log-only (longitudinalPlanSP.launchStyle), values computed above
     self.launch_style.log_cruise = self.a_cruise
-    # fork (0063, cruise delivery lane ON, NORMAL drive mode only): a positive ask never exceeds what the pedal map can
-    # deliver at the 0.35 pedal cap (cruise_delivery_ceiling: no bound up to 19 m/s, then the map's cap row minus a
-    # margin). min() with a positive ceiling only ever LOWERS a positive ask, so a brake / coast frame, the no_close
-    # factor (decided upstream from the lead alone) and every launch (< 19 m/s) are untouched. OFF: not evaluated.
-    if self.cruise_delivery and int(getattr(sm['carStateSP'], 'driveMode', 0)) in CRUISE_MAP_DRIVE_MODES:
-      ceiling = cruise_delivery_ceiling(v_ego)
-      self._note_cruise_ceiling(output_a_target, ceiling, v_ego)   # log-only (review D2): counts / logs a bind
-      output_a_target = min(output_a_target, ceiling)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
@@ -642,39 +610,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                        type(e).__name__, exc_info=e)
       except Exception:
         pass
-
-  def _note_cruise_ceiling(self, ask: float, ceiling: float, v_ego: float) -> None:
-    """fork (0063, review D2): LOG-ONLY telemetry of the cruise-delivery ceiling (lane ON, NORMAL). Counts the planner
-    ticks on which the ceiling lowers the ask; a bind EPISODE runs from the first bound tick until CEIL_EPISODE_END
-    unbound ticks in a row and is logged once when it ends (cloudlog event 'cruise_delivery_ceiling': bound and span
-    seconds, speed at its start, the largest cut, running totals), at most one event per CEIL_LOG_MIN_GAP ticks. Reads
-    nothing but its arguments, writes nothing the ask uses, and never raises."""
-    try:
-      self._ceil_tick += 1
-      ep = self._ceil_ep
-      if ask > ceiling:
-        self.cruise_ceiling_bound_ticks += 1
-        if ep is None:
-          ep = self._ceil_ep = [self._ceil_tick, 0, 0, float(v_ego), 0.]
-        ep[1] += 1
-        ep[2] = 0
-        ep[4] = max(ep[4], float(ask - ceiling))
-      elif ep is not None:
-        ep[2] += 1
-        if ep[2] >= CEIL_EPISODE_END:
-          self._ceil_ep = None
-          self.cruise_ceiling_episodes += 1
-          if self._ceil_tick - self._ceil_last_log >= CEIL_LOG_MIN_GAP:
-            self._ceil_last_log = self._ceil_tick
-            cloudlog.event('cruise_delivery_ceiling', bound_s=round(ep[1] * self.dt, 2),
-                           span_s=round((self._ceil_tick - ep[2] - ep[0] + 1) * self.dt, 2), v0=round(ep[3], 2),
-                           cut_max=round(ep[4], 3), total_bound_s=round(self.cruise_ceiling_bound_ticks * self.dt, 2),
-                           episodes=self.cruise_ceiling_episodes, suppressed=self._ceil_suppressed)
-            self._ceil_suppressed = 0
-          else:
-            self._ceil_suppressed += 1
-    except Exception:
-      pass   # telemetry only: nothing in here may touch the plan
 
   def publish_fork_plan_log(self, plan_sp) -> None:
     """fork (2026-11-19): LOG-ONLY planner telemetry on longitudinalPlanSP.noClose (custom.capnp). Pure writes from

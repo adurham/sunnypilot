@@ -11,8 +11,7 @@ from opendbc.car.interfaces import CarInterfaceBase
 from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.fork.cruise_prefs import remove_unless_preserved
-from openpilot.sunnypilot.fork.hyundai_settings import (LEGACY_BRAKE_KEY, LEGACY_PEDAL_KEY, LEGACY_SHAPING_KEY,
-                                                       car_layer_overrides, migrate_hyundai_settings, resolve_state)
+from openpilot.sunnypilot.fork.hyundai_settings import LEGACY_BRAKE_KEY, LEGACY_PEDAL_KEY, car_layer_overrides, migrate_mode, resolve_state
 from openpilot.sunnypilot.selfdrive.controls.lib.nnlc.helpers import get_nn_model_path
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import set_speed_limit_assist_availability
 
@@ -108,10 +107,10 @@ def setup_interfaces(CI: CarInterfaceBase, params: Params | None = None) -> None
 
 
 def initialize_params(params) -> list[dict[str, Any]]:
-  # fork (0046): one-time migration of the legacy pair / misnamed shaping key into the new keys.
+  # fork (0046): one-time migration of the legacy pair into the mode.
   # It writes only when the new key is absent; a fresh device (neither legacy key present) keeps the
-  # defaults.  Failure is never fatal: the resolver below falls back to the legacy values either way.
-  migrate_hyundai_settings(params)
+  # default.  Failure is never fatal: the resolver below falls back to the legacy values either way.
+  migrate_mode(params)
   hyundai = car_layer_overrides(resolve_state(params))
 
   keys: list = []
@@ -160,20 +159,6 @@ def initialize_params(params) -> list[dict[str, Any]]:
   # feed, same defensive resolver: the car layer receives the legacy key name it already reads.
   params_list.append({"HyundaiFca11Brake": hyundai[LEGACY_BRAKE_KEY]})
 
-  # fork (0044/0046): FCA11 brake-SHAPING law.  The user-facing key is now HyundaiFca11Shaping; the
-  # historical HyundaiFca11AffineGain is the fallback until the one-time shim writes the new key.
-  # The car layer still receives the value under the old name because its dataclass field and capnp
-  # ordinal @7 are a wire contract.  Same defensive resolver as the sibling keys: a missing value is
-  # OFF, never a raise.  Takes effect at the next ignition.
-  params_list.append({"HyundaiFca11AffineGain": hyundai[LEGACY_SHAPING_KEY]})
-
-  # fork (18x): dynamic-release build of the FCA11 law. Same stale-libparams guard: a missing key leaves the build OFF
-  # (the deployed law + the three unconditional 18x rules). Takes effect at the next ignition.
-  try:
-    params_list.append({"HyundaiFca11DynamicBrakes": params.get("HyundaiFca11DynamicBrakes", return_default=True)})
-  except UnknownKeyName:
-    cloudlog.warning("HyundaiFca11DynamicBrakes param unknown to libparams (not rebuilt?); the dynamic release stays OFF")
-
   # PROPOSAL (0045, OWNER DECISION): the pedal-fault guard mode (HyundaiFca11PedalGuard, INT, default "0" = the deployed
   # fail-closed rule). Same stale-libparams guard as the siblings: a missing/junk value leaves the guard OFF, i.e. the
   # deployed behaviour, never raises. It only ever WEAKENS a fail-closed latch for a bounded window / frame count, so it
@@ -184,14 +169,14 @@ def initialize_params(params) -> list[dict[str, Any]]:
     cloudlog.warning("HyundaiFca11PedalGuard param unknown to libparams (not rebuilt?); the pedal-fault guard stays OFF (deployed rule)")
   # fork (0056, TEST SETTING): the FCA11 standstill clamp. Same stale-libparams guard as the siblings: a missing key leaves
   # the clamp OFF (today's law). opendbc setup_interfaces writes CP_SP.fca11StandstillClamp only with HyundaiFca11Brake
-  # ON; the car layer additionally requires the continuous law. Takes effect at the next ignition.
+  # ON. Takes effect at the next ignition.
   try:
     params_list.append({"HyundaiFca11StandstillClamp": params.get("HyundaiFca11StandstillClamp", return_default=True)})
   except UnknownKeyName:
     cloudlog.warning("HyundaiFca11StandstillClamp param unknown to libparams (not rebuilt?); the standstill clamp stays OFF")
   # fork (0057, TEST SETTING): "Stronger Hold At Stops" (INT 0 Off / 1 On / 2 Parked test). Same stale-libparams guard as
   # the siblings: a missing key leaves it OFF (today's law). opendbc setup_interfaces writes CP_SP.fca11StrongHold only
-  # with HyundaiFca11Brake ON and only for 1 or 2; the car layer additionally requires the continuous law.
+  # with HyundaiFca11Brake ON and only for 1 or 2.
   # Takes effect at the next ignition.
   try:
     params_list.append({"HyundaiFca11StrongHold": params.get("HyundaiFca11StrongHold", return_default=True)})

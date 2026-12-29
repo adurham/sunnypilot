@@ -69,7 +69,7 @@ The cruise speed handed to ``get_cruise_accel`` is replaced by an eased speed ``
   Known limitation (benign): on a non-PCM car SLA auto-apply WRITES the cluster set speed
   (``speed_limit_assist.update_speed_limit_assist_v_cruise_non_pcm``), so a SMALL (<= 5 mph) limit drop is
   indistinguishable from a driver press here and also coasts; a limit drop past ``DOWN_COAST_DROP`` and every drop SLA
-  asks the driver to confirm (> ``MAX_AUTO_DECREASE`` = 15 mph) passes through and brakes normally. Proper remediation
+  asks the driver to confirm passes through and brakes normally. Proper remediation
   is an explicit "driver button" flag from the cruise handler; the effect here is gentler, not unsafe (no hazard decel
   is weakened). Personality deliberately does NOT enter the DOWN boundary: whether a coast can close a drop is a
   property of the car, not a feel preference (unlike the UP rate, which is pure feel).

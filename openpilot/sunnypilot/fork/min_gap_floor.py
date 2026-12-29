@@ -41,9 +41,8 @@ The hold (and why it is no longer -0.45)
 ----------------------------------------
 A release must not hand the ask straight back to a planner that may still think the lead is pulling away (the pedal's
 hold feedforward then pushes the car forward at ask 0). So a release enters HOLD: zero pedal and no brake until the gap
-has recovered. v2 used A_HOLD = -0.45 on the premise that the FCA11 brake only opens at -0.5. That is the OLD (stepped)
-law's onset (``FCA11_BRAKE_ONSET_ACCEL``). The car runs the 0037 CONTINUOUS law (``Fca11LongBrake.cont_law``: FCA11
-braking + Shaping/AffineGain + DynamicBrakes), which has NO onset: it brakes for any demand beyond the coast,
+has recovered. v2 used A_HOLD = -0.45 on the premise that the FCA11 brake only opens at -0.5. That was the onset of the
+old (stepped) law. The car runs the 0037 CONTINUOUS law, which has NO onset: it brakes for any demand beyond the coast,
 ``fca11_cont_brake_need(need, v) = blend(need - coast(v))``. At -0.45 that is 0.12-0.31 m/s^2 of friction-brake demand at
 1.4-10 m/s (1-2 LSB held, brake lamps lit) and, below 5 km/h, the stop band's 7 LSB creep floor - so v2's "hold" and its
 lead-loss "bridge" were a light brake on the real law.
@@ -58,9 +57,9 @@ stop the car (the DCT still creeps): the stop stays the planner's and the driver
 
 Dependency gate (review item 5)
 -------------------------------
-Those properties exist only while the car layer runs the continuous law. With it off, ``hold_ask`` is a live pedal
-(``scale(v)*ask + hold(v) > 0`` above ~2 m/s). So the floor refuses to arm unless the car layer's own state is the
-continuous law, computed from the SAME CarParamsSP fields the car layer reads, with the car layer's own helpers
+Those properties exist only while FCA11 braking is on, which since opendbc patch 0090 always means the continuous law. With it
+off, ``hold_ask`` is a live pedal (``scale(v)*ask + hold(v) > 0`` above ~2 m/s). So the floor refuses to arm unless FCA11
+braking is on, read from the SAME CarParamsSP fields the car layer reads
 (``law_status``; pinned by a test against the real ``Fca11LongBrake`` for every flag combination). The CarParamsSP the car
 layer published is re-read once a second; a changed value is re-evaluated, an unreadable one disables the floor.
 ``dependency`` exposes the verdict and every change is logged.
@@ -191,7 +190,7 @@ DEP_PARAM_OFF = "param-off"
 DEP_NO_CAR_LAYER = "car-layer-unavailable"   # the opendbc FCA11 module could not be imported / used
 DEP_NO_CP_SP = "no-carparams-sp"
 DEP_CP_SP_UNREADABLE = "carparams-sp-unreadable"
-DEP_LAW_OFF = "law-off"                      # the car layer does not run the continuous FCA11 law
+DEP_LAW_OFF = "law-off"                      # the car layer does not brake with FCA11 (its continuous law)
 DEP_PARAMS_UNAVAILABLE = "params-unavailable"
 DEP_FAULTED = "faulted"
 
@@ -212,7 +211,7 @@ def recover_gap(v_ego: float) -> float:
 
 
 def load_car_layer():
-  """The deployed car layer's FCA11 module (its coast curve, law switches and helpers), or None. Never raises."""
+  """The deployed car layer's FCA11 module (its coast curve), or None. Never raises."""
   try:
     from opendbc.sunnypilot.car.hyundai import fca11_long
     return fca11_long
@@ -235,10 +234,9 @@ def floor_ask(accel: float, state: str, v_ego: float, coast_fn) -> float:
 
 
 def law_status(cp_sp, fl) -> str:
-  """DEP_OK if and only if the car layer built from ``cp_sp`` runs the continuous FCA11 law on its actuating instance, i.e.
-  ``Fca11LongBrake(CP, cp_sp).enabled and .cont_law``. Reads the CarParamsSP fields the car layer reads DIRECTLY (a field
-  this schema lacks is DEP_CP_SP_UNREADABLE, never a default) and combines them with the car layer's OWN helpers and code
-  switches, so the two cannot drift silently; ``test_min_gap_floor`` pins it against the real class."""
+  """DEP_OK if and only if the car layer built from ``cp_sp`` brakes with FCA11, i.e. ``Fca11LongBrake(CP, cp_sp).enabled``: braking AND
+  the pedal. There is one brake law and no switch (opendbc patch 0090). Reads the CarParamsSP fields the car layer reads DIRECTLY (a
+  field this schema lacks is DEP_CP_SP_UNREADABLE, never a default); ``test_min_gap_floor`` pins it against the real class."""
   if fl is None:
     return DEP_NO_CAR_LAYER
   if cp_sp is None:
@@ -246,18 +244,9 @@ def law_status(cp_sp, fl) -> str:
   try:
     brake = bool(cp_sp.fca11Brake)
     pedal = bool(cp_sp.enableGasInterceptor)
-    bool(cp_sp.fca11AffineGain)
-    dynamic = bool(cp_sp.fca11DynamicBrakes)
   except Exception:
     return DEP_CP_SP_UNREADABLE
-  try:
-    enabled = brake and pedal                                          # Fca11LongBrake.enabled
-    affine = bool(fl.affine_gain_enabled(cp_sp))                       # .affine_gain
-    shape_track = bool(fl.FCA11_TRACK_ENABLED) and affine and dynamic  # .shape_track
-    cont = bool(fl.FCA11_CONT_ENABLED) and shape_track                 # .cont_law
-  except Exception:
-    return DEP_NO_CAR_LAYER
-  return DEP_OK if (enabled and cont) else DEP_LAW_OFF
+  return DEP_OK if (brake and pedal) else DEP_LAW_OFF
 
 
 def _parse_cp_sp(raw):

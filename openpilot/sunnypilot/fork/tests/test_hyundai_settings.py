@@ -1,4 +1,4 @@
-"""Tests for the 0046 Hyundai settings consolidation: one mode, one shaping key, two one-time shims.
+"""Tests for the 0046 Hyundai settings consolidation: one mode, one one-time shim.
 
 The pure module is headless, so the important parts (migration, precedence, the single car-layer feed)
 run here without a UI.  The panel checks are static (AST/source) because importing a raylib page in a
@@ -13,6 +13,7 @@ from openpilot.sunnypilot.selfdrive.car.interfaces import initialize_params
 
 REPO = Path(__file__).resolve().parents[4]
 KEYS_SRC = REPO / "openpilot" / "common" / "params_keys.h"
+RETIRED_LAW_KEYS = ("HyundaiFca11Shaping", "HyundaiFca11AffineGain", "HyundaiFca11DynamicBrakes")
 
 
 class FakeParams:
@@ -58,9 +59,8 @@ class TestModeMapping(unittest.TestCase):
     self.assertEqual(hs.MODE_PEDAL_FCA11, hs.resolve_mode(p)[0])
 
   def test_stale_libparams_does_not_raise(self):
-    p = FakeParams({hs.LEGACY_PEDAL_KEY: "1", hs.LEGACY_BRAKE_KEY: "1"}, unknown={hs.MODE_KEY, hs.SHAPING_KEY})
+    p = FakeParams({hs.LEGACY_PEDAL_KEY: "1", hs.LEGACY_BRAKE_KEY: "1"}, unknown={hs.MODE_KEY})
     self.assertEqual(hs.MODE_PEDAL_FCA11, hs.resolve_mode(p)[0])
-    self.assertTrue(hs.resolve_shaping(FakeParams({hs.LEGACY_SHAPING_KEY: "1"}, unknown={hs.SHAPING_KEY})))
 
   def test_modes_to_car_layer_pair(self):
     want = {
@@ -69,7 +69,7 @@ class TestModeMapping(unittest.TestCase):
       hs.MODE_PEDAL_FCA11: (1, 1),
     }
     for mode, (pedal, brake) in want.items():
-      state = hs.HyundaiSettingsState(mode, mode >= hs.MODE_PEDAL, mode == hs.MODE_PEDAL_FCA11, False, hs.SOURCE_NEW)
+      state = hs.HyundaiSettingsState(mode, mode >= hs.MODE_PEDAL, mode == hs.MODE_PEDAL_FCA11, hs.SOURCE_NEW)
       over = hs.car_layer_overrides(state)
       self.assertEqual((pedal, brake), (over[hs.LEGACY_PEDAL_KEY], over[hs.LEGACY_BRAKE_KEY]), mode)
 
@@ -105,21 +105,6 @@ class TestMigration(unittest.TestCase):
     self.assertEqual(hs.MODE_STOCK, p.values[hs.MODE_KEY])
     self.assertEqual("1", p.values[hs.LEGACY_BRAKE_KEY])   # old value stays readable
 
-  def test_shaping_migrates_once_and_old_key_stays(self):
-    p = FakeParams({hs.LEGACY_SHAPING_KEY: "1"})
-    self.assertTrue(hs.migrate_shaping(p))
-    self.assertEqual(True, p.values[hs.SHAPING_KEY])
-    self.assertEqual("1", p.values[hs.LEGACY_SHAPING_KEY])
-    p.values[hs.LEGACY_SHAPING_KEY] = "0"
-    self.assertFalse(hs.migrate_shaping(p))
-    self.assertEqual(1, p.values[hs.SHAPING_KEY])
-
-  def test_shaping_default_is_unchanged(self):
-    self.assertFalse(hs.resolve_shaping(FakeParams()))
-    self.assertFalse(hs.resolve_shaping(FakeParams({hs.LEGACY_SHAPING_KEY: "0"})))
-    self.assertTrue(hs.resolve_shaping(FakeParams({hs.SHAPING_KEY: "1"})))
-
-
 class TestSingleFeed(unittest.TestCase):
   """initialize_params() is the only feed into opendbc setup_interfaces; the resolved mode must hand
   the car layer exactly the pair the legacy keys handed it before 0046."""
@@ -129,7 +114,7 @@ class TestSingleFeed(unittest.TestCase):
     pl = initialize_params(FakeParams(values))
     out = {}
     for d in pl:
-      for k in (hs.LEGACY_PEDAL_KEY, hs.LEGACY_BRAKE_KEY, hs.LEGACY_SHAPING_KEY):
+      for k in (hs.LEGACY_PEDAL_KEY, hs.LEGACY_BRAKE_KEY, *RETIRED_LAW_KEYS):
         if k in d:
           out[k] = d[k]
     return out
@@ -150,16 +135,19 @@ class TestSingleFeed(unittest.TestCase):
     self.assertEqual(old[hs.LEGACY_PEDAL_KEY], new[hs.LEGACY_PEDAL_KEY])
     self.assertEqual(0, new[hs.LEGACY_BRAKE_KEY])
 
-  def test_shaping_feed_matches_old_key(self):
-    old = self._feed({hs.LEGACY_SHAPING_KEY: "1"})
-    new = self._feed({hs.SHAPING_KEY: "1"})
-    self.assertEqual(old[hs.LEGACY_SHAPING_KEY], new[hs.LEGACY_SHAPING_KEY])
+  def test_the_retired_law_switches_are_not_fed(self):
+    """opendbc patch 0090: mode 2 has one brake law. A stored switch must neither reach the car layer nor be rewritten."""
+    p = FakeParams({hs.MODE_KEY: "2", **dict.fromkeys(RETIRED_LAW_KEYS, "1")})
+    before = dict(p.values)
+    feed = {k: v for d in initialize_params(p) for k, v in d.items()}
+    self.assertEqual((1, 1), (feed[hs.LEGACY_PEDAL_KEY], feed[hs.LEGACY_BRAKE_KEY]))
+    self.assertFalse(set(RETIRED_LAW_KEYS) & set(feed))
+    self.assertEqual(before, p.values)
 
   def test_feed_never_turns_a_default_on(self):
     feed = self._feed({})
     self.assertEqual(0, feed[hs.LEGACY_PEDAL_KEY])
     self.assertEqual(0, feed[hs.LEGACY_BRAKE_KEY])
-    self.assertEqual(0, feed[hs.LEGACY_SHAPING_KEY])
 
 
 class TestRegistry(unittest.TestCase):
@@ -167,11 +155,10 @@ class TestRegistry(unittest.TestCase):
   def test_new_keys_registered_with_old_defaults(self):
     src = KEYS_SRC.read_text(encoding="utf-8")
     self.assertRegex(src, r'\{"HyundaiLongitudinalMode", \{PERSISTENT \| BACKUP, INT, "0"\}\}')
-    self.assertRegex(src, r'\{"HyundaiFca11Shaping", \{PERSISTENT \| BACKUP, BOOL, "0"\}\}')
 
   def test_legacy_keys_stay_registered_and_readable(self):
     src = KEYS_SRC.read_text(encoding="utf-8")
-    for key in (hs.LEGACY_PEDAL_KEY, hs.LEGACY_BRAKE_KEY, hs.LEGACY_SHAPING_KEY):
+    for key in (hs.LEGACY_PEDAL_KEY, hs.LEGACY_BRAKE_KEY, *RETIRED_LAW_KEYS):
       self.assertRegex(src, r'\{"' + key + r'", \{PERSISTENT \| BACKUP, (BOOL|STRING), "[^"]+"\}\}')
 
 

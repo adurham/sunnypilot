@@ -53,7 +53,6 @@ import sys
 # Keys whose names start with one of these are FORK-OWNED: they must be in params_keys.h. Extensible.
 FORK_KEY_PREFIXES = ("HyundaiFca11", "HyundaiGasInterceptor", "DriveModePersonality",
                      "HyundaiLongitudinalMode",  # 0046: the master selector; not under any Hyundai* prefix used here
-                     "HyundaiFca11Shaping",      # 0046: named explicitly even though HyundaiFca11 covers it
                      "StopApproachCommit",   # 17c lane C: a whole key, not a prefix; without this the compiled-libparams guard
                                              #          never checks it and a stale libparams_c.so would silently disable the feature
                      "MinGapBrakeFloor",     # 2026-11-19: low-speed minimum-gap brake floor (fork/min_gap_floor.py) - a whole
@@ -70,20 +69,12 @@ FORK_KEY_PREFIXES = ("HyundaiFca11", "HyundaiGasInterceptor", "DriveModePersonal
 # CarParamsSP fields that are read but intentionally never written by the fork's wiring. Keep minimal; reason each.
 WRITER_ALLOWLIST: dict[str, str] = {}
 
-# FCA11_* env names that are OPERATIONAL DIRECTORIES (where to write logs / read the cal plan), not feature flags.
-ENV_ALLOWLIST = {
-  "FCA11_LOG_DIR": "operational dir: the per-episode logger output dir ('0' disables I/O in tests); not a behaviour flag",
-  "FCA11_CAL_DIR": ("operational dir: the cal-plan dir ('0' disables the sequencer in tests); the cal mode itself is " +
-                    "file-gated under the HyundaiFca11Brake kill switch; not a behaviour flag"),
-  "FCA11_VALIDITY_CSV": ("operational input path of the OFFLINE cal-runner CLI (fork/fca11_cal_runner.py --status): where " +
-                         "the rep-validity analysis CSV lives; not in the actuation path, not a behaviour flag"),
-}
-# (file suffix, function) -> {env name: reason}: a read whose ONLY purpose is to REFUSE a removed override.
-ENV_GUARD_ALLOWLIST = {
-  ("opendbc/sunnypilot/car/hyundai/fca11_long.py", "_refuse_affine_env"): {
-    "FCA11_AFFINE": "refusal guard (0044): raises RuntimeError when the removed override is set; never enables anything",
-  },
-}
+# FCA11_* env names that are OPERATIONAL DIRECTORIES, not feature flags. Empty since 2026-12-29: the brake loggers and the
+# calibration mode were the only readers and both are gone (FORK.md rows 55 / 80).
+ENV_ALLOWLIST: dict[str, str] = {}
+# (file suffix, function) -> {env name: reason}: a read whose ONLY purpose is to REFUSE a removed override. Empty since 2026-12-29:
+# the law FCA11_AFFINE could force is gone (opendbc patch 0090), and its refusal with it.
+ENV_GUARD_ALLOWLIST: dict[tuple[str, str], dict[str, str]] = {}
 
 PARAM_METHODS = {"get", "get_bool", "put", "put_bool", "put_nonblocking", "put_bool_nonblocking", "remove", "check_key",
                  "get_default_value", "get_type"}
@@ -496,7 +487,6 @@ def wrapper_registry_gaps(rel: str, path: str):
 # literal .get/get_bool reads must also be covered by a wrapper's read list, or the guard is blind to them.
 BORROWED_WORKER_READERS = (
   "openpilot/system/hardware/power_monitoring.py",
-  "openpilot/sunnypilot/selfdrive/selfdrived/stall_hardening.py",
 )
 
 

@@ -59,10 +59,11 @@ class TestPanel(unittest.TestCase):
     for legacy in ('param="HyundaiGasInterceptor"', 'param="HyundaiFca11Brake"'):
       self.assertNotIn(legacy, self.src)
 
-  def test_shaping_is_the_renamed_key_and_old_key_has_no_row(self):
-    self.assertIn('tr("Smooth FCA11 Braking")', self.src)
-    self.assertIn("ui_state.params.put(SHAPING_KEY, bool(state))", self.src)
-    self.assertNotIn('param="HyundaiFca11AffineGain"', self.src)
+  def test_the_retired_law_switches_have_no_row(self):
+    """opendbc patch 0090: nothing on the page can pick a brake law any more, and no text sends the owner to a switch that is gone."""
+    for gone in ("Smooth FCA11 Braking", "Smooth Brake Release", "HyundaiFca11Shaping", "HyundaiFca11AffineGain", "HyundaiFca11DynamicBrakes",
+                 "switches above"):
+      self.assertNotIn(gone, self.src)
 
   def test_groups_are_present(self):
     for title in ("Longitudinal", "Following and stopping", "FCA11 braking", "Pedal"):
@@ -93,7 +94,7 @@ class TestPanel(unittest.TestCase):
 
   def test_every_row_is_in_items(self):
     rows = re.findall(r"self\.(\w+) = (?:toggle_item_sp|multiple_button_item_sp)\(", self.src)
-    self.assertGreaterEqual(len(rows), 10)
+    self.assertGreaterEqual(len(rows), 9)
     for attr in rows:
       self.assertIn(f"self.{attr}", self.items, attr)
 

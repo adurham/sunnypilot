@@ -91,8 +91,7 @@ class CarSpecificEventsSP:
           #     (lane-X3/proof_release_compiled.py): the law puts NOTHING on 0x38D after the disengage (0 frames),
           #     every one of the 6 046 hold frames is ACCEPTED and none refused, and the panda's own fwd rule stops
           #     blocking the camera's 0x38D at +90 ms - inside its 100 ms TX_STALE - so the ESC is back on the
-          #     camera's idle level 0. There is NO host ramp on this car: `dynamic_brakes` is False on the shaped
-          #     instance (the release ramp is a feel-path feature), so the disengage release is the camera
+          #     camera's idle level 0. There is NO host release ramp, so the disengage release is the camera
           #     hand-back. A DRIVER-BRAKE release is different and is also measured: exactly ONE host passive frame
           #     at level 0 (30 -> 0 in one frame, accepted - passive frames carry no rate gate). The law's own
           #     bytes are untouched (P1).
@@ -187,19 +186,6 @@ class CarSpecificEventsSP:
           events_sp.add(EventNameSP.fca11Divergence)
         elif self.CP_SP.fca11Brake and CS_SP.fca11CameraBraking:
           events_sp.add(EventNameSP.fca11CameraBraking)
-        elif self.CP_SP.fca11Brake and getattr(CS_SP, "fca11DriverThrottle", False):
-          # 0074 v2 (D5): the driver's light throttle withheld openpilot braking (<= 0.3 s per press; the cue stays
-          # 0.5 s). The SAME event as the camera's pause (no new ordinal); events.py words it for the foot.
-          events_sp.add(EventNameSP.fca11CameraBraking)
-
-        # fork (17c FEEDBACK): the TRANSIENT driver-mark confirmation ("Marked GOOD" / "Marked BAD", 2 s). The car layer
-        # arms CarStateSP.driverMark for exactly MARK_ALERT_FRAMES after a burst of bookmark presses is typed, so this
-        # raises nothing on a drive in which the driver never marks anything, and it is a separate ordinal from every
-        # FCA11 braking alert above (36/37 vs 30-35) - it can never replace or mask them.
-        if getattr(CS_SP, "driverMark", 0) == 2:
-          events_sp.add(EventNameSP.driverMarkBad)
-        elif getattr(CS_SP, "driverMark", 0) == 1:
-          events_sp.add(EventNameSP.driverMarkGood)
 
     elif self.CP.brand == 'toyota':
       if self.CP.openpilotLongitudinalControl:

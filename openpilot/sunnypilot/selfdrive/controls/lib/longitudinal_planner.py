@@ -139,10 +139,7 @@ class LongitudinalPlannerSP:
 
   def _update_curve_speed(self) -> None:
     # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset
-    # fork (lane L1): CurveSpeedPreview switches scc.vision off for the one curve it brakes for itself. Read the owner's setting it
-    # remembers, or upstream's offset would come in on top of it for exactly that curve.
-    scc_vision = self.scc.vision.enabled or getattr(getattr(self, 'curve_preview', None), '_sccv_param', False)
-    scc_curves = scc_vision and self.openpilot_longitudinal
+    scc_curves = self.scc.vision.enabled and self.openpilot_longitudinal
     if scc_curves != isinstance(self.curve_speed, NoCurveSpeed):
       self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)
 

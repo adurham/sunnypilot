@@ -1,24 +1,19 @@
 """fork: one onroad pass of the comma 3X's BIG-UI onroad view on B8's toolkit, headless, with synthetic state.
 
-The view under test is the one the car runs: layouts/main.py swaps AugmentedRoadViewCal in as AugmentedRoadView (behind
-sunnypilot_ui()), and through it HudRendererSP (road-type icon), the 3X top overlays (confidence dot) and
-the FCA11-cal consent pill (CalConsentWidget, which lives under mici/ but is drawn by this big-UI view). State goes into the
+The view under test is the one the car runs, layouts/main.py's AugmentedRoadView, and through it HudRendererSP (road-type
+icon) and the 3X top overlays (confidence dot). State goes into the
 REAL ui_state.sm the way upstream's own harness does it (selfdrive/ui/tests/profile_onroad.py: sm.data / updated / seen /
 recv_frame / valid per message), every frame is rendered between begin_drawing/end_drawing and read back from the screen.
 
 On the S1C tree this pass raised on its second frame (RoadTypeRenderer.update -> ui_state.started_frame, renamed in B8),
-then on the highway shield (raylib_nb has no draw_triangle) and on a tap on the pill (MousePos instead of rl.Vector2). Any
-of those ends the UI process on the car. Here every frame must render, the fork elements must actually appear, no fork
-guard may fire, and a tap on the pending pill must write the bound consent without also toggling the sidebar.
+then on the highway shield (raylib_nb has no draw_triangle). Either ends the UI process on the car. Here every frame must
+render, the fork elements must actually appear, no fork guard may fire, and a tap must still reach the view.
 
 Needs the B8-pinned raylib_nb; skipped where it is not installed.
 """
-import json
 import os
-import tempfile
 import time
 import unittest
-from functools import partial
 from unittest import mock
 
 import numpy as np
@@ -66,17 +61,13 @@ class TestOnroadPassB8(unittest.TestCase):
 
   def setUp(self):
     from openpilot.selfdrive.ui.layouts import main as big_main
-    from openpilot.selfdrive.ui.sunnypilot.onroad import cal_consent_road_view as ccrv
     from openpilot.selfdrive.ui.sunnypilot.onroad import augmented_road_view as sp_view
     from openpilot.selfdrive.ui.sunnypilot.onroad import hud_renderer as sp_hud
-    from openpilot.selfdrive.ui.sunnypilot.mici.onroad.cal_consent_widget import CalConsentWidget
     from openpilot.selfdrive.ui.ui_state import UIStatus
     ui_state, sm = self.ui_state, self.ui_state.sm
     self._saved_ui = {k: getattr(ui_state, k) for k in ("started", "_started_frame", "status", "standstill_timer", "confidence_meter")}
     self._saved_sm = (sm.frame, {k: dict(getattr(sm, k)) for k in ("data", "updated", "seen", "recv_frame", "valid", "alive", "recv_time")})
-    self.tmp = tempfile.TemporaryDirectory()
-    with mock.patch.object(ccrv, "CalConsentWidget", partial(CalConsentWidget, cal_dir=self.tmp.name)):
-      self.view = big_main.AugmentedRoadView()
+    self.view = big_main.AugmentedRoadView()
     self.clicks = 0
 
     def _click():
@@ -104,8 +95,7 @@ class TestOnroadPassB8(unittest.TestCase):
       getattr(sm, k).update(d)
     self.gui_app._mouse_events = []
     self.view.close()
-    self.view.shader = None      # see test_cal_consent_big_ui: CameraView.__del__ would unload it again after the window
-    self.tmp.cleanup()
+    self.view.shader = None      # CameraView.__del__ would unload it again after the window is closed
 
   # ------------------------------------------------------------------ helpers
   def _inject(self, road_type="unknown", standstill=False):
@@ -140,9 +130,9 @@ class TestOnroadPassB8(unittest.TestCase):
       self.gui_app._mouse_events = []
 
   # ------------------------------------------------------------------ tests
-  def test_onroad_pass_every_road_type_standstill_and_the_consent_tap(self):
-    # the view the 3X runs: layouts/main.py's swap, with the SP HUD
-    self.assertEqual(type(self.view).__name__, "AugmentedRoadViewCal")
+  def test_onroad_pass_every_road_type_standstill_and_a_tap(self):
+    # the view the 3X runs (upstream's class again, no fork swap), with the SP HUD
+    self.assertEqual(type(self.view).__name__, "AugmentedRoadView")
     self.assertEqual(type(self.view._hud_renderer).__name__, "HudRendererSP")
     icon = (slice(BORDER + 40 - 30, BORDER + 40 + 30), slice(BORDER + 90 - 30, BORDER + 90 + 30))
     pill = (slice(BORDER + 40, BORDER + 40 + 132), slice(W - BORDER - 40 - 340, W - BORDER - 40))
@@ -171,47 +161,10 @@ class TestOnroadPassB8(unittest.TestCase):
     circle = (slice(H // 2 - 150, H // 2 + 150), slice(W - 700, W - 400))
     self.assertGreater(_changed(still[circle], frames["highway"][circle]), 5000, "the STOPPED circle was not drawn")
 
-    with open(os.path.join(self.tmp.name, "pending.json"), "w") as f:
-      json.dump({"pending": True, "rep_id": "r2-step-24-60", "level_lsb": 24, "level_g": 0.24, "band_kph": 60.0,
-                 "seq": 7, "plan_id": "cal-test"}, f)
-    w = self.view._cal_consent
-    w._last_poll = -1e9
-    self._inject("highway")
-    self._frame()
-    self.assertTrue(w.is_prompting(), "the pending consent pill must show")
-    tr = w._tap_rect()
-    tx, ty = tr.x + tr.width / 2, tr.y + tr.height / 2
-    self._inject("highway")
-    self._frame([("press", tx, ty)])
-    self._inject("highway")
-    self._frame([("release", tx, ty)])
-    with open(os.path.join(self.tmp.name, "consent.json")) as f:
-      doc = json.load(f)
-    self.assertIs(doc["accept"], True)
-    self.assertEqual((doc["rep_id"], doc["plan_id"], doc["seq"]), ("r2-step-24-60", "cal-test", 7))
-    self.assertEqual(self.clicks, 0, "a tap on the pill must not also toggle the sidebar")
-    self.assertEqual(self.logged, [], "a fork element raised during the pass (its guard fired)")
-
-  def test_a_raising_consent_prompt_skips_one_frame_and_logs_once(self):
-    with open(os.path.join(self.tmp.name, "pending.json"), "w") as f:
-      json.dump({"pending": True, "rep_id": "r", "seq": 1, "plan_id": "p"}, f)
-    w = self.view._cal_consent
-    calls = []
-
-    def boom(_rect):
-      calls.append(1)
-      raise RuntimeError("injected")
-    with mock.patch.object(w, "_render", boom):
-      for _ in range(3):
-        w._last_poll = -1e9
-        self._inject("highway")
-        self._frame()                                    # must never raise
-    self.assertEqual(len(calls), 3, "retried every frame, not latched off")
-    self.assertEqual(len(self.logged), 1, "logged once")
-    self.assertEqual(self.view._top_overlay_errors_logged, {"cal consent prompt"})
     self._inject("highway")
     self._frame([("press", 300, 300)])
-    self.assertEqual(self.clicks, 1, "the base view still takes its own taps")
+    self.assertEqual(self.clicks, 1, "a tap on the road view must still reach it")
+    self.assertEqual(self.logged, [], "a fork element raised during the pass (its guard fired)")
 
 
 if __name__ == "__main__":

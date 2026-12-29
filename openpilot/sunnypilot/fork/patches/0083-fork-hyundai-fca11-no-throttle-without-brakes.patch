@@ -26,7 +26,7 @@ index 9bacc87c..060f95e8 100644
    fca11CutSource: int = auto_field()
    # L5 C: WHICH branch raised fca11Unavailable and the frame data behind it (fca11_long FCA11_LATCH_REASON_*), written
 diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
-index 872fb41f..a1f58e59 100644
+index 220a2f24..a782b5e4 100644
 --- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
 +++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
 @@ -180,6 +180,7 @@ FCA11_REFUSED_STREAK_CUT = 3
@@ -143,10 +143,10 @@ index 872fb41f..a1f58e59 100644
      # L5 X5: a wall that surfaces is sticky from this frame (the takeover fires on it); its burst is logged once
      if self.fca11_unavailable and self._refused_cut and not self._wall_sticky:
 diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-index 32bfb974..7f4393e3 100644
+index 365b4fe8..b510c3a0 100644
 --- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
 +++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
-@@ -1463,7 +1463,8 @@ class GasInterceptorCarController:
+@@ -1344,7 +1344,8 @@ class GasInterceptorCarController:
      # (car_specific.py) has dropped longitudinal - not only through the engagement state machine. The panda's own cut
      # never refuses GAS_COMMAND (compiled-libsafety probe: 20/20 non-zero GAS_COMMAND accepted while latched), so this
      # is the only throttle gate. The zero stream keeps flowing (fault-clear path).
