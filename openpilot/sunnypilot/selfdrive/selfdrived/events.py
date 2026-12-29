@@ -370,7 +370,8 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # is an explicit HAND-OFF, not a cap: the brake command keeps flowing. It tells the driver to put a foot on the
   # brake so releasing openpilot/ignition leaves the car held.
   # fork (lane G1, 2026-12-04): with a turn blinker on the planner does not release the hold (fork/standstill_launch.py
-  # "Blinker hold"), so the same banner says how to go. Without a blinker it is the B4 alert object, unchanged.
+  # "Blinker hold"), so the same banner says how to go. Without a blinker the event is NOT raised (owner 2026-12-28: the
+  # steady hand-off banner is pulled); the B4 alert object remains only as the banner-off fallback in the alert function.
   EventNameSP.fca11StopComplete: {
     ET.WARNING: fca11_stop_complete_alert,
   },

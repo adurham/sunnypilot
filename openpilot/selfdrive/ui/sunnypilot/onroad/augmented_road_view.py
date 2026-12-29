@@ -56,8 +56,8 @@ class AugmentedRoadViewSP:
     No standstill timer is drawn here (owner, 2026-12-11: "can we go back to using the
     stopped timer from upstream sunnypilot instead of the top right banner we made?").
     The fork's top-right pill is gone; the timer is upstream's STOPPED circle again,
-    drawn by CircularAlertsRenderer inside the HUD, and like every circular alert it
-    shows only while no selfdrive alert is up.
+    drawn by CircularAlertsRenderer inside the HUD; since 2026-12-28 it draws under alertSize none or small (the
+    STOPPED clock under the FCA11 hold's small alert); the e2e circular alerts still need no alert up.
 
     The dot is drawn under its OWN guard (review fix, 2026-11-20): this runs every frame in the process that also draws
     the alert layer, so a raise here must never end the UI process. A failure skips that frame, its first failure is

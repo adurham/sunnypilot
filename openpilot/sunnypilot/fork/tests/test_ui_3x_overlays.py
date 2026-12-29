@@ -172,24 +172,39 @@ class TestStoppedCircle(unittest.TestCase):
     self.run_frames(self.FPS)
     self.assertEqual(self.render(), ["STOPPED", "61:01"])
 
-  def test_the_timer_draws_under_a_small_or_mid_alert_and_hides_under_a_full_one(self):
+  def test_the_timer_draws_under_a_small_alert_and_hides_under_mid_or_full(self):
     """Fork 2026-12-28 (owner: "Stop timer is missing", at a stop on West 61st Ave): upstream's gate
     (`_allow_e2e_alerts` needs selfdriveState.alertSize == none) hid the STOPPED circle for the whole FCA11 hold,
     because the hold's small alert ("stop complete - hold brake pedal") is up from the dead stop to the end. Now the
-    timer draws under small/mid alerts (their box sits at the bottom, below the circle) and stays hidden under a full
-    alert. The clock keeps running while hidden."""
-    for size in ("small", "mid"):
+    timer draws under the small alert (its box sits at the bottom, below the circle); the mid alert box reaches up to
+    the ring (review 2026-12-28: ~52 px cover), so mid and full keep it hidden. The clock keeps running while hidden."""
+    with self.subTest(alert="small"):
+      self.circle = self.mod.CircularAlertsRenderer()
+      self.run_frames(10 * self.FPS, alert="small")
+      self.assertEqual(self.render(), ["STOPPED", "0:10"], "the timer draws under the small alert")
+      self.run_frames(self.FPS // 2)
+      self.assertEqual(self.render(), ["STOPPED", "0:10"])
+    for size in ("mid", "full"):
       with self.subTest(alert=size):
         self.circle = self.mod.CircularAlertsRenderer()
         self.run_frames(10 * self.FPS, alert=size)
-        self.assertEqual(self.render(), ["STOPPED", "0:10"], "the timer draws under a small/mid alert")
+        self.assertEqual((self.render(), self.rl.calls), ([], []), f"nothing draws under a {size} alert")
         self.run_frames(self.FPS // 2)
         self.assertEqual(self.render(), ["STOPPED", "0:10"])
-    self.circle = self.mod.CircularAlertsRenderer()
-    self.run_frames(10 * self.FPS, alert="full")
-    self.assertEqual((self.render(), self.rl.calls), ([], []), "a full alert covers the screen: nothing draws")
-    self.run_frames(self.FPS // 2)
-    self.assertEqual(self.render(), ["STOPPED", "0:10"])
+
+  def test_e2e_alert_fire_under_a_small_alert_never_draws_its_text_as_the_clock(self):
+    """review 2026-12-28 (major): GREEN LIGHT / LEAD DEPARTING firing while a small alert blocks e2e rendering left
+    self._alert_text on the e2e text; the timer branch must draw the clock from the elapsed time, not that text."""
+    from openpilot.cereal import messaging
+    lp = messaging.new_message("longitudinalPlanSP")
+    lp.longitudinalPlanSP.e2eAlerts.greenLightAlert = True
+    self.sm["longitudinalPlanSP"] = lp.as_reader().longitudinalPlanSP
+    self.run_frames(10 * self.FPS, alert="small")    # green light fires on the first update()
+    rendered = self.render()
+    # the clock pauses while the e2e alert's 3 s display timer runs (pre-existing upstream behaviour) -> 0:00 (0:00)
+    self.assertEqual(rendered, ["STOPPED", "0:00"])
+    self.assertNotIn("GREEN", rendered)
+    self.assertNotIn("LIGHT", rendered)
 
   def test_the_standstill_timer_setting_off_draws_no_timer(self):
     self.ui_state.standstill_timer = False

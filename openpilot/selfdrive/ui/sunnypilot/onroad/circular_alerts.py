@@ -91,14 +91,15 @@ class CircularAlertsRenderer:
         self._standstill_elapsed_time = 0.0
 
   def render(self, rect: rl.Rectangle) -> None:
-    # fork (2026-12-28, owner: "Stop timer is missing" at a stop-complete hold): upstream gated the whole circle on
-    # alertSize == none, and the FCA11 hold's persistent small alert ("stop complete - hold brake pedal") is up for the
-    # entire stop, so the STOPPED clock was hidden exactly where the owner wanted it. The timer now draws while no FULL
-    # alert covers the screen (small/mid alerts sit in the bottom box, below the circle); the e2e alerts (GREEN LIGHT /
-    # LEAD DEPARTING) keep upstream's stricter alertSize == none gate.
+    # fork (2026-12-28, owner: "Stop timer is missing" at a stop-complete hold; review fixes same day): upstream gated
+    # the whole circle on alertSize == none, and the FCA11 hold's small alert ("stop complete - hold brake pedal") is
+    # up for the whole stop, so the STOPPED clock was hidden exactly where the owner wanted it. The timer now draws
+    # under alertSize none or small (the small box sits at the bottom, below the circle; the mid box reaches up to the
+    # ring, so mid and full keep it hidden). The e2e alerts (GREEN LIGHT / LEAD DEPARTING) keep upstream's stricter
+    # alertSize == none gate.
     alert_size = ui_state.sm['selfdriveState'].alertSize
     timer_visible = (ui_state.standstill_timer and self._is_standstill and
-                     alert_size != log.SelfdriveState.AlertSize.full and
+                     alert_size in (log.SelfdriveState.AlertSize.none, log.SelfdriveState.AlertSize.small) and
                      ui_state.received_since_started('driverStateV2'))
     e2e_visible = self._allow_e2e_alerts and self._e2e_alert_display_timer > 0
     if not (e2e_visible or timer_visible):
@@ -156,11 +157,16 @@ class CircularAlertsRenderer:
       top_y = alert_rect.y + alert_rect.height / 3.5
       rl.draw_text_ex(font, alert_alt_text, rl.Vector2(center.x - measure_top.x / 2, top_y), top_text_size, spacing, rl.Color(255, 175, 3, 240))
 
-      # Timer
+      # Timer: formatted from the clock itself, NOT from self._alert_text (review 2026-12-28: a GREEN LIGHT / LEAD
+      # DEPARTING firing while a small alert blocks e2e rendering leaves self._alert_text on that e2e text; the clock
+      # branch must never draw it as the time).
+      minute = int(self._standstill_elapsed_time / 60)
+      second = int(self._standstill_elapsed_time - (minute * 60))
+      timer_text = f"{minute:01d}:{second:02d}"
       timer_text_size = 100
-      measure_timer = measure_text_cached(font, self._alert_text, timer_text_size, spacing)
+      measure_timer = measure_text_cached(font, timer_text, timer_text_size, spacing)
       timer_y = (alert_rect.y + alert_rect.height) - (alert_rect.height / 5) - measure_timer.y
-      rl.draw_text_ex(font, self._alert_text, rl.Vector2(center.x - measure_timer.x / 2, timer_y), timer_text_size, spacing, rl.WHITE)
+      rl.draw_text_ex(font, timer_text, rl.Vector2(center.x - measure_timer.x / 2, timer_y), timer_text_size, spacing, rl.WHITE)
     else:
       for line in lines:
         measure = measure_text_cached(font, line, text_size, spacing)
