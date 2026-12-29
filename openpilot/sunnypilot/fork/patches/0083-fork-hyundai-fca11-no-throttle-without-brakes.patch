@@ -1,0 +1,375 @@
+0083 fork hyundai: no throttle while a latch holds the FCA11 brakes off (FORK row 214; review 2026-12-28 finding H1) + tests
+Car layer only: no Params key, no cereal field, no panda / safety change (no reflash). Lands with its superproject half
+(sunnypilot/selfdrive/car/car_specific.py, selfdrive/selfdrived/events.py): that one drops longitudinal, says so and refuses RES.
+
+- gas_interceptor.py: the pedal is at 0 while Fca11LongBrake.no_brakes, i.e. also while the DRIVER CUT is latched (the lever
+  is or was out of D). Before: engaged in S/M, or after 20 ms out of D, throttle as asked and 0 brake frames.
+- fca11_long.py: the 0053 divergence LATCH is part of fca11_unavailable now (cut source 4, latch reason 6), so it gets the
+  same interlock, banner and remedy as the other two latches that last until the next ignition.
+- The recorded launch digests are unchanged: they run with 0083's part of the gate taken out, and a new test pins frame by
+  frame what the gate changes in them (the pedal, to 0, only while the driver cut holds).
+
+diff --git a/opendbc/car/structs.py b/opendbc/car/structs.py
+index 9bacc87c..060f95e8 100644
+--- a/opendbc/car/structs.py
++++ b/opendbc/car/structs.py
+@@ -237,8 +237,9 @@ class CarStateSP:
+   # fails silently while openpilot keeps planning stops it cannot execute). Coupled with custom.capnp CarStateSP.
+   fca11Unavailable: bool = auto_field()
+   # 0044: WHY it is unavailable, so a qlog alone answers it: bitfield 1 = pedal-fault latch (_pedal_cut),
+-  # 2 = echo-confirmed refusal wall (_refused_cut), 3 = both; 0 = not unavailable. Written at the SAME site as
+-  # fca11Unavailable (fca11_long.update). Observability ONLY — it gates no send and changes no byte on the wire.
++  # 2 = echo-confirmed refusal wall (_refused_cut), 4 = divergence latch (0083, _div_latched); 0 = not unavailable.
++  # Written at the SAME site as fca11Unavailable (fca11_long.update). Observability ONLY — it gates no send and changes
++  # no byte on the wire.
+   # Coupled with custom.capnp CarStateSP.fca11CutSource (@22).
+   fca11CutSource: int = auto_field()
+   # L5 C: WHICH branch raised fca11Unavailable and the frame data behind it (fca11_long FCA11_LATCH_REASON_*), written
+diff --git a/opendbc/sunnypilot/car/hyundai/fca11_long.py b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+index 872fb41f..a1f58e59 100644
+--- a/opendbc/sunnypilot/car/hyundai/fca11_long.py
++++ b/opendbc/sunnypilot/car/hyundai/fca11_long.py
+@@ -180,6 +180,7 @@ FCA11_REFUSED_STREAK_CUT = 3
+ FCA11_CUT_SOURCE_NONE = 0      # not unavailable
+ FCA11_CUT_SOURCE_PEDAL = 1     # the pedal-fault latch (_pedal_cut): pedal STATE not in {0,4,5}
+ FCA11_CUT_SOURCE_REFUSED = 2   # the echo-confirmed refusal wall (_refused_cut)
++FCA11_CUT_SOURCE_DIVERGED = 4  # 0083: the 0053 divergence latch (_div_latched): no 0x38D of ours until the next ignition
+ 
+ # *** L5 C (2026-12-12): the LATCH REASON (observability only) ***
+ # fca11CutSource says which SOURCE holds the latch now; this says which BRANCH raised it and with what frame data, so a
+@@ -187,13 +188,15 @@ FCA11_CUT_SOURCE_REFUSED = 2   # the echo-confirmed refusal wall (_refused_cut)
+ # Published as CarStateSP.fca11LatchReason / fca11LatchDetail, written at the raise / clear EDGES only (it keeps its
+ # value in between, so the qlog's 0.1 Hz sampling still sees it), and logged once per edge (carlog -> cloudlog). It
+ # gates no send and changes no byte on the wire. The braking alerts that are NOT this latch (brakeNow: ESC
+-# non-response; fca11Divergence: a Python <-> panda disagreement) keep their own flags and never set a reason here.
++# non-response; fca11Divergence: a Python <-> panda disagreement) keep their own flags and never set a reason here
++# (0083: except the disagreement that latches for the ignition, which IS this latch now: reason 6).
+ FCA11_LATCH_REASON_NONE = 0
+ FCA11_LATCH_REASON_PEDAL = 1           # pedal STATE fault, the deployed any-frame rule. detail = STATE << 8 | fault frames
+ FCA11_LATCH_REASON_PEDAL_GUARDED = 2   # pedal STATE fault through a 0045 guard. detail = STATE << 8 | trailing run
+ FCA11_LATCH_REASON_REFUSED = 3         # echo-confirmed refusal wall. detail = consecutive refused actuating echoes
+ FCA11_LATCH_REASON_PROBATION = 4       # 0053 probation: cumulative refusals after a resume. detail = refused count
+ FCA11_LATCH_REASON_RESTORED = 5        # re-raised in a card restarted inside the session. detail = the stored cut source
++FCA11_LATCH_REASON_DIVERGED = 6        # 0083: the 0053 divergence guard latched. detail = its events this ignition
+ FCA11_LATCH_REASON_CAMERA = 0x20       # OR-ed in on the clear: the wall was the panda's camera hand-back (divergence)
+ FCA11_LATCH_REASON_HEALED = 0x40       # OR-ed in on the clear: an accepted actuating echo proved the panda clear
+ FCA11_LATCH_REASON_REQUALIFIED = 0x80  # OR-ed in on the clear: the L5 panda re-arm was acknowledged
+@@ -2359,6 +2362,15 @@ class Fca11LongBrake:
+     episode too, as it always was). Use this - not `braking` - for "is the brake episode open/closed"."""
+     return bool(self._actuating)
+ 
++  @property
++  def no_brakes(self) -> bool:
++    """0083 (2026-12-29, review H1): True while a LATCH holds back every brake frame of ours, whatever the planner asks:
++    fca11_unavailable (until the next ignition) or the driver cut (until the next engage). The pedal must then be at 0
++    (create_gas_command). The driver cut used to be missing there: engaged in S/M, or after the lever had left D for as
++    little as 20 ms, openpilot kept the throttle and sent 0 brake frames behind a closing lead, with no alert.
++    The vetoes that end by themselves (driver's gas, camera braking, a stale frame) are not latches and not in here."""
++    return bool(self.fca11_unavailable or self.blocked_until_resume)
++
+   @property
+   def brake_level(self) -> int:
+     """The level of the 0x38D that is on the wire for the state `braking` describes: the last level actually SENT
+@@ -2865,6 +2877,11 @@ class Fca11LongBrake:
+     self.wall_bursts.clear()
+     return out
+ 
++  def _cut_source(self) -> int:
++    """The FCA11_CUT_SOURCE_* bits that hold fca11_unavailable right now (0 = none)."""
++    return ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) | (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0) |
++            (FCA11_CUT_SOURCE_DIVERGED if self._div_latched else 0))
++
+   def restore_session_latch(self, cut_source: int = FCA11_CUT_SOURCE_PEDAL) -> bool:
+     """L5 A (2026-12-12): re-raise the latch in a NEW controller instance of the SAME onroad session - card restarted
+     while the panda's hyundai_fca11_long_cut (cleared only by hyundai_init, i.e. the next onroad session) may still be
+@@ -2875,15 +2892,16 @@ class Fca11LongBrake:
+     ever ADDS a latch; a feature-off instance ignores it. Returns True when the latch was raised."""
+     if not self.enabled:
+       return False
+-    src = int(cut_source) & (FCA11_CUT_SOURCE_PEDAL | FCA11_CUT_SOURCE_REFUSED)
++    src = int(cut_source) & (FCA11_CUT_SOURCE_PEDAL | FCA11_CUT_SOURCE_REFUSED | FCA11_CUT_SOURCE_DIVERGED)
+     if src & FCA11_CUT_SOURCE_REFUSED:
+       self._refused_cut = True
+       self._wall_sticky = True           # L5 X5: it had surfaced in the earlier card: sticky here too
++    if src & FCA11_CUT_SOURCE_DIVERGED:
++      self._div_latched = True           # 0083: and, like the original, nothing clears it before the next ignition
+     if src & FCA11_CUT_SOURCE_PEDAL or not src:
+       self._pedal_cut = True
+     self.fca11_unavailable = True
+-    self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
+-                             (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
++    self.fca11_cut_source = self._cut_source()
+     # L5 C: the reason says it was restored (not raised by a frame of this instance); no second edge on the first update
+     self.fca11_latch_reason = FCA11_LATCH_REASON_RESTORED
+     self.fca11_latch_detail = int(cut_source) & 0xFFFF
+@@ -2904,6 +2922,8 @@ class Fca11LongBrake:
+         else:
+           reason, n = FCA11_LATCH_REASON_PEDAL, int(getattr(CS, "interceptor_fault_frames", 0) or 0) or 1
+         detail = ((state & 0xF) << 8) | min(max(n, 0), 0xFF)
++      elif self._div_latched:
++        reason, detail = FCA11_LATCH_REASON_DIVERGED, min(int(self._div_events), 0xFFFF)
+       elif self._probation_cut:
+         reason, detail = FCA11_LATCH_REASON_PROBATION, min(int(self._probation_refused), 0xFFFF)
+       else:
+@@ -4913,19 +4933,19 @@ class Fca11LongBrake:
+     self._gas_prev = gas_now
+     self.dt.step(CS, frame, CC.actuators.accel, self)   # 0074 (F3 v2): the driver's light throttle, for fca11_ok
+     # 0042: surface the fail-closed loss. _pedal_cut (pedal fault) is the hyundai_fca11_long_cut latch source and
+-    # _refused_cut (B) is the echo-confirmed refusal wall. 0053: these two - and ONLY these two - own the PERMANENT
+-    # "unavailable until restart" alert; the camera owns the transient camera_braking_alert instead.
++    # _refused_cut (B) is the echo-confirmed refusal wall. 0053: the camera's own braking is NOT one: it owns the
++    # transient camera_braking_alert instead. 0083 (2026-12-29, review H1): the divergence LATCH is one. It withholds
++    # every 0x38D until the next ignition just like the other two, but openpilot stayed engaged on it with the throttle
++    # live and a banner that said "paused". _driver_cut stays out: a RES press clears it, and every brake press sets it
++    # (selfdrived handles its two causes itself: pedalPressed, and the lever in car_specific.py). See no_brakes.
+     if self._wall_sticky:
+       self._refused_cut = True   # L5 X5: no heal path (echo, divergence, probation close) clears a wall that has surfaced
+-    self.fca11_unavailable = bool(self.enabled and (self._pedal_cut or self._refused_cut))
+-    # 0044: the SOURCE bitfield, at the same write site so the two can never disagree. 1 = pedal-fault latch,
+-    # 2 = echo-confirmed refusal wall, 3 = both (0 = not unavailable). Published as CarStateSP.fca11CutSource so the
+-    # NEXT occurrence is answerable from a qlog alone - route 1a0 needed the rlog + a safety replay to tell these
+-    # apart, because both surface through the same boolean. Observability only: no send reads it.
+-    self.fca11_cut_source = FCA11_CUT_SOURCE_NONE
+-    if self.fca11_unavailable:
+-      self.fca11_cut_source = ((FCA11_CUT_SOURCE_PEDAL if self._pedal_cut else 0) |
+-                               (FCA11_CUT_SOURCE_REFUSED if self._refused_cut else 0))
++    self.fca11_unavailable = bool(self.enabled and (self._pedal_cut or self._refused_cut or self._div_latched))
++    # 0044: the SOURCE bitfield, at the same write site so the two can never disagree: 1 = pedal-fault latch,
++    # 2 = echo-confirmed refusal wall, 4 = divergence latch, OR-ed (0 = not unavailable). Published as
++    # CarStateSP.fca11CutSource so the NEXT occurrence is answerable from a qlog alone - route 1a0 needed the rlog + a
++    # safety replay to tell these apart, because all surface through the same boolean. Observability only: no send reads it.
++    self.fca11_cut_source = self._cut_source() if self.fca11_unavailable else FCA11_CUT_SOURCE_NONE
+     self._latch_edges(CC, CS, frame)   # L5 C: the latch reason (log-only)
+     # L5 X5: a wall that surfaces is sticky from this frame (the takeover fires on it); its burst is logged once
+     if self.fca11_unavailable and self._refused_cut and not self._wall_sticky:
+diff --git a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+index 32bfb974..7f4393e3 100644
+--- a/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
++++ b/opendbc/sunnypilot/car/hyundai/gas_interceptor.py
+@@ -1463,7 +1463,8 @@ class GasInterceptorCarController:
+     # (car_specific.py) has dropped longitudinal - not only through the engagement state machine. The panda's own cut
+     # never refuses GAS_COMMAND (compiled-libsafety probe: 20/20 non-zero GAS_COMMAND accepted while latched), so this
+     # is the only throttle gate. The zero stream keeps flowing (fault-clear path).
+-    fca11_latched = bool(self.fca11_brake.fca11_unavailable)
++    # 0083 (2026-12-29, review H1): the same for the driver cut, i.e. the lever is or was out of D (no_brakes).
++    fca11_latched = bool(self.fca11_brake.no_brakes)
+     if self.fca11_brake.cam_brake or coast_zero or fca11_latched:
+       self.gas_launching = False
+     elif active and not self.fca11_brake.gas_hold and not self.fca11_brake._cal_active:
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
+index d377c29e..2d108d65 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_l5_latch.py
+@@ -395,6 +395,132 @@ class TestActuatorGate(unittest.TestCase):
+     self.assertEqual(fl.FCA11_CUT_SOURCE_REFUSED, cs.fca11_cut_source)
+ 
+ 
++class TestLeverOutOfD(unittest.TestCase):
++  """0083 (2026-12-29, review H1), through the REAL create_gas_command: a lever out of D holds back every brake frame until
++  the next engage (_driver_cut, like the panda), so the pedal must be at 0 for just as long. It kept throttling: engaged
++  in S/M, or after 20 ms out of D, with 0 brake frames behind a closing lead. (selfdrived's half, the drop, the alert
++  and the refused engage, is in the superproject's test_fca11_unavailable_interlock.py / test_fca11_selfdrived_wiring.py.)"""
++  G = structs.CarState.GearShifter
++  OUT = (G.sport, G.manumatic, G.neutral, G.unknown, G.reverse, G.park)
++
++  def setUp(self):
++    self.f = 0
++
++  def _step(self, ci, cs, accel, n, engaged=True, gear=None, brake=False):
++    """n frames at 100 Hz; returns (pedal commands, actuating 0x38D frames sent, pedal frames sent)"""
++    cs.out.gearShifter = self.G.drive if gear is None else gear
++    cs.out.brakePressed = brake
++    cc = structs.CarControl()
++    cc.enabled = cc.latActive = cc.longActive = engaged
++    cc.actuators.accel = accel
++    gas, brakes, pedal = [], 0, 0
++    for _ in range(n):
++      sends = ci.CC.create_gas_command(cc.as_reader(), cs, self.f, 0)
++      self.f += 1
++      gas.append(ci.CC.gas)
++      pedal += len(_pedal_frames(sends))
++      brakes += sum(1 for s in sends if s[0] == fl.FCA11_ADDR and s[1][1] != 0)
++    return gas, brakes, pedal
++
++  def _engaged(self):
++    ci, cs = _get_ci_fca11(), _GasCS()
++    self.assertGreater(min(self._step(ci, cs, 1.0, 200)[0][100:]), 0., "control: throttle in D")
++    self.assertGreater(self._step(ci, cs, -2.5, 100)[1], 20, "control: brakes in D")
++    self._step(ci, cs, 1.0, 200)
++    return ci, cs
++
++  def test_no_throttle_from_the_first_frame_out_of_d_until_the_next_engage(self):
++    for gear in self.OUT:
++      for frames in (1, 2, 300):
++        with self.subTest(gear=gear, frames=frames):
++          ci, cs = self._engaged()
++          f0 = self.f
++          gas, _, pedal = self._step(ci, cs, 1.0, frames, gear=gear)
++          self.assertEqual({0.}, set(gas), "the very first frame out of D carries no throttle")
++          gas, _, back = self._step(ci, cs, 1.0, 300)
++          self.assertEqual({0.}, set(gas), "back in D: still nothing")
++          self.assertEqual(sum(f % 2 == 0 for f in range(f0, self.f)), pedal + back, "the pedal stream keeps flowing (zero frames)")
++          self.assertEqual(0, self._step(ci, cs, -2.5, 100)[1], "because there are still no brakes")
++          self.assertFalse(ci.CC.fca11_brake.fca11_unavailable, "nothing is broken: this is not the until-restart latch")
++          # the driver disengages and engages again, in D: both are back
++          self._step(ci, cs, 0., 5, engaged=False)
++          self.assertGreater(min(self._step(ci, cs, 1.0, 200)[0][100:]), 0.)
++          self.assertGreater(self._step(ci, cs, -2.5, 100)[1], 20)
++
++  def test_engaged_with_the_lever_already_out_of_d(self):
++    """selfdrived refuses this engage now; the pedal does not rely on it."""
++    ci, cs = _get_ci_fca11(), _GasCS()
++    gas, brakes, _ = self._step(ci, cs, 1.0, 300, gear=self.G.sport)
++    self.assertEqual(({0.}, 0), (set(gas), brakes))
++    self.assertEqual(0, self._step(ci, cs, -2.5, 100, gear=self.G.sport)[1])
++
++  def test_a_driver_brake_is_the_same_cut(self):
++    """for the frames until selfdrived has disengaged (pedalPressed), and no longer: the next engage has its throttle at once"""
++    ci, cs = self._engaged()
++    self.assertEqual({0.}, set(self._step(ci, cs, 1.0, 3, brake=True)[0]))
++    self._step(ci, cs, 0., 50, engaged=False)
++    self.assertGreater(self._step(ci, cs, 1.0, 1)[0][0], 0., "the first engaged frame")
++
++  def test_feature_off_keeps_the_throttle(self):
++    """pedal-only longitudinal has no FCA11 brakes to lose: out of D it does what it always did"""
++    ci, cs = _get_ci_fca11("0"), _GasCS()
++    self._step(ci, cs, 1.0, 200)
++    self.assertGreater(min(self._step(ci, cs, 1.0, 100, gear=self.G.sport)[0]), 0.)
++
++
++class TestDivergenceLatch(unittest.TestCase):
++  """0083: the third camera disagreement of an ignition withholds every 0x38D until the next one. Same consequence as the
++  other latches, so it goes through the same flag now: pedal at 0, engagement interlock, the banner with the remedy. It had
++  only the "openpilot braking paused" notice, with the throttle live."""
++
++  def _diverge(self, b, f, n, step=None):
++    """n divergence events, each with its hand-back run out; returns the next frame"""
++    for _ in range(n):
++      b._divergence_event()
++      for _ in range(2 * fl.FCA11_CAM_RESUME_FRAMES + 4):
++        step(f) if step is not None else b.update(_cc(), _CS(cam=_cam()), f)
++        f += 1
++      self.assertFalse(b.cam_brake, "control: the hand-back is over")
++    return f
++
++  def test_only_the_latching_event_makes_braking_unavailable(self):
++    b = _brake()
++    f = self._diverge(b, 0, fl.FCA11_DIVERGENCE_LATCH_EVENTS - 1)
++    self.assertEqual((False, fl.FCA11_CUT_SOURCE_NONE), (b.fca11_unavailable, b.fca11_cut_source), "a resync is not a latch")
++    self.assertTrue(b._actuating, "control: and braking came back")
++    f = self._diverge(b, f, 1)
++    self.assertEqual((True, fl.FCA11_CUT_SOURCE_DIVERGED), (b.fca11_unavailable, b.fca11_cut_source))
++    self.assertEqual((fl.FCA11_LATCH_REASON_DIVERGED, fl.FCA11_DIVERGENCE_LATCH_EVENTS), (b.fca11_latch_reason, b.fca11_latch_detail))
++    for g in range(f, f + 200):
++      self.assertEqual([], b.update(_cc(), _CS(cam=_cam()), g), "no 0x38D of ours any more")
++      self.assertTrue(b.fca11_unavailable)
++
++  def test_the_pedal_is_zero_and_it_surfaces_on_carstate(self):
++    ci, cs = _get_ci_fca11(), _GasCS()
++    b = ci.CC.fca11_brake
++
++    def step(f):
++      ci.CC.create_gas_command(_gcc(1.5), cs, f, 0)
++    f = self._diverge(b, 0, fl.FCA11_DIVERGENCE_LATCH_EVENTS - 1, step=step)
++    for g in range(f, f + 200):
++      step(g)
++    self.assertGreater(ci.CC.gas, 0., "control: throttle after a resync")
++    f = self._diverge(b, f + 200, 1, step=step)
++    for g in range(f, f + 300):
++      step(g)
++      self.assertEqual(0., ci.CC.gas, f"frame {g}")
++    self.assertEqual((True, fl.FCA11_CUT_SOURCE_DIVERGED), (cs.fca11_unavailable, cs.fca11_cut_source))
++
++  def test_a_restarted_card_gets_it_back_as_itself(self):
++    b = _brake()
++    self.assertTrue(b.restore_session_latch(fl.FCA11_CUT_SOURCE_DIVERGED))
++    self.assertEqual((False, False, True), (b._pedal_cut, b._refused_cut, b._div_latched))
++    self.assertEqual(fl.FCA11_CUT_SOURCE_DIVERGED, b.fca11_cut_source)
++    for f in range(200):
++      self.assertEqual([], b.update(_cc(), _CS(cam=_cam()), f), "the original sends nothing either")
++      self.assertEqual(fl.FCA11_CUT_SOURCE_DIVERGED, b.fca11_cut_source)
++
++
+ def _ci_remapped(fca11="1", extra=None):
+   """The car's own pedal dialect (GAS_SENSOR_R 0x701) through the REAL CarInterface.update -> CarState -> CarStateExt."""
+   fingerprint = {i: {} for i in range(8)}
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
+index c74e92b5..6a9f3c38 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_fca11_long.py
+@@ -3455,12 +3455,14 @@ class Test0053CameraHandback(unittest.TestCase):
+       self._step(b, idle, 10 * ev)
+       self.assertTrue(b.fca11_divergence)
+       self.assertEqual(ev >= fl.FCA11_DIVERGENCE_LATCH_EVENTS, b._div_latched)
++      # 0083 (2026-12-29, review H1): only the latch is "unavailable" (pedal 0, longitudinal dropped); a resync is not
++      self.assertEqual(b._div_latched, b.fca11_unavailable)
+       while b.cam_brake:
+         self._step(b, idle, 10 * ev + 2)
+       if ev < fl.FCA11_DIVERGENCE_LATCH_EVENTS:
+         self.assertFalse(b.fca11_divergence, "a resync clears with the hand-back it adopted")
+     self.assertEqual([], self._step(b, idle, 1000), "latched: no 0x38D for the rest of the ignition")
+-    self.assertFalse(b.fca11_unavailable)
++    self.assertTrue(b.fca11_unavailable)
+ 
+   def test_refused_passive_while_camera_brakes_is_not_divergence(self):
+     from opendbc.sunnypilot.car.hyundai.tests import fca11_cam_vectors as cv
+diff --git a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_launch_overlap.py b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_launch_overlap.py
+index e7b65140..1b7ae5d1 100644
+--- a/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_launch_overlap.py
++++ b/opendbc/sunnypilot/car/hyundai/tests/test_gas_interceptor_launch_overlap.py
+@@ -175,13 +175,19 @@ def _gen_launch(rng, n):
+   return seq[:n]
+ 
+ 
+-def _run(seq, fast_release, ci=None):
++# the pedal gate as it was before 0083: it did not follow the driver cut (see _run's driver_cut_gate)
++_GATE_BEFORE_0083 = property(lambda brake: brake.fca11_unavailable)
++
++
++def _run(seq, fast_release, ci=None, driver_cut_gate=True):
+   """Feed seq through create_gas_command with 0058's switch at fast_release; return per-frame records and the digest of
+-  every CAN frame sent."""
++  every CAN frame sent. driver_cut_gate=False takes 0083's part of the pedal gate out: the recordings are older. (Three
++  scenarios brake or shift and stay engaged, which selfdrived never does, so their driver cut lasts to the end.)"""
+   CI = ci or _ci()
+   h = hashlib.blake2b(digest_size=16)
+   rec = []
+-  with mock.patch.object(fl, "FCA11_FAST_LAUNCH_RELEASE_ENABLED", fast_release):
++  gate = fl.Fca11LongBrake.no_brakes if driver_cut_gate else _GATE_BEFORE_0083
++  with mock.patch.object(fl, "FCA11_FAST_LAUNCH_RELEASE_ENABLED", fast_release), mock.patch.object(fl.Fca11LongBrake, "no_brakes", gate):
+     for f, s in enumerate(seq):
+       if s["cam"] == "ok":
+         cam = (0, _fca11_cam_frame(alive=f % 16))
+@@ -201,7 +207,7 @@ def _run(seq, fast_release, ci=None):
+           ped = bytes(d)
+         elif a == 0x38D:
+           b38 = bytes(d)
+-      rec.append(dict(f=f, s=s, ped=ped, b38=b38))
++      rec.append(dict(f=f, s=s, ped=ped, b38=b38, cut=CI.CC.fca11_brake.blocked_until_resume))
+   return rec, h.hexdigest()
+ 
+ 
+@@ -248,7 +254,22 @@ class TestBeforeTheFastRelease(unittest.TestCase):
+     self.assertEqual(set(sc), set(GOLDEN))
+     for name, seq in sc.items():
+       with self.subTest(name):
+-        self.assertEqual(_run(seq, fast_release=False)[1], GOLDEN[name])
++        self.assertEqual(_run(seq, fast_release=False, driver_cut_gate=False)[1], GOLDEN[name])
++
++  def test_0083_changes_the_recorded_frames_only_to_a_zero_pedal_while_the_driver_cut_holds(self):
++    """what the comparison above leaves out: the same scenarios with 0083's gate in, frame by frame"""
++    zeroed = {}
++    for name, seq in _scenarios().items():
++      with self.subTest(name):
++        for old, new in zip(_run(seq, fast_release=False, driver_cut_gate=False)[0], _run(seq, fast_release=False)[0], strict=True):
++          self.assertEqual((old["b38"], old["cut"]), (new["b38"], new["cut"]), f"frame {new['f']}: braking is not touched")
++          if new["cut"] and new["ped"] is not None:
++            self.assertEqual(0, _word(new["ped"]), f"frame {new['f']}: pedal with the brakes cut")
++          if old["ped"] != new["ped"]:
++            self.assertTrue(new["cut"], f"frame {new['f']}")
++            zeroed[name] = zeroed.get(name, 0) + 1
++    self.assertEqual({"driver_tail", "random_clamp_gen", "random_launch"}, set(zeroed))
++    self.assertGreater(min(zeroed.values()), 20)
+ 
+   def test_the_digests_see_the_switch(self):
+     """ON changes the launches and nothing else, so the comparison above can fail."""

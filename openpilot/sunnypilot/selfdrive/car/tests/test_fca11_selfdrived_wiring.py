@@ -40,6 +40,7 @@ from openpilot.sunnypilot.selfdrive.car.tests.test_fca11_hold_countdown import C
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
 EventNameSP = custom.OnroadEventSP.EventName
+GearShifter = car.CarState.GearShifter
 AudibleAlert = car.CarControl.HUDControl.AudibleAlert
 # sync 7875c7bb3a: upstream split the log enum's warningImmediate; the fork's urgent brake alerts keep the sound they had
 BRAKE_FAILED_SOUND = log.SelfdriveState.AudibleAlert.warningImmediateUser   # dm_critical.wav
@@ -96,13 +97,13 @@ class Sd:
     d.car_events_sp.update = spy
     self.frame = 0
 
-  def step(self, *, latched=False, res=False, gas=False, lkas=False, v=10.0):
+  def step(self, *, latched=False, res=False, gas=False, lkas=False, v=10.0, gear=GearShifter.drive, nag=0):
     d = self.d
     CS = car.CarState.new_message()
     CS.canValid = True
     CS.vEgo = v
     CS.standstill = v < 0.1
-    CS.gearShifter = car.CarState.GearShifter.drive
+    CS.gearShifter = gear
     CS.cruiseState.available = True
     CS.gasPressed = gas
     CS.buttonEnable = res
@@ -110,6 +111,7 @@ class Sd:
       CS.buttonEvents = [car.CarState.ButtonEvent(type=car.CarState.ButtonEvent.Type.lkas, pressed=True)]
     cs_sp = custom.CarStateSP.new_message()
     cs_sp.fca11Unavailable = latched
+    cs_sp.holdNag = nag
     d.sm.m["carStateSP"] = cs_sp
     cc = car.CarControl.new_message()
     # what controlsd publishes: long active while the MAIN machine is engaged and the driver is NOT on the gas
@@ -125,7 +127,8 @@ class Sd:
     return {"prev": prev, "main": d.state_machine.state, "enabled": d.enabled, "mads": d.mads.enabled,
             "ev": _event_names(d), "dropped": d.events_sp.has(EventNameSP.fca11LongDropped),
             "banner": d.events_sp.has(EventNameSP.fca11Unavailable), "pcm_disable_left": d.events.has(EventName.pcmDisable),
-            "text1": a.alert_text_1, "sound": a.audible_alert}
+            "refused": d.events_sp.has(EventNameSP.fca11EngageRefused),
+            "text1": a.alert_text_1, "text2": a.alert_text_2, "sound": a.audible_alert}
 
 
 def _engage_long(s):
@@ -304,3 +307,130 @@ def test_unlatched_control_engages_and_the_override_is_silent_of_alerts(monkeypa
   _engage_long(s)
   out = _gas_override(s, frames=50)
   assert not out["dropped"] and not out["banner"] and out["sound"] != BRAKE_FAILED_SOUND
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# 2026-12-29 (review H1): the LEVER. FCA11 brakes only in D, and one frame out of D cuts the brakes until the next engage (car
+# layer and panda). selfdrived stayed engaged: S / M are drivable gears for Hyundai, and a short trip through N went
+# softDisabling -> enabled. So openpilot drove on with throttle, no brakes and no alert.
+# ---------------------------------------------------------------------------------------------------------------------
+UPSTREAM_ACCEPTS = (GearShifter.sport, GearShifter.manumatic)
+UPSTREAM_REFUSES = (GearShifter.neutral, GearShifter.unknown, GearShifter.park, GearShifter.reverse)
+LEVER_TEXT2 = {True: "Lever left D: speed control is off", False: "Lever left D: openpilot is off"}
+
+
+@pytest.mark.parametrize("name,overrides,uem", CONFIGS, ids=[c[0] for c in CONFIGS])
+@pytest.mark.parametrize("gear", UPSTREAM_ACCEPTS + (GearShifter.neutral, GearShifter.unknown))
+@pytest.mark.parametrize("frames", [1, 100])
+def test_lever_out_of_d_drops_long_loudly_and_for_good(monkeypatch, name, overrides, uem, gear, frames):
+  """Long drops on the first frame out of D, with the takeover sound, and stays off back in D (the brakes are still cut
+  there) until the driver presses RES. Lateral is what it was without long: S / M do not touch it, N is upstream's."""
+  s = Sd(monkeypatch, overrides)
+  lateral = _engage_long(s)["mads"]
+  out = s.step(gear=gear)
+  assert out["prev"] == State.enabled and out["main"] == State.disabled, out
+  assert out["dropped"] and not out["banner"], f"the lever is not the until-restart latch: {out}"
+  mads_on = s.params.get_bool("Mads")
+  assert (out["text1"], out["text2"], out["sound"]) == (TAKEOVER[mads_on], LEVER_TEXT2[mads_on], BRAKE_FAILED_SOUND), out
+  if gear in UPSTREAM_ACCEPTS:
+    assert out["mads"] == lateral, out
+  for _ in range(frames - 1):
+    out = s.step(gear=gear)
+    assert not out["dropped"] and not out["enabled"], out
+  for _ in range(500):
+    out = s.step()
+    assert not out["dropped"] and not out["enabled"], f"no way back without the driver: {out}"
+  if frames == 1 or gear in UPSTREAM_ACCEPTS:
+    assert out["mads"] == lateral, f"[{name}] lateral drives on: {out}"
+  out = s.step(res=True)
+  assert out["main"] == State.enabled, f"one RES press in D: {out}"
+
+
+@pytest.mark.parametrize("gear", UPSTREAM_ACCEPTS)
+def test_lever_out_of_d_under_the_drivers_gas(monkeypatch, gear):
+  """The panda cuts the brakes here too, but the car layer does not see it (longActive is False under the gas): the brakes
+  used to be gone at the next stop, and then until the next ignition. Dropping long makes the next RES re-arm both."""
+  s = Sd(monkeypatch)
+  _engage_long(s)
+  _gas_override(s)
+  out = s.step(gas=True, gear=gear)
+  assert out["prev"] == State.overriding and out["main"] == State.disabled and out["dropped"], out
+  assert out["sound"] == BRAKE_FAILED_SOUND and out["mads"], out
+
+
+@pytest.mark.parametrize("gear", UPSTREAM_ACCEPTS)
+def test_res_with_the_lever_in_s_or_m_is_refused_and_says_why(monkeypatch, gear):
+  s = Sd(monkeypatch, {"MadsMainCruiseAllowed": False})
+  for _ in range(5):
+    s.step(gear=gear)
+  out = s.step(gear=gear, res=True)
+  assert out["main"] == State.disabled and out["refused"] and not out["dropped"], out
+  assert (out["text1"], out["text2"]) == ("openpilot Unavailable", "Shift to D first: openpilot only brakes in D"), out
+  assert out["sound"] == log.SelfdriveState.AudibleAlert.refuse, out
+  assert not out["mads"], "as with the latch: a refused RES engages nothing"
+  assert not s.step(gear=gear)["refused"], "once per press"
+  out = s.step(gear=gear, lkas=True)
+  assert out["mads"] and not out["enabled"], f"lateral keeps its own button: {out}"
+  s.step()
+  assert s.step(res=True)["main"] == State.enabled, "in D the same press engages"
+
+
+@pytest.mark.parametrize("gear", UPSTREAM_REFUSES)
+@pytest.mark.parametrize("overrides", [{}, {"MadsUnifiedEngagementMode": False}, {"Mads": False}])
+def test_res_in_p_r_n_is_still_upstreams_refusal(monkeypatch, gear, overrides):
+  """wrongGear refuses it, and MADS arms its paused lateral from the same press ("MADS paused in Park"): frame for frame what
+  a car without FCA11 braking does."""
+  def run(armed):
+    s = Sd(monkeypatch, overrides)
+    s.d.CP_SP.fca11Brake = armed
+    rec = []
+    for i in range(300):
+      out = s.step(gear=gear if i < 200 else GearShifter.drive, res=i == 50, v=0.)
+      rec.append((out["main"], out["mads"], s.d.mads.state_machine.state, out["text1"], out["text2"], out["sound"], out["refused"]))
+    return rec
+  armed, stock = run(True), run(False)
+  assert armed == stock
+  assert armed[50][0] == State.disabled and "openpilot Unavailable" in armed[50][3:5], f"control: it was refused: {armed[50]}"
+
+
+@pytest.mark.parametrize("gear", UPSTREAM_ACCEPTS + UPSTREAM_REFUSES)
+def test_lever_out_of_d_with_long_off_is_silent(monkeypatch, gear):
+  """Parking, reversing, driving in S by hand or with lateral only: nothing new."""
+  s = Sd(monkeypatch)
+  for _ in range(50):
+    out = s.step(gear=gear)
+    assert not out["dropped"] and not out["refused"] and not out["banner"] and out["sound"] != BRAKE_FAILED_SOUND, out
+    assert not out["pcm_disable_left"], out
+
+
+def test_an_expired_hold_and_the_lever_do_not_take_lateral_out(monkeypatch):
+  """Both write pcmDisable. MADS strips exactly one, and Events is a list: a second one would disengage lateral."""
+  s = Sd(monkeypatch)
+  _engage_long(s)
+  out = s.step(nag=4, v=0.)
+  assert out["main"] == State.disabled and out["mads"], f"control: the 2:00 expiry drops long only: {out}"
+  for _ in range(20):
+    out = s.step(nag=4, v=0., gear=GearShifter.sport)
+    assert out["mads"] and not out["pcm_disable_left"], out
+  out = s.step(nag=4, v=0., latched=True)
+  assert out["mads"] and not out["pcm_disable_left"], f"and the same for the latch: {out}"
+
+
+def test_the_latch_and_the_lever_together_word_the_latch(monkeypatch):
+  """the remedy that is still needed once the lever is back in D"""
+  s = Sd(monkeypatch)
+  _engage_long(s)
+  out = s.step(latched=True, gear=GearShifter.sport)
+  assert out["dropped"] and out["banner"] and out["text2"] == "FCA11 braking failed: speed control is off", out
+  out = s.step(latched=True, gear=GearShifter.sport, res=True)
+  assert out["refused"] and out["main"] == State.disabled, out
+
+
+def test_lever_without_fca11_braking_is_upstreams(monkeypatch):
+  """pedal-only longitudinal has no brakes to lose: S / M stay drivable gears"""
+  s = Sd(monkeypatch)
+  s.d.CP_SP.fca11Brake = False
+  _engage_long(s)
+  for _ in range(20):
+    out = s.step(gear=GearShifter.sport)
+    assert out["main"] == State.enabled and not out["dropped"], out

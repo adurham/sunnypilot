@@ -51,14 +51,18 @@ The cruise speed handed to ``get_cruise_accel`` is replaced by an eased speed ``
   decel EXACTLY as upstream.
   Keyed off the SIZE of the drop, not the instantaneous speed error: the set speed changes in discrete steps (the
   cruise handler applies a step per button release -- ``car/cruise.py``), so the ease watches it and, on the tick it
-  falls (last tick's ``_v_set_prev`` -> this tick's ``v_set``), latches a coast ONLY when that fall is
+  falls (last tick's ``_v_set_prev`` -> this tick's ``v_set``), latches a coast ONLY when the drop is
   <= ``DOWN_COAST_DROP`` AND the set speed ITSELF is the arbitrated target (``v_target >= v_set - SET_EPS``, i.e. the
-  cruise candidate is the binding one) AND the car is still above the new speed. So the decision is all-or-nothing per
-  set-speed change: a big drop is never partially coasted (no "brake to within 5 mph, then coast the last 5" tail) and
-  the ease cannot oscillate around the boundary. The coast is held until the car reaches the latched target (``v_ego``
-  is tracked live, so it never overshoots below it) or the set speed moves again.
+  cruise candidate is the binding one) AND the car is still above the new speed. The drop is the whole fall since the
+  car was last at its set speed (``_down_from``, within ``DOWN_SETTLED_GAP``; the car's own speed when it engages above
+  it): presses made while the car is still on its way ADD UP, so two or three 5 mph presses are the 10 or 15 mph change
+  they are, and no press turns a braking that is under way into a coast. So the decision is all-or-nothing: a big
+  drop is never partially coasted (no "brake to within 5 mph, then coast the last 5" tail) and the ease cannot
+  oscillate around the boundary. The coast is held until the car reaches the latched target (``v_ego`` is tracked live,
+  so it never overshoots below it), the set speed rises back, or anything asks for less than the latched target.
   The ease is DISCRETIONARY ONLY. A curve (SCC-V) target, an SLA candidate and a stop / ``forceDecel`` (which zeroes
-  the set speed before the planner sees it) all fail the ``v_target >= v_set - SET_EPS`` / ``v_set > 0`` test and pass
+  the set speed before the planner sees it) all fail the ``v_target >= v_set - SET_EPS`` / ``v_set > 0`` test, and one that
+  appears while a coast runs ends it on that tick (``v_target < _down_target - SET_EPS``). Either way they pass
   through EXACTLY as upstream: this is the mirror image of the merge gate below, which steps the UP ease aside for a
   non-discretionary (on-ramp) raise. A lead is never in this path either -- the lead lives in the MPC candidate, which
   the ease never touches and which still wins the ``min()`` whenever it asks for real braking.
@@ -178,6 +182,7 @@ RAMP_LOG_MIN_GAP = 1.0    # m/s; target - v_ease above this = "ramping" (diagnos
 DOWN_COAST_A = 0.40       # m/s^2; the car's measured coast decel (esc_dynamics.json coast: -0.30..-0.59 over 13-26 m/s)
 DOWN_COAST_S = 6.0        # s; a coast that closes the drop in this long still counts as comfortable
 DOWN_COAST_DROP = DOWN_COAST_A * DOWN_COAST_S  # m/s (2.4 = 5.4 mph): one 5 mph press coasts, two (10 mph) do not
+DOWN_SETTLED_GAP = 0.5    # m/s (1.1 mph) above the set speed still counts as "at" it: the next press is a drop of its own
 SET_EPS = 1e-3            # m/s; v_target >= v_set - SET_EPS <=> the arbitrated target IS the set speed
 
 # merge gate (see the module doc): pass the target through while the car is well below a highway-class speed
@@ -222,11 +227,12 @@ def bump_rate_scale(bump: float) -> float:
 
 
 def discretionary_down(v_target: float, v_ego: float, v_set: float | None, drop: float | None) -> bool:
-  """True for the DOWN easing (see the module doc): the SET SPEED just fell by ``drop`` (a DISCRETE change; the cruise
-  handler applies a step per button release) by at most ``DOWN_COAST_DROP``, and the set speed ITSELF is the binding
-  target -- so not a curve / SLA limit and not a stop / forceDecel. ``v_set`` / ``drop`` None = the caller has not told
-  us -> never ease down, the fail-safe direction. Keying off the size of the drop (not the instantaneous speed error)
-  is all-or-nothing: a big drop is never partially coasted, and the ease cannot oscillate around the boundary."""
+  """True for the DOWN easing (see the module doc): the SET SPEED just fell (a DISCRETE change; the cruise handler applies
+  a step per button release) to at most ``DOWN_COAST_DROP`` below the set speed the car was last at (``drop``), and it is
+  ITSELF the binding target -- so not a curve / SLA limit and not a stop / forceDecel. ``v_set`` / ``drop`` None = the
+  caller has not told us -> never ease down, the fail-safe direction. Keying off the size of the drop (not the
+  instantaneous speed error) is all-or-nothing: a big drop is never partially coasted, and the ease cannot oscillate
+  around the boundary."""
   if v_set is None or drop is None or v_set <= 0.:
     return False                                             # no set speed / a stop (forceDecel zeroes it)
   if v_target < v_set - SET_EPS:
@@ -332,6 +338,7 @@ class SetSpeedEase:
     self._bump = 0.            # widest raise the current UP ramp is chasing (bump_rate_scale input)
     self._down_target: float | None = None  # latched set speed of an in-progress DOWN coast (None = not coasting)
     self._v_set_prev: float | None = None    # last tick's set speed, for the DOWN drop-edge test
+    self._down_from: float | None = None     # the set speed the car was last at: presses made before it gets there add up
     self.ramping = False
     self.merge_gate = MergeGate()
     self.merging = False
@@ -347,17 +354,28 @@ class SetSpeedEase:
       self.v_ease = min(v_ego, v_target)
       self._bump = 0.
       self._down_target = None
-      self._v_set_prev = None
+      self._v_set_prev = self._down_from = None
       return v_target
 
     # DOWN easing: latch a coast on the tick the SET SPEED falls by a small amount (a discrete step per button
-    # release). The latch holds until the car reaches the latched target or a hazard target appears.
-    if self._down_target is None and not (self.launching or merging) and self._v_set_prev is not None and v_set is not None:
-      if discretionary_down(v_target, v_ego, v_set, self._v_set_prev - v_set):
-        self._down_target = v_target
-    if self._down_target is not None and (self._down_target < v_set - SET_EPS if v_set is not None else False):
-      self._down_target = None                                   # the set speed rose back: stop coasting
+    # release). The latch holds until the car reaches the latched target, the set speed rises back or anything asks for
+    # less than the latched target: a stop / forceDecel, a curve, a speed limit, another press (2026-12-29). The coast holds
+    # the request at 0, so while only the first two ended it, all of those were ignored until the car had coasted down
+    # by itself: one press at 70 mph, then a driver-monitoring forced stop, and the first braking came after 7.65 s
+    # instead of 0.65 s (on a descent: not at all).
+    if self._down_target is not None and (v_set is None or v_set > self._down_target + SET_EPS or
+                                          v_target < self._down_target - SET_EPS):
+      self._down_target = None
     if v_set is not None:
+      if self._v_set_prev is not None and self._down_from is not None and v_set < self._v_set_prev:
+        # presses add up until the car has caught up (as _bump does upwards). Measured one by one, the second of three
+        # quick 5 mph presses ends the coast and the third starts a new one: 15 mph down without any braking
+        if not (self.launching or merging) and discretionary_down(v_target, v_ego, v_set, self._down_from - v_set):
+          self._down_target = v_target
+      elif v_ego <= v_set + DOWN_SETTLED_GAP:
+        self._down_from = v_set                                  # the car is at its set speed: the next press starts here
+      elif self._down_from is None:
+        self._down_from = v_ego                                  # engaged above it (or a gas override ended there)
       self._v_set_prev = v_set
 
     if v_ego < LAUNCH_V:
@@ -376,9 +394,9 @@ class SetSpeedEase:
     elif self._down_target is not None and v_ego > self._down_target:
       # a latched small discretionary drop: hold the car's own speed, so the cruise request is 0 (coast, engine
       # braking) until the car reaches the dropped target. v_ego > v_target here, so the never-create-a-decel guard
-      # below holds with room to spare. A hazard target (lead / curve / stop) that appears now binds the arbitrated
-      # target BELOW v_target, so v_ease = v_ego >= that target too: the decel it asks for is only gentler, never a
-      # weakened hazard decel (the whole ease is a positive-direction-only relaxation).
+      # below holds with room to spare. Only the driver's own drop gets here: a hazard target (curve / limit / stop)
+      # binds BELOW the latched one, which has just ended the coast above, and is passed through. (A lead is never in
+      # this path: it is the MPC candidate.)
       v_ease = v_ego
     else:
       self._down_target = None                                  # the car reached the target (or it is no longer active)

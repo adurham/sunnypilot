@@ -140,11 +140,23 @@ class CarSpecificEventsSP:
         # accepted echo of OUR OWN actuating frame - which cannot happen while long is held off), and a card restarted
         # inside the session gets it back from fork/fca11_latch_hook.py.
         # L5 transitions: leaving Park is tracked on every frame (latched or not), so the edge is a real P -> other edge
-        in_park = getattr(CS, "gearShifter", None) == GearShifter.park
-        left_park = self.fca11_prev_park and not in_park and getattr(CS, "gearShifter", None) is not None
+        gear = getattr(CS, "gearShifter", None)
+        in_park = gear == GearShifter.park
+        left_park = self.fca11_prev_park and not in_park and gear is not None
         self.fca11_prev_park = in_park
-        if self.CP_SP.fca11Brake and CS_SP.fca11Unavailable:
+        latched = bool(self.CP_SP.fca11Brake and CS_SP.fca11Unavailable)
+        # 2026-12-29 (review H1): the LEVER is the other way to lose the brakes, and it goes through the same interlock.
+        # FCA11 brakes only in D, and one frame out of D withholds them until the next engage, in the car layer
+        # (fca11_long._driver_cut) and in the panda alike. selfdrived kept going: S / M are drivable gears here, and a
+        # short trip through N only soft-disables and returns to enabled. So openpilot drove on with throttle, 0 brake
+        # frames and no alert. Unlike the latch above this one is the driver's to end: lever in D, press RES. It reads
+        # the gear itself and not the car layer's cut, which a brake press sets too and which outlives the disengage.
+        lever_out = bool(self.CP_SP.fca11Brake and gear not in (None, GearShifter.drive))
+        if latched:
           events_sp.add(EventNameSP.fca11Unavailable)
+          if left_park:
+            events_sp.add(EventNameSP.fca11UnavailableReminder)
+        if latched or lever_out:
           # L5 transitions (never silent at an edge; all three are PERMANENT-type alerts, which neither state machine
           # acts on - MADS reads events_sp - so lateral is untouched):
           #   * an ENGAGED longitudinal is being dropped this frame (`long_active` = selfdrived's own self.enabled of
@@ -153,20 +165,25 @@ class CarSpecificEventsSP:
           #     `long_active` feeds ONLY this alert: the drop and the engage strip below do not read it;
           #   * an engage request this frame (RES = buttonEnable on this car): the reason and the remedy, not a
           #     swallowed press;
-          #   * the car just left Park: the banner is re-announced with a chime.
+          #   * the car just left Park (above, the latch only): the banner is re-announced with a chime.
           if long_active:
             events_sp.add(EventNameSP.fca11LongDropped)
-          if events.has(EventName.buttonEnable) or events.has(EventName.pcmEnable):
-            events_sp.add(EventNameSP.fca11EngageRefused)
-          if left_park:
-            events_sp.add(EventNameSP.fca11UnavailableReminder)
-          events.add(EventName.pcmDisable)
-          events.remove(EventName.buttonEnable)
-          events.remove(EventName.pcmEnable)
+          # one is enough: the expired hold above may have added it, and MADS strips exactly one, so a second would reach
+          # its state machine and take lateral out too
+          if not events.has(EventName.pcmDisable):
+            events.add(EventName.pcmDisable)
+          # P / R / N refuse an engage without us (wrongGear, "Gear not D"), and MADS arms its paused lateral from that
+          # same press: for the lever, strip only the presses nothing else refuses (S / M)
+          if latched or not events.has(EventName.wrongGear):
+            if events.has(EventName.buttonEnable) or events.has(EventName.pcmEnable):
+              events_sp.add(EventNameSP.fca11EngageRefused)
+            events.remove(EventName.buttonEnable)
+            events.remove(EventName.pcmEnable)
         # fork (adurham), patch 0053: the camera hand-back is no longer a latch. While the stock camera is BRAKING the
         # driver sees a TRANSIENT notice that clears on its own when openpilot resumes; a Python <-> panda
-        # disagreement on that hand-back raises its own alert (the divergence guard, fca11_long.py).
-        if self.CP_SP.fca11Brake and CS_SP.fca11Divergence:
+        # disagreement on that hand-back raises its own alert (the divergence guard, fca11_long.py). The third one in an
+        # ignition latches and is in fca11Unavailable since 0083: then the banner above, which names the remedy, not "paused".
+        if self.CP_SP.fca11Brake and CS_SP.fca11Divergence and not latched:
           events_sp.add(EventNameSP.fca11Divergence)
         elif self.CP_SP.fca11Brake and CS_SP.fca11CameraBraking:
           events_sp.add(EventNameSP.fca11CameraBraking)

@@ -6,9 +6,12 @@ relies on of this fork is pinned here, where a sync that moves it fails. Pure Py
 """
 import ast
 import json
+import os
 import re
+import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +19,7 @@ from unittest import mock
 
 import numpy as np
 import jetlink.openpilot as jl
+from jetlink.comma import port
 from jetlink.openpilot.interface import OwnerConfig, load_adapter
 from jetlink.openpilot.testing import check_adapter
 
@@ -117,6 +121,91 @@ class TestTheDevice(unittest.TestCase):
     self.assertAlmostEqual(action({}, None, 0., 0., 10., lambda c: 0.002).desiredCurvature, 0.012)    # corrected
     self.assertAlmostEqual(action({}, None, 0., 0., 0.1, lambda c: 0.002).desiredCurvature, 0.01)      # at a stop: not
     self.assertEqual(len(stock_calls), 3)
+
+
+class TestAUsbEvent(unittest.TestCase):
+  """Jetlink's chestnut test runs on selfdrived's 100 Hz loop, hardwared's publish thread and manager's loop. The kernel
+  holds a hub's lock while it handles a plug, an unplug or a drop there, and a read of that hub's `product` waits for the
+  lock: route 000001c5 seg 15 (2026-12-01), selfdrived stopped for 348 ms while engaged. Here a FIFO nobody writes stands
+  in for the locked file, so a caller that reads it never comes back."""
+  WAIT = 2.0  # s; a walk of ids takes well under 1 ms
+
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.usb = Path(tmp.name) / 'usb'
+    self.device('usb1', '1d6b', '0002', 'xHCI Host Controller')
+    self.device('4-1', '0bda', '8156', 'USB 10/100/1G/2.5G LAN')   # the adapter that is always in the car's port
+    self.device('usb4', '1d6b', '0003')                             # its hub, handling the event
+    params = Path(tmp.name) / 'params'
+    (params / 'd').mkdir(parents=True)
+    (params / 'd' / KEYS.link).write_text('2')                      # the car's setting
+    for p in (mock.patch.dict('os.environ', {'PARAMS_ROOT': str(params), 'OPENPILOT_PREFIX': 'd'}),
+              mock.patch.object(port, 'USB_DEVICES', self.usb),
+              # modeld's own test, so that a way back to it fails here
+              mock.patch('openpilot.selfdrive.modeld.helpers.USB_DEVICES_PATH', self.usb)):
+      p.start()
+      self.addCleanup(p.stop)
+    self.fresh_process()
+    self.addCleanup(setattr, jetlink_adapter, '_hooks', None)
+
+  def device(self, name, vendor, product_id, product=None):
+    d = self.usb / name
+    d.mkdir(parents=True)
+    (d / 'idVendor').write_text(vendor + '\n')
+    (d / 'idProduct').write_text(product_id + '\n')
+    if product is None:
+      os.mkfifo(d / 'product')
+    else:
+      (d / 'product').write_text(product + '\n')
+
+  @staticmethod
+  def fresh_process():
+    jetlink_adapter._hooks = None   # and with it the 2 s cache of the last walk
+
+  def comes_back(self, call):
+    done = []
+    caller = threading.Thread(target=lambda: done.append(call()), daemon=True)
+    caller.start()
+    caller.join(self.WAIT)
+    stuck = caller.is_alive()
+    if stuck:   # end the "event", so the thread can go
+      with open(self.usb / 'usb4' / 'product', 'w') as f:
+        f.write('xHCI Host Controller\n')
+      caller.join(self.WAIT)
+    return not stuck
+
+  def test_no_loop_waits_for_it(self):
+    asked = []
+    walk = Adapter.chestnut_present
+
+    def spy(op):
+      asked.append(1)
+      return walk(op)
+
+    callers = {'selfdrived': lambda: jetlink_adapter.swap_events(0.01).update(True, False, True),
+               'hardwared': jetlink_adapter.reason,
+               'manager': lambda: jetlink_adapter.should_run(True, None, None)}
+    with mock.patch.object(Adapter, 'chestnut_present', spy):
+      for name, call in callers.items():
+        with self.subTest(name):
+          self.fresh_process()
+          asked.clear()
+          self.assertTrue(self.comes_back(call), f"{name} waits for the USB event")
+          self.assertTrue(asked, "control: this call did look for a chestnut")
+
+  def test_a_chestnut_is_known_by_its_ids_and_keeps_the_link_off(self):
+    self.assertTrue(self.comes_back(Adapter().chestnut_present))
+    self.assertFalse(Adapter().chestnut_present())            # the adapter and the hubs are no chestnut
+    self.assertTrue(jetlink_adapter.should_run(True, None, None))
+    for n, (vendor, product_id) in enumerate(sorted(Adapter.CHESTNUT_IDS)):   # running, and in its ROM
+      with self.subTest(f'{vendor:04x}:{product_id:04x}'):
+        self.device(f'2-{n}', f'{vendor:04x}', f'{product_id:04x}')           # its `product` is locked too: never read
+        self.assertTrue(Adapter().chestnut_present())
+        self.fresh_process()
+        self.assertFalse(jetlink_adapter.should_run(True, None, None))
+        shutil.rmtree(self.usb / f'2-{n}')
+        self.assertFalse(Adapter().chestnut_present())        # gone again
 
 
 class TestTheActionRule(unittest.TestCase):

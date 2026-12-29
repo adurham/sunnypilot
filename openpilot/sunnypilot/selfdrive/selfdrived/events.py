@@ -83,13 +83,41 @@ FCA11_LONG_DROPPED_LATERAL_ALERT = Alert("TAKE CONTROL OF SPEED", "FCA11 braking
 FCA11_LONG_DROPPED_ALL_ALERT = Alert("TAKE CONTROL IMMEDIATELY", "FCA11 braking failed: openpilot is off",
                                      AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
                                      WARNING_IMMEDIATE_B6_SOUND, 4.)
+FCA11_ENGAGE_REFUSED_ALERT = Alert("openpilot Unavailable", FCA11_REMEDY_TEXT, AlertStatus.normal, AlertSize.mid,
+                                   Priority.LOW, VisualAlert.none, AudibleAlert.refuse, 3.)
+# 2026-12-29 (review H1): the same interlock raised by the LEVER alone (car_specific.py: not in D = no FCA11 braking).
+# Nothing failed and no ignition cycle is needed, so these name the lever. "left D", not "is not in D": after a short knock
+# it is back there before the driver reads this.
+FCA11_LEVER_DROPPED_LATERAL_ALERT = Alert("TAKE CONTROL OF SPEED", "Lever left D: speed control is off",
+                                          AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
+                                          WARNING_IMMEDIATE_B6_SOUND, 4.)
+FCA11_LEVER_DROPPED_ALL_ALERT = Alert("TAKE CONTROL IMMEDIATELY", "Lever left D: openpilot is off",
+                                      AlertStatus.critical, AlertSize.full, Priority.HIGHEST, VisualAlert.none,
+                                      WARNING_IMMEDIATE_B6_SOUND, 4.)
+FCA11_LEVER_REFUSED_ALERT = Alert("openpilot Unavailable", "Shift to D first: openpilot only brakes in D",
+                                  AlertStatus.normal, AlertSize.mid, Priority.LOW, VisualAlert.none, AudibleAlert.refuse, 3.)
+
+
+def fca11_lever_alone(CS: car.CarState, sm: messaging.SubMaster) -> bool:
+  """Is the interlock up only because the lever is out of D? The latch wins when both hold (its remedy is the longer one),
+  and anything unreadable (tests, replays) words the alert as the latch's, as before."""
+  try:
+    return CS.gearShifter != car.CarState.GearShifter.drive and not bool(sm['carStateSP'].fca11Unavailable)
+  except Exception:
+    return False
 
 
 def fca11_long_dropped_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   """Long-only takeover when MADS keeps lateral (CarParams.alternativeExperience carries ENABLE_MADS, set by card from the
   Mads toggle); without MADS the same pcmDisable drops lateral too, and the text must not promise steering."""
   mads = bool(int(getattr(CP, "alternativeExperience", 0) or 0) & ALTERNATIVE_EXPERIENCE.ENABLE_MADS)
+  if fca11_lever_alone(CS, sm):
+    return FCA11_LEVER_DROPPED_LATERAL_ALERT if mads else FCA11_LEVER_DROPPED_ALL_ALERT
   return FCA11_LONG_DROPPED_LATERAL_ALERT if mads else FCA11_LONG_DROPPED_ALL_ALERT
+
+
+def fca11_engage_refused_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  return FCA11_LEVER_REFUSED_ALERT if fca11_lever_alone(CS, sm) else FCA11_ENGAGE_REFUSED_ALERT
 
 
 # fork (lane TA, 2026-12-05): turn assist ending. The model keeps the turn desire for 100 model frames (5.00 s) after it
@@ -488,14 +516,15 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
 
   # L5: the latch dropped an ENGAGED longitudinal. pcmDisable alone is silent here (MADS strips it before the alerts are
   # built) and with lateral still steering a silent drop reads as "still engaged", so this is the loud long-only takeover.
+  # 2026-12-29 (review H1): or the lever left D; the text says which (fca11_lever_alone).
   EventNameSP.fca11LongDropped: {
     ET.PERMANENT: fca11_long_dropped_alert,
   },
 
   # L5: an engage request (RES) refused while braking is unavailable - the reason and the remedy, not a swallowed press.
+  # 2026-12-29 (review H1): or with the lever in S / M; again the text says which.
   EventNameSP.fca11EngageRefused: {
-    ET.PERMANENT: Alert("openpilot Unavailable", FCA11_REMEDY_TEXT, AlertStatus.normal, AlertSize.mid, Priority.LOW,
-                        VisualAlert.none, AudibleAlert.refuse, 3.),
+    ET.PERMANENT: fca11_engage_refused_alert,
   },
 
   # L5: the banner re-announced (with a chime) when the car leaves Park - a latch set while parked must not be news to a
