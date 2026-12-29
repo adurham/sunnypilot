@@ -30,8 +30,10 @@ class FakeStream:
 class FakeSD:
   """Minimal stand-in for the sounddevice module. Never imports PortAudio."""
 
-  def __init__(self, fail_attempts: int = 0, devices: list | None = None):
+  def __init__(self, fail_attempts: int = 0, devices: list | None = None, init_fails: int = 0):
     self.fail_attempts = fail_attempts
+    self.init_fails = init_fails
+    self.initialized = True  # `import sounddevice` initializes portaudio
     self.devices = devices if devices is not None else [{"name": "fake", "max_input_channels": 1, "max_output_channels": 2}]
     self.attempts = 0
     self.terminate_calls = 0
@@ -41,9 +43,15 @@ class FakeSD:
 
   def _terminate(self):
     self.terminate_calls += 1
+    if not self.initialized:  # as the real one: terminating portaudio while it is down is an error
+      raise RuntimeError("Error terminating PortAudio: PortAudio not initialized [PaErrorCode -10000]")
+    self.initialized = False
 
   def _initialize(self):
     self.initialize_calls += 1
+    if self.initialize_calls <= self.init_fails:
+      raise RuntimeError("Error initializing PortAudio: Unanticipated host error [PaErrorCode -9999]")
+    self.initialized = True
 
   def query_devices(self):
     self.query_calls += 1
@@ -131,6 +139,30 @@ class TestOpenAudioStream(OpenpilotTestCase):
 
     assert stream is None
     assert sd.attempts == 2
+
+  def test_recovers_after_portaudio_failed_to_initialize(self, mocker):
+    """review M4: one failed _initialize() left portaudio down, _terminate() then raised on every later attempt before it could
+    be initialized again, and the drive had no sound."""
+    mocker.patch.object(micd.cloudlog, "warning")
+    for init_fails in (1, 3):
+      with self.subTest(init_fails=init_fails):
+        sd = FakeSD(init_fails=init_fails)
+
+        stream = micd.open_audio_stream(sd, sd.factory(), log_prefix="test", retry_delay=0.0, attempts=10)
+
+        assert stream is not None and stream.active
+        assert sd.initialize_calls == init_fails + 1
+
+  def test_never_raises_while_portaudio_stays_down(self, mocker):
+    sd = FakeSD(init_fails=99)
+    warning = mocker.patch.object(micd.cloudlog, "warning")
+
+    stream = micd.open_audio_stream(sd, sd.factory(), log_prefix="test", retry_delay=0.0, attempts=3)
+
+    assert stream is None
+    assert sd.initialize_calls == 3  # every attempt tries to bring portaudio up again
+    # and the log names the real reason, not the "not initialized" that follows from it
+    assert "Error initializing PortAudio" in warning.call_args[0][0]
 
   def test_logs_real_exception(self, mocker):
     sd = FakeSD(fail_attempts=1)

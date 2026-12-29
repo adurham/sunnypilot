@@ -39,6 +39,7 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0088 | `0088-fork-hyundai-retire-driver-marks.patch` | RETIRE patch: removes the driver marks (rows 98, 115) |
 | 0089 | `0089-fork-hyundai-retire-fca11-jsonl-logs.patch` | RETIRE patch: removes the FCA11 jsonl logs and the clutch channel (rows 72, 80, 90, 128) |
 | 0090 | `0090-fork-hyundai-retire-dead-brake-laws.patch` | RETIRE patch: one brake law, the continuous one; removes the laws before it and the two CarParamsSP switches (row 216); lands with its superproject half |
+| 0091 | `0091-fork-hyundai-fca11-safety-tests-on-remapped-pedal.patch` | tests only: the FCA11-long safety class also runs on the car's pedal ids 0x700/0x701 (row 217) |
 
 ## Never reuse (taken elsewhere / retired / reserved)
 

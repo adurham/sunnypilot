@@ -20,7 +20,7 @@ All of the decision logic here is pure (it reads the opendbc ``drive_mode`` mapp
 tested without a car.
 """
 
-from openpilot.cereal import log
+from openpilot.cereal import custom, log
 # The pure mapping + enum live in the opendbc patch (0021), on the drive-mode decode side, so the
 # superproject and the car layer share one source of truth. This is a coupled pair like 0019's
 # CarControlSP.personality mirror: both MUST ship in the same series.
@@ -82,7 +82,9 @@ def step(ss, events, drive_mode_raw) -> DriveModeResult:
   ``personalityChanged``; N / N-Custom add ``driveModePersonalityBlock`` (an ET.NO_ENTRY / ET.USER_DISABLE
   long event). UNKNOWN / absent -> nothing. Manual gap-button cycling between changes is untouched; the
   mode re-asserts on the next change. The block rides the MADS-stripped rail (see mads.py) so lateral is
-  unaffected. Returns the mapped result for the caller's bookkeeping.
+  unaffected; that strip also takes the block's own alerts, so the reason goes on screen as the SP event
+  ``driveModePersonalityLockout`` (alert only: neither state machine acts on it). Returns the mapped result
+  for the caller's bookkeeping.
   """
   result = result_for(drive_mode_raw)
   if result != ss.drive_mode_result:
@@ -91,6 +93,7 @@ def step(ss, events, drive_mode_raw) -> DriveModeResult:
       events.add(log.OnroadEvent.EventName.personalityChanged)
   if blocks_longitudinal(result):
     events.add(log.OnroadEvent.EventName.driveModePersonalityBlock)
+    ss.events_sp.add(custom.OnroadEventSP.EventName.driveModePersonalityLockout)
   return result
 
 

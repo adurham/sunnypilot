@@ -31,11 +31,15 @@ def open_audio_stream(sd, factory, *, log_prefix: str, retry_delay: float = 0.5,
   attempt = 0
   while attempts is None or attempt < attempts:
     attempt += 1
-    # reload sounddevice to reinitialize portaudio
-    sd._terminate()
-    sd._initialize()
     stream = None
     try:
+      # reload sounddevice to reinitialize portaudio. After a failed _initialize() portaudio is down and _terminate() raises
+      # "not initialized": that must not keep this attempt from initializing it again (review M4)
+      try:
+        sd._terminate()
+      except Exception:
+        pass
+      sd._initialize()
       stream = factory(sd)
       stream.start()  # streams open stopped; a successful start is part of being ready
       return stream
