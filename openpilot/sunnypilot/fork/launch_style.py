@@ -1,17 +1,18 @@
 """
-Fork (lane launch-style, 2026-12-21): the owner's take-off from a held stop, as a PLANNER LAUNCH FLOOR. Default OFF.
+Fork (lane launch-style, 2026-12-21): the take-off from a held stop by LongitudinalPersonality, as a PLANNER LAUNCH FLOOR.
 
 Owner, after route 000001e6: "adopt my take off from stop style. Current one is too slow." Design:
 wsSTOP/drive-2026-12-21/F-LAUNCH-STYLE-2026-12-21.md, amended by the consult F-CONSULT-launch-style-2026-12-21.md (the
 amendments win where they differ). Build record: F-LAUNCH-STYLE-BUILD-2026-12-21.md.
 
-Switch
-------
-A FILE, not a Params key: ``/data/launch_style_on``. Read ONCE when the planner is built (plannerd starts with the drive),
-never re-read. Absent, unreadable or any stat error = OFF. OFF = the planner reads no message field for this feature, the
-e2e candidate is the same object it was handed, and nothing is ever latched (the planner publishes only log values it had
-already computed). The car layer samples the same file once at its own start and acts only while BOTH its own copy and the
-relayed planner latch say so (opendbc .../hyundai/launch_style.py).
+Setting
+-------
+Upstream's LongitudinalPersonality and nothing else (2026-12-29, FORK.md row 225; before, the file ``/data/launch_style_on``, which
+nothing looks for any more). ``get_launch_curve`` is for the take-off what upstream's ``get_accel_boost``, ``get_jerk_factor`` and
+``get_T_FOLLOW`` are for the rest of the drive: one answer per personality. Standard has the owner's curve; relaxed and aggressive have
+none, i.e. upstream's launch (the model's ask + AccelBoost). On this car the drive mode picks the personality
+(DriveModePersonality), and only NORMAL (= standard) arms it. A car whose drive mode is not decoded reads 0 and never arms.
+The car layer keys its side of a launch on the same personality (opendbc .../hyundai/launch_style.py).
 
 What it does
 ------------
@@ -51,11 +52,8 @@ ask >= 0.2, planned v(4 s) >= 4 and v(end) >= 3 m/s, MPC and cruise candidates >
 One arm per held stop.
 """
 import math
-import os
 
 from openpilot.common.realtime import DT_MDL
-
-LAUNCH_STYLE_ON_FILE = "/data/launch_style_on"
 
 # ---- the floor -----------------------------------------------------------------------------------------------------------
 # his NO-LEAD median felt accel H(t_m), t_m = s since HIS first motion (N=39, launch-style-build/out/style_table.json):
@@ -105,14 +103,10 @@ EXIT_REASONS = ("none", "t_end", "v_end", "tail_done", "raw_low", "raw_frac", "m
 EXIT = {n: i for i, n in enumerate(EXIT_REASONS)}
 
 
-def launch_style_file_on(path: str | None = LAUNCH_STYLE_ON_FILE) -> bool:
-  """True only if the switch file positively exists. Missing path / no /data / any error -> False (OFF)."""
-  if not path:
-    return False
-  try:
-    return os.path.exists(path)
-  except Exception:
-    return False
+def get_launch_curve(personality=PERSONALITY_STANDARD):
+  """The take-off of one LongitudinalPersonality (raw value): the floor's (s after the release, m/s^2) table, or None = upstream's
+  launch. An unknown value has none."""
+  return (STYLE_TAU, STYLE_A) if personality == PERSONALITY_STANDARD else None
 
 
 def _finite(*xs) -> bool:
@@ -132,9 +126,9 @@ def _interp(x: float, xp, fp) -> float:
   return float(fp[-1])
 
 
-def style_target(tau: float) -> float:
-  """The floor's schedule at tau s after the arm (before caps and slew)."""
-  return _interp(tau, STYLE_TAU, STYLE_A)
+def style_target(tau: float, personality=PERSONALITY_STANDARD) -> float:
+  """The floor's schedule at tau s after the arm (before caps and slew). Only for a personality that has a curve."""
+  return _interp(tau, *get_launch_curve(personality))
 
 
 def style_turn_cap(v_ego: float, steer_deg: float, steer_ratio: float, wheelbase: float) -> float:
@@ -158,8 +152,8 @@ def plan_speed_at(v_plan, t_plan, t: float) -> float | None:
 
 
 class LaunchInputs:
-  """Everything the latch reads on one planner frame, as plain values (the planner fills it from its SubMaster only when
-  the feature is ON; tests fill it directly)."""
+  """Everything the latch reads on one planner frame, as plain values (the planner fills it from its SubMaster; tests fill it
+  directly)."""
   __slots__ = ("active", "v_ego", "standstill", "raw", "model_stop", "v4", "v_end", "curv", "steer", "blinker", "gas",
                "brake", "gear_drive", "personality", "drive_mode", "lead_d", "esp", "mpc", "cruise", "steer_ratio",
                "wheelbase")
@@ -170,12 +164,11 @@ class LaunchInputs:
 
 
 class LaunchStyle:
-  """Owned by LongitudinalPlanner. ``enabled`` is decided once, at construction (the file, or ``enabled`` in tests)."""
+  """Owned by LongitudinalPlanner, stepped on every frame whatever the personality (a change mid-launch has to end the latch).
+  ``enabled`` goes False only on an error (``fail``); a replay or test can build it off."""
 
-  def __init__(self, on_file: str | None = None, enabled: bool | None = None, dt: float = DT_MDL):
-    # on_file None = the module's LAUNCH_STYLE_ON_FILE resolved NOW (a replay / test can redirect the module constant)
-    path = LAUNCH_STYLE_ON_FILE if on_file is None else on_file
-    self.enabled = launch_style_file_on(path) if enabled is None else bool(enabled)
+  def __init__(self, enabled: bool = True, dt: float = DT_MDL):
+    self.enabled = enabled
     self.dt = dt
     self.failed = False        # an exception latched the feature off for this planner (the drive)
     self.state = IDLE
@@ -234,7 +227,7 @@ class LaunchStyle:
       elif inp.v_ego >= STYLE_V_END:
         self.state, self.exit_reason = TAIL, EXIT["v_end"]
     if self.state == ACTIVE:
-      target = min(style_target(self.tau), STYLE_A_MAX,
+      target = min(style_target(self.tau, inp.personality), STYLE_A_MAX,
                    style_turn_cap(inp.v_ego, inp.steer, inp.steer_ratio, inp.wheelbase))
       # rise slewed; a falling target (the table's own decline, a tighter turn cap) is followed at once
       self.floor = min(target, self.floor + STYLE_RISE_JERK * self.dt) if target > self.floor else target
@@ -259,7 +252,7 @@ class LaunchStyle:
       return "brake"
     if not i.gear_drive:
       return "gear"
-    if i.personality != PERSONALITY_STANDARD or i.drive_mode != DRIVE_MODE_NORMAL:
+    if get_launch_curve(i.personality) is None or i.drive_mode != DRIVE_MODE_NORMAL:
       return "mode"
     if i.esp:
       return "esp"
@@ -307,7 +300,7 @@ class LaunchStyle:
     if not _finite(i.v_ego, i.raw, i.steer, i.curv, i.mpc, i.cruise, i.steer_ratio, i.wheelbase):
       return False
     return bool(i.active and i.standstill and i.v_ego <= ARM_V_MAX and not i.gas and not i.brake and i.gear_drive
-                and i.personality == PERSONALITY_STANDARD and i.drive_mode == DRIVE_MODE_NORMAL and not i.esp
+                and get_launch_curve(i.personality) is not None and i.drive_mode == DRIVE_MODE_NORMAL and not i.esp
                 and not i.blinker and abs(i.steer) <= ARM_STEER_MAX_DEG and abs(i.curv) <= ARM_CURV_MAX
                 and (i.lead_d is None or i.lead_d > LEAD_D_MAX) and not i.model_stop and i.raw >= ARM_RAW_MIN
                 and i.v4 is not None and i.v_end is not None and i.v4 >= ARM_V4_MIN and i.v_end >= ARM_VEND_MIN

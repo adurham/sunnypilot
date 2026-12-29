@@ -32,13 +32,12 @@ class DesireHelper:
     self.lane_turn_direction = TurnDirection.none
     self.turn_frames = 0
     self.turn_repulse = 98
-    # lane TA turn gate: what the model gets. model_turn_direction is the turn direction the model has (published as
-    # laneTurnDirection); model_desire is desire minus a turn desire the gate is deferring (never a lane-change desire then).
-    # sync note (Q-DH1): upstream's turn "repulse" (re-pulse a held turn desire every turn_repulse frames) acts on self.desire;
-    # the model input is model_desire, built below from the gated turn direction, so on a turn the model gets no repulse, as
-    # before. modeld_v2 therefore does not carry upstream's other half either (clear_turn_desire after a turn, #2205).
-    self.model_turn_direction = TurnDirection.none
-    self.model_desire = log.Desire.none
+
+  @property
+  def turn_asked(self) -> bool:
+    """fork: the driver asks for a turn, also while the model does not have it yet (desire is none then). For Blendful, which let go on
+    upstream's desire: False for the one frame in turn_repulse on which that desire is none, as before."""
+    return self.turn_frames > 0 and self.turn_frames % self.turn_repulse != 0
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -57,7 +56,8 @@ class DesireHelper:
 
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
-                                               left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego)
+                                               left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego,
+                                               standstill=getattr(carstate, 'standstill', None), plan_v=plan_v)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:
@@ -109,9 +109,12 @@ class DesireHelper:
 
     self.prev_one_blinker = one_blinker and lateral_active
 
-    if self.lane_turn_direction != TurnDirection.none:
+    # fork: none while LaneTurnController holds the turn back (also instead of a lane change still running), and no re-pulse every
+    # turn_repulse frames: the controller decides when the model gets a turn pulse. So modeld_v2 does not carry upstream's other half
+    # either (clear_turn_desire after a turn, #2205).
+    if self.lane_turn_controller.turn_asked:
       self.turn_frames += 1
-      self.desire = TURN_DESIRES[self.lane_turn_direction] if self.turn_frames % self.turn_repulse else log.Desire.none
+      self.desire = TURN_DESIRES[self.lane_turn_direction]
     else:
       self.turn_frames = 0
       self.desire = log.Desire.none
@@ -120,15 +123,5 @@ class DesireHelper:
           self.desire = log.Desire.laneChangeLeft
         elif self.lane_change_direction == LaneChangeDirection.right:
           self.desire = log.Desire.laneChangeRight
-
-    # lane TA turn gate: only the model's input (and the published turn direction) change; desire, lane_turn_direction and
-    # the lane-change state are as before. With LaneTurnDesire off, lane_turn_direction is none on every frame, so
-    # model_turn_direction is none and model_desire == desire.
-    self.model_turn_direction = self.lane_turn_controller.gate_turn_direction(
-      self.lane_turn_direction, getattr(carstate, 'standstill', True), v_ego, plan_v, carstate.leftBlinker or carstate.rightBlinker)
-    if self.lane_turn_direction != TurnDirection.none:
-      self.model_desire = TURN_DESIRES[self.model_turn_direction]
-    else:
-      self.model_desire = self.desire
 
     self.alc.update_state()

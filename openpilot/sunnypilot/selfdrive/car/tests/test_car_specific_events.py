@@ -6,6 +6,7 @@ button; no low-speed takeover warning (manualRestart). 'Press Set to Engage' (re
 because pause/resume is the only on switch and engages at the current speed when no set speed exists yet.
 pedalFactoryCruiseLockout whenever the factory MAIN is armed (nonAdaptive).
 """
+import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -176,29 +177,35 @@ class TestFca11SuperviseStopRemoved:
     assert len(ev) == 0
     assert not ev.has(EventNameSP.fca11BrakeNow)
 
-  def _blinker_run(self, banner_enabled=True):
+  def _blinker_run(self, right=False):
     CP = SimpleNamespace(brand='hyundai', carFingerprint='HYUNDAI_ELANTRA_2021', minEnableSpeed=-1.,
                          openpilotLongitudinalControl=True)
     CP_SP = SimpleNamespace(enableGasInterceptor=True, fca11Brake=True)
     CS_SP = SimpleNamespace(brakeNow=False, stopComplete=True, superviseStop=False,
                             fca11Unavailable=False, fca11CameraBraking=False, fca11Divergence=False)
     CS = SimpleNamespace(vEgo=0., buttonEvents=[], cruiseState=SimpleNamespace(nonAdaptive=False),
-                         leftBlinker=True, rightBlinker=False)
-    with mock.patch("openpilot.sunnypilot.selfdrive.car.car_specific.blinker_hold_banner_enabled",
-                    return_value=banner_enabled):
-      return CarSpecificEventsSP(CP, CP_SP).update(CS, CS_SP, Events(), True)
+                         leftBlinker=not right, rightBlinker=right)
+    return CarSpecificEventsSP(CP, CP_SP).update(CS, CS_SP, Events(), True)
 
   def test_stop_complete_still_raises_the_blinker_banner(self):
     # the blinker-hold banner ("Blinker on: press gas to go") is still raised: stopComplete with a blinker on.
-    ev = self._blinker_run(banner_enabled=True)
-    assert ev.has(EventNameSP.fca11StopComplete)
-    assert not ev.has(EventNameSP.fca11BrakeNow)
+    for right in (False, True):
+      ev = self._blinker_run(right)
+      assert ev.has(EventNameSP.fca11StopComplete)
+      assert not ev.has(EventNameSP.fca11BrakeNow)
 
-  def test_blinker_banner_is_suppressed_when_the_blinker_hold_is_killed(self):
-    # review 2026-12-28: with /data/blinker_hold_off the blinker hold is off; the alert function would fall back to the
-    # pulled "stop complete - hold brake pedal" text, so the raise is gated on blinker_hold_banner_enabled() too.
-    ev = self._blinker_run(banner_enabled=False)
-    assert not ev.has(EventNameSP.fca11StopComplete)
+  def test_the_retired_blinker_kill_file_does_not_suppress_the_banner(self):
+    # 2026-12-29 (row 225): /data/blinker_hold_off is retired, the hold is always on, so its banner is too - and never the
+    # pulled "stop complete - hold brake pedal" text the alert function falls back to without a blinker.
+    from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP
+    exists, stat = os.path.exists, os.stat
+    with mock.patch("os.path.exists", lambda p: str(p) == "/data/blinker_hold_off" or exists(p)), \
+         mock.patch("os.stat", lambda p, *a, **k: stat("/" if str(p) == "/data/blinker_hold_off" else p, *a, **k)):
+      ev = self._blinker_run()
+      alert = EVENTS_SP[EventNameSP.fca11StopComplete][ET.WARNING](None, SimpleNamespace(leftBlinker=True, rightBlinker=False),
+                                                                   None, False, 0, None)
+    assert ev.has(EventNameSP.fca11StopComplete)
+    assert alert.alert_text_1 == "Blinker on: press gas to go"
 
   def test_enum_still_in_cereal_but_has_no_alert_definition(self):
     # the enum ordinal stays reserved in custom.capnp (the log keeps the flag); only the alert dict entry is gone
@@ -271,8 +278,7 @@ class TestFca11HoldNagEvents:
     assert events.has(EventName.buttonEnable), "with the latch clear the engage is allowed again"
     # without a blinker the hand-off banner is pulled (2026-12-28); with a blinker the go-instruction still shows
     assert not self._run(hold_nag=0, stop_complete=True)[1].has(EventNameSP.fca11StopComplete)
-    with mock.patch("openpilot.sunnypilot.selfdrive.car.car_specific.blinker_hold_banner_enabled", return_value=True):
-      assert self._run(hold_nag=0, stop_complete=True, blinker=True)[1].has(EventNameSP.fca11StopComplete)
+    assert self._run(hold_nag=0, stop_complete=True, blinker=True)[1].has(EventNameSP.fca11StopComplete)
 
   def test_nothing_when_the_feature_is_off(self):
     for nag in (0, 1, 2, 3, 4):

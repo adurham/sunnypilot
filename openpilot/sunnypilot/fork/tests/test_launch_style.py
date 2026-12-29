@@ -1,6 +1,7 @@
 """lane launch-style (2026-12-21): the planner launch floor (openpilot/sunnypilot/fork/launch_style.py), unit level.
 
-Pins, against plain inputs (no SubMaster): the file switch (absent / error = OFF, read once); ARM only on the standstill
+Pins, against plain inputs (no SubMaster): LongitudinalPersonality is the only setting (row 225: standard has the owner's curve,
+relaxed / aggressive upstream's launch; the switch file /data/launch_style_on is retired); ARM only on the standstill
 debounce's release with every gate (each gate alone blocks it); the floor = the table on the release clock, capped at 2.0
 and by the lifted turn ellipse, rise <= 5 m/s^3; EVERY abort drops the floor to 0 on the same frame and reads PRE-floor
 values (the raw model ask, not the post-floor e2e); the scheduled ends (4 s, 8 m/s) fade at <= 1 m/s^3 and end once the
@@ -8,9 +9,13 @@ floor is inert; one arm per release; any exception = OFF for the drive; the cont
 test_launch_style_planner.py.
 """
 import math
+import os
 import random
 
 import pytest
+
+from openpilot.cereal import log
+from openpilot.selfdrive.controls.lib.accel_boost import get_accel_boost
 
 from openpilot.sunnypilot.fork import launch_style as ls
 from openpilot.sunnypilot.fork import standstill_launch
@@ -46,7 +51,6 @@ def run(s, n, e2e=0.4, **kw):
 
 # --- constants and origin --------------------------------------------------------------------------------------------------
 def test_constants_are_pinned():
-  assert ls.LAUNCH_STYLE_ON_FILE == "/data/launch_style_on"
   assert ls.STYLE_A_MAX == 2.0 and ls.STYLE_T_END == 4.0 and ls.STYLE_V_END == 8.0
   assert ls.STYLE_RISE_JERK == 5.0 and ls.STYLE_FADE_JERK == 1.0
   assert ls.ABORT_RAW_MIN == 0.2 and ls.ABORT_RAW_FRAC == 0.5
@@ -65,30 +69,55 @@ def test_table_is_his_curve_on_the_release_clock():
   assert ls.STYLE_A[0] == 0.0   # the floor starts inert: the release frame's own (>= 0.2) ask leads
 
 
-# --- the switch ---------------------------------------------------------------------------------------------------------------
-def test_absent_file_is_off(tmp_path):
-  assert ls.LaunchStyle(on_file=str(tmp_path / "launch_style_on")).enabled is False
+# --- the setting: LongitudinalPersonality, nothing else --------------------------------------------------------------------------
+P = log.LongitudinalPersonality
 
 
-def test_present_file_is_on(tmp_path):
-  p = tmp_path / "launch_style_on"
-  p.write_text("")
-  assert ls.LaunchStyle(on_file=str(p)).enabled is True
+def test_the_curve_by_upstreams_personality():
+  """the same three values, in the same order of meaning, as upstream's own per-personality functions take"""
+  assert ls.get_launch_curve(P.standard) == (ls.STYLE_TAU, ls.STYLE_A) == ls.get_launch_curve()
+  assert ls.get_launch_curve(P.relaxed) is None and ls.get_launch_curve(P.aggressive) is None
+  assert sorted(P.schema.enumerants.values()) == [0, 1, 2] and ls.PERSONALITY_STANDARD == P.standard
+  for p in P.schema.enumerants.values():
+    get_accel_boost(p)                 # raises on a value upstream does not know
 
 
-def test_file_read_once_at_construction(tmp_path):
-  p = tmp_path / "launch_style_on"
-  s = ls.LaunchStyle(on_file=str(p))
-  p.write_text("")
-  assert s.enabled is False            # created later: not re-read
-  s2 = ls.LaunchStyle(on_file=str(p))
-  p.unlink()
-  assert s2.enabled is True            # removed later: not re-read (one sample per drive)
+@pytest.mark.parametrize("p,arms", [(P.aggressive, 0), (P.standard, 1), (P.relaxed, 0)])
+def test_the_personality_decides(p, arms):
+  s = ls.LaunchStyle()                 # as the planner builds it
+  assert s.enabled is True
+  s.step_floor(0.4, good(personality=p))
+  s.step_post(True, False, False, False)
+  assert s.arms == arms and s.latched is bool(arms)
 
 
-@pytest.mark.parametrize("path", [None, "", "\x00bad"])
-def test_bad_path_is_off(path):
-  assert ls.launch_style_file_on(path) is False
+def test_a_change_of_personality_ends_the_launch_on_that_frame():
+  for p in (P.aggressive, P.relaxed):
+    s = armed()
+    run(s, 30, e2e=0.5)
+    assert s.floor > 1.9
+    assert s.step_floor(0.5, good(v_ego=4.0, standstill=False, personality=p)) == 0.5 and s.state == ls.IDLE
+
+
+def test_the_retired_switch_file_changes_nothing(monkeypatch):
+  asked, exists = [], os.path.exists
+  for there in (False, True):
+    monkeypatch.setattr(os.path, "exists", lambda f, there=there: (asked.append(str(f)), there if str(f) == "/data/launch_style_on" else exists(f))[1])
+    s = ls.LaunchStyle()
+    s.step_floor(0.4, good())
+    s.step_post(True, False, False, False)
+    assert s.enabled is True and s.arms == 1
+  monkeypatch.undo()
+  assert "/data/launch_style_on" not in asked
+
+
+@pytest.mark.parametrize("p", [None, 3, -1])
+def test_an_unknown_personality_has_no_curve(p):
+  assert ls.get_launch_curve(p) is None
+  s = ls.LaunchStyle()
+  s.step_floor(0.4, good(personality=p))
+  s.step_post(True, False, False, False)
+  assert s.state == ls.IDLE
 
 
 # --- arming ---------------------------------------------------------------------------------------------------------------------
@@ -136,8 +165,8 @@ def test_a_published_stop_on_the_release_frame_blocks_the_arm():
   assert s.state == ls.IDLE
 
 
-def test_disabled_never_arms():
-  s = ls.LaunchStyle(enabled=False)
+def test_built_off_stays_off():
+  s = ls.LaunchStyle(enabled=False)    # a replay's control arm; the planner reads `enabled` and never steps it
   assert s.enabled is False and s.state == ls.IDLE
 
 

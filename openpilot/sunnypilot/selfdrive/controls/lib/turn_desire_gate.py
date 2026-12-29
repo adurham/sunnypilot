@@ -1,6 +1,7 @@
 """
-Turn assist, done right (lane TA, 2026-12-05; replaces the lane V2 suppress-only gate). Pure Python, stdlib only, so the
-offline model replay runs this exact file.
+Lane Turn Desire's lower speed bound (lane TA, 2026-12-05; FORK.md rows 168, 225). The setting is sunnypilot's: LaneTurnDesire turns it
+on, LaneTurnValue is the speed it stops at, and LaneTurnController (lane_turn_desire.py) runs the rule below on the turn its own rule
+asks for. There is no other switch. Pure Python, stdlib only, so the offline model replay runs this exact file.
 
 Why. The small model takes the turn desire as a one-frame rising-edge pulse (modeld: desire - prev_desire > .99), keeps it in
 its newest policy window for exactly 100 model frames (5.00 s) and in its desire queue for 132 frames (6.6 s); when it leaves
@@ -31,8 +32,6 @@ What, per B5 turn episode (a run of one non-none Lane Turn Desire direction; B5 
     not age it, driving on does.
   So per blinker episode the model gets at most B5's onset pulses (each on B5's frame or deferred) plus ONE re-armed pulse,
   never at standstill, never while the model plans a stop, never two in its desire queue unless B5 itself sends them.
-  * kill switch: the file /data/turn_gate_off, stat()ed once at each episode start (cached for the episode). Present => B5
-    behaviour for that episode; absent or any error => gate ON.
 Only the model's desire input changes (and the published laneTurnDirection, which reports the turn direction the model has).
 
 TurnAssistWarning (selfdrived side): age since the turn desire reached the model (the published laneTurnDirection onset);
@@ -43,8 +42,6 @@ when modeld drops runs, the desire queue advances per run, so the pulse stays in
 wall-clock and a wall-clock age fires early (the safe side); a count of received messages would lag whenever selfdrived
 stalls and fire late.
 """
-import os
-
 V_EGO_MIN = 1.0       # m/s
 PLAN_V_MIN = 1.0      # m/s: the latest plan's forward speed at T_IDXS[PLAN_IDX] and its minimum over the whole horizon
 PLAN_IDX = 20         # T_IDXS[20] = 10 * (20 / 32) ** 2 = 3.906 s
@@ -52,14 +49,13 @@ OPEN_CONFIRM_FRAMES = 10     # 0.5 s of model frames (20 Hz): the open condition
 ISOLATION_FRAMES = 132       # the model's desire queue length: a deferred pulse never shares the queue with an older one
 DEFER_TIMEOUT_FRAMES = 500   # 25 s of MOVING time (standstill frames do not count) after the deferral began
 REARM_WINDOW_FRAMES = 600    # 30 s: a re-arm needs the stop to begin less than 30 s after the pulse (sign-off 10 SF2)
-KILL_FILE = "/data/turn_gate_off"
 
 WARN_AGE_FRAMES = 80    # 4.0 s after the turn desire reached the model (it leaves the model's window at 100)
 WARN_END_FRAMES = 160   # the warning shows until 8.0 s (or the episode / blinker ends)
 WARN_ANGLE_DEG = 20.0   # "still turning": steering wheel angle toward the turn side (left positive)
 MODEL_DT_NS = 50_000_000
 
-IDLE, PASSED, DEFERRED, DROPPED, BYPASS = range(5)
+IDLE, PASSED, DEFERRED, DROPPED = range(4)
 
 
 def plan_speeds(model_output, velocity_start: int):
@@ -82,19 +78,9 @@ def gate_open(standstill: bool, v_ego: float, plan_v) -> bool:
   return v_near >= PLAN_V_MIN and v_min >= PLAN_V_MIN
 
 
-def turn_gate_killed(path: str = KILL_FILE) -> bool:
-  """True only if the kill file can be stat()ed; a missing file or any error keeps the gate ON."""
-  try:
-    os.stat(path)
-    return True
-  except Exception:
-    return False
-
-
 class TurnDesireGate:
-  def __init__(self, none_direction=0, killed_fn=turn_gate_killed):
+  def __init__(self, none_direction=0):
     self.none_direction = none_direction
-    self.killed_fn = killed_fn
     self.prev_direction = none_direction
     self.prev_out = none_direction
     self.state = IDLE
@@ -105,12 +91,12 @@ class TurnDesireGate:
     self.passed_frames = 0       # frames since this episode's desire reached the model (saturates at the re-arm window)
 
   def reset(self):
-    """The feature is off: forget everything (the next enabled frame starts with no open history, i.e. closed)."""
-    self.__init__(self.none_direction, self.killed_fn)
+    """LaneTurnDesire is off: forget everything (the next enabled frame starts with no open history, i.e. closed)."""
+    self.__init__(self.none_direction)
 
   def update(self, turn_direction, standstill: bool, v_ego: float, plan_v, blinker: bool = True):
-    """Call once per model frame with the ungated Lane Turn Desire direction (get_turn_direction()) and whether a turn
-    blinker is on. Returns the direction the model may have this frame (turn_direction or none)."""
+    """Call once per model frame with the direction upstream's rule asks for (blinker, LaneTurnValue, blindspot) and whether a
+    turn blinker is on. Returns the direction the model may have this frame (turn_direction or none)."""
     self.open_frames = self.open_frames + 1 if gate_open(standstill, v_ego, plan_v) else 0
     stable_open = self.open_frames >= OPEN_CONFIRM_FRAMES
     if not blinker:
@@ -119,9 +105,7 @@ class TurnDesireGate:
       self.state = IDLE
     elif turn_direction != self.prev_direction:  # a B5 episode starts: B5 sends its pulse on this frame
       self.deferred_frames = 0
-      if self.killed_fn():
-        self.state = BYPASS
-      elif stable_open:
+      if stable_open:
         self.state, self.passed_frames = PASSED, 0
       else:
         self.state = DEFERRED
@@ -140,7 +124,7 @@ class TurnDesireGate:
       elif stable_open and self.since_pulse >= ISOLATION_FRAMES:
         self.state, self.passed_frames = PASSED, 0  # the one deferred pulse
     self.prev_direction = turn_direction
-    out = turn_direction if self.state in (PASSED, BYPASS) else self.none_direction
+    out = turn_direction if self.state == PASSED else self.none_direction
     if out != self.none_direction and out != self.prev_out:
       self.since_pulse = 0
     elif self.since_pulse < ISOLATION_FRAMES:

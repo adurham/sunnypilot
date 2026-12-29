@@ -125,7 +125,7 @@ class ControlsExt(ModelStateBase):
     CC_SP.driveMode = int(sm['carStateSP'].driveMode) if sm.seen.get('carStateSP') else 0
     # fork (lane launch-style 2026-12-21): relay the planner's launch latch (SENDER plannerd, longitudinalPlanSP.launchStyle)
     # to the car layer's launch pedal ceiling (RECEIVER opendbc hyundai/launch_style.py). False unless the plan message is
-    # alive and valid - a stale or dead planner never holds the ceiling up. Always False with the switch OFF.
+    # alive and valid - a stale or dead planner never holds the ceiling up.
     CC_SP.launchStyle = relay_launch_style(sm)
 
     return CC_SP

@@ -4,41 +4,48 @@ Lane G1 (2026-12-04, route 000001c9 mark #3): no automatic launch from a held st
 c9 seg 9: held stop from 9:35.08 (FCA11 level 40, no lead). 9:36.91 LEFT blinker on -> turn desire -> the e2e model planned
 "go"; its go run was sustained, so the shipped 10-frame debounce released the stop at 9:38.22 and the car launched until the
 owner braked at 9:39.56. The fix (fork/standstill_launch.py StandstillBlinkerHold) is the shipped class, unchanged, followed
-by an output filter that keeps such a stop held until gas / resume / blinker off. Off switch: /data/blinker_hold_off (no
-Params key). The "Turning Left" alert had also displaced the "stop complete - hold brake pedal" banner (equal LOW priority,
-later start wins): the turn alerts are LOWER now and the hold banner says "Blinker on: press gas to go".
+by an output filter that keeps such a stop held until gas / resume / blinker off. The "Turning Left" alert had also displaced the
+"stop complete - hold brake pedal" banner (equal LOW priority, later start wins): the turn alerts are LOWER now and the hold
+banner says "Blinker on: press gas to go".
 
 Follow-up 2 (sign-off 8): SF2 - the go-ahead survives the planner reset that its own gas press causes and lasts until the car
 has left / the blinker goes off / the driver brakes (a light tap that did not move the car was undone by the next stop frame,
-probe P1b); N1 - removing the kill file re-enables the guard at the next stop (the cached "off" lasted up to 19 stops, probe
-P2). The SF2 / N1 regression tests below fail on 5d8b8c3 by assertion and pass here.
+probe P1b). The SF2 regression tests below fail on 5d8b8c3 by assertion and pass here.
+
+2026-12-29 (row 225): the class is what LongitudinalPlannerSP builds as upstream's StopHold; the off switch /data/blinker_hold_off is
+retired, so the tests that switched the guard off with it now pin that the file changes nothing.
 
 FAIL-BEFORE: on B4 (50e1626246) this file does not import (no StandstillBlinkerHold); with the import removed, the planner
 test publishes the go on the 10th frame and the alert test shows "Turning Left".
 """
 import os
 import random
-import tempfile
 import unittest
 from unittest import mock
 
 from openpilot.sunnypilot.fork.standstill_launch import (StandstillLaunchDebounce, StandstillBlinkerHold, LAUNCH_CONFIRM_FRAMES,
-                                                          ROLLIN_V_MPS, blinker_hold_killed)
+                                                          ROLLIN_V_MPS)
 
 CONSENT_LEAVE_FRAMES = 10  # = standstill_launch.CONSENT_LEAVE_FRAMES (a literal, so this file still runs against 5d8b8c3)
 
 
-def mk(on=True):
-  return StandstillBlinkerHold(kill_file=None, blinker_hold=on, blinker_kill_file=None)
+def mk():
+  return StandstillBlinkerHold()
+
+
+def step(d, stop, a, standstill, active=True, v=None, travel=None, **driver):
+  """One plan frame: the stop to publish and the ask that goes with it. ``driver`` (blinker / driver_go / gas / brake) is the guard's
+  only: the class under it takes no driver input."""
+  return d.update(stop, standstill, active, v, travel, **(driver if isinstance(d, StandstillBlinkerHold) else {})), d.ask(a)
 
 
 def held(d, frames=20):
   for _ in range(frames):
-    assert d.update(True, -0.4, True, True, 0.0, 0.0) == (True, -0.4)
+    assert step(d, True, -0.4, True, True, 0.0, 0.0) == (True, -0.4)
 
 
 def go(d, n, a=0.3, blinker=True, driver_go=False, standstill=True, v=0.0, travel=30.0):
-  return [d.update(False, a, standstill, True, v, travel, blinker=blinker, driver_go=driver_go) for _ in range(n)]
+  return [step(d, False, a, standstill, True, v, travel, blinker=blinker, driver_go=driver_go) for _ in range(n)]
 
 
 def random_frames(rng, n):
@@ -72,7 +79,7 @@ class TestBlinkerHoldClass(unittest.TestCase):
     d = mk()
     held(d)
     go(d, 25)
-    self.assertEqual(d.update(False, 0.3, True, True, 0.0, 30.0, blinker=False), (False, 0.3))
+    self.assertEqual(step(d, False, 0.3, True, True, 0.0, 30.0, blinker=False), (False, 0.3))
 
   def test_blinker_off_before_the_go_is_sustained_keeps_the_ten_frame_rule(self):
     d = mk()
@@ -85,14 +92,14 @@ class TestBlinkerHoldClass(unittest.TestCase):
     d = mk()
     held(d)
     go(d, 15)
-    self.assertEqual(d.update(False, 0.3, True, True, 0.0, 30.0, blinker=True, driver_go=True), (False, 0.3))
+    self.assertEqual(step(d, False, 0.3, True, True, 0.0, 30.0, blinker=True, driver_go=True), (False, 0.3))
 
   def test_gas_press_reset_path_passes_through(self):
     # on the car a gas press also turns long control off -> planner reset -> active False: pass-through
     d = mk()
     held(d)
     go(d, 15)
-    self.assertEqual(d.update(False, 0.3, True, False, 0.0, 30.0, blinker=True), (False, 0.3))
+    self.assertEqual(step(d, False, 0.3, True, False, 0.0, 30.0, blinker=True), (False, 0.3))
     self.assertFalse(d.held)
     self.assertFalse(d.stop_held)
 
@@ -100,7 +107,7 @@ class TestBlinkerHoldClass(unittest.TestCase):
     d = mk()
     held(d)
     go(d, 3)
-    d.update(True, -0.1, True, True, 0.0, 0.0, blinker=True, driver_go=True)   # RES pressed while the plan says stop
+    step(d, True, -0.1, True, True, 0.0, 0.0, blinker=True, driver_go=True)   # RES pressed while the plan says stop
     outs = go(d, 12)                                                            # consent: the plain ten-frame rule
     self.assertEqual([s for s, _ in outs], [True] * (LAUNCH_CONFIRM_FRAMES - 1) + [False] * 3)
 
@@ -118,11 +125,20 @@ class TestBlinkerHoldClass(unittest.TestCase):
     held(d)
     self.assertTrue(all(s and a <= 0. for s, a in go(d, 60, a=0.8, travel=40.0)))
 
-  def test_kill_switch_on_is_the_shipped_class(self):
-    d = mk(on=False)
+  def test_without_the_guard_the_same_go_is_released(self):
+    d = StandstillLaunchDebounce()                                              # the control: the class under the guard
     held(d)
     outs = go(d, 12)
     self.assertEqual([s for s, _ in outs], [True] * (LAUNCH_CONFIRM_FRAMES - 1) + [False] * 3)
+
+  def test_upstreams_own_call_never_guards(self):
+    # upstream's setter hands over the stop alone: no standstill, no blinker, so upstream's 0.1 s rule and nothing of the guard's
+    d = mk()
+    held(d)
+    go(d, 12)
+    self.assertTrue(d.blinker_holding)
+    self.assertEqual([(d.update(False), d.ask(0.3)) for _ in range(3)], [(True, 0.3), (False, 0.3), (False, 0.3)])
+    self.assertFalse(d.blinker_holding)
 
   def test_creep_under_the_hold_stays_held_and_a_moving_car_is_released(self):
     d = mk()
@@ -136,19 +152,19 @@ class TestBlinkerHoldClass(unittest.TestCase):
     held(d)
     go(d, 12)
     go(d, 2, standstill=False, v=0.08)
-    self.assertEqual(d.update(True, -0.2, False, True, 0.08, 0.0, blinker=True), (True, -0.2))
+    self.assertEqual(step(d, True, -0.2, False, True, 0.08, 0.0, blinker=True), (True, -0.2))
     self.assertTrue(all(s for s, _ in go(d, 10, standstill=False, v=0.08)))
 
   def test_blinker_off_after_a_creep_falls_back_to_the_shipped_roll_in_debounce(self):
     # the 79-frame case of the first build: creep under the hold, blinker off, a stop frame, a go -> wherever the shipped
     # class holds (its roll-in rule) the guard publishes exactly that, never an earlier go
-    d, ref = mk(), StandstillLaunchDebounce(kill_file=None)
+    d, ref = mk(), StandstillLaunchDebounce()
     seq = ([(True, -0.4, True, 0.0, True)] * 20 + [(False, 0.3, True, 0.0, True)] * 12 +
            [(False, 0.3, False, 0.15, True)] * 2 + [(True, -0.5, False, 0.08, False)] + [(False, 0.3, False, 0.08, False)] * 20)
     n_ref_hold = 0
     for ss, a, st, v, blk in seq:
-      ob = ref.update(ss, a, st, True, v, 0.0)
-      og = d.update(ss, a, st, True, v, 0.0, blinker=blk)
+      ob = step(ref, ss, a, st, True, v, 0.0)
+      og = step(d, ss, a, st, True, v, 0.0, blinker=blk)
       if ob[0]:
         n_ref_hold += 1
         self.assertEqual(og, ob)
@@ -158,19 +174,19 @@ class TestBlinkerHoldClass(unittest.TestCase):
     # before carState.standstill the roll-in rule decides, with or without a blinker
     seq = [(True, -0.5, False, 0.2)] * 5 + [(False, 0.3, False, 0.15)] * 20
     a, b = mk(), mk()
-    oa = [a.update(s, x, st, True, v, 30.0, blinker=True) for s, x, st, v in seq]
-    ob = [b.update(s, x, st, True, v, 30.0, blinker=False) for s, x, st, v in seq]
+    oa = [step(a, s, x, st, True, v, 30.0, blinker=True) for s, x, st, v in seq]
+    ob = [step(b, s, x, st, True, v, 30.0, blinker=False) for s, x, st, v in seq]
     self.assertEqual(oa, ob)
 
   def test_without_a_blinker_it_is_the_shipped_class_fuzz(self):
     rng = random.Random(1204)
     fields = ("held", "go_frames", "holding", "held_rollin", "run_rollin", "intent_frames")
     for _ in range(200):
-      ref, g = StandstillLaunchDebounce(kill_file=None), mk(True)
+      ref, g = StandstillLaunchDebounce(), mk()
       for ss, a, st, act, v, tr in random_frames(rng, 300):
-        g.in_gas, g.in_brake = rng.random() < 0.05, rng.random() < 0.03
-        self.assertEqual(g.update(ss, a, st, act, v, tr, blinker=False, driver_go=rng.random() < 0.05),
-                         ref.update(ss, a, st, act, v, tr))
+        gas, brake = rng.random() < 0.05, rng.random() < 0.03
+        self.assertEqual(step(g, ss, a, st, act, v, tr, blinker=False, driver_go=rng.random() < 0.05, gas=gas, brake=brake),
+                         step(ref, ss, a, st, act, v, tr))
         self.assertEqual([getattr(g, f) for f in fields], [getattr(ref, f) for f in fields])
 
   def test_strict_superset_of_the_shipped_hold_fuzz(self):
@@ -179,12 +195,12 @@ class TestBlinkerHoldClass(unittest.TestCase):
     rng = random.Random(4)
     extra = 0
     for _ in range(200):
-      ref, g = StandstillLaunchDebounce(kill_file=None), mk(True)
+      ref, g = StandstillLaunchDebounce(), mk()
       for ss, a, st, act, v, tr in random_frames(rng, 300):
         gas = rng.random() < 0.04
-        g.in_gas, g.in_brake = gas, rng.random() < 0.02
-        ob = ref.update(ss, a, st, act, v, tr)
-        og = g.update(ss, a, st, act, v, tr, blinker=rng.random() < 0.8, driver_go=gas or rng.random() < 0.01)
+        brake = rng.random() < 0.02
+        ob = step(ref, ss, a, st, act, v, tr)
+        og = step(g, ss, a, st, act, v, tr, blinker=rng.random() < 0.8, driver_go=gas or rng.random() < 0.01, gas=gas, brake=brake)
         if ob[0]:
           self.assertEqual(og, ob)
         elif og != ob:
@@ -192,43 +208,60 @@ class TestBlinkerHoldClass(unittest.TestCase):
           extra += 1
     self.assertGreater(extra, 0)
 
-  def test_kill_file_only_a_positive_stat_turns_it_off(self):
-    self.assertFalse(blinker_hold_killed(None))
-    with tempfile.TemporaryDirectory() as td:
-      kf = os.path.join(td, "blinker_hold_off")
-      self.assertFalse(blinker_hold_killed(kf))
-      open(kf, "w").close()
-      self.assertTrue(blinker_hold_killed(kf))
-      with mock.patch("os.stat", side_effect=PermissionError):
-        self.assertFalse(blinker_hold_killed(kf))   # a stat failure keeps the hold ON
-
-  def test_kill_file_turns_it_off_and_is_read_at_most_once_a_second(self):
-    with tempfile.TemporaryDirectory() as td:
-      kf = os.path.join(td, "blinker_hold_off")
-      d = StandstillBlinkerHold(kill_file=None, blinker_kill_file=kf)
+  def test_the_retired_kill_file_does_not_turn_the_guard_off(self):
+    with KillFile() as kf:
+      d = mk()
       held(d)
-      with mock.patch("os.stat", wraps=os.stat) as st:
-        outs = go(d, 40)
-      self.assertTrue(all(s for s, _ in outs))
-      self.assertLessEqual(st.call_count, 2)        # 31 acting frames: stat on the first and once 20 frames later
-      open(kf, "w").close()
-      d2 = StandstillBlinkerHold(kill_file=None, blinker_kill_file=kf)
-      held(d2)
-      self.assertEqual([s for s, _ in go(d2, 12)], [True] * (LAUNCH_CONFIRM_FRAMES - 1) + [False] * 3)
+      self.assertTrue(all(s for s, _ in go(d, 40)))
+    self.assertEqual(kf.asked, [])
+
+  def test_the_guard_reads_no_file_at_all(self):
+    with mock.patch("os.stat", side_effect=AssertionError), mock.patch("os.path.exists", side_effect=AssertionError):
+      d = mk()
+      held(d)
+      outs = go(d, 40)
+      outs += go(d, 1, blinker=False)
+    self.assertEqual([s for s, _ in outs], [True] * 40 + [False])
+
+
+class KillFile:
+  """/data/blinker_hold_off as if it were there, for os.stat and os.path.exists; ``asked`` collects every question about it."""
+
+  def __enter__(self):
+    self.asked = []
+    stat, exists = os.stat, os.path.exists
+
+    def fake_stat(p, *a, **k):
+      if str(p) == "/data/blinker_hold_off":
+        self.asked.append("stat")
+        return stat("/")
+      return stat(p, *a, **k)
+
+    def fake_exists(p):
+      if str(p) == "/data/blinker_hold_off":
+        self.asked.append("exists")
+        return True
+      return exists(p)
+    self._p = [mock.patch("os.stat", fake_stat), mock.patch("os.path.exists", fake_exists)]
+    for p in self._p:
+      p.start()
+    return self
+
+  def __exit__(self, *_):
+    for p in self._p:
+      p.stop()
 
 
 class Pair:
-  """The shipped class and the guard on the same frames. ``gas`` / ``brake`` are written the way the planner writes them
-  (attributes), so these tests also run against a guard that predates them (5d8b8c3) and fail there by assertion."""
+  """The shipped class and the guard on the same frames."""
 
   def __init__(self):
-    self.ref = StandstillLaunchDebounce(kill_file=None)
+    self.ref = StandstillLaunchDebounce()
     self.g = mk()
 
   def step(self, ss, a, st=True, act=True, v=0.0, tr=30.0, blinker=True, driver_go=False, gas=False, brake=False):
-    self.g.in_gas, self.g.in_brake = gas, brake
-    ob = self.ref.update(ss, a, st, act, v, tr)
-    og = self.g.update(ss, a, st, act, v, tr, blinker=blinker, driver_go=driver_go)
+    ob = step(self.ref, ss, a, st, act, v, tr)
+    og = step(self.g, ss, a, st, act, v, tr, blinker=blinker, driver_go=driver_go, gas=gas, brake=brake)
     return og, ob
 
   def hold(self, n=20):
@@ -316,34 +349,24 @@ class TestGoAheadSurvivesTheGasReset(unittest.TestCase):
     self.assertEqual(getattr(sl, "CONSENT_LEAVE_FRAMES", None), CONSENT_LEAVE_FRAMES)
 
 
-class TestKillFileCache(unittest.TestCase):
-  def test_removing_the_kill_file_re_enables_the_guard_at_the_next_stop(self):
-    """FAIL on 5d8b8c3 (sign-off 8 N1 / probe P2): the cached "off" lasted up to 19 more blinker stops."""
-    with tempfile.TemporaryDirectory() as td:
-      kf = os.path.join(td, "blinker_hold_off")
-      open(kf, "w").close()
-      d = StandstillBlinkerHold(kill_file=None, blinker_kill_file=kf)
+class TestEveryStopIsGuarded(unittest.TestCase):
+  def _stops(self, d, n=3):
+    for _ in range(n):                                      # every blinker stop is guarded, from the first
       held(d)
-      self.assertFalse(all(s for s, _ in go(d, 12)))        # killed: the shipped class releases on the 10th frame
-      go(d, 10, standstill=False, v=3.0)                    # drives away (long stays active: no planner reset)
-      os.remove(kf)                                         # re-enabled
-      for _ in range(3):                                    # every following blinker stop is guarded, from the first
-        held(d)
-        self.assertTrue(all(s for s, _ in go(d, 12)))
-        go(d, 1, blinker=False)
-        go(d, CONSENT_LEAVE_FRAMES, standstill=False, v=3.0)
+      self.assertTrue(all(s for s, _ in go(d, 12)))
+      self.assertFalse(go(d, 1, blinker=False)[0][0])       # blinker off: the shipped go is published, the stop ends
+      go(d, CONSENT_LEAVE_FRAMES, standstill=False, v=3.0)  # drives away (long stays active: no planner reset)
 
-  def test_creating_the_kill_file_is_seen_at_the_next_stop(self):
-    with tempfile.TemporaryDirectory() as td:
-      kf = os.path.join(td, "blinker_hold_off")
-      d = StandstillBlinkerHold(kill_file=None, blinker_kill_file=kf)
-      held(d)
-      self.assertTrue(all(s for s, _ in go(d, 12)))         # guarded
-      go(d, 1, blinker=False)                               # blinker off: the shipped go is published, the stop ends
-      go(d, CONSENT_LEAVE_FRAMES, standstill=False, v=3.0)
-      open(kf, "w").close()
-      held(d)
-      self.assertFalse(all(s for s, _ in go(d, 12)))        # the next stop: off
+  def test_one_stop_after_another(self):
+    self._stops(mk())
+
+  def test_a_kill_file_made_or_removed_between_stops_changes_nothing(self):
+    d = mk()
+    self._stops(d, 1)
+    with KillFile() as kf:
+      self._stops(d)
+    self._stops(d)
+    self.assertEqual(kf.asked, [])
 
 
 class TestBlinkerHoldPlanner(unittest.TestCase):
@@ -352,7 +375,6 @@ class TestBlinkerHoldPlanner(unittest.TestCase):
   def _run(self, frames_go, blinker=True, gas_at=None, blinker_off_at=None):
     from openpilot.sunnypilot.fork.tests import test_standstill_leadloss as LL
     p = LL.make_planner()
-    p.standstill_launch._blinker_fixed = True if hasattr(p.standstill_launch, '_blinker_fixed') else None
     outs = []
     with LL.mpc_as_logged():
       LL.held_stop(p)
@@ -382,7 +404,6 @@ class TestBlinkerHoldPlanner(unittest.TestCase):
     """FAIL on 5d8b8c3: the real planner re-holds the stop after a light gas tap (reset) and one stop frame."""
     from openpilot.sunnypilot.fork.tests import test_standstill_leadloss as LL
     p = LL.make_planner()
-    p.standstill_launch._blinker_fixed = True if hasattr(p.standstill_launch, '_blinker_fixed') else None
 
     def frame(stop, gas=False, long_off=False):
       sm = LL.planner_sm(0., -0.1 if stop else 0.15, should_stop=stop, standstill=True, long_off=long_off)
@@ -401,26 +422,67 @@ class TestBlinkerHoldPlanner(unittest.TestCase):
     self.assertTrue(post[0])
     self.assertFalse(post[-1])                   # the shipped debounce releases it; it is not held again
 
+  def test_a_brake_press_takes_the_go_ahead_back(self):
+    """through the planner: RES gives the go-ahead at a held blinker stop; with the brake pressed after it the stop is held again"""
+    from openpilot.sunnypilot.fork.tests import test_standstill_leadloss as LL
+    from opendbc.car.structs import car
+
+    def run(brake):
+      p = LL.make_planner()
+
+      def frame(stop, res=False, brake=False):
+        sm = LL.planner_sm(0., -0.4 if stop else 0.15, should_stop=stop, standstill=True)
+        sm['carState'].leftBlinker = True
+        sm['carState'].brakePressed = brake
+        if res:
+          sm['carState'].buttonEvents = [car.CarState.ButtonEvent(pressed=True, type=car.CarState.ButtonEvent.Type.resumeCruise)]
+        p.update(sm)
+        return bool(p.output_should_stop)
+      with LL.mpc_as_logged():
+        LL.held_stop(p)
+        frame(True, res=True)
+        frame(True, brake=brake)
+        return [frame(False) for _ in range(30)]
+    self.assertFalse(run(brake=False)[-1])
+    self.assertTrue(all(run(brake=True)))
+
+  def test_a_planner_reset_ends_the_hold(self):
+    """through the planner: longitudinal off for one frame in the middle of a hold, and the go after it is published at once"""
+    from openpilot.sunnypilot.fork.tests import test_standstill_leadloss as LL
+
+    def run(off_at):
+      p, out = LL.make_planner(), []
+      with LL.mpc_as_logged():
+        LL.held_stop(p)
+        for i in range(LAUNCH_CONFIRM_FRAMES - 1):
+          p.update(LL.planner_sm(0., 0.15, should_stop=False, standstill=True, long_off=i == off_at))
+          out.append(bool(p.output_should_stop))
+          if i == off_at:
+            self.assertFalse(p.stop_hold.held or p.stop_hold.holding or p.stop_hold.go_frames)
+      return out
+    self.assertEqual(run(off_at=None), [True] * (LAUNCH_CONFIRM_FRAMES - 1))
+    self.assertEqual(run(off_at=3), [True] * 4 + [False] * (LAUNCH_CONFIRM_FRAMES - 5))   # the stop on frame 3 is the reset planner's own
+
 
 class TestHoldBannerWins(unittest.TestCase):
-  def _current(self, blinker_on_frame=100, frame=150, banner_on=True):
+  def _current(self, blinker_on_frame=100, frame=150, right=False):
     from opendbc.car.structs import car
     from openpilot.cereal import custom
     from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
     from openpilot.selfdrive.selfdrived.events import ET
     from openpilot.sunnypilot.selfdrive.selfdrived import events as ev
     am = AlertManager()
-    with mock.patch.object(ev, 'blinker_hold_banner_enabled', lambda: banner_on, create=True):
-      for f in range(frame + 1):
-        CS = car.CarState.new_message()
-        CS.standstill = True
-        CS.leftBlinker = f >= blinker_on_frame
-        e = ev.EventsSP()
-        e.add(custom.OnroadEventSP.EventName.fca11StopComplete)
-        if f >= blinker_on_frame:
-          e.add(custom.OnroadEventSP.EventName.laneTurnLeft)
-        am.add_many(f, e.create_alerts([ET.WARNING], [None, CS, None, False, 0, None]))
-        am.process_alerts(f, set())
+    for f in range(frame + 1):
+      CS = car.CarState.new_message()
+      CS.standstill = True
+      CS.leftBlinker = f >= blinker_on_frame and not right
+      CS.rightBlinker = f >= blinker_on_frame and right
+      e = ev.EventsSP()
+      e.add(custom.OnroadEventSP.EventName.fca11StopComplete)
+      if f >= blinker_on_frame:
+        e.add(custom.OnroadEventSP.EventName.laneTurnRight if right else custom.OnroadEventSP.EventName.laneTurnLeft)
+      am.add_many(f, e.create_alerts([ET.WARNING], [None, CS, None, False, 0, None]))
+      am.process_alerts(f, set())
     return am.current_alert.alert_text_1
 
   def test_turn_alert_does_not_displace_the_hold_banner(self):
@@ -428,10 +490,13 @@ class TestHoldBannerWins(unittest.TestCase):
 
   def test_hold_banner_says_how_to_go_with_the_blinker_on(self):
     self.assertEqual(self._current(), "Blinker on: press gas to go")
+    self.assertEqual(self._current(right=True), "Blinker on: press gas to go")
 
-  def test_hold_banner_text_is_unchanged_without_blinker_or_with_the_kill_switch(self):
+  def test_hold_banner_text_is_unchanged_without_blinker_and_the_retired_kill_file_does_not_change_it(self):
     self.assertEqual(self._current(blinker_on_frame=10 ** 6), "stop complete - hold brake pedal")
-    self.assertEqual(self._current(banner_on=False), "stop complete - hold brake pedal")
+    with KillFile() as kf:
+      self.assertEqual(self._current(), "Blinker on: press gas to go")
+    self.assertEqual(kf.asked, [])
 
 
 if __name__ == "__main__":
