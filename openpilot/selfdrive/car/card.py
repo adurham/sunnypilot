@@ -23,6 +23,7 @@ from openpilot.selfdrive.car.cruise import VCruiseHelper
 from openpilot.selfdrive.car.helpers import convert_to_capnp
 
 from openpilot.sunnypilot.fork.fca11_latch_hook import Fca11LatchHook
+from openpilot.sunnypilot.fork.hu_link import HuLinkCanHook, speed_code, status_byte
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 
@@ -190,6 +191,10 @@ class Car:
     self.fca11_latch_hook = Fca11LatchHook(self.params, enabled=not REPLAY)
     self.fca11_latch_hook.restore(self.CI)
 
+    # Elantra N HU CAN link: decode 0x544 Navi_HU into state; the 0x140 band sender is OFF unless param HuLinkCan
+    # (no send in REPLAY). Inert on other cars and when no 0x544/0x140 frames are on the bus.
+    self.hu_link_hook = HuLinkCanHook(self.params, None if REPLAY else self.can_callbacks[1])
+
   def state_update(self) -> tuple[car.CarState, custom.CarStateSP, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
 
@@ -216,6 +221,13 @@ class Car:
 
     if can_rcv_valid and REPLAY:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
+
+    # Elantra N HU link: 0x544 Navi_HU -> state; when HuLinkCan is ON send the 0x140 band message (vEgo km/h code +
+    # status byte). Off by default and rate-limited inside the hook; never raises into card.
+    now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
+    self.hu_link_hook.step(can_list, now_nanos / 1e9, value=speed_code(CS.vEgo),
+                           status=status_byte(enabled=bool(self.sm['carControl'].enabled),
+                                              long_active=bool(self.sm['carControl'].longActive)))
 
     self.v_cruise_helper.update_speed_limit_assist(self.is_metric, self.sm['longitudinalPlanSP'])
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)

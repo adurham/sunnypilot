@@ -64,7 +64,8 @@ FORK_KEY_PREFIXES = ("HyundaiFca11", "HyundaiGasInterceptor", "DriveModePersonal
                                              #          naming it puts it under the compiled-libparams guard
                      "HyundaiPedalDeliveryLaw",  # 17c delivery: inside Hyundai*, but named so a prefix edit cannot drop it
                      "HyundaiGasRiseLag",  # 0042-Z rise-lag: named for the same reason (a fork key that must stay registered)
-                     "HyundaiPedalHoldFit")  # 0047 hold-fit: same reason (inside the pedal family, but named so a prefix edit cannot drop it)
+                     "HyundaiPedalHoldFit",  # 0047 hold-fit: same reason (inside the pedal family, but named so a prefix edit cannot drop it)
+                     "HuLinkCan")            # Elantra N HU CAN link sender gate (fork/hu_link.py; a whole key, default OFF)
 
 # CarParamsSP fields that are read but intentionally never written by the fork's wiring. Keep minimal; reason each.
 WRITER_ALLOWLIST: dict[str, str] = {}
