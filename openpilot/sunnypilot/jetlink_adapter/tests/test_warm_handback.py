@@ -1,25 +1,19 @@
 """
-The warm hand-back, opted into by this fork's adapter (FORK.md row 156).
+Both models on every frame, opted into by this fork's adapter (FORK.md rows 156 and 228).
 
-A hand-back is the moment the phone's large model stops driving and the comma's small model takes over. jetlink used
-to reset the small model there ("cold"), and its first 4 frames then planned from an empty history; on the drive of
-2026-11-21 that jumped the steering command by 0.40 to 0.65 m/s^2 at three hand-backs with steering active. With the
-adapter's optional warm_handback() answering True, jetlink (joining.py, from 6a40fe4) runs the small model unpublished
-from the frame after the large model's first held frame, so a hand-back finds it "warm" and does not reset it.
-
-Pinned here, against the jetlink checked out in jetlink_repo:
+The adapter's optional warm_handback() answering True is what lets the drive move between the phone's model and the comma's
+while something is in control (jetlink's joining.BESIDE); test_seamless.py has how. Pinned here, against the jetlink checked
+out in jetlink_repo:
 - the member exists in the pinned jetlink's interface, as an optional ModelSide member, and jetlink's joining model
   asks it (a jetlink without it would ignore the adapter's answer);
 - the adapter answers True, and jetlink reads that answer as on;
-- with the link off (JetlinkLink 0 or unset, the default) the warm hand-back changes nothing: no joining model is ever
-  built, so nothing asks; test_default_off.py holds every hook to "as if jetlink were absent", and here the same is
-  checked with the opt-in in place, the adapter's own warm_handback() spied on.
+- with the link off (JetlinkLink 0 or unset, the default) it changes nothing: no joining model is ever built, so nothing
+  asks; test_default_off.py holds every hook to "as if jetlink were absent", and here the same is checked with the opt-in in
+  place, the adapter's own warm_handback() spied on.
 Pure Python: no native params library, no model.
 """
 import inspect
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from jetlink.openpilot import interface, joining
@@ -37,13 +31,10 @@ class TestThePinnedJetlinkHasIt(unittest.TestCase):
     # a method taking nothing but self, as the adapter's does
     self.assertEqual(list(interface.members(interface.ModelSide)['warm_handback'].parameters), [])
 
-  def test_the_joining_model_takes_it_and_caps_it(self):
+  def test_the_joining_model_takes_it(self):
     self.assertIn('warm_handback', inspect.signature(joining.JoiningModelState).parameters)
     self.assertIs(inspect.signature(joining.JoiningModelState).parameters['warm_handback'].default, False)
     self.assertTrue(callable(getattr(joining, 'warm_handback', None)))
-    # the cap the review asked for (F1): at most 60 warm frames in any 10 s, counted across warm-ups
-    self.assertEqual(joining.WARM_MAX, 60)
-    self.assertEqual(joining.HOLD_WINDOW, 10.0)
 
   def test_jetlinks_stock_adapter_leaves_it_off(self):
     # off unless a fork opts in: the stock adapter jetlink ships has no warm_handback
@@ -63,7 +54,7 @@ class TestTheAdapterOptsIn(unittest.TestCase):
     log = mock.MagicMock()
     self.assertIs(joining.warm_handback(Adapter(), log), True)
     log.warning.assert_called_once()
-    self.assertIn('kept warm for a hand-back', log.warning.call_args[0][0])
+    self.assertIn('both models run on every frame', log.warning.call_args[0][0])
     log.exception.assert_not_called()
     log.error.assert_not_called()
 

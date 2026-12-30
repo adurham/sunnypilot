@@ -101,7 +101,9 @@ class SwapEvents:
     running = bool(big) and self._state != 'none'
     if running != self.running:
       self._settle = self.switching_ticks + 1   # counted down below, this tick included
-      self._switching = self.switching_ticks + 1 if running else 0   # the no-entry, then the chime
+      # the no-entry, then the chime; neither for one that took over with something in control, which has proven itself
+      # beside the small model (joining.BESIDE): a MADS paused by the brake would come back a second late
+      self._switching = self.switching_ticks + 1 if running and not in_control else 0
       if not running and in_control:
         self._handback = self.handback_ticks
     self.running = running

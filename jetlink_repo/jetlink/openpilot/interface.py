@@ -161,12 +161,16 @@ class ModelSide(WorkerSide, Protocol):
     allocates and compiles nothing; warp.reset_queues makes one."""
 
   def warm_handback(self) -> bool:
-    """Optional (OPTIONAL): should the small model be kept warm for a
-    hand-back? True turns on joining.WARM_QUIET's warm-up: from the frame
-    after the large model's first held frame, the small model is reset and
-    runs every frame unpublished in the large model's wait, and a hand-back
-    after it does not reset it. Off without the member, or with anything but
-    True. Asked once on modeld's main thread; a raise is off, said."""
+    """Optional (OPTIONAL): run both models on every frame, so the drive can
+    move between them while something is in control (joining.BESIDE)? True
+    keeps the small model running, unpublished, while the large one drives, so
+    a hand-back finds it warm; lets a ready link's large model run beside the
+    small one whatever is in control, and take over once the two agree; and
+    fades what is left between them out of the action. For a modeld that reads
+    get_action_from_model off the model: under one that does not, the large
+    model takes over with nothing in control only. Off without the member, or
+    with anything but True. Asked once on modeld's main thread; a raise is off,
+    said."""
 
   def control_said(self) -> str:
     """Optional (OPTIONAL): what is in control, as a log line says it, e.g.
@@ -174,19 +178,6 @@ class ModelSide(WorkerSide, Protocol):
     line of a ready link that waits for nothing in control
     (joining.GATED_LOG_PERIOD), on the join thread at most once a minute;
     never raises. Without the member the line does not say what."""
-
-  def mid_drive_window(self) -> Callable[[], bool] | None:
-    """Optional (OPTIONAL): where a ready link's large model may be tried with
-    something in control, or None for nowhere (it waits for in_control() to
-    say False, as without the member). For a fork whose lateral-only mode
-    (MADS) stays in control for whole drives. Asked once on modeld's main
-    thread; the callable then runs on the frame thread, after in_control(),
-    while such a link waits or its large model is held (joining.REJOIN_FRAMES).
-    It never blocks, and answers True (the bool, nothing else counts) only
-    where nothing a model plans reaches an actuator: the driver himself holds
-    the car at a stop, openpilot is off, neither axis is active or commanded,
-    and what says so was read on this frame, alive and valid. False when it
-    cannot tell. joining.REJOIN_* adds the link's and the plans' conditions."""
 
   def model_warp(self, small: Any, cam_w: int, cam_h: int, model_w: int, model_h: int) -> FrameWarp | None:
     """Optional (OPTIONAL): the warp the link sends frames through, warmed,
@@ -265,7 +256,7 @@ class FrameWarp(Protocol):
 # the protocols, where a name would be a member itself; a type checker still
 # asks for these, as typing has no optional member
 OPTIONAL: dict[type, tuple[str, ...]] = {
-  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'control_said', 'mid_drive_window'),
+  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'control_said'),
   SmallModel: ('desire_key', 'numpy_inputs', 'lat_delay', 'PLANPLUS_CONTROL'),
   JoinedModel: ('get_action_from_model', 'constants', 'LAT_SMOOTH_SECONDS', 'LONG_SMOOTH_SECONDS', 'lat_delay'),
 }

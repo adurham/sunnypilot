@@ -146,7 +146,7 @@ class TestHowItIsDoing(Case):
     plain = rl.LIGHTGRAY
     for said, words, small, big, state, carries in (
       ({'started': True}, 'C1.1 drives until the big model is ready.', GREEN, GOLD, 'loading', 'qcom'),
-      ({'started': True, 'seen': True, 'running': 'ready'}, 'once openpilot and MADS are both off', GREEN, plain, None, 'qcom'),
+      ({'started': True, 'seen': True, 'running': 'ready'}, 'It takes over by itself once the two models agree.', GREEN, plain, None, 'qcom'),
       ({'started': True, 'seen': True, 'running': 'running', 'active': True}, 'If it fails, C1.1 takes over.', plain, GREEN, None, 'chestnut'),
       ({'started': True, 'seen': True, 'running': 'joining', 'shadow': True}, 'USB Ethernet adapter', GREEN, plain, None, 'qcom'),
       ({'present': False}, 'Nothing is connected to run the big model. C1.1 drives until it is.', GREEN, plain, None, 'qcom'),

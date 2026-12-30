@@ -74,10 +74,9 @@ class TestThePinnedJetlinkHasIt(unittest.TestCase):
     self.assertNotIn('JetlinkEthernetDrive', (OPENPILOT / 'common' / 'params_keys.h').read_text())
 
   def test_the_car_lineage_is_kept(self):
-    # what the car's jetlink runs and upstream's does not: hold-run-10, the warm-up and its cap
+    # what the car's jetlink runs and upstream's does not: hold-run-10, and both models on every frame
     from jetlink.openpilot import model_state
     self.assertEqual(model_state.HOLDS_IN_A_ROW, 10)
-    self.assertEqual((joining.WARM_MAX, joining.WARM_QUIET), (60, 20))
     self.assertTrue(callable(getattr(joining, 'warm_handback', None)))
 
   def test_the_shadow_is_bounded_and_latched(self):
