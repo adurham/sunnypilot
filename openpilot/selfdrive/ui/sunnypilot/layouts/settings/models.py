@@ -244,8 +244,10 @@ class ModelsLayout(Widget):
       'failed': tr("Big model unavailable, {} is driving until the next drive."),
       'loading': tr("{} drives until the big model is ready."),
       'absent': tr("Nothing is connected to run the big model. {} drives until it is."),
-      'ready': tr("The big model takes over during the drive, once openpilot and MADS are both off. {} drives until then."),
-      'waiting': tr("The big model is ready. It takes over once openpilot and MADS are both off. {} drives until then."),
+      'ready': tr("The big model takes over during the drive: at a stop while you hold the brake, or once openpilot and MADS are both off. " +
+                  "{} drives until then."),
+      'waiting': tr("The big model is ready. It takes over at a stop while you hold the brake, or once openpilot and MADS are both off. " +
+                    "{} drives until then."),
       'driving': tr("The big model is driving. If it fails, {} takes over."),
       'shadow': tr("Over a USB Ethernet adapter the big model runs but may not drive, so {} drives. Connect the phone straight to the comma."),
     }[state].format(small.internalName if small else default_model_name("qcom"))
