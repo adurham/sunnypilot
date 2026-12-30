@@ -56,23 +56,23 @@ Two rules the swap keeps:
 - tinygrad work happens on modeld's thread. The joining thread does link IO
   only; building the JetlinkModelState unpickles a TinyJit, and doing that
   next to the small model running frames on the same device is not safe.
-- never swap while the plan is steering. The two models disagree by ~195 m of
-  planned path, and the swap costs a frame or two. The adapter says before
-  every frame whether anything is in control (in_control), from openpilot's
-  own messages; standstill alone is not enough, longitudinal control may still
-  hold the brake.
+- never swap a model in cold while the plan is steering. One that has just been
+  reset plans whatever its empty history gives, and its first frame has no
+  answer to hold in its place. (The two models were once put at ~195 m of
+  planned path apart; whether both were warm is not on record.) The adapter
+  says before every frame whether anything is in control (in_control), from
+  openpilot's own messages; standstill alone is not enough, longitudinal
+  control may still hold the brake.
 
-One exception to the second, off unless the adapter has it
-(ModelSide.mid_drive_window). A lateral-only mode (MADS) that stays on after a
-cancel is in control for whole drives, so a large model that handed back would
-never drive again. With the window a ready link's large model may be tried at
-a stop the driver holds himself, where nothing either model plans reaches an
-actuator. It is not swapped in there but held: it runs beside the small model,
-unpublished, as in shadow, and takes over once REJOIN_AGREE of its answers
-running plan what the small model plans for the same frame, a car that stays
-where it is. Anything else, the stop ending first included, lets it go, and
-the small model, which ran every frame, drives on. Openpilot holding the car
-is never the window: its plan decides when the car moves.
+With `warm_handback` neither model is ever cold at a swap, so the drive moves
+between them while something is in control, both ways, and nothing is asked of
+the driver (BESIDE). Both run every frame from the moment a link is ready: one
+drives, the other answers the same frame and is not published. The large model
+takes over once it has kept up and the two agree on what to do; the small one
+takes over on the frame the large one falls behind or is lost, having run every
+frame before it. What is left between them is faded out of the steering modeld
+publishes. Idling the link and resetting the small model, above, are what a
+fork without `warm_handback` gets.
 """
 from __future__ import annotations
 
@@ -81,6 +81,7 @@ import os
 import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -88,7 +89,7 @@ from jetlink import protocol as P
 from jetlink.comma import gadget
 from jetlink.openpilot.latency import percentile
 from jetlink.openpilot.linkdiag import LinkDiag, is_timeout
-from jetlink.openpilot.model_state import (HOLD_FRAME, HOLD_WINDOW, PROVING_FRAMES, SETTLING_FRAMES, JetlinkModelState,
+from jetlink.openpilot.model_state import (HOLD_FRAME, PROVING_FRAMES, SETTLING_FRAMES, JetlinkModelState,
                                            telemetry_fields)
 from jetlink.transport.priority import background_thread
 
@@ -143,8 +144,8 @@ SMALL_WARMUP_FRAMES = 3
 # does not open it while MADS stays on, so the line does not tell the driver
 # to re-engage
 READY = 'switches when openpilot and MADS are both off'
-# and with a mid-drive window, which opens sooner
-READY_AT_A_STOP = 'switches at a stop while you hold the brake, or when openpilot and MADS are both off'
+# and with both models on every frame, which waits for no window
+READY_BESIDE = 'takes over by itself once it agrees with the small model'
 # and while the large model runs in shadow (the drive gate)
 SHADOW = 'running in shadow, not driving'
 # why a demote happened, as the log says it
@@ -161,9 +162,6 @@ COSTLY = 'jetlink cost the frame too much in shadow'
 SMALL_READS = ('desire_key', 'numpy_inputs')
 # why a built model was let go before it drove
 NOT_UP = 'could not bring up the large model'
-# and one held at a stop (the mid-drive window) that did not come to plan what
-# the small model does before the stop or its time was over
-NOT_AGREED = 'jetlink did not agree with the small model at the stop'
 # and as the leave says it to the server (protocol.Msg.LEAVE): a shadow too
 # costly for the comma is the comma falling behind the large model
 LEAVING = {LOST: P.LEAVE_LOST, BEHIND: P.LEAVE_BEHIND, COSTLY: P.LEAVE_BEHIND}
@@ -174,8 +172,7 @@ LAGS = (BEHIND, BAD_OUTPUT)
 RECONNECTING = {LOST: ('reconnecting', 'lost'), BEHIND: ('fell behind, reconnecting', 'behind'),
                 NOT_UP: ('load failed, reconnecting', 'load_failed'),
                 BAD_OUTPUT: ('bad output, reconnecting', 'bad_output'),
-                COSTLY: ('too slow in shadow, reconnecting', 'behind'),
-                NOT_AGREED: ('not taken at this stop, reconnecting', 'not_agreed')}
+                COSTLY: ('too slow in shadow, reconnecting', 'behind')}
 # how long a model name the comma's index did not have stays the sha's
 NAME_RETRY = 30.0
 # how often the large model in shadow says how it is doing, and the owner's
@@ -254,80 +251,55 @@ SHADOW_REST = 'the large model in shadow is resting; it tries again shortly'
 # line once it has waited this long. A drive with MADS on all the way is a
 # drive of this line, not of silence
 GATED_LOG_PERIOD = 60.0
-# The warm hand-back (JoiningModelState(warm_handback=True); off by default,
-# and off is main's frame path call for call). A hand-back resets the small
-# model, and its first frames from the reset plan whatever their empty history
-# gives: on the drive of 2026-11-21 its first 4 planned 14 to 20 m/s whatever
-# the car's speed, and three times, steering active, put a 0.4 to 0.65 m/s^2
-# jump into the steering command for about a quarter of a second. Every
-# hand-back that drive came after 3 to 5 held frames, so from the frame after
-# the large model's first held frame the small model is reset once and then
-# runs every frame unpublished, in the large model's wait (its frame is on the
-# link first and collected after, as prepare, send and end split it): at a
-# hand-back it is already past its reset, and is not reset again. It stops
-# warming after this many frames the large model answered in time, and is
-# reset afresh at the next held frame
-WARM_QUIET = 20
-# a warm frame the comma took this long over (the large model's out, the small
-# model and the large model's in, to its answer) ends the warm-up for the swap:
-# its time is the camera frame's, and a frame that long would be dropped. The
-# large model's own wait is held to HOLD_FRAME from its warp's start whatever
-# the small model costs; this catches a small model that ran past it
+# -- both models on every frame (JoiningModelState(warm_handback=True); off by
+# default, and off is main's frame path call for call) ---------------------------
+# Why the large model in _big runs in shadow when its link may drive: until it
+# takes over (_proven), not for good. A small model reset at a hand-back plans
+# 13 to 20 m/s whatever the car does for its first 4 frames, and at a stop its
+# 28th still planned 2.6 (the hand-back records of 1c5 to 1f9): 0.40 to 0.72
+# m/s^2 of step in the steering command within 0.35 s (2026-11-21, 1f9). Warming
+# it from the first late answer was too short: a silent phone is lost 4 frames
+# after that. So it runs every frame. The two
+# together are what a drive in shadow runs: 356 s of it (1dc, 1dd, 1e1) kept the
+# driver monitoring model at 19.97 Hz over its worst 10 s, with no frame dropped
+BESIDE = 'beside the small model until the two agree'
+# the small model's end into a frame the large one drives, past which that frame
+# is late whatever the phone does. Over it as a shadow is over its budget
+# (ShadowBudget) and the small model rests this long, then starts from a reset
 WARM_FRAME_BUDGET = 0.046
-# the most warm frames in any model_state.HOLD_WINDOW (10 s), counted across
-# warm-ups. The small model and the link's frame on one frame is the load that
-# took the driver monitoring model to ~16 Hz and selfdrived's commIssueAvgFreq
-# (d790583), and selfdrived judges that rate over 10 s. A host that holds one
-# frame in 10 to 40 never hands back, yet keeps one warm-up going or starts
-# another within WARM_QUIET most frames. Full, the warm-up ends as WARM_QUIET
-# ends it (the next hand-back resets, as without it) and none starts until the
-# window has room: at most 30 % of the frames in it
-WARM_MAX = 60
-# the small model's frames from its reset a hand-back logs the plan of: the
-# reset block (the model's image pair is a frame and the one 4 before it)
+WARM_REST = 10.0
+# The large model takes over on this many answers in time, running: its whole
+# history (5 s) is real frames by then. After each time it fell behind or was
+# lost while it drove, this many times more, to a minute: a phone that comes and
+# goes does not hand the drive back and forth
+PROOF_FRAMES, PROOF_GROWS, PROOF_MOST = 100, 5, 1200
+# and, with something in control, once the two have agreed this many frames
+# running. On what modeld would publish of either: the steering as lateral
+# acceleration (m/s^2, at no less than SPEED_FLOOR m/s), the acceleration, the
+# stop. 0.25 m/s^2 over the fade is what the small model's own steering moves by
+# from one frame to the next on one in ten (1f8, 1f3, 1ed)
+AGREE_FRAMES = 20
+AGREE_LATERAL, AGREE_ACCEL, SPEED_FLOOR = 0.25, 0.3, 5.0
+# And on the drive ahead, which tells a cold model from a warm one (it asks for
+# no acceleration at 15 m/s too) and one that stops for a light from one that
+# does not; the planner reads both off the plan. Speed (m/s) and side (m) over
+# the first 1.9 s (15 points), and the whole 10 s path (m), as much as each may
+# be apart with the car standing and what is added per m/s of its speed
+AGREE_POINTS = 15
+AGREE_SPEED, AGREE_ASIDE, AGREE_APART = (0.5, 0.03), 0.5, (10.0, 3.0)
+# From a handover on, what the last published steering was off the new model's
+# goes out of it evenly over this many frames (half a second), at most this much
+# of it (m/s^2; a small model just reset was 1.3 off, 1f9). The acceleration needs none: both models' action functions
+# smooth it from the last published one (LONG_SMOOTH_SECONDS, 0.3 s), as they do
+# any change of their own mind, so a brake is as quick as either's always is
+FADE_FRAMES = 10
+FADE_LATERAL = 2.0
+# the small model's published frames a hand-back logs the plan of
 WARM_LOGGED = 4
 # where the record reads a plan (modeld's parsed outputs['plan'], (1, 33, 15)):
 # the forward speed and lateral position columns, and the point 2.2 s ahead
 # (T_IDXS = 10 (i / 32)^2)
 PLAN_VX, PLAN_Y, PLAN_2S = 3, 1, 15
-# -- the mid-drive window (`rejoin`), unused without one ------------------------
-# The adapter's window has said yes this many frames running, a second: a slow
-# roll or a flag that flickers is not a stop
-REJOIN_FRAMES = 20
-# the link that waits has answered this many keepalives since it was ready, one
-# a KEEPALIVE_PERIOD, the newest this recently: one that handed back is ready
-# again a second later, over the same host
-REJOIN_PINGS = 2
-REJOIN_PING_FRESH = 2.5
-# and between the starts of two tries, whatever came of the first: each is two
-# handovers, which restart modeld's dropped-frame filter, and up to
-# REJOIN_HOLD_FRAMES frames of both models
-REJOIN_REST = 30.0
-# a large model that fell behind or lost its link this often in one modeld run
-# is not tried at a stop again, only with nothing in control as without the
-# window: every hand-back can be a cold one, which steps the steering
-# (WARM_QUIET)
-REJOIN_HANDBACKS = 3
-# Two plans agree when both keep the car where it is, never faster than this
-# over their first 15 points (1.9 s), are this close to the side there, and
-# their whole paths (10 s) are never further apart than this. At a real stop
-# (route 1f9, 37.45 s) the phone's first four answers, all from the reset,
-# planned 5.4 m/s and 60 m against the small model's 0.4 m, the fifth 0.2 m/s
-# and 6 m, the fortieth 0.2 m; moving, the two are ~195 m apart
-REJOIN_POINTS = 15
-REJOIN_SPEED = 0.5
-REJOIN_ASIDE = 0.5
-REJOIN_APART = 10.0
-# The large model takes over on this many answers running that agree: past
-# model_state.PROVING_FRAMES, so a host that cannot keep up is found before it
-# drives and not after, and not on the one near miss of a warm-up still under
-# way (2026-11-21: 0.49 m/s on its eighth answer, 1.28 on its 37th)
-REJOIN_AGREE = 20
-# and has this many frames for it. That warm-up settled on its 57th answer,
-# and every try starts from a reset. Both models on one frame is the warm-up's
-# load (WARM_MAX): over two bursts of 60 on route 1f9 the driver camera's
-# model kept its 20.00 Hz and modeld dropped no frame
-REJOIN_HOLD_FRAMES = 100
 PLAN_X, PLAN_POINTS = 0, 33
 
 
@@ -362,22 +334,16 @@ def plan_of(outputs) -> np.ndarray | None:
   return plan[0]
 
 
-def stays(plan) -> bool:
-  """Does this plan (plan_of) keep the car where it is? No plan does not."""
-  return plan is not None and float(np.abs(plan[:REJOIN_POINTS, PLAN_VX]).max()) <= REJOIN_SPEED
-
-
-def disagreement(small, large) -> str | None:
-  """Why the large model may not take over on this frame, from both models'
-  plans of it (plan_of), or None when they agree (REJOIN_SPEED)."""
-  if small is None or large is None:
+def plans_differ(one, other, v_ego: float) -> str | None:
+  """Why two plans of one frame (plan_of) are not the same drive ahead, from a
+  car at this speed, or None when they are (AGREE_SPEED)."""
+  if one is None or other is None:
     return 'no plan to compare'
-  aside = float(np.abs(large[:REJOIN_POINTS, PLAN_Y] - small[:REJOIN_POINTS, PLAN_Y]).max())
-  apart = float(np.abs(large[:, PLAN_X] - small[:, PLAN_X]).max())
-  if stays(small) and stays(large) and aside <= REJOIN_ASIDE and apart <= REJOIN_APART:
+  speed, aside = (float(np.abs(one[:AGREE_POINTS, at] - other[:AGREE_POINTS, at]).max()) for at in (PLAN_VX, PLAN_Y))
+  apart = float(np.abs(one[:, PLAN_X] - other[:, PLAN_X]).max())
+  if speed <= AGREE_SPEED[0] + AGREE_SPEED[1] * v_ego and aside <= AGREE_ASIDE and apart <= AGREE_APART[0] + AGREE_APART[1] * v_ego:
     return None
-  return (f"it plans {float(np.abs(large[:REJOIN_POINTS, PLAN_VX]).max()):.2f} m/s, the small model "
-          f"{float(np.abs(small[:REJOIN_POINTS, PLAN_VX]).max()):.2f}; {aside:.2f} m to the side, paths {apart:.1f} m apart")
+  return f'their plans are {speed:.1f} m/s and {aside:.2f} m to the side apart within 2 s, {apart:.0f} m after 10'
 
 
 class ShadowBudget:
@@ -486,13 +452,14 @@ class JoiningModelState:
   structured log line, also takes the owner's link counters (jetlinkLink).
   `control_said`, the adapter's, () -> what is in control, for the line of a
   ready link that waits for nothing in control (GATED_LOG_PERIOD).
-  `rejoin` is the adapter's mid-drive window (ModelSide.mid_drive_window),
-  asked on the frame thread after in_control while a link that may drive waits
-  with something in control; without one a swap waits for nothing in control.
+  `warm_handback` runs both models on every frame and moves the drive between
+  them with something in control (BESIDE); it needs `reset_small`, and modeld
+  to read its action function off the model (_action). Off, a swap waits for
+  nothing in control and a hand-back starts the small model cold.
   """
 
   def __init__(self, small, connect, build, prepare=None, reset_small=None, *, progress, log, in_control=None,
-               name=None, warm_handback=False, marks=None, event=None, shadow=None, control_said=None, rejoin=None):
+               name=None, warm_handback=False, marks=None, event=None, shadow=None, control_said=None):
     self._small = small
     self._active = small
     self._connect = connect
@@ -618,22 +585,6 @@ class JoiningModelState:
     self._ask_control_said = control_said
     self._ready_gated_s = 0.0
 
-    # the mid-drive window, all of it unused without `rejoin`. The frame
-    # thread's: the frames running it has said yes on, its last error, said
-    # once, the small model's last plan, when the last try began, whether the
-    # large model in _big is held beside the small one, its frames there and
-    # its answers running that agreed. The join thread's, set with _joined
-    # under the lock: the keepalives the waiting link has answered since it was
-    # ready, and when it answered the newest
-    self._ask_rejoin = rejoin
-    self._rejoin_run = 0
-    self._rejoin_error: str | None = None
-    self._small_plan: np.ndarray | None = None
-    self._tried_at = -math.inf
-    self._holding = False
-    self._hold_frames = self._agreed = 0
-    self._pings, self._pinged_at = 0, 0.0
-
     # whether the large model has produced a frame; a first inference that
     # fails never announces readiness. Travels in modelV2.big and
     # modelDataV2SP, not a param: a chestnut's load is over once, this never is
@@ -649,29 +600,40 @@ class JoiningModelState:
     self._record_path = gadget.MODELD
     self._name = name
 
-    # the warm hand-back (WARM_QUIET), only with a reset to warm from. All
-    # of it is the frame thread's, as _big is. _warming: the small model runs
-    # each frame unpublished from its reset; _warm: its frames since that
-    # reset; _quiet: frames answered in time since the last held one;
-    # _warm_off: why the warm-up is off for this swap, said once; _cold: a
-    # hand-back's record of the small model's first frames after it
-    self._warm_handback = bool(warm_handback) and reset_small is not None
-    self._warming = False
-    self._warm = 0
-    self._quiet = 0
+    # both models on every frame (BESIDE), all of it the frame thread's, as _big
+    # is, and unused without `warm_handback`. _may_drive: the large model in
+    # shadow is one that may take over, its link's gate said so; _on_time and
+    # _agreed: its answers running that came in time and that agreed; _other:
+    # the model that does not drive and its answer to this frame, for the
+    # action read; _history: the small model's frames since its last reset, 0
+    # when a gap in them wants one; _warm_off and _warm_again: why it does not
+    # run beside a driving large model, and until when; _own: each model's last
+    # own acceleration, by whether it is the small one's (_own_action); _fade
+    # and _offset: the frames left of a handover's fade, and the curvature it
+    # takes out
+    self._both = bool(warm_handback) and reset_small is not None
+    self._may_drive = False
+    self._on_time = self._agreed = 0
+    self._other: tuple | None = None
+    self._history = 0
     self._warm_off: str | None = None
+    self._warm_again = 0.0
+    self._warm_time = ShadowBudget(WARM_FRAME_BUDGET)
+    self._fade = 0
+    self._offset: float | None = None
+    self._own: dict[bool, float] = {}
+    # how far apart the two models' actions were lately, for the log
+    self._apart: deque = deque(maxlen=200)
+    self._apart_agreed = 0
+    self._apart_said = 0.0
+    self._action_error: str | None = None
+    # a hand-back's record of the small model's first frames after it, and the
+    # plans before it: the large model's last, and the small model's of it
     self._cold: dict | None = None
-    # for the record: the large model's last plan, the small model's first
-    # warm frames from its reset (what a cold hand-back would have published)
-    # and its last ones, and the warm-up's slowest timings (small model,
-    # done into the frame, whole frame; ms)
-    self._big_point = None
-    self._first_points: list = []
-    self._last_points: deque = deque(maxlen=WARM_LOGGED)
-    self._warm_ms = [0.0, 0.0, 0.0, 0.0]
-    self._reset_s = 0.0
-    # when the warm frames in the last HOLD_WINDOW ran (WARM_MAX)
-    self._warm_times: deque = deque()
+    self._big_point = self._small_point = None
+    if self._both:
+      # modeld_v2 reads it off the model every frame; without this, off the one that drives (__getattr__)
+      self.get_action_from_model = self._action
     # what a link timeout is measured against (linkdiag), for the log alone:
     # the frame thread's id, read here on modeld's main thread, the join
     # thread's, set by it, and a frame-path failure for the join thread
@@ -814,44 +776,37 @@ class JoiningModelState:
       self._log.warning("jetlink: modeld dropped %.2f %% of camera frames with the large model in shadow; "
                         "letting it go", self._frame_drop_ratio * 100)
       self._let_go(BEHIND)
-    elif self._holding and self._frame_drop_ratio > DROP_LIMIT:
-      self._end_hold(BEHIND, f'modeld dropped {self._frame_drop_ratio * 100:.2f} % of camera frames')
-    if self._ask_rejoin is not None:
-      self._ask_window()
+    self._other = None
+    if self._may_drive and self._proven():
+      self._take_over()
     self._maybe_swap()
     if self._active is self._small:
       self._small_frames += 1
       if self._shadowing is not None:
         return self._run_shadow(bufs, transforms, inputs, after_enqueue)
-      if self._holding:
-        return self._run_held(bufs, transforms, inputs, after_enqueue)
       return self._run_small(bufs, transforms, inputs, after_enqueue)
     return self._run_big(bufs, transforms, inputs, after_enqueue)
 
   def _run_small(self, bufs, transforms, inputs, after_enqueue):
     """A frame the small model drives: kept for a hand-back's record while
     one is being taken (_cold), else its run() alone. A shadow's frames are
-    this same call, so its small model's frame is the one run() would make.
-    With a mid-drive window its plan is kept, for the window and the hold."""
+    this same call, so its small model's frame is the one run() would make."""
+    self._history += 1
     if self._cold is not None:
-      result = self._run_small_recorded(bufs, transforms, inputs, after_enqueue)
-    else:
-      result = self._small.run(bufs, transforms, inputs, after_enqueue)
-    if self._ask_rejoin is not None:
-      self._small_plan = plan_of(result)
-    return result
+      return self._run_small_recorded(bufs, transforms, inputs, after_enqueue)
+    return self._small.run(bufs, transforms, inputs, after_enqueue)
 
   def _run_big(self, bufs, transforms, inputs, after_enqueue):
     big = self._big
-    if self._warm_handback and self._warming:
+    if self._warm_off is not None and time.monotonic() >= self._warm_again:
+      self._warm_off = None
+    if self._both and self._warm_off is None:
       return self._run_big_warm(big, bufs, transforms, inputs, after_enqueue)
     started = time.monotonic()
     try:
       result = big.run(bufs, transforms, inputs, after_enqueue)
     except Exception as e:
       return self._fall_back(e, bufs, transforms, inputs, started)
-    if self._warm_handback:
-      self._noted(big, result)
     return self._ran_big(big, result)
 
   def _fall_back(self, e, bufs, transforms, inputs, started, ran=None):
@@ -875,6 +830,7 @@ class JoiningModelState:
     # re-run the frame rather than propagate: modeld's fallback is permanent,
     # this one is retryable. after_enqueue is dropped, the large model may
     # already have called it
+    self._history += 1
     result = self._small.run(bufs, transforms, inputs, None)
     # all of it is one modeld frame, 42 to 107 ms measured with the small
     # model warm. The dropped camera frames are forgiven
@@ -886,19 +842,19 @@ class JoiningModelState:
     self._recorded(result)
     return result
 
-  # -- the warm hand-back (WARM_QUIET); none of it runs while it is off ---------
+  # -- both models on every frame (BESIDE); none of it runs without `warm_handback` --
 
   def _run_big_warm(self, big, bufs, transforms, inputs, after_enqueue):
-    """A frame the large model drives while the small model warms: the large
+    """A frame the large model drives, the small model beside it: the large
     model's frame goes on the link first, the small model runs this frame
     unpublished in the wait, and the large model's answer is collected after
     (JetlinkModelState's prepare, send and end, as its run() makes them). The
     large model's frame keeps its own rules: its wait is HOLD_FRAME from its
     warp's start whatever the small model took, so the small model's time
     comes out of the wait, and a reply that came in the meantime is read. A
-    failure of the small model's run is the warm-up's alone (_warm_run); a
-    failure of the large model's is a hand-back, whose frame is the small
-    model's run of it, already made or made now."""
+    failure of the small model's run is its own alone (_warm_run); a failure
+    of the large model's is a hand-back, whose frame is the small model's run
+    of it, already made or made now."""
     started = time.monotonic()
     try:
       big.prepare(bufs, transforms, inputs)
@@ -906,106 +862,140 @@ class JoiningModelState:
     except Exception as e:
       # before the small model ran this frame: it runs it now, published
       return self._fall_back(e, bufs, transforms, inputs, started)
-    sent = time.monotonic()
-    ran = self._warm_run(bufs, transforms, inputs)
-    warmed = time.monotonic()
+    ran = self._warm_run(bufs, transforms, inputs, started)
     try:
       result = big.end(after_enqueue)
     except Exception as e:
       return self._fall_back(e, bufs, transforms, inputs, started, ran)
-    if ran is not None:
-      self._warm_timed(started, sent, warmed, time.monotonic())
-    self._noted(big, result)
+    if ran is not None and not getattr(big, 'held', False):
+      self._other = (self._small, ran)
     return self._ran_big(big, result)
 
-  def _warm_run(self, bufs, transforms, inputs):
-    """The small model's unpublished run of this frame, from a reset on the
-    warm-up's first. Never raises: a failure is said once and ends the
-    warm-up for this swap, and the hand-back resets the small model as
-    without one. None when it did not run."""
-    reset = self._reset_small
-    self._reset_s = 0.0
+  def _warm_run(self, bufs, transforms, inputs, started: float):
+    """The small model's unpublished run of this frame, from a reset when its
+    history has a gap. Never raises: a failure, or a run that keeps ending past
+    WARM_FRAME_BUDGET, rests it (WARM_REST), and a hand-back meanwhile resets
+    it. None when it did not run."""
     try:
-      if self._warm == 0:
-        t0 = time.monotonic()
-        if reset is not None:
-          reset()
-        self._reset_s = time.monotonic() - t0
+      if self._history == 0:
+        self._reset_small()
       out = self._small.run(bufs, transforms, inputs, None)
     except Exception:
-      self._log.exception("jetlink: the small model's warm run failed")
-      self._warm_stop('its warm run failed')
+      self._log.exception("jetlink: the small model failed beside the large one")
+      self._warm_stop('its run failed')
       return None
-    self._warm += 1
-    self._warm_times.append(time.monotonic())
-    point = plan_point(out)
-    if len(self._first_points) < WARM_LOGGED:
-      self._first_points.append(point)
-    self._last_points.append(point)
+    self._history += 1
+    self._small_point = plan_point(out)
+    if (over := self._warm_time.add(time.monotonic() - started)) is not None:
+      self._warm_stop(f'it ended too late in the large model\'s frame: {over}')
     return out
 
-  def _warm_timed(self, started: float, sent: float, warmed: float, done: float) -> None:
-    """A warm frame's timings, kept for the log. One whose small model ended
-    past WARM_FRAME_BUDGET from the large model's warp, less the reset on
-    the warm-up's first, ends the warm-up for this swap: that frame was
-    longer than a held one."""
-    small, into = warmed - sent - self._reset_s, warmed - started - self._reset_s
-    t = self._warm_ms
-    t[0], t[1], t[2] = max(t[0], small * 1e3), max(t[1], into * 1e3), max(t[2], (done - started) * 1e3)
-    t[3] = max(t[3], self._reset_s * 1e3)
-    if into > WARM_FRAME_BUDGET:
-      self._log.warning("jetlink: the small model's warm run ended %.1f ms into the frame, past the %.0f ms budget "
-                        "(large model out %.1f, small model %.1f, reset %.1f ms)", into * 1e3,
-                        WARM_FRAME_BUDGET * 1e3, (sent - started) * 1e3, small * 1e3, self._reset_s * 1e3)
-      self._warm_stop(f'a warm run ended {into * 1e3:.1f} ms into its frame')
-
   def _warm_stop(self, why: str) -> None:
-    """No more warm frames this swap: the hand-back resets the small model,
-    as without the warm-up."""
-    self._warm_off = why
-    self._warming, self._warm = False, 0
-    self._log.warning("jetlink: the small model's warm-up is off until the next swap: %s", why)
+    self._warm_off, self._warm_again = why, time.monotonic() + WARM_REST
+    self._warm_time, self._history = ShadowBudget(WARM_FRAME_BUDGET), 0
+    self._log.warning("jetlink: the small model does not run beside the large one for %.0f s: %s", WARM_REST, why)
 
-  def _noted(self, big, result) -> None:
-    """After a frame the large model drove: a held frame starts the warm-up,
-    from the next frame; WARM_QUIET frames answered in time end it."""
-    self._big_point = plan_point(result)
-    now, times = time.monotonic(), self._warm_times
-    while times and now - times[0] > HOLD_WINDOW:
-      times.popleft()
-    if len(times) >= WARM_MAX:
-      if self._warming:
-        self._log.warning("jetlink: the small model stops warming: %d warm frames in %.0f s, the most it may run",
-                          len(times), HOLD_WINDOW)
-        self._warming, self._warm, self._quiet = False, 0, 0
-      return
-    if getattr(big, 'held', False):
-      self._quiet = 0
-      if not self._warming and self._warm_off is None:
-        self._warming, self._warm = True, 0
-        self._warm_ms = [0.0, 0.0, 0.0, 0.0]
-        self._first_points, self._last_points = [], deque(maxlen=WARM_LOGGED)
-        self._log.warning("jetlink: the large model held a frame; the small model is reset and runs from the next "
-                          "one unpublished, warm for a hand-back")
-    elif self._warming:
-      self._quiet += 1
-      if self._quiet >= WARM_QUIET:
-        self._log.warning("jetlink: the large model answered %d frames in time; the small model stops warming after "
-                          "%d frames (small model up to %.1f ms, done up to %.1f ms into the frame, frame up to "
-                          "%.1f ms, reset %.1f ms)", self._quiet, self._warm, *self._warm_ms)
-        self._warming, self._warm, self._quiet = False, 0, 0
+  def _proven(self) -> bool:
+    """May the large model beside the small one drive this frame? It has kept
+    up for PROOF_FRAMES and, with something in control, the two agree."""
+    proof = min(PROOF_FRAMES * PROOF_GROWS ** (self._drops + self._lags), PROOF_MOST)
+    return self._on_time >= proof and (self._agreed >= AGREE_FRAMES or not self._in_control)
 
-  def _demote_warm(self, why: str) -> None:
-    """_demote's reset with the warm-up on: none when the small model has
-    run the large model's last frames from its own reset, a reset as without
-    the warm-up when it has not. The hand-back's record starts here."""
-    warm = self._warm if self._warming else 0
-    if warm == 0 and self._reset_small is not None:
-      self._reset_small()
-    self._cold = {'why': why, 'warm': warm, 'off': self._warm_off, 'big': self._big_point,
-                  'first': list(self._first_points) if warm else [], 'last': list(self._last_points) if warm else [],
-                  'ms': list(self._warm_ms), 'after': []}
-    self._warming, self._warm, self._quiet = False, 0, 0
+  def _take_over(self) -> None:
+    """The large model beside the small one drives, from this frame. The small
+    model runs on beside it."""
+    big = self._big
+    self._shadowing, self._may_drive = None, False
+    big.io_wait = None          # it waits as a driving one does
+    big.telemetry_mode = 'drive'
+    big.lat_delay = getattr(self._small, 'lat_delay', big.lat_delay)
+    self._active = big
+    self._warm_off, self._warm_time = None, ShadowBudget(WARM_FRAME_BUDGET)
+    self._cold = None
+    self._fade, self._offset = FADE_FRAMES, None
+    self._handed_over()
+    self._log.warning("jetlink: the large model takes over: its last %d answers were in time and the last %d agreed with the "
+                      "small model (%s)", self._on_time, self._agreed, 'in control' if self._in_control else 'nothing in control')
+
+  def _action(self, model_output, prev_action, lat_action_t, long_action_t, v_ego, *args, **kwargs):
+    """modeld's action read: the driving model's own, what is left of a
+    handover's difference in its steering (_faded). It is also where the two models'
+    answers to one frame are compared (_compare), as what modeld would publish
+    of either. Neither ever costs modeld its action."""
+    asked = (model_output, prev_action, lat_action_t, long_action_t, v_ego)
+    action = self._active.get_action_from_model(*asked, *args, **kwargs)
+    for due, step in ((self._fade > 0, lambda: self._faded(action, prev_action, v_ego)),
+                      (self._other is not None, lambda: self._compare(*asked))):
+      try:
+        if due:
+          step()
+      except Exception as e:
+        self._agreed = 0
+        # once per distinct error: this runs 20 times a second
+        if self._action_error != (text := _said_error(e)):
+          self._action_error = text
+          self._log.exception("jetlink: the two models' actions could not be compared or faded; the driving model's goes as it is")
+    return action
+
+  def _compare(self, model_output, *asked) -> None:
+    """Do the two models agree on this frame (AGREE_FRAMES)? On what each
+    asks for itself, without the caller's corrections."""
+    (model, output), self._other = self._other, None
+    mine, its = self._own_action(self._active, model_output, *asked), self._own_action(model, output, *asked)
+    aside = abs(its.desiredCurvature - mine.desiredCurvature) * max(asked[-1], SPEED_FLOOR) ** 2
+    along = abs(its.desiredAcceleration - mine.desiredAcceleration)
+    if not math.isfinite(aside + along):
+      self._own.clear()   # or it would stay in the smoothing
+      why = 'an action that is not finite'
+    elif aside > AGREE_LATERAL or along > AGREE_ACCEL:
+      why = f'{aside:.2f} m/s2 of steering and {along:.2f} of acceleration apart'
+    elif bool(its.shouldStop) != bool(mine.shouldStop):
+      why = 'one stops and the other does not'
+    else:
+      why = plans_differ(plan_of(model_output), plan_of(output), asked[-1])
+    self._agreed = 0 if why else self._agreed + 1
+    self._apart.append((aside, along))
+    self._apart_agreed += why is None
+    if (now := time.monotonic()) - self._apart_said >= SHADOW_LOG_PERIOD:
+      # a drive's record of how far apart the two are, moving
+      steer, accel = (sorted(v) for v in zip(*self._apart, strict=True))
+      self._log.warning("jetlink: the %s model drives, the other beside it: the two agreed on %d of the last %d frames; steering p50 "
+                        "%.2f p95 %.2f m/s2 apart, acceleration p50 %.2f p95 %.2f; now %s",
+                        'small' if self._active is self._small else 'large', self._apart_agreed, len(self._apart),
+                        percentile(steer, 0.5), percentile(steer, 0.95), percentile(accel, 0.5), percentile(accel, 0.95), why or 'agreed')
+      self._apart.clear()
+      self._apart_agreed, self._apart_said = 0, now
+
+  def _own_action(self, model, output, prev_action, *asked):
+    """What `model` asks for on this frame, its acceleration smoothed from its
+    own last one: from the published one, the same for both, the smoothing
+    would hide all but a sixth of what the two are apart."""
+    small = model is self._small
+    last = SimpleNamespace(desiredCurvature=prev_action.desiredCurvature,
+                           desiredAcceleration=self._own.get(small, prev_action.desiredAcceleration))
+    action = model.get_action_from_model(output, last, *asked)
+    self._own[small] = action.desiredAcceleration
+    return action
+
+  def _faded(self, action, prev_action, v_ego: float) -> None:
+    """Take what is left of a handover's difference out of this frame's
+    steering: the last published curvature's distance from the new model's
+    first, added back to the new model's and gone in FADE_FRAMES, so it follows
+    the new model into a curve. It is always between the last published one and
+    the new model's own: it never steers where neither did, as it would once a
+    first frame that was wrong is over."""
+    self._fade -= 1
+    new, last = action.desiredCurvature, prev_action.desiredCurvature
+    if self._offset is None:
+      per = max(v_ego, SPEED_FLOOR) ** 2
+      if not math.isfinite(last - new):
+        self._fade = 0
+        return
+      self._offset = min(max(last - new, -FADE_LATERAL / per), FADE_LATERAL / per)
+      self._log.warning("jetlink: at the handover the steering was %+.2f m/s2 off the new model's, faded over %d frames",
+                        (last - new) * per, FADE_FRAMES)
+    # a float: a message takes no numpy number, and modeld's speed or a model's answer may be one
+    action.desiredCurvature = float(min(max(new + self._offset * self._fade / FADE_FRAMES, min(last, new)), max(last, new)))
 
   def _run_small_recorded(self, bufs, transforms, inputs, after_enqueue):
     """The small model's frame after a hand-back, its plan kept for the record."""
@@ -1015,10 +1005,8 @@ class JoiningModelState:
 
   def _recorded(self, result) -> None:
     """The hand-back's record, said once it has WARM_LOGGED of the small
-    model's published frames: warm or cold, and the plans of the small
-    model's first published frames, the large model's last frame, and, when
-    warm, the small model's first warm frames (what a cold hand-back would
-    have published) and its last ones."""
+    model's published frames: warm or cold, both models' plans before it, and
+    the plans of those frames."""
     cold = self._cold
     if cold is None:
       return
@@ -1026,19 +1014,14 @@ class JoiningModelState:
     if len(cold['after']) < WARM_LOGGED:
       return
     self._cold = None
-    if cold['warm']:
-      ms = cold['ms']
-      how = (f"warm, not reset: {cold['warm']} frames run unpublished (small model up to {ms[0]:.1f} ms, done up to "
-             f"{ms[1]:.1f} ms into the frame, frame up to {ms[2]:.1f} ms, its reset {ms[3]:.1f} ms); its first warm "
-             f"frames planned {said_points(cold['first'])}, its last {said_points(cold['last'])}")
-    else:
-      how = 'cold, reset at the hand-back' + (f" (warm-up off: {cold['off']})" if cold['off'] else '')
-    self._log.warning("jetlink: hand-back record (%s): the small model was %s. Its first %d published frames "
-                      "planned %s; the large model's last frame %s", cold['why'], how, len(cold['after']),
-                      said_points(cold['after']), said_points([cold['big']]))
+    self._log.warning("jetlink: hand-back record (%s): the small model was %s. Before it the small model planned %s, the large one "
+                      "%s; its first %d published frames %s", cold['why'], cold['was'], said_points([cold['small']]),
+                      said_points([cold['big']]), len(cold['after']), said_points(cold['after']))
 
   def _ran_big(self, big, result):
     """After a frame the large model drove and answered or held."""
+    if self._both:
+      self._big_point = plan_point(result)
     if not getattr(big, 'held', False):
       self._output_at = time.monotonic()
     if self._loading:
@@ -1078,6 +1061,7 @@ class JoiningModelState:
     model's run or after it reaches what is published. Its waits on the link
     are bounded at the swap (io_wait, SHADOW_IO_WAIT)."""
     big = self._big
+    out = None
     first = self._shadow_frames == 0
     split = all(callable(getattr(big, name, None)) for name in ('prepare', 'send', 'end'))
     started = time.monotonic()
@@ -1087,7 +1071,7 @@ class JoiningModelState:
         big.prepare(*seen)
         big.send()
       else:
-        big.run(*seen, None)
+        out = big.run(*seen, None)
     except Exception as e:
       # before the small model ran this frame: it runs it now
       self._let_go_failed(e)
@@ -1097,7 +1081,7 @@ class JoiningModelState:
     ran = time.monotonic()
     if split:
       try:
-        big.end()
+        out = big.end()
       except Exception as e:
         self._let_go_failed(e)
         return result
@@ -1105,11 +1089,19 @@ class JoiningModelState:
     self._shadow_frames += 1
     if getattr(big, 'held', False):
       self._shadow_held += 1
+      self._on_time = self._agreed = 0
     else:
       # the runtime record's last answer, as for one that drives; its
       # `active` stays False, so no reader takes it for driving
       self._shadow_answers += 1
       self._output_at = time.monotonic()
+      self._on_time += 1
+      if any(np.any(value[1:]) for key, value in inputs.items() if key.startswith('desire')):
+        # a lane change or a turn is asked for, by a pulse the large model may
+        # have come too late for: no agreement counts until it is over
+        self._agreed = 0
+      elif self._may_drive:
+        self._other = (big, out)
     if (behind := getattr(big, 'behind', None)) is not None:
       self._log.warning("jetlink: large model %s in shadow (%s); letting it go", behind, self._shadowing)
       self._let_go(BEHIND)
@@ -1178,7 +1170,8 @@ class JoiningModelState:
     back), it is off until modeld restarts, since each forgiveness would hide
     lag from selfdrived."""
     big, self._big = self._big, None
-    self._shadowing = None
+    beside, self._may_drive = self._may_drive, False
+    self._shadowing, self._other = None, None
     self._shadow_let_gos += 1
     self._shadow_let_gos_run += 1
     if why == LOST:
@@ -1188,6 +1181,11 @@ class JoiningModelState:
     with self._lock:
       self._retired = (big, why)
     self._shadow_back_off()
+    if beside:
+      # nothing that drives has changed and modeld is forgiven no frame for it,
+      # which is what the rests below are for: the back-off alone holds it
+      self._record.set()
+      return
     self._handed_over()
     if self._shadow_off is not None:
       return
@@ -1250,135 +1248,18 @@ class JoiningModelState:
     self._log.warning("jetlink: next attempt in %.0f s (shadow failure %d, held %.0f s; let go %d times this run)",
                       delay, n, held, self._shadow_let_gos_run)
 
-  def _shadow_wait(self) -> str | None:
-    """Why a ready link's large model, one that may not drive, is not swapped
-    in as a shadow on this frame, or None: the shadow is resting between
-    streaks (SHADOW_REST_QUIET) or off for the run (SHADOW_RESTS_MAX), or
-    modeld still drops camera frames past SHADOW_SWAP_DROP_RATIO. The link
-    waits, pinged, as any ready link does."""
-    if self._shadow_off is not None:
+  def _shadow_wait(self, gate: str | None) -> str | None:
+    """Why a ready link's large model is not swapped in as a shadow on this
+    frame, or None: one that may not drive (`gate`) is resting between streaks
+    (SHADOW_REST_QUIET) or off for the run (SHADOW_RESTS_MAX), or modeld still
+    drops camera frames past SHADOW_SWAP_DROP_RATIO. The link waits, pinged,
+    as any ready link does."""
+    if gate is not None and self._shadow_off is not None:
       return f'the shadow is off ({self._shadow_off})'
     if self._frame_drop_ratio > SHADOW_SWAP_DROP_RATIO:
       return (f'modeld drops {self._frame_drop_ratio * 100:.2f} % of camera frames, over '
               f'{SHADOW_SWAP_DROP_RATIO * 100:.2f} %')
     return None
-
-  # -- the mid-drive window (`rejoin`); none of it runs without one -------------
-
-  def _ask_window(self) -> None:
-    """The frames running that a stop has held, this one included: the
-    adapter's window says yes and the small model's last plan keeps the car
-    where it is. Asked only while it can matter: something in control, and a
-    link that may drive waiting (never a shadow's, which is not _available) or
-    its large model held. Anything but True, a raise included, is a no."""
-    ok = False
-    if self._in_control and (self._available or self._holding):
-      try:
-        ok = self._ask_rejoin() is True and stays(self._small_plan)
-        self._rejoin_error = None
-      except Exception as e:
-        # once per distinct error: this runs 20 times a second
-        if self._rejoin_error != (text := _said_error(e)):
-          self._rejoin_error = text
-          self._log.exception("jetlink: the adapter's mid-drive window failed, taken for shut")
-    self._rejoin_run = self._rejoin_run + 1 if ok else 0
-
-  def _window_open(self) -> bool:
-    """May the waiting link's large model be tried on this frame, with
-    something in control? Under the lock: what is known of the link is of the
-    link in _joined."""
-    now = time.monotonic()
-    return (self._rejoin_run >= REJOIN_FRAMES and now - self._tried_at >= REJOIN_REST
-            and self._lags + self._drops < REJOIN_HANDBACKS and self._shadow_why is None
-            and self._pings >= REJOIN_PINGS and now - self._pinged_at <= REJOIN_PING_FRESH)
-
-  def _run_held(self, bufs, transforms, inputs, after_enqueue):
-    """A frame with the large model held at a stop: the small model drives it
-    and the large model runs it beside, unpublished, as _run_shadow runs one:
-    its frame out first and its answer read after, on copies and read-only
-    buffers, no wait of its on the link past SHADOW_IO_WAIT. It takes over on
-    the frame that makes REJOIN_AGREE answers running agree with the small
-    model's plan of their own frame (disagreement). It is let go when it
-    fails, falls behind (any late answer past its settling frames:
-    model_state.PROVING_FRAMES), the stop is over (_ask_window), or its
-    REJOIN_HOLD_FRAMES are. A late answer is not compared: it says nothing of
-    this frame."""
-    big = self._big
-    self._hold_frames += 1
-    try:
-      big.prepare({name: ShadowBuf(buf) for name, buf in bufs.items()}, _copied(transforms), _copied(inputs))
-      big.send()
-    except Exception as e:
-      # before the small model ran this frame: it runs it now
-      self._hold_failed(e)
-      return self._run_small(bufs, transforms, inputs, after_enqueue)
-    result = self._run_small(bufs, transforms, inputs, after_enqueue)
-    try:
-      out = big.end()
-      why = 'its answer was late' if big.held else disagreement(self._small_plan, plan_of(out))
-    except Exception as e:
-      self._hold_failed(e)
-      return result
-    self._agreed = self._agreed + 1 if why is None else 0
-    if self._agreed >= REJOIN_AGREE:
-      # the stop was read before the small model's run, some 40 ms ago: again,
-      # for what the driver did since
-      if self._ask_in_control is not None:
-        self.in_control = self._ask_in_control()
-      self._ask_window()
-    if big.behind is not None:
-      self._end_hold(BEHIND, big.behind)
-    elif self._in_control and self._rejoin_run == 0:
-      self._end_hold(NOT_AGREED, 'the stop is over: the car, what acts on the model, or the small model\'s plan')
-    elif self._agreed >= REJOIN_AGREE:
-      return self._take_over(big, out)
-    elif self._hold_frames >= REJOIN_HOLD_FRAMES:
-      self._end_hold(NOT_AGREED, why or f'only its last {self._agreed} answers agreed')
-    elif self._hold_frames in (1, 5, 10, 20, 40, 80):
-      # the warm-up as the drive's log has it, a few frames of a try
-      self._log.warning("jetlink: frame %d beside the small model: %s", self._hold_frames, why or 'agrees')
-    return result
-
-  def _take_over(self, big, out):
-    """The held large model drives, from this frame, whose answer goes out."""
-    self._holding = False
-    big.io_wait = None          # it waits as a driving one does
-    big.telemetry_mode = 'drive'
-    big.lat_delay = getattr(self._small, 'lat_delay', big.lat_delay)
-    self._active = big
-    self._handed_over()
-    self._log.warning("jetlink: the large model takes over at this stop: it agreed with the small model for %d answers "
-                      "running, %d frames in", self._agreed, self._hold_frames)
-    return self._ran_big(big, out)
-
-  def _hold_failed(self, e: Exception) -> None:
-    """The held large model raised. Called inside the except clause, whose
-    exception is logged; a timeout goes to the join thread (_fall_back)."""
-    self._loss = (e, time.monotonic())
-    self._log.exception("jetlink: large model failed beside the small model at a stop, unpublished")
-    self._end_hold(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST, _said_error(e))
-
-  def _end_hold(self, why: str, said: str) -> None:
-    """The held large model goes, never published. The small model ran every
-    frame, so it is not reset. Its link is said goodbye to, kept while it is
-    alive and backed off as after a hand-back, but a stop that ended or plans
-    that did not agree are no failure of the link's and add to no streak. The
-    frame's stall is forgiven as at the hold's start."""
-    self._log.warning("jetlink: the large model is let go at this stop after %d frames, unpublished: %s",
-                      self._hold_frames, said)
-    big, self._big = self._big, None
-    self._holding = False
-    if why in LAGS:
-      self._lags += 1
-    elif why == LOST:
-      self._drops += 1
-    with self._lock:
-      self._retired = (big, why)
-    failures = self._failures
-    self._back_off()
-    if why == NOT_AGREED:
-      self._failures = failures
-    self._handed_over()
 
   def _maybe_swap(self) -> None:
     """Build the large model state from a join that has landed and swap it in,
@@ -1394,29 +1275,26 @@ class JoiningModelState:
     drives. Such a link waits instead while the shadow is off for this run,
     or modeld still drops frames (_shadow_wait); one that drives never does.
 
-    Nothing here or anywhere else takes a large model in shadow for one that
-    drives: _big set with _active the small model is a shadow exactly when
-    _shadowing is set, swapped in only from a join with nothing driving, and
-    only a gate that said None (shadow is None below) makes _active anything
-    but the small model. A shadow is never promoted: it is let go, and a
-    driving model is only ever a new link's, built afresh.
-
-    With something in control a link lands only through the mid-drive window
-    (_window_open), never a shadow's, and is held first (_holding, _run_held)."""
+    A gate's shadow is never one that drives. _big set with _active the small
+    model is a shadow exactly when _shadowing is set, and _take_over alone
+    promotes one: a large model swapped in here from a link whose gate said
+    None (_may_drive), with both models on every frame (BESIDE). Such a link
+    lands on any frame, and always in shadow; without `warm_handback` it lands
+    on one with nothing in control, and drives from it."""
     if self._joined is None or self._small_frames < SMALL_WARMUP_FRAMES:
       return
-    hold = self._in_control
-    if hold and self._rejoin_run < REJOIN_FRAMES:
+    if self._in_control and not self._both:
       return
-    if not hold:
+    if not self._in_control:
       # a rest that has run its course frees the shadow again, on a fresh streak
       self._shadow_rest_over(time.monotonic())
     with self._lock:
-      if hold and not self._window_open():
-        return
       # the gate's answer for this link, set with it under the lock
-      shadow = self._shadow_why
-      wait = self._shadow_wait() if shadow is not None and self._joined is not None else None
+      gate = self._shadow_why
+      if self._in_control and gate is not None:
+        return
+      shadow = BESIDE if gate is None and self._both else gate
+      wait = self._shadow_wait(gate) if shadow is not None and self._joined is not None else None
       if wait is None:
         joined, self._joined = self._joined, None
         if joined is not None:
@@ -1432,8 +1310,6 @@ class JoiningModelState:
     if joined is None:
       return
     client, spec = joined
-    if hold:
-      self._tried_at = time.monotonic()
     try:
       t0 = time.monotonic()
       big = self._build(client, spec)
@@ -1456,8 +1332,11 @@ class JoiningModelState:
     except Exception:
       pass
     self._joined_at = time.monotonic()
-    # no wake: the record says the swap with the first answer, which wakes it
-    self._handovers += 1
+    self._may_drive = shadow is not None and gate is None
+    self._on_time = self._agreed = 0
+    if not self._may_drive:
+      # no wake: the record says the swap with the first answer, which wakes it
+      self._handovers += 1
     if shadow is not None:
       # the drive gate: the large model runs every frame from this one, in
       # shadow, and never publishes; the small model drives every frame, so
@@ -1484,33 +1363,16 @@ class JoiningModelState:
         big.io_wait = SHADOW_IO_WAIT
       except Exception:
         pass
-      self._log.warning("jetlink: the large model runs in shadow and will not drive: %s", shadow)
+      self._log.warning("jetlink: the large model runs in shadow%s: %s", '' if self._may_drive else ' and will not drive', shadow)
       return
-    if hold:
-      # the mid-drive window: beside the small model until the two agree
-      self._holding = True
-      self._hold_frames = self._agreed = 0
-      big.io_wait = SHADOW_IO_WAIT
-      big.telemetry_mode = 'shadow'
-      self._log.warning("jetlink: a stop the driver holds: the large model runs beside the small one, unpublished, until "
-                        "%d answers running agree, at most %d frames", REJOIN_AGREE, REJOIN_HOLD_FRAMES)
-    else:
-      self._active = big
-    if self._warm_handback:
-      # a swap starts cold, with the warm-up on if the large model splits its
-      # frame as JetlinkModelState does (prepare, send, end)
-      split = all(callable(getattr(big, name, None)) for name in ('prepare', 'send', 'end'))
-      self._warming, self._warm, self._quiet = False, 0, 0
-      self._warm_off = None if split else "the large model's frame is not split (prepare, send, end)"
-      self._cold, self._big_point = None, None
-      self._first_points, self._last_points = [], deque(maxlen=WARM_LOGGED)
+    self._active = big
 
   def _demote(self, why: str) -> None:
     """Back to the small model, from a reset history. On the frame thread, so
     nothing here waits: the join thread reads the port, reports and closes
     the link, moments later. Counted as a lost link or a hand-back for lag,
-    and backed off. With the warm hand-back on, a small model that warmed
-    through the large model's last frames is not reset (_demote_warm)."""
+    and backed off. A small model that ran every frame beside the large one
+    (_history) is not reset, and what the two were apart is faded out."""
     big, self._big = self._big, None
     if why in LAGS:
       self._lags += 1
@@ -1522,10 +1384,13 @@ class JoiningModelState:
     self._active = self._small
     self._handed_over()
     self._loading = True
-    if self._warm_handback:
-      self._demote_warm(why)
-    elif self._reset_small is not None:
+    was = f'warm, {self._history} frames since its last reset'
+    if self._reset_small is not None and (not self._both or self._history == 0):
       self._reset_small()
+      was = 'cold, reset at the hand-back' + (f' ({self._warm_off})' if self._warm_off else '')
+    if self._both:
+      self._cold = {'why': why, 'was': was, 'small': self._small_point, 'big': self._big_point, 'after': []}
+      self._fade, self._offset = FADE_FRAMES, None
 
   def _handed_over(self) -> None:
     self._handovers += 1
@@ -1708,7 +1573,6 @@ class JoiningModelState:
           return
         self._available = shadow is None
         self._shadow_why = shadow
-        self._pings = 0
         self._joined = (client, spec)
       if shadow is not None and self._shadow_off is not None:
         # nothing is offered and nothing swaps it in yet (_shadow_wait):
@@ -1724,7 +1588,7 @@ class JoiningModelState:
         self._report('connect', SHADOW, 'shadow')
       else:
         self._log.warning("jetlink: link ready, waiting for a window to swap")
-        self._report('connect', READY if self._ask_rejoin is None else READY_AT_A_STOP, 'ready_waiting_window')
+        self._report('connect', READY_BESIDE if self._both else READY, 'ready_waiting_window')
       self._keep_alive()
 
   def _may_not_drive(self, client) -> str | None:
@@ -1770,7 +1634,7 @@ class JoiningModelState:
     the next call."""
     try:
       now = time.monotonic()
-      if self._joined is None or not self._in_control:
+      if self._joined is None or not self._in_control or (self._both and self._shadow_why is None):
         return now, said_at
       self._ready_gated_s += max(0.0, now - sampled)
       if now - said_at >= GATED_LOG_PERIOD:
@@ -1851,8 +1715,6 @@ class JoiningModelState:
       with self._lock:
         stopped = self._stop.is_set()
         if not stopped:
-          self._pinged_at = time.monotonic()
-          self._pings += 1
           self._joined = joined
       if stopped:
         # close() ran during the ping and found nothing to close
@@ -1972,9 +1834,9 @@ class JoiningModelState:
             'transport': kinds.get(swapped_at) if big is not None else None, 'drops': self._drops,
             'lags': self._lags,
             # why the large model runs in shadow and may not drive (the drive
-            # gate), its frames there and what they cost the small model's
+            # gate), whether it runs there until it may take over, its frames there and what they cost the small model's
             # (p95 ms over the budget's window); None and zeros while it is not
-            'shadow': shadowing, 'shadow_frames': self._shadow_frames if shadowing else 0,
+            'shadow': None if self._may_drive else shadowing, 'beside': self._may_drive, 'shadow_frames': self._shadow_frames if shadowing else 0,
             'shadow_held': self._shadow_held if shadowing else 0,
             'shadow_cost_p95_ms': self._shadow_cost.p95_ms() if shadowing else None,
             'shadow_step_p95_ms': self._shadow_step.p95_ms() if shadowing else None,
@@ -2009,10 +1871,10 @@ class JoiningModelState:
       return
     self._link_logged_at = now
     # the line's own names (and cloudlog.event's) are never taken from the record
-    own = ('shadow', 'shadow_off', 'shadow_let_gos', 'shadow_rests', 'shadow_let_gos_run', 'ready_gated_s',
+    own = ('shadow', 'beside', 'shadow_off', 'shadow_let_gos', 'shadow_rests', 'shadow_let_gos_run', 'ready_gated_s',
            'event', 'args', 'self')
     # and the seconds ready links waited for nothing in control (_note_gated)
-    self._link_event('jetlinkLink', shadow=self._shadowing, shadow_off=self._shadow_off,
+    self._link_event('jetlinkLink', shadow=None if self._may_drive else self._shadowing, beside=self._may_drive, shadow_off=self._shadow_off,
                      shadow_let_gos=self._shadow_let_gos, shadow_rests=self._shadow_rests,
                      shadow_let_gos_run=self._shadow_let_gos_run, ready_gated_s=round(self._ready_gated_s, 1),
                      **{k: v for k, v in eth.items() if k not in own})
@@ -2047,8 +1909,8 @@ class JoiningModelState:
       if first:
         self._say_leaving(joined[0], P.LEAVE_STOPPED)
       joined[0].close()
-    # the large model goes, driving, in shadow or held
-    big, self._big, self._shadowing, self._holding = self._big, None, None, False
+    # the large model goes, driving or in shadow
+    big, self._big, self._shadowing, self._may_drive = self._big, None, None, False
     close = getattr(big, 'close', None)
     if close is not None:
       if first:
@@ -2114,30 +1976,12 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
                            progress=parts.progress, log=parts.log, in_control=op.in_control,
                            name=parts.models.name_for, warm_handback=warm_handback(op, parts.log),
                            marks=marks, event=op.event, shadow=links.drive_gate,
-                           control_said=getattr(op, 'control_said', None), rejoin=mid_drive_window(op, parts.log))
-
-
-def mid_drive_window(op, log):
-  """The adapter's mid-drive window (interface.ModelSide), asked once: None,
-  as without the member, when it raises or answers anything but a callable. A
-  broken window is no window, never a reason to lose the link."""
-  ask = getattr(op, 'mid_drive_window', None)
-  if ask is None:
-    return None
-  try:
-    window = ask()
-  except Exception:
-    log.exception("jetlink: the adapter's mid_drive_window() failed; a swap waits for nothing in control")
-    return None
-  if window is not None and not callable(window):
-    log.error("jetlink: the adapter's mid_drive_window() answered %r, not a callable; a swap waits for nothing in control", window)
-    return None
-  return window
+                           control_said=getattr(op, 'control_said', None))
 
 
 def warm_handback(op, log) -> bool:
   """The adapter's warm_handback() (interface.ModelSide), asked once: True
-  and nothing else turns the warm hand-back on. Off without the member, and
+  and nothing else keeps both models running (BESIDE). Off without the member, and
   off, said, when it raises or answers something else."""
   ask = getattr(op, 'warm_handback', None)
   if ask is None:
@@ -2151,5 +1995,5 @@ def warm_handback(op, log) -> bool:
     if answer not in (False, None):
       log.error("jetlink: the adapter's warm_handback() answered %r, not True or False; the warm-up is off", answer)
     return False
-  log.warning("jetlink: the small model is kept warm for a hand-back (warm_handback)")
+  log.warning("jetlink: both models run on every frame, the small one kept warm for a hand-back (warm_handback)")
   return True

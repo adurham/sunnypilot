@@ -189,39 +189,15 @@ def _adapter_class():
       return bool(sm['carControl'].enabled or sm['carControlSP'].mads.enabled)
 
     def warm_handback(self) -> bool:
-      # jetlink.openpilot.interface.ModelSide.warm_handback (optional): keep the small model warm for a hand-back.
-      # From the frame after the large model's first held frame (its answer missed the 46 ms deadline, so the last
-      # one went out again), the small model is reset once and runs every frame unpublished in the large model's
-      # wait; when the large model hands back, the small model takes over warm instead of reset. Reset at the
-      # hand-back, its first 4 frames plan from an empty history: on the 2026-11-21 drive that put a 0.40 to
-      # 0.65 m/s^2 jump into the steering command, steering active (MADS too), at hand-backs from 7 to 18 m/s.
-      # jetlink caps it at 60 warm frames in any 10 s (joining.WARM_MAX, 30 % of the frames). Only the joining
-      # model asks, once, on modeld's main thread, and it exists only while JetlinkLink is on: with the link off
-      # (the default) nothing asks and nothing changes. jetlink takes a raise or any answer but True as off.
-      # Delete this method to go back to a cold hand-back
+      # jetlink.openpilot.interface.ModelSide.warm_handback (optional): both models run on every frame while the phone is
+      # there, so the drive moves between them during the drive, engaged or not, with nothing asked of the driver (FORK.md
+      # row 228). The phone's model runs beside the small one, unpublished, until it has kept up for 5 s and the two have
+      # agreed for one; the small one runs beside the phone's all along, so it takes over with its whole history on the
+      # frame the phone falls behind or is lost. What is left between them fades out over half a second. The conditions are
+      # jetlink's (joining.BESIDE, PROOF_*, AGREE_*, FADE_*). Only the joining model asks, once, on modeld's main thread,
+      # and it exists only while JetlinkLink is on: with the link off (the default) nothing asks and nothing changes.
+      # Delete this method and a swap waits for openpilot and MADS both off, and a hand-back starts the small model cold
       return True
-
-    def mid_drive_window(self):
-      # jetlink.openpilot.interface.ModelSide.mid_drive_window (optional): the phone's model may come back while MADS stays
-      # on (FORK.md row 227). Without it a hand-back is for the rest of the drive: on route 1f9 the phone was ready again a
-      # second later and waited 70 minutes for MADS to go off. jetlink asks once, then calls the answer on modeld's frame
-      # thread while a ready link waits, and adds its own conditions on the link and on both plans (joining.REJOIN_*).
-      # Delete this method to go back to waiting for openpilot and MADS both off
-      return self._driver_holds_the_stop
-
-    def _driver_holds_the_stop(self) -> bool:
-      # A stop at which nothing a model plans moves the car: the driver's own foot holds it (brakePressed is the pedal, never
-      # openpilot's brake), openpilot is off, neither axis is active and nothing is commanded. A stop openpilot holds is never
-      # one: its plan decides when the car goes. Standstill alone would not do either, it drops ~0.3 s after the car moves.
-      # Off the messages in_control() read on this same frame. When that call failed the last ones still stand, their alive
-      # flags with them, so its error is a no
-      sm, services = self._sm, self.IN_CONTROL_SERVICES
-      if sm is None or self._in_control_error is not None or not (sm.all_alive(services) and sm.all_valid(services)):
-        return False
-      cs, cc = sm['carState'], sm['carControl']
-      return bool(cs.standstill and cs.brakePressed and not cs.gasPressed and not cs.steeringPressed
-                  and not cc.enabled and not cc.latActive and not cc.longActive
-                  and cc.actuators.torque == 0 and cc.actuators.accel == 0)
 
     def control_said(self) -> str:
       # jetlink.openpilot.interface.ModelSide.control_said (optional): what is in control, for jetlink's once-a-minute

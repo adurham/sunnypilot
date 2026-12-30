@@ -371,7 +371,7 @@ class TestPublishedIsTheSmallModels(unittest.TestCase):
           self.assertNotEqual(record['state'], 'running')
           # nothing of a hand-back is armed for a shadow
           self.assertEqual(rig.small.resets, 0)
-          self.assertFalse(rig.s._warming)
+          self.assertEqual(rig.s._fade, 0)
           self.assertIsNone(rig.s._cold)
           self.assertTrue(rig.s._loading)
           self.assertEqual((rig.s._drops, rig.s._lags, rig.s._failures), (0, 0, 0))

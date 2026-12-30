@@ -1,7 +1,7 @@
 # Jetlink on this fork
 
 Runs the comma large driving model on an iPhone over the comma's AUX USB-C port, with the small model as the always-on
-fallback. (A Mac, PC or Jetson works over the same link.) `FORK.md` rows 148, 156, 188, 204, 226 and 227.
+fallback. (A Mac, PC or Jetson works over the same link.) `FORK.md` rows 148, 156, 188, 204, 226 and 228.
 
 ## The setting: Models > Big Model > "On the phone"
 
@@ -33,7 +33,7 @@ starts `jetlinkd` at its next loop, and modeld reads the link when a drive start
 | failed | the load failed, or the link cannot run: the small model drives until the next drive |
 | loading | modeld or the link is starting |
 | absent | nothing is connected |
-| ready, waiting | it takes over at a stop while you hold the brake, or once openpilot and MADS are both off |
+| ready, waiting | it takes over by itself once the two models agree |
 | driving | the phone's model drives |
 | shadow | a USB Ethernet adapter is on the port whose peer MAC is not the pinned phone |
 | driving | the phone's model drives (gadget cable, or the pinned phone on a USB Ethernet adapter) |
@@ -45,20 +45,26 @@ For the gadget cable the phone goes straight into the comma's AUX port. Until 20
 could open that; it and the two other switch files (`jetlink_bumpless_on`, `jetlink_shadow_engaged_on`) do nothing any more.
 On either cable the comma takes a phone's dial only from the cable's own network (`lending.over_the_cable`).
 
-## Coming back during a drive
+## Changing models during a drive
 
-A phone that handed back is usually ready again a second later. It takes over again at a stop you hold with the brake, openpilot
-off, MADS on or off (`Adapter.mid_drive_window`). It first runs beside the small model, unpublished, and drives only once 20 of
-its answers in a row planned what the small model planned: a car that stays where it is (`joining.REJOIN_*`). A stop openpilot
-holds by itself does not count, because its plan decides when the car goes: press the brake there. One try every 30 s, and none after it has
-fallen behind or dropped out three times in a drive: then it waits for openpilot and MADS off.
+While the phone is there both models run on every frame and one of them drives (`Adapter.warm_handback`, jetlink's
+`joining.BESIDE`). So the drive moves between them at any speed, engaged or not, with nothing asked of the driver.
+
+- **To the phone:** once its last 100 answers (5 s) were all in time and, for a second running, the two models asked for the same
+  thing: steering within 0.25 m/s2, acceleration within 0.3, both stopping or neither, and the same road ahead (`PROOF_*`,
+  `AGREE_*`). Not in a lane change or a turn. After it has fallen behind or been lost it has to keep up for 25 s, then 60.
+- **To the comma:** on the frame the phone falls behind or is lost. The small model has run every frame, so it is not reset.
+- **The rest of the difference** in the steering fades out over half a second (`FADE_*`). The acceleration is not held: each
+  model's own 0.3 s of smoothing carries it over, so a brake is no later than on any other frame.
+
+If the small model cannot keep up beside the phone's it rests for 10 s; a hand-back in that time starts it cold, faded.
 
 ## The vendored library
 
 `jetlink_repo` is adurham/jetlink (fork of zoompilot/jetlink) at `ca02c05` (`jetlink/ethernet-join-2026-12-11`, jetlink/ tree
 `996d68dc`), edited in place since: the shadow's rests and the why-is-it-waiting lines (row 204), and row 226 (the warp's
-memory on the pinned tinygrad, the hand-back reset, the cable check, the retired switches, `Status.shadow`), and row 227 (the
-mid-drive window). A re-vendor has to carry these; `tests/` fails without them. API 4. Adapter derived from zoompilot's (MIT, Zeph Leggett).
+memory on the pinned tinygrad, the hand-back reset, the cable check, the retired switches, `Status.shadow`), and row 228 (both
+models on every frame). A re-vendor has to carry these; `tests/` fails without them. API 4. Adapter derived from zoompilot's (MIT, Zeph Leggett).
 
 ## Test
 
@@ -70,7 +76,8 @@ its own power port:
 
 1. Parked: Models > Big Model > "On the phone". Open the app, allow Local Network, keep it on screen until it says connected.
 2. The page should say the big model takes over during the drive.
-3. Drive with openpilot and MADS off for a moment, so it can take over. It drives from there, engaged or not. If it hands back
-   later, MADS can stay on: at the next stop hold the brake for three to five seconds and it comes back.
+3. Drive. Nothing to do: it takes over by itself, engaged or not, and hands back and returns by itself. In the log, under modeld,
+   `the two agreed on N of the last M frames` (every 10 s) says how far apart the models are, `the large model takes over` and
+   `hand-back record` each switch, and `at the handover the steering was ... off` what was faded out.
 4. Afterwards, the minutes it drove are the ones with `modelV2.big` set.
 5. Back: Models > Big Model > Default, and unplug the phone.
