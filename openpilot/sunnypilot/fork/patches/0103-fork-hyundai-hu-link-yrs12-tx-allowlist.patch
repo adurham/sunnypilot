@@ -1,0 +1,25 @@
+diff --git a/opendbc/safety/modes/hyundai.h b/opendbc/safety/modes/hyundai.h
+index b139faac..4ba98ee8 100644
+--- a/opendbc/safety/modes/hyundai.h
++++ b/opendbc/safety/modes/hyundai.h
+@@ -1024,6 +1024,7 @@ static safety_config hyundai_init(uint16_t param) {
+     {0x485, 0, 4, .check_relay = true},   // LFAHDA_MFC Bus 0
+     {0x700, 0, 6, .check_relay = false},  // GAS_COMMAND_R Bus 0 (comma pedal, remapped IDs)
+     {0x38D, 0, 8, .check_relay = true, .disable_static_blocking = true},  // FCA11 Bus 0, see hyundai_fwd_hook
++    {0x140, 0, 8, .check_relay = false},  // YRS12 Bus 0 — head-unit link carrier (gateway-forwarded overlap id)
+   };
+ 
+   hyundai_common_init(param);
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index 713a75e8..de3b1ebc 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -3943,7 +3943,7 @@ class TestHyundaiFca11LongSafetyRemapped(TestHyundaiFca11LongSafety):
+   PEDAL_IDS = REMAPPED_IDS
+   OTHER_IDS = STANDARD_IDS
+   DIALECT_SP = HyundaiSafetyFlagsSP.GAS_INTERCEPTOR_REMAPPED
+-  TX_MSGS = [[0x340, 0], [0x485, 0], [REMAPPED_IDS.command_addr, 0], [0x38D, 0]]
++  TX_MSGS = [[0x340, 0], [0x485, 0], [REMAPPED_IDS.command_addr, 0], [0x38D, 0], [0x140, 0]]
+ 
+ 
+ @parameterized_class(LDA_BUTTON)
