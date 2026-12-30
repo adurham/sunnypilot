@@ -720,6 +720,57 @@ class TestHuLinkCanHook(unittest.TestCase):
     self.assertEqual(hl.decode_band_g(round(hl.raw_to_g(sent[-1][0][1][0] | (sent[-1][0][1][1] << 8)), 3)),
                      hl.BAND_MAGIC)
 
+  def _drive_message(self, hook, sent, t, template, *, value=42, status=7):
+    """Step at the 8 ms send tick until one full value+status message is out; return the next tick time."""
+    need = len(sent) + 2 * (hl.BAND_SYNC_FRAMES + hl.BAND_DATA_FRAMES)
+    for _ in range(10000):
+      if len(sent) >= need:
+        break
+      hook.step(_can(0, [(hl.YRS12_ADDR, template, 0)]), t, value=value, status=status)
+      t += hl.BAND_FRAME_INTERVAL_S
+    self.assertEqual(len(sent), need)
+    return t
+
+  def test_tx_counter_resyncs_to_template_counter_at_every_message_start(self):
+    tmpl_f = REAL_140                            # real 0x140 frame, counter nibble 0xf -> first frame 0
+    tmpl_6 = bytes.fromhex("847f005c20000676")   # real 0x140 frame, counter nibble 6 -> first frame 7
+    tmpl_3 = bytes.fromhex("847f005c2000030f")   # real 0x140 frame, counter nibble 3 -> first frame 4
+    tmpl_5 = bytes.fromhex("847f005c200005b1")   # real 0x140 frame, counter nibble 5 -> first frame 6
+
+    def counters(frames):
+      return [f[6] & 0x0F for f in frames]
+
+    sent = []
+    params = _FakeParams(True)
+    hook = hl.HuLinkCanHook(params, sent.append, param_refresh_s=0.0)
+
+    # Message 1: the first frame carries template nibble + 1, then +1 mod 16 across both bursts.
+    t = self._drive_message(hook, sent, 0.0, tmpl_f)
+    self.assertEqual(counters([e[0][1] for e in sent]), [i & 0x0F for i in range(len(sent))])
+
+    # Message 2 after the idle gap with a different real template counter: re-synced to the template, not free-run.
+    t = self._drive_message(hook, sent, t - hl.BAND_FRAME_INTERVAL_S + hl.BAND_GAP_S + hl.BAND_IDLE_S + 0.001, tmpl_6)
+    msg2 = sent[-2 * (hl.BAND_SYNC_FRAMES + hl.BAND_DATA_FRAMES):]
+    self.assertEqual(counters([e[0][1] for e in msg2]), [((7 + i) & 0x0F) for i in range(len(msg2))])
+
+    # OFF/ON toggle: the restarted message re-syncs to the template observed while OFF (nibble 3 -> first frame 4).
+    n_before = len(sent)
+    params.enabled = False
+    hook.step(_can(0, [(hl.YRS12_ADDR, tmpl_3, 0)]), t)
+    self.assertEqual(len(sent), n_before, "OFF must not transmit")
+    params.enabled = True
+    t = self._drive_message(hook, sent, t + hl.BAND_FRAME_INTERVAL_S, tmpl_3)
+    msg3 = sent[n_before:]
+    self.assertEqual(counters([e[0][1] for e in msg3]), [((4 + i) & 0x0F) for i in range(len(msg3))])
+
+    # Stale-template restart: once the TTL expires the next fresh template re-syncs (nibble 5 -> first frame 6).
+    t_last = t - hl.BAND_FRAME_INTERVAL_S
+    hook.step(_can(0, []), t_last + hl.TEMPLATE_TTL_S + 0.1)
+    n_before = len(sent)
+    t = self._drive_message(hook, sent, t_last + hl.TEMPLATE_TTL_S + 0.2, tmpl_5)
+    msg4 = sent[n_before:]
+    self.assertEqual(counters([e[0][1] for e in msg4]), [((6 + i) & 0x0F) for i in range(len(msg4))])
+
   def test_can_send_error_is_contained(self):
     calls = []
 
@@ -741,12 +792,23 @@ class TestHuLinkCanHook(unittest.TestCase):
 
 
 class TestHuLinkCardWiring(unittest.TestCase):
+  def setUp(self):
+    self.card_src = (Path(__file__).resolve().parents[4] / "openpilot" / "selfdrive" / "car" / "card.py").read_text(
+      encoding="utf-8")
+
   def test_card_imports_and_steps_the_hook(self):
-    card = Path(__file__).resolve().parents[4] / "openpilot" / "selfdrive" / "car" / "card.py"
-    src = card.read_text(encoding="utf-8")
+    src = self.card_src
     self.assertIn("from openpilot.sunnypilot.fork.hu_link import HuLinkCanHook, speed_code, status_byte", src)
-    self.assertIn("HuLinkCanHook(self.params, None if REPLAY else self.can_callbacks[1])", src)
+    self.assertIn("HuLinkCanHook(self.params, None if REPLAY else self._send_hu_link_can)", src)
+    self.assertRegex(src, r"self\._hu_link_can_valid = bool\(CS\.canValid\)\n\s*self\.hu_link_hook\.step\(")
     self.assertRegex(src, r"self\.hu_link_hook\.step\(can_list, now_nanos / 1e9, value=speed_code\(CS\.vEgo\),")
+
+  def test_hook_sendcan_event_carries_valid_cs_can_valid(self):
+    # The hook's 0x140 TX must carry the same valid=CS.canValid flag as the production TX path (controls_update).
+    src = self.card_src
+    self.assertIn("def _send_hu_link_can(self, msgs: list[CanData]) -> None:", src)
+    self.assertIn("can_list_to_can_capnp(msgs, msgtype='sendcan', valid=self._hu_link_can_valid)", src)
+    self.assertIn("self._hu_link_can_valid = bool(CS.canValid)", src)
 
   def test_param_key_registered(self):
     keys = Path(__file__).resolve().parents[4] / "openpilot" / "common" / "params_keys.h"

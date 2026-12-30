@@ -384,7 +384,9 @@ class HuLinkCanHook:
   ``yrs12_template`` (latest real bus-0 0x140 payload used as the sender template). ``step`` adds the sender: when
   the param is ON, a fresh template exists and ``can_send`` is set, it emits one 8-byte 0x140 bus-0 frame per call
   at most every ``BAND_FRAME_INTERVAL_S`` — MAGIC+value burst, release gap, MAGIC+status burst, release gap +
-  idle — then repeats. Every path is contained: this hook never raises into card.
+  idle — then repeats. Every message starts its counter at the template's counter nibble + 1 (what the ACU would
+  send next) and increments it +1 mod 16 per frame, so each burst follows the real stream's counter. Every path is
+  contained: this hook never raises into card.
   """
 
   def __init__(self, params=None, can_send=None, param_key: str = PARAM_ENABLE, clock=None,
@@ -416,7 +418,7 @@ class HuLinkCanHook:
     self._next_send_t: float | None = None
     self._gap_until: float | None = None
     self._idle_until: float | None = None
-    self._tx_counter: int | None = None
+    self._tx_counter = 0
 
   def snapshot(self) -> dict:
     """JSON-friendly CAN-side state (latest decoded 0x544 + counters + sender status)."""
@@ -476,6 +478,11 @@ class HuLinkCanHook:
     self._gap_until = None
 
   def _start_message(self, now: float) -> None:
+    # Re-sync the outgoing counter to the template's counter nibble + 1 (build_band_burst's documented rule, what
+    # the ACU would send next) at every message start: after the idle gap, after an OFF/ON toggle and after a
+    # stale-template restart, instead of free-running from the first-ever send.
+    template = self.yrs12_template
+    self._tx_counter = ((template[6] & 0x0F) + 1) & 0x0F if template is not None else 0
     self._bursts = [[BAND_MAGIC] * BAND_SYNC_FRAMES + [self.value] * BAND_DATA_FRAMES]
     if self.status is not None:
       self._bursts.append([BAND_MAGIC] * BAND_SYNC_FRAMES + [self.status] * BAND_DATA_FRAMES)
@@ -517,9 +524,7 @@ class HuLinkCanHook:
 
       symbol = self._bursts[self._burst_i][self._frame_i]
       template = self.yrs12_template
-      if self._tx_counter is None:
-        self._tx_counter = ((template[6] & 0x0F) + 1) & 0x0F
-      frame = encode_yrs12_frame(symbol, template, self._tx_counter & 0x0F, tag=self.tag)
+      frame = encode_yrs12_frame(symbol, template, self._tx_counter, tag=self.tag)
       self.can_send([(YRS12_ADDR, frame, YRS12_BUS)])
       self.sent += 1
       self.last_err = None

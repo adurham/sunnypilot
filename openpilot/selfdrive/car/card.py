@@ -192,8 +192,14 @@ class Car:
     self.fca11_latch_hook.restore(self.CI)
 
     # Elantra N HU CAN link: decode 0x544 Navi_HU into state; the 0x140 band sender is OFF unless param HuLinkCan
-    # (no send in REPLAY). Inert on other cars and when no 0x544/0x140 frames are on the bus.
-    self.hu_link_hook = HuLinkCanHook(self.params, None if REPLAY else self.can_callbacks[1])
+    # (no send in REPLAY). Inert on other cars and when no 0x544/0x140 frames are on the bus. Its sendcan event
+    # carries valid=CS.canValid like the production TX path (controls_update).
+    self._hu_link_can_valid = False
+    self.hu_link_hook = HuLinkCanHook(self.params, None if REPLAY else self._send_hu_link_can)
+
+  def _send_hu_link_can(self, msgs: list[CanData]) -> None:
+    """Send the hu_link 0x140 frame as sendcan with the same valid=CS.canValid flag as the production TX path."""
+    self.pm.send('sendcan', can_list_to_can_capnp(msgs, msgtype='sendcan', valid=self._hu_link_can_valid))
 
   def state_update(self) -> tuple[car.CarState, custom.CarStateSP, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
@@ -225,6 +231,7 @@ class Car:
     # Elantra N HU link: 0x544 Navi_HU -> state; when HuLinkCan is ON send the 0x140 band message (vEgo km/h code +
     # status byte). Off by default and rate-limited inside the hook; never raises into card.
     now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
+    self._hu_link_can_valid = bool(CS.canValid)
     self.hu_link_hook.step(can_list, now_nanos / 1e9, value=speed_code(CS.vEgo),
                            status=status_byte(enabled=bool(self.sm['carControl'].enabled),
                                               long_active=bool(self.sm['carControl'].longActive)))
