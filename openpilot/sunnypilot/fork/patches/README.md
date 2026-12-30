@@ -49,6 +49,7 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0098 | `0098-fork-hyundai-panda-followup.patch` | SAFETY C + car layer follow-up to 0095-0097: ramp debt cleared on rx, pause tracker resets off_frames on a resume grant (row 218); code tag 0098 = file number |
 | 0100 | `0100-fork-hyundai-launch-by-personality.patch` | FOLD patch: the launch ramp (0039), fast release (0058), lag bypass (0075) and launch ceiling (0076) are one table by personality; no switch files, no code switch (row 225); lands with its superproject half |
 | 0101 | `0101-fork-hyundai-panda-no-throttle-without-brakes.patch` | SAFETY C: panda refuses non-zero GAS_COMMAND while the FCA11 driver cut or pedal-fault cut holds our brakes off (review H1 panda backstop); row 218 |
+| 0102 | `0102-fork-hyundai-safety-baseline-flag-16384-coverage.patch` | SAFETY C: move the remapped-pedal safety flag 32→16384 (upstream owns 32; 64 is next), fix the test_hyundai abstract import and cover the 55 missing branches to 100% line+branch; keeps fail-closed TX mismatch; **firmware build + reflash** |
 
 **0092-0098 change the panda's safety code: one firmware build, one reflash.** They were cut in this order and tested as a set, so take all
 seven or none.

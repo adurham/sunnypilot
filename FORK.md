@@ -44,7 +44,7 @@ from upstream and why — it is what keeps syncs debuggable and prevents silent 
 | 8 | locationd transient-invalidity hysteresis | fix | fork-local; upstream-PR candidate (cf. openpilot #38929) |
 | 9 | Road-type classifier speed-threshold boundaries | fix | fork-local (part of the feature) |
 | 10 | Hyundai comma-pedal (gas interceptor) longitudinal, non-SCC — INERT until bench-validated | feature (safety C + car) | fork-local; branch `hyundai-pedal-long`, NOT on main |
-| 11 | Hyundai pedal: REMAPPED CAN IDs (0x700/0x701, owner's custom pedal firmware) alongside standard 0x200/0x201 | feature (safety C + car) | fork-local; amends #10, same branch |
+| 11 | Hyundai pedal: REMAPPED CAN IDs (0x700/0x701, owner's custom pedal firmware) alongside standard 0x200/0x201 | feature (safety C + car) | fork-local; amends #10, same branch; safety flag 16384 since 0102 |
 | 12 | Hyundai pedal: low-speed TAKE CONTROL alert gated on longitudinal engagement | fix (selfdrived car events) | fork-local; amends #10 |
 | 13 | **RETIRED 2026-12-29, G9: the panda's bench test modes are gone (opendbc `0092`, row 218). The safety-param bit does nothing any more.** Was: Hyundai FCA11 (0x38D) brake-injection TEST safety mode — **TEST-GATED, NOT FOR ROAD USE**, parked/standstill only. **v2:** test TX list = CLU11 cancel-only + `0x38D`; camera LKAS11/LFAHDA keep forwarding | research (safety C only) | fork-local; patch `0002` (v2), opendbc branch `fca11-brake-test-v2`, NOT on main's default path |
 | 14 | Hyundai pedal SCE-latch fix: fault-clearing zero frame + escalation to accFaulted, and bursted CLU11 cancel in pedal mode — **offline-tested only, not road-validated** | fix (car layer, Python only) | fork-local; amends #10; patch `0003`, opendbc branch `hyundai-pedal-sce-fix` |
@@ -1951,9 +1951,9 @@ from upstream and why — it is what keeps syncs debuggable and prevents silent 
     `0x201` still sets `GAS_INTERCEPTOR_DETECTED` (2**11).
   - Selection (`sunnypilot/car/interfaces.py`): optional param `HyundaiGasInterceptorIDSet` = `auto` (default) /
     `standard` / `remapped`. `auto` uses whatever was seen, and prefers standard if both were. A forced dialect whose
-    sensor was NOT seen leaves the feature OFF. The remapped choice sets `safetyParamSP |= GAS_INTERCEPTOR_REMAPPED (32)`,
+    sensor was NOT seen leaves the feature OFF. The remapped choice sets `safetyParamSP |= GAS_INTERCEPTOR_REMAPPED (16384)` (moved off 32 when upstream took 32 for `ADAS_DRV_INTERCEPTOR`; fork-private high bit),
     which is the single source of truth: panda and the car layer (`get_interceptor_ids`) both derive the IDs from it.
-  - Safety C: `HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED = 32` (it is only honored together with GAS_INTERCEPTOR).
+  - Safety C: `HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED = 16384` (it is only honored together with GAS_INTERCEPTOR; fork-private bit, 32 is upstream's `ADAS_DRV_INTERCEPTOR`, 64 is likely next upstream bit).
     TX allowlist = base + `{0x700,0,6}` INSTEAD OF `0x200`. The RX check is the same strict crc+counter 50 Hz check on
     `0x701` INSTEAD OF `0x201`. The interceptor tx_hook guard and gas_pressed follow the active ID. The other dialect's
     command is rejected and its sensor is ignored (tested).
