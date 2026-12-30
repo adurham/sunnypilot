@@ -201,6 +201,28 @@ def _adapter_class():
       # Delete this method to go back to a cold hand-back
       return True
 
+    def mid_drive_window(self):
+      # jetlink.openpilot.interface.ModelSide.mid_drive_window (optional): the phone's model may come back while MADS stays
+      # on (FORK.md row 227). Without it a hand-back is for the rest of the drive: on route 1f9 the phone was ready again a
+      # second later and waited 70 minutes for MADS to go off. jetlink asks once, then calls the answer on modeld's frame
+      # thread while a ready link waits, and adds its own conditions on the link and on both plans (joining.REJOIN_*).
+      # Delete this method to go back to waiting for openpilot and MADS both off
+      return self._driver_holds_the_stop
+
+    def _driver_holds_the_stop(self) -> bool:
+      # A stop at which nothing a model plans moves the car: the driver's own foot holds it (brakePressed is the pedal, never
+      # openpilot's brake), openpilot is off, neither axis is active and nothing is commanded. A stop openpilot holds is never
+      # one: its plan decides when the car goes. Standstill alone would not do either, it drops ~0.3 s after the car moves.
+      # Off the messages in_control() read on this same frame. When that call failed the last ones still stand, their alive
+      # flags with them, so its error is a no
+      sm, services = self._sm, self.IN_CONTROL_SERVICES
+      if sm is None or self._in_control_error is not None or not (sm.all_alive(services) and sm.all_valid(services)):
+        return False
+      cs, cc = sm['carState'], sm['carControl']
+      return bool(cs.standstill and cs.brakePressed and not cs.gasPressed and not cs.steeringPressed
+                  and not cc.enabled and not cc.latActive and not cc.longActive
+                  and cc.actuators.torque == 0 and cc.actuators.accel == 0)
+
     def control_said(self) -> str:
       # jetlink.openpilot.interface.ModelSide.control_said (optional): what is in control, for jetlink's once-a-minute
       # 'link ready N s, waiting for nothing in control (openpilot X, MADS Y)' line while a ready link waits for its
