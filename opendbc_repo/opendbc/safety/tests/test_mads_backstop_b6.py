@@ -27,8 +27,9 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP as SP
 ffi = libsafety_py.ffi
 NOOUTPUT = CarParams.SafetyModel.noOutput
 # the car's carParamsSP.safetyParam on its routes (lane G56: cb/cc/cd): non-SCC, pedal longitudinal on the remapped IDs,
-# LDA (MADS) button, FCA11 longitudinal, ... (2|4|8|16|32|256|1024|4096)
-CAR_SP = 5438
+# LDA (MADS) button, FCA11 longitudinal, ... (2|4|8|16|16384|256|1024|4096; the remapped pedal is 16384, fork-private)
+CAR_SP = SP.LONG_MAIN_CRUISE_TOGGLEABLE | SP.HAS_LDA_BUTTON | SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED | \
+         SP.FCA11_LONG | SP.CN7_STEER_RAMP | SP.PEDAL_FAULT_GRACE
 MAIN_SP = SP.NON_SCC | SP.HAS_LDA_BUTTON   # no pedal: ACC main = the EMS16 CRUISE_LAMP_M lamp
 STOCK_SCC = 0          # plain Hyundai with the factory SCC (PCM cruise): the op_controls_allowed re-init case
 TQ = 3                 # one rate step: accepted from rest whenever lateral is allowed

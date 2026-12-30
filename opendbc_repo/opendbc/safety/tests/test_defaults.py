@@ -122,7 +122,8 @@ class TestSafetyRedundancy(common.SafetyTestBase):
   def test_tx_decision_mismatch(self):
     self.safety.set_controls_allowed(True)
     self._flip_b(ffi.offsetof("SafetyState", "relay_malfunction") * 8)
-    # sunnypilot fork (PROPOSED (2*), lane S2B2): a TX the copies disagree on is refused (upstream: copy A's verdict)
+    # sunnypilot fork (opendbc patch 0065, FORK.md row 187): a TX the copies disagree on is refused, fail closed. Upstream only
+    # reports the disagreement and sends on copy A's verdict, so its version of this test asserts True here.
     self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x123)))
     self._assert_fault()
 

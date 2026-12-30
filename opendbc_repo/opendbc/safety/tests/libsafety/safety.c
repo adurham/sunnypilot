@@ -91,6 +91,50 @@ void corrupt_copy_b_byte(uint32_t offset, uint8_t xor_mask) {
   }
 }
 
+// sunnypilot fork, test only: rules that sit behind another check, called directly (test_hyundai_branches.py). The engine's
+// whitelist, or the code that builds the frame, already refuses everything these refuse, so no frame gets here via the hooks.
+void mode_rx_hook_direct(const CANPacket_t *msg) {
+  SAFETY_RUN(safety_setup.current_hooks->rx(msg));
+}
+
+uint8_t mode_get_counter_direct(const CANPacket_t *msg) {
+  return safety_setup.current_hooks->get_counter(msg);
+}
+
+uint32_t mode_get_checksum_direct(const CANPacket_t *msg) {
+  return safety_setup.current_hooks->get_checksum(msg);
+}
+
+void hyundai_fc_cancel_cluster_frame_direct(const CANPacket_t *msg) {
+  SAFETY_RUN(hyundai_fc_cancel_cluster_frame(msg));
+}
+
+bool hyundai_fc_cancel_tx_allowed_direct(const CANPacket_t *pkt, const CANPacket_t *cluster) {
+  return hyundai_fc_cancel_tx_allowed(pkt, cluster);
+}
+
+bool hyundai_fc_cancel_queue_direct(const CANPacket_t *pkt) {
+  bool queued = false;
+  SAFETY_RUN(queued = hyundai_fc_cancel_queue(pkt));
+  return queued;
+}
+
+// replaces the mode's TX rule by one that allows the frame and raises the redundancy fault while the copies are still
+// deciding. The next set_safety_hooks() puts the mode's own rule back.
+static bool tx_rule_raises_fault(const CANPacket_t *msg) {
+  (void)msg;
+  safety_redundancy_fault = true;
+  return true;
+}
+
+void set_tx_rule_raises_fault(void) {
+  static safety_hooks hooks;
+  hooks = *safety_setup.current_hooks;
+  hooks.tx = tx_rule_raises_fault;
+  safety_a.setup.current_hooks = &hooks;
+  safety_b.setup.current_hooks = &hooks;
+}
+
 int get_self_tx_count(void) {
   return test_tx_log_len;
 }

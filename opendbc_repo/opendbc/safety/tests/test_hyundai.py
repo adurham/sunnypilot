@@ -13,7 +13,7 @@ import opendbc.safety.tests.hyundai_common as hyundai_common
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.safety.tests.common import CANPackerSafety
 from opendbc.safety.tests.gas_interceptor_common import GasInterceptorSafetyTest
-from opendbc.safety.tests.hyundai_common import Buttons, HyundaiButtonBase, HyundaiLongitudinalBase
+from opendbc.safety.tests.hyundai_common import Buttons
 
 import numpy as np
 
@@ -429,9 +429,9 @@ class TestHyundaiLongitudinalSafety(hyundai_common.HyundaiLongitudinalBase, Test
   def test_fca11_rule_pinned(self):
     # Pins TODAY's FCA11 rule outside FCA11 long: only CR_VSM_DecCmd / FCA_CmdAct / CF_VSM_DecCmdAct are blocked; prefill,
     # HBA and StopReq alone pass. FCA11_LONG must not change any of it here: it is ignored whenever hyundai_longitudinal
-    # is set (and so are the retired test bits 64 / 128 / 512).
+    # is set (and so are the remapped pedal's old bit 32 and the retired test bits 128 / 512).
     for extra_sp in (0, HyundaiSafetyFlagsSP.NON_SCC, HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.GAS_INTERCEPTOR | HyundaiSafetyFlagsSP.FCA11_LONG,
-                     64 | 128 | 512 | HyundaiSafetyFlagsSP.NON_SCC):
+                     32 | 128 | 512 | HyundaiSafetyFlagsSP.NON_SCC):
       with self.subTest(extra_sp=extra_sp):
         self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP | extra_sp)
         self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, HyundaiSafetyFlags.LONG)
@@ -1241,7 +1241,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
       self.assertTrue(self.safety.get_controls_allowed(), btn)
 
   def test_cancel_button(self):
-    HyundaiLongitudinalBase.test_cancel_button(self)
+    hyundai_common.HyundaiLongitudinalBase.test_cancel_button(self)
 
   # *** gas source ***
 
@@ -1887,7 +1887,9 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
 
 # The panda's bench test modes (parked FCA11 braking 64, rolling FCA11 braking 64|128, parked steering sweep 512) are gone
 # (0092). They made the panda accept brake or steering frames WITHOUT controls_allowed, so their bits must now do nothing.
-@parameterized_class([{**lda, "RETIRED_BITS": bits} for bits in (64, 64 | 128, 512) for lda in LDA_BUTTON])
+# 64/128/512 stay retired bench bits; the remapped pedal is 16384 (fork-private high bit), and the bit
+# that flag left, 32, must do nothing either: upstream owns it.
+@parameterized_class([{**lda, "RETIRED_BITS": bits} for bits in (32, 128, 512) for lda in LDA_BUTTON])
 class TestHyundaiRetiredTestModeBits(TestHyundaiNonSCCSafety):
   """
     The whole non-SCC suite with the bits of one retired test mode set (it must not notice them), and the proof that

@@ -17,13 +17,15 @@ enum {
   HYUNDAI_PARAM_SP_HAS_LDA_BUTTON = 4,
   HYUNDAI_PARAM_SP_NON_SCC = 8,
   HYUNDAI_PARAM_SP_GAS_INTERCEPTOR = 16,  // comma pedal longitudinal (non-SCC ICE only), see hyundai.h
-  HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED = 32,  // pedal on remapped IDs: cmd 0x700 / sensor 0x701 (needs GAS_INTERCEPTOR)
+  // 32 is upstream's HYUNDAI_PARAM_SP_ADAS_DRV_INTERCEPTOR (sunnypilot/opendbc #607 / #608, CAN FD). The remapped-pedal bit
+  // was here until it moved to 16384 (fork-private high bit; 64 is likely next upstream bit). On this pin 32 does nothing.
+  HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED = 16384,  // pedal on remapped IDs: cmd 0x700 / sensor 0x701 (needs GAS_INTERCEPTOR)
   // 64, 128 and 512 were the bench test modes (parked / rolling FCA11 braking, parked steering sweep), removed in 0092.
-  // The bits are free and do nothing.
+  // They remain free and do nothing; the remapped-pedal bit is 16384.
   HYUNDAI_PARAM_SP_FCA11_LONG = 256,  // PRODUCTION (toggle-gated): FCA11 decel on top of the gas interceptor, see hyundai.h
   HYUNDAI_PARAM_SP_CN7_STEER_RAMP = 1024,  // Elantra N (CN7 non-SCC): LKAS11 torque rate-up 4/frame instead of 3, see hyundai.h
-  // ccNC (upstream b5e8fe58). Upstream asked for bit 16, which this fork already gave to GAS_INTERCEPTOR: 16..1024 are
-  // the fork's, they are mirrored by HyundaiSafetyFlagsSP in the car layer and pinned there by unit tests, and the
+  // ccNC (upstream b5e8fe58). Upstream asked for bit 16, which this fork already gave to GAS_INTERCEPTOR: 16, 256, 1024
+  // and 16384 are the fork's, they are mirrored by HyundaiSafetyFlagsSP in the car layer and pinned there by unit tests, and the
   // field is uint16_t (current_safety_param_sp) so the block cannot simply move up. Upstream's bit therefore takes the
   // first free slot above it. Values are symbolic everywhere, so this is invisible to both car layers.
   HYUNDAI_PARAM_SP_CCNC = 2048,

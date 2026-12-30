@@ -20,7 +20,8 @@ from opendbc.safety.tests.test_hyundai_dual import HyundaiDualBase, HYUNDAI
 from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP as SP
 
 ffi = libsafety_py.ffi
-CAR_SP = 5438          # the car's carParamsSP.safetyParam (lane G56 routes cb/cc/cd): pedal longitudinal, LDA button, ...
+CAR_SP = SP.LONG_MAIN_CRUISE_TOGGLEABLE | SP.HAS_LDA_BUTTON | SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED | \
+         SP.FCA11_LONG | SP.CN7_STEER_RAMP | SP.PEDAL_FAULT_GRACE  # the car's carParamsSP.safetyParam (lane G56 routes cb/cc/cd)
 TQ = 3                 # one rate step: accepted from rest whenever lateral is allowed
 CANCEL, NONE = 4, 0
 PAUSE_RELEASE = 3

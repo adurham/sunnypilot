@@ -1,0 +1,598 @@
+diff --git a/opendbc/safety/modes/hyundai_common.h b/opendbc/safety/modes/hyundai_common.h
+index e4cd155d..ae3a0b70 100644
+--- a/opendbc/safety/modes/hyundai_common.h
++++ b/opendbc/safety/modes/hyundai_common.h
+@@ -17,13 +17,15 @@ enum {
+   HYUNDAI_PARAM_SP_HAS_LDA_BUTTON = 4,
+   HYUNDAI_PARAM_SP_NON_SCC = 8,
+   HYUNDAI_PARAM_SP_GAS_INTERCEPTOR = 16,  // comma pedal longitudinal (non-SCC ICE only), see hyundai.h
+-  HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED = 32,  // pedal on remapped IDs: cmd 0x700 / sensor 0x701 (needs GAS_INTERCEPTOR)
++  // 32 is upstream's HYUNDAI_PARAM_SP_ADAS_DRV_INTERCEPTOR (sunnypilot/opendbc #607 / #608, CAN FD). The remapped-pedal bit
++  // was here until it moved to 16384 (fork-private high bit; 64 is likely next upstream bit). On this pin 32 does nothing.
++  HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED = 16384,  // pedal on remapped IDs: cmd 0x700 / sensor 0x701 (needs GAS_INTERCEPTOR)
+   // 64, 128 and 512 were the bench test modes (parked / rolling FCA11 braking, parked steering sweep), removed in 0092.
+-  // The bits are free and do nothing.
++  // They remain free and do nothing; the remapped-pedal bit is 16384.
+   HYUNDAI_PARAM_SP_FCA11_LONG = 256,  // PRODUCTION (toggle-gated): FCA11 decel on top of the gas interceptor, see hyundai.h
+   HYUNDAI_PARAM_SP_CN7_STEER_RAMP = 1024,  // Elantra N (CN7 non-SCC): LKAS11 torque rate-up 4/frame instead of 3, see hyundai.h
+-  // ccNC (upstream b5e8fe58). Upstream asked for bit 16, which this fork already gave to GAS_INTERCEPTOR: 16..1024 are
+-  // the fork's, they are mirrored by HyundaiSafetyFlagsSP in the car layer and pinned there by unit tests, and the
++  // ccNC (upstream b5e8fe58). Upstream asked for bit 16, which this fork already gave to GAS_INTERCEPTOR: 16, 256, 1024
++  // and 16384 are the fork's, they are mirrored by HyundaiSafetyFlagsSP in the car layer and pinned there by unit tests, and the
+   // field is uint16_t (current_safety_param_sp) so the block cannot simply move up. Upstream's bit therefore takes the
+   // first free slot above it. Values are symbolic everywhere, so this is invisible to both car layers.
+   HYUNDAI_PARAM_SP_CCNC = 2048,
+diff --git a/opendbc/safety/tests/libsafety/safety.c b/opendbc/safety/tests/libsafety/safety.c
+index 77b855b7..b8f35f3b 100644
+--- a/opendbc/safety/tests/libsafety/safety.c
++++ b/opendbc/safety/tests/libsafety/safety.c
+@@ -91,6 +91,50 @@ void corrupt_copy_b_byte(uint32_t offset, uint8_t xor_mask) {
+   }
+ }
+ 
++// sunnypilot fork, test only: rules that sit behind another check, called directly (test_hyundai_branches.py). The engine's
++// whitelist, or the code that builds the frame, already refuses everything these refuse, so no frame gets here via the hooks.
++void mode_rx_hook_direct(const CANPacket_t *msg) {
++  SAFETY_RUN(safety_setup.current_hooks->rx(msg));
++}
++
++uint8_t mode_get_counter_direct(const CANPacket_t *msg) {
++  return safety_setup.current_hooks->get_counter(msg);
++}
++
++uint32_t mode_get_checksum_direct(const CANPacket_t *msg) {
++  return safety_setup.current_hooks->get_checksum(msg);
++}
++
++void hyundai_fc_cancel_cluster_frame_direct(const CANPacket_t *msg) {
++  SAFETY_RUN(hyundai_fc_cancel_cluster_frame(msg));
++}
++
++bool hyundai_fc_cancel_tx_allowed_direct(const CANPacket_t *pkt, const CANPacket_t *cluster) {
++  return hyundai_fc_cancel_tx_allowed(pkt, cluster);
++}
++
++bool hyundai_fc_cancel_queue_direct(const CANPacket_t *pkt) {
++  bool queued = false;
++  SAFETY_RUN(queued = hyundai_fc_cancel_queue(pkt));
++  return queued;
++}
++
++// replaces the mode's TX rule by one that allows the frame and raises the redundancy fault while the copies are still
++// deciding. The next set_safety_hooks() puts the mode's own rule back.
++static bool tx_rule_raises_fault(const CANPacket_t *msg) {
++  (void)msg;
++  safety_redundancy_fault = true;
++  return true;
++}
++
++void set_tx_rule_raises_fault(void) {
++  static safety_hooks hooks;
++  hooks = *safety_setup.current_hooks;
++  hooks.tx = tx_rule_raises_fault;
++  safety_a.setup.current_hooks = &hooks;
++  safety_b.setup.current_hooks = &hooks;
++}
++
+ int get_self_tx_count(void) {
+   return test_tx_log_len;
+ }
+diff --git a/opendbc/safety/tests/test_defaults.py b/opendbc/safety/tests/test_defaults.py
+index d8ae96c0..9679ef5f 100755
+--- a/opendbc/safety/tests/test_defaults.py
++++ b/opendbc/safety/tests/test_defaults.py
+@@ -122,7 +122,8 @@ class TestSafetyRedundancy(common.SafetyTestBase):
+   def test_tx_decision_mismatch(self):
+     self.safety.set_controls_allowed(True)
+     self._flip_b(ffi.offsetof("SafetyState", "relay_malfunction") * 8)
+-    # sunnypilot fork (PROPOSED (2*), lane S2B2): a TX the copies disagree on is refused (upstream: copy A's verdict)
++    # sunnypilot fork (opendbc patch 0065, FORK.md row 187): a TX the copies disagree on is refused, fail closed. Upstream only
++    # reports the disagreement and sends on copy A's verdict, so its version of this test asserts True here.
+     self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x123)))
+     self._assert_fault()
+ 
+diff --git a/opendbc/safety/tests/test_hyundai.py b/opendbc/safety/tests/test_hyundai.py
+index 3fb8fd5f..aa6a1d55 100755
+--- a/opendbc/safety/tests/test_hyundai.py
++++ b/opendbc/safety/tests/test_hyundai.py
+@@ -13,7 +13,7 @@ import opendbc.safety.tests.hyundai_common as hyundai_common
+ from opendbc.safety.tests.libsafety import libsafety_py
+ from opendbc.safety.tests.common import CANPackerSafety
+ from opendbc.safety.tests.gas_interceptor_common import GasInterceptorSafetyTest
+-from opendbc.safety.tests.hyundai_common import Buttons, HyundaiButtonBase, HyundaiLongitudinalBase
++from opendbc.safety.tests.hyundai_common import Buttons
+ 
+ import numpy as np
+ 
+@@ -429,9 +429,9 @@ class TestHyundaiLongitudinalSafety(hyundai_common.HyundaiLongitudinalBase, Test
+   def test_fca11_rule_pinned(self):
+     # Pins TODAY's FCA11 rule outside FCA11 long: only CR_VSM_DecCmd / FCA_CmdAct / CF_VSM_DecCmdAct are blocked; prefill,
+     # HBA and StopReq alone pass. FCA11_LONG must not change any of it here: it is ignored whenever hyundai_longitudinal
+-    # is set (and so are the retired test bits 64 / 128 / 512).
++    # is set (and so are the remapped pedal's old bit 32 and the retired test bits 128 / 512).
+     for extra_sp in (0, HyundaiSafetyFlagsSP.NON_SCC, HyundaiSafetyFlagsSP.NON_SCC | HyundaiSafetyFlagsSP.GAS_INTERCEPTOR | HyundaiSafetyFlagsSP.FCA11_LONG,
+-                     64 | 128 | 512 | HyundaiSafetyFlagsSP.NON_SCC):
++                     32 | 128 | 512 | HyundaiSafetyFlagsSP.NON_SCC):
+       with self.subTest(extra_sp=extra_sp):
+         self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP | extra_sp)
+         self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, HyundaiSafetyFlags.LONG)
+@@ -1241,7 +1241,7 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+       self.assertTrue(self.safety.get_controls_allowed(), btn)
+ 
+   def test_cancel_button(self):
+-    HyundaiLongitudinalBase.test_cancel_button(self)
++    hyundai_common.HyundaiLongitudinalBase.test_cancel_button(self)
+ 
+   # *** gas source ***
+ 
+@@ -1887,7 +1887,9 @@ class TestHyundaiNonSCCGasInterceptorSafety(GasInterceptorSafetyTest, TestHyunda
+ 
+ # The panda's bench test modes (parked FCA11 braking 64, rolling FCA11 braking 64|128, parked steering sweep 512) are gone
+ # (0092). They made the panda accept brake or steering frames WITHOUT controls_allowed, so their bits must now do nothing.
+-@parameterized_class([{**lda, "RETIRED_BITS": bits} for bits in (64, 64 | 128, 512) for lda in LDA_BUTTON])
++# 64/128/512 stay retired bench bits; the remapped pedal is 16384 (fork-private high bit), and the bit
++# that flag left, 32, must do nothing either: upstream owns it.
++@parameterized_class([{**lda, "RETIRED_BITS": bits} for bits in (32, 128, 512) for lda in LDA_BUTTON])
+ class TestHyundaiRetiredTestModeBits(TestHyundaiNonSCCSafety):
+   """
+     The whole non-SCC suite with the bits of one retired test mode set (it must not notice them), and the proof that
+diff --git a/opendbc/safety/tests/test_hyundai_branches.py b/opendbc/safety/tests/test_hyundai_branches.py
+new file mode 100644
+index 00000000..224e05bd
+--- /dev/null
++++ b/opendbc/safety/tests/test_hyundai_branches.py
+@@ -0,0 +1,394 @@
++#!/usr/bin/env python3
++"""The branches of the fork's Hyundai safety rules that no other test takes (test.sh asks for 100 % line and branch coverage).
++
++TestHyundaiUntestedRules: reachable from the car's buses or from the host, just never tried before.
++
++TestHyundaiSecondChecks: checks that sit behind another one. The engine's RX whitelist, a latch set by the same frame or the
++code that builds the frame already refuses everything they refuse, so no frame sequence gets there. Each is tried with the
++state a memory upset or a later code change could leave behind (forced in BOTH copies: one copy alone is a redundancy fault,
++test_hyundai_dual.py), or by calling the rule directly (libsafety/safety.c, *_direct).
++
++Next to each refusal stands the same frame accepted without the one thing that is wrong, so the refusal is that check's.
++"""
++import re
++import unittest
++from pathlib import Path
++
++from opendbc.car.hyundai.values import HyundaiSafetyFlags
++from opendbc.safety.tests import test_hyundai_dual as dual
++from opendbc.safety.tests.libsafety import libsafety_py
++from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP as SP, HYUNDAI_FCA11_CAM_QUIET_FRAMES
++
++ffi = libsafety_py.ffi
++make_CANPacket = libsafety_py.make_CANPacket
++
++HYUNDAI_COMMON_H = Path(__file__).parents[1] / "modes" / "hyundai_common.h"
++THROTTLE_EXCL_US = 100_000   # HYUNDAI_FCA11_LONG_BRAKE_THROTTLE_EXCL_US
++
++
++class HyundaiBranchesBase(dual.HyundaiDualBase):
++  def setUp(self):
++    super().setUp()
++    self._gas_cnt = 0
++
++  def force(self, **fields):
++    """the same SafetyState values written into both copies"""
++    for copy in (self.safety.safety_a, self.safety.safety_b):
++      for name, value in fields.items():
++        setattr(copy.state, name, value)
++
++  def arm_param(self, param, sp):
++    """a mode init with a safety param (dual.arm is for param 0)"""
++    self.safety.init_tests()
++    self.safety.set_current_safety_param_sp(int(sp))
++    self.assertEqual(0, self.safety.set_safety_hooks(dual.HYUNDAI, param))
++
++  def ready_to_brake(self):
++    """FCA11 long armed, openpilot engaged, every window input fresh: a brake frame at the returned time is accepted"""
++    self.arm(dual.PEDAL_LONG)
++    self.engage()
++    return self.feed_window(1_200_000)
++
++  def gas_cmd(self, a=600, b=300, addr=0x700):
++    self._gas_cnt = (self._gas_cnt + 1) & 0xF
++    return make_CANPacket(addr, 0, bytes([a >> 8, a & 0xFF, b >> 8, b & 0xFF, 0x80 | self._gas_cnt, 0]))
++
++  def slot_pending(self):
++    return self.both("pending_tx.pending") if False else self.safety.safety_a.state.pending_tx.pending
++
++
++class TestHyundaiUntestedRules(HyundaiBranchesBase):
++  # *** the remapped pedal's flag: 16384, was 32 ***
++
++  def test_old_remapped_bit_fails_closed(self):
++    """an openpilot that still sends 32 for the remapped pedal gets the standard pedal ids: on this car no throttle, no brake"""
++    for bit, works in ((SP.GAS_INTERCEPTOR_REMAPPED, True), (32, False)):
++      with self.subTest(bit=bit):
++        self.arm(SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.FCA11_LONG | bit)
++        self.engage()
++        t = self.feed_window(1_200_000)
++        self.assertEqual(works, self.tx(t, self.gas_cmd()))
++        self.assertEqual(works, self.tx(t + 1000, self.fca11(dec=4)))
++
++  def test_bit_64_opens_nothing_of_the_old_brake_test(self):
++    """64 (and 64 | 128) let the panda brake a parked / rolling car without openpilot engaged until 0092"""
++    for sp in (SP.NON_SCC | 64, SP.NON_SCC | 64 | 128, dual.PEDAL_LONG, dual.PEDAL_LONG | 128):
++      for gear, raw in ((0, 0), (5, dual.WINDOW_RAW)):
++        with self.subTest(sp=sp, gear=gear):
++          self.arm(sp)
++          t = self.feed_window(1_200_000, raw=raw, gear=gear)
++          self.assertFalse(self.safety.get_controls_allowed())
++          for dec in (1, 10, 30):
++            for warn in (0, 3):
++              self.assertFalse(self.tx(t, self.fca11(dec=dec, CF_VSM_Warn=warn)))
++              self.assertFalse(self.tx(t, self.fca11(dec=dec, CF_VSM_Warn=warn, CF_VSM_DecCmdAct=1)))
++          for torque in (1, 3, -3):
++            self.assertFalse(self.tx(t, self.lkas11(torque)))
++          for addr in (0x200, 0x700):
++            self.assertFalse(self.tx(t, self.gas_cmd(addr=addr)))
++          self.assertEqual(0, self.fwd(t, 2, 0x38D))   # the stock camera keeps the ESC
++
++  # *** FCA11 long: what the host may send ***
++
++  def test_dec_cmd_act_alone_is_a_brake_request(self):
++    """CF_VSM_DecCmdAct with no level and no FCA_CmdAct: refused, and like any brake request it holds the throttle off"""
++    t = self.ready_to_brake()
++    self.assertTrue(self.tx(t, self.gas_cmd()))
++    self.assertFalse(self.tx(t + 1000, self.fca11(CF_VSM_DecCmdAct=1)))
++    self.assertFalse(self.tx(t + 1000 + THROTTLE_EXCL_US, self.gas_cmd()))
++    self.assertTrue(self.tx(t + 1001 + THROTTLE_EXCL_US, self.gas_cmd()))
++
++  def test_brake_holds_off_each_pedal_track(self):
++    """no throttle while we brake, on track A, on track B or on both"""
++    t = self.ready_to_brake()
++    self.assertTrue(self.tx(t, self.fca11(dec=4)))
++    for a, b in ((600, 300), (600, 0), (0, 300)):
++      with self.subTest(a=a, b=b):
++        self.assertFalse(self.tx(t + THROTTLE_EXCL_US, self.gas_cmd(a, b)))
++        self.assertTrue(self.tx(t + THROTTLE_EXCL_US + 1, self.gas_cmd(a, b)))
++    self.assertTrue(self.tx(t + THROTTLE_EXCL_US, self.gas_cmd(0, 0)))
++
++  # *** the factory cruise ***
++
++  def test_cruise_active_lamp_alone_is_a_lockout(self):
++    """EMS16 CRUISE_LAMP_S without CRUISE_LAMP_M ends openpilot longitudinal too"""
++    self.arm(dual.PEDAL)
++    self.engage()
++    self.rx(1_100_000, self.ems16(main=0, active=0))
++    self.assertTrue(self.safety.get_controls_allowed())
++    self.rx(1_110_000, self.ems16(main=0, active=1))
++    self.both("hyundai_factory_main_on", False)
++    self.assertFalse(self.safety.get_controls_allowed())
++
++  def test_cruise_lamp_leaves_button_engagement_alone(self):
++    """openpilot longitudinal without the pedal on a non-SCC car: the buttons own the controls, the factory cruise lamp
++    neither grants nor drops them (without openpilot longitudinal it does both)"""
++    for param, grants in ((HyundaiSafetyFlags.LONG, False), (0, True)):
++      with self.subTest(param=param):
++        self.arm_param(param, SP.NON_SCC)
++        self.rx(1_000_000, self.clu11(main=1))            # a driver button just now: a lamp edge may grant
++        self.rx(1_010_000, self.ems16(main=1, active=1))
++        self.assertEqual(grants, self.safety.get_controls_allowed())
++        self.assertEqual(grants, self.safety.get_cruise_engaged_prev())
++        self.safety.set_controls_allowed(True)
++        self.rx(1_020_000, self.ems16(main=1, active=0))
++        self.assertEqual(not grants, self.safety.get_controls_allowed())
++
++  def test_main_button_is_the_factory_cruises_in_pedal_mode(self):
++    """0097: with the pedal a MAIN press never toggles acc_main_on, not even with the toggleable flag set"""
++    for param, sp, toggles in ((0, dual.PEDAL, False), (HyundaiSafetyFlags.LONG, SP.DEFAULT, True)):
++      with self.subTest(param=param):
++        self.arm_param(param, sp | SP.LONG_MAIN_CRUISE_TOGGLEABLE)
++        self.rx(1_000_000, self.clu11(main=0))
++        self.assertFalse(self.safety.get_acc_main_on())
++        self.rx(1_020_000, self.clu11(main=1))
++        self.assertEqual(toggles, self.safety.get_acc_main_on())
++
++  def test_no_cancel_behind_a_malfunctioning_relay(self):
++    """the panda's own CANCEL obeys the relay check like every host frame: not sent and not counted"""
++    for relay_fault in (True, False):
++      with self.subTest(relay_fault=relay_fault):
++        t = self.fc_episode_start()
++        if relay_fault:
++          # no RX-checked id is in the pedal TX list (0x340 / 0x485 are relay-checked, neither is read), so no frame can trip
++          # the relay check in this mode: set the latch the relay check would set
++          self.safety.set_relay_malfunction(True)
++        self.assertEqual(relay_fault, self.safety.get_relay_malfunction())
++        self.rx(t + 19_800, self.clu11_cluster())
++        self.assertEqual(0 if relay_fault else 1, self.safety.get_self_tx_count())
++        self.both("hyundai_fc_cancel_frames", 0 if relay_fault else 1)
++
++  # *** radar UDS ***
++
++  def test_tester_present_exact_frame_only(self):
++    """the tester-present frame that keeps the radar quiet passes, with anything in its last four bytes it does not"""
++    self.arm_param(HyundaiSafetyFlags.LONG, SP.DEFAULT)
++    good = b"\x02\x3E\x80\x00\x00\x00\x00\x00"
++    self.assertTrue(self.tx(1_000_000, make_CANPacket(0x7D0, 0, good)))
++    for i in range(8):
++      bad = bytearray(good)
++      bad[i] ^= 0x01
++      self.assertFalse(self.tx(1_000_000, make_CANPacket(0x7D0, 0, bad)), i)
++
++
++class TestHyundaiSecondChecks(HyundaiBranchesBase):
++  CLUSTER = bytes([0x40, 0x7A, 0x03, 0x21])   # a cluster CLU11: VanzDecimal 1, counter 2 (parity bit clear: one bit set would need it)
++
++  @staticmethod
++  def with_parity(dat):
++    """CF_Clu_ParityBit1 over the button, MAIN and the counter"""
++    dat = bytearray(dat)
++    par = bin((dat[0] & 0x0F) | (dat[3] & 0xF0)).count("1") & 1
++    dat[0] = (dat[0] & ~0x20) | (par << 5)
++    return bytes(dat)
++
++  def empty_slots(self):
++    for copy in (self.safety.safety_a, self.safety.safety_b):
++      self.assertEqual(bytes(12), bytes(ffi.buffer(ffi.addressof(copy.state, "pending_tx"))))
++
++  def take(self):
++    out = ffi.new("CANPacket_t *")
++    return self.safety.safety_take_pending_tx(out), out
++
++  # *** behind a latch the same frame sets ***
++
++  def test_brake_window_rereads_gear_and_brake(self):
++    """gear and brake pedal are read again for every brake frame, not only through the driver latch"""
++    for name, bad in (("hyundai_fca11_long_gear_d", False), ("brake_pressed", True)):
++      with self.subTest(name):
++        t = self.ready_to_brake()
++        self.force(**{name: bad})
++        self.both("hyundai_fca11_long_driver_cut", False)
++        self.assertFalse(self.tx(t, self.fca11(dec=4)))
++        self.force(**{name: not bad})
++        self.assertTrue(self.tx(t + 1000, self.fca11(dec=4)))
++
++  def test_resume_release_rereads_the_brake(self):
++    """an armed resume grants nothing at its debounced release while the brake is down"""
++    for brake in (True, False):
++      with self.subTest(brake=brake):
++        self.arm(dual.PEDAL)
++        # an old press on a standing car: the engine's own brake rule has nothing left to do
++        self.force(hyundai_pause_armed=True, hyundai_pause_released_cnt=2, brake_pressed=brake, brake_pressed_prev=brake)
++        self.rx(1_100_000, self.clu11(btn=0))
++        self.assertEqual(not brake, self.safety.get_controls_allowed())
++        self.both("hyundai_pause_armed", False)
++
++  def test_pedal_fault_run_saturates(self):
++    """the consecutive-fault count stops at 0xFFFF (11 minutes of faults), it never wraps to a short run"""
++    self.arm(dual.PEDAL_LONG)
++    self.force(hyundai_interceptor_pedal_fault_run=0xFFFE)
++    for k in range(3):
++      self.rx(1_100_000 + k * 10_000, self.pedal(state=3))
++      self.both("hyundai_interceptor_pedal_fault_run", 0xFFFF)
++
++  # *** behind the engine's RX whitelist ***
++
++  def test_only_the_cameras_fca11_hands_back(self):
++    """bus 2: only 0x38D is the camera's brake request, whatever another frame carries"""
++    self.ready_to_brake()
++    for addr, brakes in ((0x340, False), (0x38D, True)):
++      self.safety.mode_rx_hook_direct(make_CANPacket(addr, 2, b"\xff" * 8))
++      self.both("hyundai_fca11_long_cam_brake", brakes)
++      self.both("hyundai_fca11_long_cam_quiet", 0 if brakes else HYUNDAI_FCA11_CAM_QUIET_FRAMES)
++
++  def test_scc_frames_count_on_their_own_bus_only(self):
++    """SCC11 / SCC12: bus 2 on camera-SCC cars, bus 0 on all others"""
++    for param, own_bus in ((0, 0), (HyundaiSafetyFlags.CAMERA_SCC, 2)):
++      for bus in (0, 1, 2):
++        with self.subTest(param=param, bus=bus):
++          self.arm_param(param, SP.DEFAULT)
++          self.force(hyundai_last_button_interaction=0)     # a driver button just now: a cruise edge may grant
++          self.safety.mode_rx_hook_direct(self.packer.make_can_msg_safety("SCC12", bus, {"ACCMode": 1}))
++          self.assertEqual(bus == own_bus, self.safety.get_controls_allowed())
++          self.safety.mode_rx_hook_direct(self.packer.make_can_msg_safety("SCC11", bus, {"MainMode_ACC": 1}))
++          self.assertEqual(bus == own_bus, self.safety.get_acc_main_on())
++
++  def test_ids_without_a_rule_have_no_counter_or_checksum(self):
++    self.arm(dual.PEDAL)
++    for addr, cnt, chksum in ((0x251, 0, 0), (0x701, 0xF, 0xFF)):
++      msg = make_CANPacket(addr, 0, b"\xff" * 6)
++      self.assertEqual((cnt, chksum), (self.safety.mode_get_counter_direct(msg), self.safety.mode_get_checksum_direct(msg)))
++
++  # *** the panda's own CANCEL (hyundai_fc_cancel_*) ***
++
++  def test_cancel_only_answers_a_cluster_clu11(self):
++    """bus 0, 0x4F1, 4 bytes"""
++    self.fc_episode_start()
++    dat = self.with_parity(self.CLUSTER)
++    for addr, bus, extra, answers in ((0x4F0, 0, b"", 0), (0x4F1, 2, b"", 0), (0x4F1, 0, bytes(4), 0), (0x4F1, 0, b"", 1)):
++      with self.subTest(addr=addr, bus=bus, extra=len(extra)):
++        self.safety.hyundai_fc_cancel_cluster_frame_direct(make_CANPacket(addr, bus, dat + extra))
++        self.both("hyundai_fc_cancel_frames", answers)
++        self.assertEqual(bool(answers), self.safety.safety_a.state.pending_tx.pending)
++    self.assertTrue(self.take()[0])
++
++  def test_cancel_ends_when_the_lamp_is_off(self):
++    """an episode still armed with the cruise lamp off (one EMS16 clears both) ends at the next cluster frame, unsent"""
++    t = self.fc_episode_start()
++    self.force(hyundai_fc_active=False)
++    self.rx(t + 19_800, self.clu11_cluster())
++    self.both("hyundai_fc_cancel_armed", False)
++    self.both("hyundai_fc_cancel_done", False)
++    self.assertEqual(0, self.safety.get_self_tx_count())
++
++  def test_cancel_frame_cap_holds_without_the_attempt_cap(self):
++    """12 frames per episode, even if the attempt count (4 of 3 frames) were lost"""
++    for frames, sent in ((12, 0), (11, 1)):
++      with self.subTest(frames=frames):
++        t = self.fc_episode_start()
++        self.force(hyundai_fc_cancel_frames=frames)
++        self.rx(t + 19_800, self.clu11_cluster())
++        self.assertEqual(sent, self.safety.get_self_tx_count())
++        self.both("hyundai_fc_cancel_frames", 12)
++
++  def test_cancel_policy_checks_the_finished_frame(self):
++    """the policy on the built frame: one property off, in the frame or in the state, and it is refused"""
++    cl = self.with_parity(self.CLUSTER)
++    good = self.with_parity([(cl[0] & 0xC0) | 4, cl[1], cl[2], cl[3] + 0x10])
++
++    def allowed(dat=good, addr=0x4F1, bus=0, **header):
++      pkt = make_CANPacket(addr, bus, dat)
++      for name, value in header.items():
++        setattr(pkt[0], name, value)
++      return self.safety.hyundai_fc_cancel_tx_allowed_direct(pkt, make_CANPacket(0x4F1, 0, cl))
++
++    def flip(i, mask):
++      return bytes(b ^ (mask if j == i else 0) for j, b in enumerate(good))
++
++    self.fc_episode_start()
++    self.assertTrue(allowed())
++    for name, kw in (("id", {"addr": 0x4F0}), ("bus", {"bus": 1}), ("29-bit id", {"extended": 1}), ("CAN FD", {"fd": 1}),
++                     ("3 bytes", {"dat": good[:3]}), ("8 bytes", {"dat": good + bytes(4)}),
++                     ("SET", {"dat": self.with_parity(flip(0, 0x06))}), ("MAIN", {"dat": self.with_parity(flip(0, 0x08))}),
++                     ("SldMainSW", {"dat": flip(0, 0x10)}), ("parity", {"dat": flip(0, 0x20)}),
++                     ("the cluster's own counter", {"dat": self.with_parity(flip(3, 0x10))}),
++                     ("VanzDecimal", {"dat": flip(0, 0x40)}), ("byte 1", {"dat": flip(1, 0x01)}), ("byte 2", {"dat": flip(2, 0x01)}),
++                     ("byte 3, low half", {"dat": flip(3, 0x01)})):
++      with self.subTest(name):
++        self.assertFalse(allowed(**kw))
++
++    for struct, name, bad in (("setup", "hyundai_gas_interceptor", False), ("state", "hyundai_fc_cancel_armed", False),
++                              ("state", "hyundai_fc_active", False), ("state", "relay_malfunction", True)):
++      with self.subTest(name):
++        # the policy runs once per copy, here on copy A (current after every hook)
++        setattr(getattr(self.safety.safety_a, struct), name, bad)
++        self.assertFalse(allowed())
++        setattr(getattr(self.safety.safety_a, struct), name, not bad)
++        self.assertTrue(allowed())
++
++  def test_cancel_queue_refuses_what_the_slot_cannot_hold(self):
++    """a slot holds a classic frame with an 11-bit id and at most 4 bytes"""
++    self.arm(dual.PEDAL)
++    for name, dat, header in (("29-bit id", 4, {"extended": 1}), ("CAN FD", 4, {"fd": 1}), ("id above 0x7FF", 4, {"addr": 0x800}),
++                              ("5 bytes", 5, {})):
++      with self.subTest(name):
++        pkt = make_CANPacket(0x4F1, 0, b"\x24\x7a\x00\x11\x55"[:dat])
++        for k, v in header.items():
++          setattr(pkt[0], k, v)
++        self.assertFalse(self.safety.hyundai_fc_cancel_queue_direct(pkt))
++        self.empty_slots()
++
++  def test_cancel_queue_never_copies_past_the_frame(self):
++    """a frame shorter than the slot: the rest is zero, not what the packet buffer happens to hold"""
++    self.arm(dual.PEDAL)
++    for n in range(5):
++      with self.subTest(n=n):
++        dat = b"\x24\x7a\x03\x11"[:n]
++        self.assertTrue(self.safety.hyundai_fc_cancel_queue_direct(make_CANPacket(0x4F1, 0, dat, fill=0xA5)))
++        sent, out = self.take()
++        self.assertTrue(sent)
++        self.assertEqual((n, dat.ljust(8, b"\x00")), (out.data_len_code, bytes(out.data[0:8])))
++        self.empty_slots()
++
++  # *** the engine (safety.h) ***
++
++  def test_take_sends_the_frame_type_it_compared(self):
++    """nothing queues a CAN FD or 29-bit frame today; the take still hands over exactly what both slots hold"""
++    self.arm(dual.PEDAL)
++    for fd in (0, 1):
++      for extended in (0, 1):
++        with self.subTest(fd=fd, extended=extended):
++          for copy in (self.safety.safety_a, self.safety.safety_b):
++            slot = copy.state.pending_tx
++            slot.pending, slot.addr, slot.data_len_code, slot.fd, slot.extended = True, 0x4F1, 4, fd, extended
++          sent, out = self.take()
++          self.assertTrue(sent)
++          self.assertEqual((0x4F1, fd, extended), (out.addr, out.fd, out.extended))
++          self.empty_slots()
++
++  def test_fault_raised_while_the_copies_decide(self):
++    """both copies allow the frame but the redundancy fault came up meanwhile: not sent, and nothing after it"""
++    self.arm(dual.PEDAL)
++    self.assertTrue(self.tx(1_100_000, self.lkas11(0)))
++    self.safety.set_tx_rule_raises_fault()
++    self.assertFalse(self.safety.safety_tx_hook(self.lkas11(0)))
++    self.assertTrue(self.safety.safety_redundancy_fault)
++    self.assertFalse(self.safety.safety_tx_hook(self.lkas11(0)))
++    self.arm(dual.PEDAL)                                     # the mode's own rule and a clear fault again
++    self.assertTrue(self.tx(1_100_000, self.lkas11(0)))
++
++
++class TestHyundaiSafetyFlagsSP(unittest.TestCase):
++  UPSTREAM_ADAS_DRV_INTERCEPTOR = 32   # sunnypilot/opendbc #607 / #608
++
++  def setUp(self):
++    self.py = {k: v for k, v in vars(SP).items() if k.isupper() and k != "DEFAULT"}
++    enum = re.findall(r"^\s*HYUNDAI_PARAM_SP_(\w+) = (\d+),", HYUNDAI_COMMON_H.read_text(), re.MULTILINE)
++    self.c = {k.replace("LONGITUDINAL_MAIN", "LONG_MAIN"): int(v) for k, v in enum}
++
++  def test_c_and_python_agree(self):
++    self.assertEqual(self.py, self.c)
++
++  def test_one_bit_each_and_none_shared(self):
++    for name, v in self.py.items():
++      self.assertTrue(0 < v < 2 ** 16 and v & (v - 1) == 0, name)   # current_safety_param_sp is uint16_t
++    self.assertEqual(len(self.py), len(set(self.py.values())))
++
++  def test_upstreams_adas_interceptor_bit_is_not_the_forks(self):
++    self.assertEqual([], [k for k, v in self.py.items() if v == self.UPSTREAM_ADAS_DRV_INTERCEPTOR and k != "ADAS_DRV_INTERCEPTOR"])
++    self.assertEqual(16384, SP.GAS_INTERCEPTOR_REMAPPED)
++
++
++if __name__ == "__main__":
++  unittest.main()
+diff --git a/opendbc/safety/tests/test_hyundai_dual.py b/opendbc/safety/tests/test_hyundai_dual.py
+index 465e9ff5..ac81a763 100644
+--- a/opendbc/safety/tests/test_hyundai_dual.py
++++ b/opendbc/safety/tests/test_hyundai_dual.py
+@@ -50,7 +50,7 @@ EMPTY_SLOT = (False, 0, 0, 0, False, False, 0, b"\x00" * 4)
+ 
+ PEDAL_LONG = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED | SP.FCA11_LONG
+ PEDAL = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED
+-RETIRED_TEST_BITS = 64 | 128 | 512  # the bench test modes removed in 0092: the bits must do nothing
++RETIRED_TEST_BITS = 32 | 128 | 512  # the remapped pedal's old bit (upstream's now) and the bench test modes of 0092: must do nothing
+ WINDOW_RAW = 640  # 20 km/h raw WHL_SPD11
+ 
+ 
+diff --git a/opendbc/safety/tests/test_mads_backstop_b6.py b/opendbc/safety/tests/test_mads_backstop_b6.py
+index 584f06ad..7b58c46d 100644
+--- a/opendbc/safety/tests/test_mads_backstop_b6.py
++++ b/opendbc/safety/tests/test_mads_backstop_b6.py
+@@ -27,8 +27,9 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP as SP
+ ffi = libsafety_py.ffi
+ NOOUTPUT = CarParams.SafetyModel.noOutput
+ # the car's carParamsSP.safetyParam on its routes (lane G56: cb/cc/cd): non-SCC, pedal longitudinal on the remapped IDs,
+-# LDA (MADS) button, FCA11 longitudinal, ... (2|4|8|16|32|256|1024|4096)
+-CAR_SP = 5438
++# LDA (MADS) button, FCA11 longitudinal, ... (2|4|8|16|16384|256|1024|4096; the remapped pedal is 16384, fork-private)
++CAR_SP = SP.LONG_MAIN_CRUISE_TOGGLEABLE | SP.HAS_LDA_BUTTON | SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED | \
++         SP.FCA11_LONG | SP.CN7_STEER_RAMP | SP.PEDAL_FAULT_GRACE
+ MAIN_SP = SP.NON_SCC | SP.HAS_LDA_BUTTON   # no pedal: ACC main = the EMS16 CRUISE_LAMP_M lamp
+ STOCK_SCC = 0          # plain Hyundai with the factory SCC (PCM cruise): the op_controls_allowed re-init case
+ TQ = 3                 # one rate step: accepted from rest whenever lateral is allowed
+diff --git a/opendbc/safety/tests/test_mads_e6t_b6.py b/opendbc/safety/tests/test_mads_e6t_b6.py
+index 45185c62..5f8bbe6c 100644
+--- a/opendbc/safety/tests/test_mads_e6t_b6.py
++++ b/opendbc/safety/tests/test_mads_e6t_b6.py
+@@ -20,7 +20,8 @@ from opendbc.safety.tests.test_hyundai_dual import HyundaiDualBase, HYUNDAI
+ from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP as SP
+ 
+ ffi = libsafety_py.ffi
+-CAR_SP = 5438          # the car's carParamsSP.safetyParam (lane G56 routes cb/cc/cd): pedal longitudinal, LDA button, ...
++CAR_SP = SP.LONG_MAIN_CRUISE_TOGGLEABLE | SP.HAS_LDA_BUTTON | SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED | \
++         SP.FCA11_LONG | SP.CN7_STEER_RAMP | SP.PEDAL_FAULT_GRACE  # the car's carParamsSP.safetyParam (lane G56 routes cb/cc/cd)
+ TQ = 3                 # one rate step: accepted from rest whenever lateral is allowed
+ CANCEL, NONE = 4, 0
+ PAUSE_RELEASE = 3
+diff --git a/opendbc/sunnypilot/car/hyundai/values.py b/opendbc/sunnypilot/car/hyundai/values.py
+index 5c285c90..f1b98e3f 100644
+--- a/opendbc/sunnypilot/car/hyundai/values.py
++++ b/opendbc/sunnypilot/car/hyundai/values.py
+@@ -17,9 +17,10 @@ class HyundaiSafetyFlagsSP:
+   GAS_INTERCEPTOR = 16  # comma pedal longitudinal; C mirror: HYUNDAI_PARAM_SP_GAS_INTERCEPTOR (safety/modes/hyundai_common.h)
+   # pedal uses the REMAPPED IDs (cmd 0x700 / sensor 0x701) instead of 0x200/0x201. Only meaningful with GAS_INTERCEPTOR.
+   # C mirror: HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED. Also the single source of truth for the dialect in the car layer.
+-  GAS_INTERCEPTOR_REMAPPED = 32
++  # Was 32 until upstream gave that bit to ADAS_DRV_INTERCEPTOR (sunnypilot/opendbc #607 / #608): never put a fork flag there.
++  GAS_INTERCEPTOR_REMAPPED = 16384
+   # 64, 128 and 512 were the panda's bench test modes (parked / rolling FCA11 braking, parked steering sweep), removed in
+-  # 0092: the bits are free and do nothing.
++  # 0092. 16384 is the fork-private remapped-pedal bit; 64, 128 and 512 are free and do nothing.
+   # PRODUCTION (toggle-gated, default OFF): FCA11 longitudinal braking on top of the gas interceptor
+   # (needs GAS_INTERCEPTOR; armed by _initialize_hyundai_gas_interceptor from the HyundaiFca11Brake param).
+   # Panda (bit 256): actuating FCA11 only while controls_allowed AND heartbeat_engaged, gear D, no pedal, fresh

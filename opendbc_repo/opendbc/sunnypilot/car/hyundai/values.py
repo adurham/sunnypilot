@@ -17,9 +17,10 @@ class HyundaiSafetyFlagsSP:
   GAS_INTERCEPTOR = 16  # comma pedal longitudinal; C mirror: HYUNDAI_PARAM_SP_GAS_INTERCEPTOR (safety/modes/hyundai_common.h)
   # pedal uses the REMAPPED IDs (cmd 0x700 / sensor 0x701) instead of 0x200/0x201. Only meaningful with GAS_INTERCEPTOR.
   # C mirror: HYUNDAI_PARAM_SP_GAS_INTERCEPTOR_REMAPPED. Also the single source of truth for the dialect in the car layer.
-  GAS_INTERCEPTOR_REMAPPED = 32
+  # Was 32 until upstream gave that bit to ADAS_DRV_INTERCEPTOR (sunnypilot/opendbc #607 / #608): never put a fork flag there.
+  GAS_INTERCEPTOR_REMAPPED = 16384
   # 64, 128 and 512 were the panda's bench test modes (parked / rolling FCA11 braking, parked steering sweep), removed in
-  # 0092: the bits are free and do nothing.
+  # 0092. 16384 is the fork-private remapped-pedal bit; 64, 128 and 512 are free and do nothing.
   # PRODUCTION (toggle-gated, default OFF): FCA11 longitudinal braking on top of the gas interceptor
   # (needs GAS_INTERCEPTOR; armed by _initialize_hyundai_gas_interceptor from the HyundaiFca11Brake param).
   # Panda (bit 256): actuating FCA11 only while controls_allowed AND heartbeat_engaged, gear D, no pedal, fresh

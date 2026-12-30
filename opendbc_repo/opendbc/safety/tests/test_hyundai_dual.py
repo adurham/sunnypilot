@@ -50,7 +50,7 @@ EMPTY_SLOT = (False, 0, 0, 0, False, False, 0, b"\x00" * 4)
 
 PEDAL_LONG = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED | SP.FCA11_LONG
 PEDAL = SP.NON_SCC | SP.GAS_INTERCEPTOR | SP.GAS_INTERCEPTOR_REMAPPED
-RETIRED_TEST_BITS = 64 | 128 | 512  # the bench test modes removed in 0092: the bits must do nothing
+RETIRED_TEST_BITS = 32 | 128 | 512  # the remapped pedal's old bit (upstream's now) and the bench test modes of 0092: must do nothing
 WINDOW_RAW = 640  # 20 km/h raw WHL_SPD11
 
 
