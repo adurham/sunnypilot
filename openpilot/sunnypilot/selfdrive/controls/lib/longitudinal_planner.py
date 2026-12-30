@@ -82,9 +82,8 @@ class LongitudinalPlannerSP:
     """
     from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_T_FOLLOW
     from openpilot.sunnypilot.fork.planner_earlier import EXTRA_T_FOLLOW
-    t_follow = self.get_t_follow(sm, v_ego)
-    if t_follow is None:
-      t_follow = get_T_FOLLOW(sm['selfdriveState'].personality)
+    adaptive = self.get_t_follow(sm, v_ego)
+    t_follow = adaptive if adaptive is not None else get_T_FOLLOW(sm['selfdriveState'].personality)
 
     apply = False
     lead = sm['radarState'].leadOne
@@ -95,7 +94,7 @@ class LongitudinalPlannerSP:
       # e2e stop with no lead
       apply = bool(sm['modelV2'].action.shouldStop)
 
-    if self.planner_earlier.enabled and apply:
+    if self.planner_earlier.enabled and apply and adaptive is None:
       t_follow += EXTRA_T_FOLLOW
     return t_follow
 

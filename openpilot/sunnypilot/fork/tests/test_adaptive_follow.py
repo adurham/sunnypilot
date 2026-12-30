@@ -44,20 +44,14 @@ class TestRoadSpeedFactor(OpenpilotTestCase):
       self.assertEqual(fs, sorted(fs, reverse=True))   # monotone non-increasing
 
   def test_highway_numbers_65mph(self):
-    # NORMAL: base 1.25 s, factor 0.85375 at 29 m/s -> T 1.067 s, MPC gap T*v + 6 m = 36.9 m = 1.27 s effective
-    self.assertEqual(af.GAP_FACTOR_V, [1.0, 0.82])
-    self.assertEqual(af.GAP_FACTOR_V_AGGRESSIVE, [1.0, 0.60])
+    # Owner target from 2026-12-29: 1.5 s physical gap on every road type. The commanded
+    # t_follow subtracts the 6 m standstill offset (so t_follow*29 + 6 = 1.5*29).
     t = af.get_adaptive_t_follow(STANDARD, 29., "interstate", True, 29., True)
-    self.assertAlmostEqual(t, 0.85375 * af.BASE_T_NORMAL)
-    self.assertAlmostEqual((t * 29. + 6.) / 29., 1.27, places=2)
-    # AGGRESSIVE: base 1.00 s -> T 0.854 s, 30.8 m = 1.06 s effective at 65 mph (the owner's "1 s +/- 0.4 s")
+    self.assertAlmostEqual((t * 29. + 6.) / 29., 1.50, places=2)
     ta = af.get_adaptive_t_follow(0, 29., "interstate", True, 29., True)
-    self.assertAlmostEqual(ta, 0.675 * af.BASE_T_AGGRESSIVE)     # 1.0 -> 0.6 between 16 and 32 m/s
-    self.assertAlmostEqual((ta * 29. + 6.) / 29., 0.88, places=2)
-    # never wider than its own base on the open road
-    for v in (16., 20., 25., 29., 35.):
-      self.assertLessEqual(af.speed_gap_factor("highway", v), 1.0)
-      self.assertLessEqual(af.speed_gap_factor("highway", v, af.GAP_FACTOR_V_AGGRESSIVE), 1.0)
+    self.assertAlmostEqual((ta * 29. + 6.) / 29., 1.25, places=2)
+    self.assertLess(t, af.TARGET_GAP_NORMAL)
+    self.assertLess(ta, af.TARGET_GAP_AGGRESSIVE)
 
   def test_unknown_follows_speed_only(self):
     self.assertAlmostEqual(af.speed_gap_factor("unknown", 30.), af.GAP_FACTOR_V[-1] if False else af.speed_gap_factor("highway", 30.))
@@ -86,31 +80,23 @@ class TestClosingMargin(OpenpilotTestCase):
 
 
 class TestAdaptiveTFollow(OpenpilotTestCase):
-  def test_normal_is_stock_aggressive_and_aggressive_is_1s(self):
-    # owner 2026-11-01: "whatever the aggressive profile to be the new normal profile and the aggressive profile to be
-    # like 1s +/- 0.4s" -> NORMAL base = stock aggressive 1.25 s; AGGRESSIVE base 1.00 s, elastic down to 0.60 s.
-    self.assertAlmostEqual(af.BASE_T_NORMAL, get_T_FOLLOW(log.LongitudinalPersonality.aggressive))
-    self.assertAlmostEqual(af.BASE_T_AGGRESSIVE, 1.00)
+  def test_normal_and_aggressive_targets_are_1_5_and_1_25s(self):
+    # owner 2026-12-29: 1.5 s physical gap all road types (1.25 s aggressive), 6 m offset included.
     for p in PERSONALITIES:
-      expected = af.BASE_T_AGGRESSIVE if p == 0 else af.BASE_T_NORMAL
-      with self.subTest(personality=p):
-        self.assertAlmostEqual(af.get_adaptive_t_follow(p, 15., "urban", False, 0., True), expected)
-        if p == 0:
-          self.assertAlmostEqual(af.get_adaptive_t_follow(p, 31., "highway", False, 0., True),
-                                 af.speed_gap_factor("highway", 31., af.GAP_FACTOR_V_AGGRESSIVE) * expected)
-        else:
-          self.assertAlmostEqual(af.get_adaptive_t_follow(p, 31., "highway", False, 0., True),
-                                 af.speed_gap_factor("highway", 31.) * expected)
-    # the aggressive band the owner asked for: 1.0 s in town, never below 0.6 s
-    self.assertAlmostEqual(af.get_adaptive_t_follow(0, 5., "urban", False, 0., True), 1.00)
-    self.assertAlmostEqual(af.get_adaptive_t_follow(0, 40., "highway", False, 0., True), 0.60)
+      target = af.TARGET_GAP_AGGRESSIVE if p == 0 else af.TARGET_GAP_NORMAL
+      for v, rt in ((15., "urban"), (29., "highway"), (31., "interstate")):
+        with self.subTest(personality=p, v=v, rt=rt):
+          t = af.get_adaptive_t_follow(p, v, rt, False, 0., True)
+          self.assertAlmostEqual((t * v + af.STOP_DISTANCE_MPC) / v, target, places=2)
+    self.assertAlmostEqual(af.get_adaptive_t_follow(0, 5., "urban", False, 0., True), af.MIN_T_FOLLOW)
+    self.assertAlmostEqual(af.get_adaptive_t_follow(STANDARD, 5., "urban", False, 0., True), 0.3)
 
   def test_closing_margin_only_for_throttle_only_cars_with_a_lead(self):
     with_brakes = af.get_adaptive_t_follow(STANDARD, 30., "highway", True, 28., throttle_only=False)
     no_lead = af.get_adaptive_t_follow(STANDARD, 30., "highway", False, 28., throttle_only=True)
     pedal = af.get_adaptive_t_follow(STANDARD, 30., "highway", True, 28., throttle_only=True)
     self.assertAlmostEqual(with_brakes, no_lead)
-    self.assertGreater(pedal, with_brakes)
+    self.assertLess(pedal, with_brakes)  # margin comes out of the same target budget
 
 
 class TestAdaptiveFollowController(OpenpilotTestCase):
@@ -129,21 +115,21 @@ class TestAdaptiveFollowController(OpenpilotTestCase):
     self.assertIsNone(a.update(STANDARD, 31., "highway", False, 0.))
     p.enabled = True
     out = [a.update(STANDARD, 31., "highway", False, 0.) for _ in range(int(1. / a.dt) + 1)]
-    self.assertAlmostEqual(out[-1], af.speed_gap_factor("highway", 31.) * af.BASE_T_FOLLOW)
+    self.assertAlmostEqual(out[-1], af.get_adaptive_t_follow(STANDARD, 31., "highway", False, 0., True))
 
   def test_rate_limits(self):
     a = af.AdaptiveFollow(True, params=FakeParams())
     t0 = a.update(STANDARD, 15., "urban", False, 0.)
-    self.assertAlmostEqual(t0, af.BASE_T_FOLLOW)
-    # jump to highway speed with no lead: the gap now SHRINKS, at most T_FOLLOW_RATE_DOWN per second
+    self.assertAlmostEqual(t0, af.get_adaptive_t_follow(STANDARD, 15., "urban", False, 0., True))
+    # jump to highway speed with no lead: the 6 m offset shrinks, so the commanded gap RISES at T_FOLLOW_RATE_UP
     t1 = a.update(STANDARD, 31., "highway", False, 0.)
-    self.assertAlmostEqual(t0 - t1, af.T_FOLLOW_RATE_DOWN * a.dt, places=6)
+    self.assertAlmostEqual(t1 - t0, af.T_FOLLOW_RATE_UP * a.dt, places=6)
     for _ in range(100):
       t_hi = a.update(STANDARD, 31., "highway", False, 0.)
     self.assertAlmostEqual(t_hi, af.get_adaptive_t_follow(STANDARD, 31., "highway", False, 0., True), places=6)
-    # back to urban: the gap is given back slowly
+    # back to urban: the commanded gap falls, slowly
     t2 = a.update(STANDARD, 15., "urban", False, 0.)
-    self.assertAlmostEqual(t2 - t_hi, af.T_FOLLOW_RATE_UP * a.dt, places=6)
+    self.assertAlmostEqual(t_hi - t2, af.T_FOLLOW_RATE_DOWN * a.dt, places=6)
 
   def test_throttle_only_detection(self):
     class P:
@@ -258,16 +244,15 @@ class TestPlannerFollowsOverride(OpenpilotTestCase):
     plant, _ = self._run(adaptive=True, t_end=2.)
     got = float(plant.planner.mpc.params[0, 4])
     self.assertLess(got, get_T_FOLLOW(STANDARD))                       # not the stock gap any more
-    self.assertGreaterEqual(got, af.GAP_FACTOR_V[-1] * af.BASE_T_FOLLOW - 1e-6)   # and never below the open-road floor
-    self.assertLessEqual(got, af.BASE_T_FOLLOW)
+    self.assertGreaterEqual(got, af.MIN_T_FOLLOW - 1e-6)               # never below the floor
+    self.assertAlmostEqual(got, af.get_adaptive_t_follow(STANDARD, 30., "unknown", False, 0., False), delta=0.02)
 
   def test_enabled_shortens_steady_state_gap(self):
     # Relative check only: in this Plant both stock and adaptive settle ~9 m beyond T*v + 6 at 30 m/s on this host
     # (upstream's absolute test_following_distance.py fails 15/18 on an unmodified tree here), so the oracle is the
-    # stock run itself. Expected change: -(1 - 0.8425) * T*v = -6.9 m at 30 m/s.
+    # stock run itself. Expected change: stock 1.45 s -> new 1.5 s total less the 6 m offset at 30 m/s.
     _, stock = self._run(adaptive=False)
     _, adaptive_gap = self._run(adaptive=True)
-    # stock settles at T_FOLLOW(standard) = 1.45 s, adaptive at BASE_T_NORMAL (1.25 s) x the speed factor
-    expected = (get_T_FOLLOW(STANDARD) - af.speed_gap_factor("unknown", 30.) * af.BASE_T_NORMAL) * 30.
+    expected = (get_T_FOLLOW(STANDARD) - af.get_adaptive_t_follow(STANDARD, 30., "unknown", False, 0., False)) * 30.
     self.assertGreater(stock - adaptive_gap, 0.5 * expected)
     self.assertLess(stock - adaptive_gap, 1.5 * expected)

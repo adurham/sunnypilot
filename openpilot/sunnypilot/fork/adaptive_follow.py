@@ -37,13 +37,19 @@ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import COMFO
 
 PARAM = "AdaptiveFollowDistance"
 
-# 2026-11-01 (owner, verbatim): "I just want whatever the aggressive profile to be the new normal profile and the
-# aggressive profile to be like 1s +/- 0.4s or something". So NORMAL now runs at stock AGGRESSIVE's 1.25 s, and
-# AGGRESSIVE gets its own 1.00 s base - the elastic highway factor then takes it to 0.60 s (1.0 - 0.4), which is the
-# bottom of the range he asked for. RELAXED (unused on this car) follows NORMAL rather than being wider than it.
-BASE_T_NORMAL = get_T_FOLLOW(log.LongitudinalPersonality.aggressive)   # 1.25 s
+# 2026-12-29 (owner after route 1f9): target 1.5 s physical follow gap on every road type,
+# measured from the lead, not just the MPC's t_follow term. The MPC's steady gap is
+# t_follow * v + STOP_DISTANCE, so the commanded t_follow is the target minus the 6 m
+# standstill offset at the current speed; closing margin comes out of the same 1.5 s
+# budget instead of being added on top (which is what made 1f9 read 2.0-2.3 s).
+TARGET_GAP_NORMAL = 1.5
+TARGET_GAP_AGGRESSIVE = 1.25
+STOP_DISTANCE_MPC = 6.0
+MIN_T_FOLLOW = 0.25
+
+BASE_T_NORMAL = get_T_FOLLOW(log.LongitudinalPersonality.aggressive)   # 1.25 s, kept for callers
 BASE_T_AGGRESSIVE = 1.00
-BASE_T_FOLLOW = BASE_T_NORMAL   # kept for callers that want "the" base gap
+BASE_T_FOLLOW = BASE_T_NORMAL
 
 # road-type x speed factor on BASE_T_FOLLOW (vEgo m/s). Highway gap SHRINKS with speed: 1.45 s at <= 16 m/s,
 # 1.19 s at >= 32 m/s. The +6 m standstill offset in the MPC makes 1.19 s read as ~1.4 s at 65 mph, which is the
@@ -110,13 +116,12 @@ def base_t_follow(personality) -> float:
 
 def get_adaptive_t_follow(personality, v_ego: float, road_type: str, lead_present: bool, v_lead: float,
                           throttle_only: bool) -> float:
-  """Target time gap before rate limiting. Two bases, one elastic speed law per base (see GAP_FACTOR_V*)."""
-  aggressive = is_aggressive(personality)
-  t_follow = base_t_follow(personality) * speed_gap_factor(road_type, v_ego,
-                                                           GAP_FACTOR_V_AGGRESSIVE if aggressive else GAP_FACTOR_V)
-  if throttle_only and lead_present:
-    t_follow += closing_margin(v_ego, v_lead)
-  return t_follow
+  """Target time gap before rate limiting: a 1.5 s physical gap (1.25 s aggressive) after the
+  MPC's 6 m standstill offset, minus the closing margin so the total stays on target."""
+  target = TARGET_GAP_AGGRESSIVE if is_aggressive(personality) else TARGET_GAP_NORMAL
+  margin = closing_margin(v_ego, v_lead) if throttle_only and lead_present else 0.0
+  offset = STOP_DISTANCE_MPC / max(v_ego, 1.0)
+  return max(MIN_T_FOLLOW, target - offset - margin)
 
 
 class AdaptiveFollow:
