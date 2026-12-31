@@ -105,6 +105,7 @@ class TestSunnylinkdMethods(OpenpilotTestCase):
     """fork (G40): JetlinkLink follows the Big Model pick, so what blocks the one blocks the other, in every slot a pick can come from
     (manager's start copies the other two into the big one). The web page's own writes there, an empty slot for Default, still land."""
     phone = {"ref": "jetlink-phone", "runner": "jetlink", "minimumSelectorVersion": 21}
+    impala = {**phone, "ref": "ac0f90ebba3987bd7cfb64c6d902b14d69a14dfe"}  # row 232: since then it names the model as well as the place
     slots = [k for k in registered_keys() if k.startswith("ModelManager_ActiveBundle")]
     assert len(slots) == 3
 
@@ -113,11 +114,12 @@ class TestSunnylinkdMethods(OpenpilotTestCase):
       return base64.b64encode(gzip.compress(raw) if compression else raw).decode()
 
     for compression in (False, True):
-      for bundle in (phone, {**phone, "ref": "jetlink-computer"}, {**phone, "ref": ["not a ref"]}):
+      for bundle in (phone, {**phone, "ref": "jetlink-computer"}, {**phone, "ref": ["not a ref"]}, impala,
+                     {**impala, "overrides": [{"key": "target", "value": "jetlink-phone"}]}):
         sunnylinkd.saveParams({**dict.fromkeys(slots, sent(bundle, compression)), "SpeedLimitOffset": "5"}, compression)
         assert [p[0] for p in self.saved_params] == ["SpeedLimitOffset"], bundle
         self.saved_params.clear()
-      for bundle in ({}, {"ref": "ADM", "runner": "tinygrad"}):
+      for bundle in ({}, {"ref": "ADM", "runner": "tinygrad"}, {**impala, "runner": "tinygrad"}):
         sunnylinkd.saveParams(dict.fromkeys(slots, sent(bundle, compression)), compression)
         assert sorted(p[0] for p in self.saved_params) == sorted(slots), bundle
         self.saved_params.clear()

@@ -11,6 +11,7 @@ from openpilot.cereal import messaging, log, custom
 from opendbc.car.structs import car
 from opendbc.sunnypilot.car.interfaces import has_bsm
 from openpilot.common.params import Params
+from openpilot.selfdrive.modeld.helpers import chestnut_compiled
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.display import OnroadBrightness
 from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.fork.cruise_prefs import remove_unless_preserved
@@ -183,7 +184,10 @@ class UIStateSP:
     self.active_runner_tinygrad = self.params.get("ModelRunnerTypeCache") == custom.ModelManagerSP.Runner.tinygrad
     # stock only counts the default big model's compiled pkl. a downloaded big bundle runs on the
     # chestnut just the same, so ChestnutState has to see it as available too.
-    self.chestnut_compiled = self.chestnut_compiled or self.model_runner_tinygrad
+    # fork: the big slot's own, and only for as long as it is there. The active slot is the small model's with no chestnut on the
+    # port, so any downloaded small model counted as a big one, for good, and a drive that started with a cable in showed a
+    # chestnut that was loading and then had failed. With the phone picked a chestnut that is there has nothing wrong with it
+    self.chestnut_compiled = chestnut_compiled() or (self.params.get(ACTIVE_BUNDLE_KEYS["chestnut"]) or {}).get("runner") in ("tinygrad", "jetlink")
     self.blindspot = self.params.get_bool("BlindSpot")
     self.chevron_metrics = self.params.get("ChevronInfo")
     # 3X: the comma 4 confidence ball ported to the wide screen (default ON).
