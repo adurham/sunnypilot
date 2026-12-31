@@ -3,7 +3,8 @@ Jetlink on this fork: the adapter jetlink runs over, and the hooks manager, mode
 
 Derived from zoompilot's openpilot/sunnypilot/jetlink_adapter (Copyright (c) 2026-, Zeph Leggett, MIT License),
 trimmed to the pieces this fork wires (manager, modeld, modeld_v2, selfdrived, hardwared). Its setting is one entry in
-upstream's Models > Big Model, "On the phone" (pick.py): JetlinkLink follows that pick.
+upstream's Models > Big Model, "On the phone" (pick.py): JetlinkLink follows that pick, which names the model as well, and
+this device's model store is the one the phone is supplied from (Adapter.owns_models).
 
 jetlink (the jetlink_repo submodule) runs the large driving model on an attached iPhone, Mac or Jetson over USB.
 Its stock adapter (jetlink.openpilot.stock) knows stock openpilot's paths; Adapter below is that with this fork's
@@ -19,6 +20,7 @@ imported where it is used. tests/test_adapter.py holds the line.
 from __future__ import annotations
 
 import functools
+import json
 import os
 import sys
 import threading
@@ -35,11 +37,19 @@ OWNER = 'jetlinkd'
 # the Jetlink setting, stored as an index: jetlink.openpilot.MODES, written out so this module needs no jetlink
 MODES = ('off', 'usb', 'ios')
 
-# the params jetlink reads and writes, all declared in params_keys.h. No model-manager slot, catalog or select key: the
-# big slot says where the big model runs (pick.py), and the Jetlink app which one, else jetlink's default big model
-_Keys = namedtuple('_Keys', 'link offroad progress spec charge_phone')
+# the params jetlink reads and writes, all declared in params_keys.h. The last three are the model manager's: the Big Model
+# pick, its list of big models, and where it takes a pick by its ref, which is how one made on the phone is asked for
+_Keys = namedtuple('_Keys', 'link offroad progress spec charge_phone big_model catalog select')
 KEYS = _Keys(link='JetlinkLink', offroad='IsOffroad', progress='JetlinkProgress', spec='JetlinkSpec',
-             charge_phone='JetlinkChargePhone')
+             charge_phone='JetlinkChargePhone', big_model='ModelManager_ActiveBundleChestnut',
+             catalog='ModelManager_ModelsCache_Chestnut', select='ModelManager_DownloadRef')
+
+# Where a Big Model pick runs, kept apart from which model it names (target()): on a device on the link, or on a chestnut,
+# where the pick says so itself. Under these names in the pick's overrides, the one free-form field a ModelBundle has
+PHONE, COMPUTER, CHESTNUT = 'jetlink-phone', 'jetlink-computer', 'chestnut'
+TARGET, SHA256, NBYTES = 'target', 'sha256', 'nbytes'
+# the JetlinkLink of each target on the link
+LINKS = {COMPUTER: MODES.index('usb'), PHONE: MODES.index('ios')}
 
 _AGNOS = os.path.isfile('/AGNOS')
 USB_CLASS_HUB = 0x09
@@ -60,39 +70,103 @@ def _params_dir() -> Path:
   return Path(root) / os.environ.get('OPENPILOT_PREFIX', 'd')
 
 
-def link_on() -> bool:
-  """Is the Jetlink setting on? As jetlink reads it, a file, so that a jetlink this build cannot use tells only
-  someone who turned the link on."""
+def _link() -> int:
+  """The Jetlink setting, 0 for off and for one that does not read. As jetlink reads it, a file, so that a jetlink this
+  build cannot use tells only someone who turned the link on."""
   try:
-    return 0 < int((_params_dir() / KEYS.link).read_bytes()) < len(MODES)
+    link = int((_params_dir() / KEYS.link).read_bytes())
   except (OSError, ValueError):
-    return False
+    return 0
+  return link if 0 < link < len(MODES) else 0
 
+
+def link_on() -> bool:
+  """Is the Jetlink setting on?"""
+  return _link() != 0
+
+
+# -- the Big Model pick, as it is stored ----------------------------------------
+
+def _big_pick() -> dict | None:
+  """The Big Model pick as the param holds it, None for none and for one that does not read. The file, as _link() reads
+  its own: modeld asks at its start, before it has Params."""
+  try:
+    bundle = json.loads((_params_dir() / KEYS.big_model).read_bytes())
+  except (OSError, ValueError):
+    return None
+  return bundle if isinstance(bundle, dict) else None
+
+
+def _overrides(bundle: dict) -> dict:
+  said = bundle.get('overrides')
+  return {o['key']: o.get('value') for o in said if isinstance(o, dict) and isinstance(o.get('key'), str)} if isinstance(said, list) else {}
+
+
+def target(bundle: dict | None) -> str | None:
+  """Where a Big Model pick (a ModelBundle as the param holds it) says its model runs: PHONE or COMPUTER for one that runs
+  over the link, whichever model it names, CHESTNUT for one picked to run on a chestnut, None for one that does not say.
+
+  The runner says it is the link's; which end is its override's, or for a pick from before 2026-12-31, which named no
+  model, its ref's. A link's pick that says neither goes by the setting, and is never off the link for it."""
+  if not isinstance(bundle, dict):
+    return None
+  said, ref = _overrides(bundle).get(TARGET), bundle.get('ref')
+  if isinstance(ref, str) and ref in LINKS:
+    return ref
+  if bundle.get('runner') == 'jetlink':
+    return said if isinstance(said, str) and said in LINKS else COMPUTER if _link() == LINKS[COMPUTER] else PHONE
+  return CHESTNUT if said == CHESTNUT else None
+
+
+def link_model(bundle: dict | None) -> dict | None:
+  """The model a pick for the link names, as jetlink reads a slot (Keys.big_model): {ref, displayName, sha256, nbytes}, the
+  hash and size of its ONNX as they were when it was picked. None for a pick that is not the link's, and for one that
+  names no model yet (pick.name_model)."""
+  if bundle is None or target(bundle) not in LINKS or not isinstance(ref := bundle.get('ref'), str) or not ref or ref in LINKS:
+    return None
+  said = _overrides(bundle)
+  nbytes = str(said.get(NBYTES) or '')
+  return {'ref': ref, 'displayName': bundle.get('displayName') or '', 'sha256': said.get(SHA256),
+          'nbytes': int(nbytes) if nbytes.isdecimal() else None}
+
+
+# -- what is on the USB-C port ---------------------------------------------------
 
 def chestnut_fitted(present: bool, connected: bool) -> bool:
   """Is there a chestnut for the big model to run on, for modeld's start and the UI's? `present`: one has enumerated.
-  `connected`: a cable is on the USB-C port, which upstream takes for a chestnut still on its way.
+  `connected`: a cable is on the USB-C port with no USB host on it, which upstream takes for a chestnut still on its way.
 
-  The Big Model pick says what is on that cable (review J5): with the phone picked neither counts. Without it, a cable
-  whose far end has already enumerated as something else is no chestnut on its way either. The USB Ethernet adapter in
-  this car's port was taken for one whenever the big slot was filled (and upstream fills an empty one with the small
-  model at boot): 10 s of waiting, an onroad cycle, 10 s more and "Big Model Failed" at every ignition."""
-  if link_on():
+  It has to be one, or to have been picked. modeld loads the big model on whatever this says yes to as soon as that model's
+  file is on disk, and it is: this car still has the one it had picked before the phone, and at every boot upstream fills an
+  empty big slot with the small model. So a phone's cable, or the USB Ethernet adapter in this car's port before it has
+  enumerated, was 10 s of waiting, an onroad cycle, 10 s more and "Big Model Failed" (review J5). In this order:
+  - with the big model picked to run on the link nothing on the port is a chestnut, one that is there included: this device
+    runs the small model then, and would load that on it. By the pick as well as the setting, which follows it a tick later;
+  - one that has enumerated is one, running or still in its ROM;
+  - a cable with nothing enumerated yet is one on its way only for a model that was picked to run on a chestnut."""
+  picked = target(_big_pick())
+  if picked in LINKS or link_on():
     return False
-  return present or (connected and not _port_taken())
+  return present or _chestnut_on_port() or (connected and picked == CHESTNUT and not _port_taken())
+
+
+def _on_port() -> list[bool]:
+  """For each device that has enumerated on the USB-C port, its hubs left out: is it a chestnut, running or in its ROM? The
+  ids and the class only, reads that take no device's lock (see chestnut_present below)."""
+  from openpilot.common.hardware.usb import PRIMARY_USB_CONTROLLER, controller, is_chestnut_usb_id, read_int, usb_devices
+  return [is_chestnut_usb_id(read_int(device / 'idVendor', 16), read_int(device / 'idProduct', 16), include_bootloader=True)
+          for device in usb_devices() if (root := controller(device)) is not None and root.name == PRIMARY_USB_CONTROLLER
+          and read_int(device / 'bDeviceClass', 16) != USB_CLASS_HUB]
 
 
 def _port_taken() -> bool:
-  """Has a device that is neither a chestnut nor a hub enumerated on the USB-C port? The ids and the class only, reads that
-  take no device's lock (see chestnut_present below)."""
-  from openpilot.common.hardware.usb import PRIMARY_USB_CONTROLLER, controller, is_chestnut_usb_id, read_int, usb_devices
-  for device in usb_devices():
-    root = controller(device)
-    if root is None or root.name != PRIMARY_USB_CONTROLLER or read_int(device / 'bDeviceClass', 16) == USB_CLASS_HUB:
-      continue
-    if not is_chestnut_usb_id(read_int(device / 'idVendor', 16), read_int(device / 'idProduct', 16), include_bootloader=True):
-      return True
-  return False
+  """Has a device that is neither a chestnut nor a hub enumerated on the USB-C port?"""
+  return not all(_on_port())
+
+
+def _chestnut_on_port() -> bool:
+  """Has a chestnut enumerated on it, one modeld does not know yet by its firmware's name included?"""
+  return any(_on_port())
 
 
 def _with_blendful(get_action_from_model, min_lat_control_speed: float):
@@ -173,6 +247,21 @@ def _adapter_class():
     # publish thread (reason) and manager's loop (should_run), so one USB event stopped all three: route 000001c5 seg 15,
     # selfdrived 348 ms, engaged, "TAKE CONTROL IMMEDIATELY". Stock's reads idVendor and idProduct only, which take no
     # lock. The one difference: a chestnut whose firmware does not name itself keeps the link off too, as in jetlinkd
+
+    def get(self, key: str):
+      # the Big Model slot is upstream's, and holds a chestnut's model as well: jetlink is told of a pick for the link only
+      value = super().get(key)
+      return link_model(value) if key == self.KEYS.big_model else value
+
+    def owns_models(self) -> bool:
+      # jetlink.openpilot.interface.StatusSide.owns_models (optional): one model store, this device's. The Big Model pick
+      # says which model the phone runs, and one made in the phone's app is asked of the model manager, which picks it here
+      # (pick.take). The model's ONNX is fetched to model_root()/jetlink whether or not the phone is there or has a copy,
+      # and goes to a phone that lacks it over the cable. Parked, the phone downloads one itself only when this device could
+      # not and its app says it does (`fetches` in its hello); an app that leaves models to this device, which it can tell by
+      # `store` in the hello's pick, says no and never does. Delete this method and the phone's app picks and downloads for
+      # itself again, and the pick here is a second opinion that the newer one beats
+      return True
 
     def model_constants(self):
       # modeld_tinygrad reads modeld_v2's off the model
@@ -308,7 +397,7 @@ class _Off:
   ANSWERS = {'should_run': False, 'status': None, 'prepare': False, 'attach': lambda model, *_: model,
              'handed_over': False, 'state': 'none', 'shutdown_step': lambda wanted, reason='': wanted,
              'model_state': None, 'lists_big_models': False, 'big_catalog': None, 'listed_ref': None,
-             'swap_events': None}
+             'onnx_model': None, 'server_model': None, 'swap_events': None}
 
   def __init__(self, why: str = ''):
     self.why = why
@@ -334,4 +423,4 @@ def _hook(name: str):
 # what each does and answers
 HOOK_NAMES = (*_Off.ANSWERS, 'reason')
 (should_run, status, prepare, attach, handed_over, state, shutdown_step, model_state, lists_big_models,
- big_catalog, listed_ref, swap_events, reason) = map(_hook, HOOK_NAMES)
+ big_catalog, listed_ref, onnx_model, server_model, swap_events, reason) = map(_hook, HOOK_NAMES)

@@ -28,6 +28,10 @@ instead of a ref, which is all its catalog knows of a model; the index sizes
 it. With no catalog no model manager owns the slot either, so jetlink writes a
 newer pick from the server into it itself, and the fork's picker shows what
 drives.
+
+A fork may say the comma's store is the only one (StatusSide.owns_models,
+owns_store here): then the slot's pick is what runs, one made on the server is
+a request, and the server gets every model from the comma.
 """
 from __future__ import annotations
 
@@ -89,6 +93,20 @@ class Models:
     # of the last hello any process heard
     self._heard: dict | None | object = _UNHEARD
     self._record_cache: tuple[float, dict | None] | None = None
+    # owns_store()'s answer, asked of the adapter once
+    self._owns: bool | None = None
+
+  def owns_store(self) -> bool:
+    """Is the comma's model store the only one (StatusSide.owns_models)? No
+    without the member, for anything but True, and for one that raises, which
+    is said. Never raises."""
+    if self._owns is None:
+      try:
+        self._owns = getattr(self.op, 'owns_models', lambda: False)() is True
+      except Exception:
+        self.op.log.exception("jetlink: could not ask whose the model store is; the server keeps its own")
+        self._owns = False
+    return self._owns
 
   # -- the model index --------------------------------------------------------
 
@@ -173,12 +191,47 @@ class Models:
     row = self._row('', ref, sha256)
     return (row['oid'], int(row['size'])) if row['oid'] and row['size'] else None
 
+  def onnx_model(self, ref: str) -> dict | None:
+    """The model a ref names as one the link can run, {name, short_name, ref,
+    oid, size}, by the comma's copy of the index: every ref it resolves, listed
+    or not (one that is not goes by the name its ONNX is listed under). None
+    for a ref with no ONNX published, and for any without a copy. No network."""
+    index = self.index()
+    if index is None or not is_ref(ref) or (pointer := index.pointer(ref)) is None:
+      return None
+    listed = index.by_oid.get(pointer.oid)
+    return {'name': listed.name if listed is not None else ref[:10], 'short_name': (listed.short_name if listed is not None else '') or ref[:7],
+            'ref': ref, 'oid': pointer.oid, 'size': pointer.size}
+
+  def server_model(self) -> dict | None:
+    """What the server runs with nothing picked here, as onnx_model() says it:
+    its own pick, as its last hello had it, else the default. None until a
+    hello was heard since boot, since nobody here knows before it, and for a
+    model the index has no ref for (a file imported on the server)."""
+    from jetlink.comma import gadget
+    if self._heard is _UNHEARD:
+      if gadget.read_record(gadget.SERVER) is None:
+        return None
+      self._record_cache = None   # the last hello and not the one before: the answer is made a pick
+    pick = self.server_pick()
+    row = self._server_row(pick) if pick is not None else self.default_model()
+    if row is None or (ref := self._ref_for(row)) is None or (model := self.onnx_model(ref)) is None:
+      return None
+    return {**model, 'name': row['name']} if pick is not None and pick.get('name') else model
+
+  def _ref_for(self, row: dict) -> str | None:
+    """A row's ref, else the one its ONNX is listed under."""
+    index = self.index()
+    listed = index.by_oid.get(row['oid']) if index is not None and not row['ref'] else None
+    return row['ref'] or (listed.ref if listed is not None else None)
+
   def selected_slot(self) -> dict | None:
     """The big-model slot's pick as {name, ref, sha256}, from the raw param
     rather than a parsed bundle, and memoised with when it was made
     (picked_at): the UI asks every frame. It names its model by the catalog's
     ref, by the ONNX's sha256 (a fork whose catalog knows only that), or by
-    both; the one it lacks is None."""
+    both; the one it lacks is None. And `nbytes`, the ONNX's size, from a slot
+    that keeps it with the hash, for a comma whose index is gone."""
     now = time.monotonic()
     if self._slot_cache is not None and now - self._slot_cache[0] < INDEX_TTL:
       return self._slot_cache[1]
@@ -190,11 +243,16 @@ class Models:
     pick, at = None, None
     if ref or sha256:
       pick = {'name': str(slot.get('displayName') or (ref or sha256)[:10]), 'ref': ref, 'sha256': sha256}
+      if sha256 and isinstance(slot.get('nbytes'), int) and slot['nbytes'] > 0:
+        pick['nbytes'] = slot['nbytes']
       try:
         at = os.stat(Path(self.op.params_dir()) / key).st_mtime
       except OSError:
         pass
-    self._note_slot(pick)
+    if not self.owns_store():
+      # there the model manager writes a pick for whatever is chosen, so a slot
+      # that names no model has not been named one yet: never the default chosen
+      self._note_slot(pick)
     self._slot_cache = (now, pick, at)
     return pick
 
@@ -258,12 +316,14 @@ class Models:
   def selected_model(self) -> dict | None:
     """The model picked last, here or on the server: the slot's pick, listed
     or not (the index knows every ref it ever saw), unless the server's last
-    hello named a newer one. With neither, default_model()."""
-    if (theirs := self._newer_server_pick()) is not None:
+    hello named a newer one. With neither, default_model(). With a store of
+    its own (owns_store) the comma's pick is the one, whatever the server says
+    since: that is asked of the model manager (adopt), and runs once it is the
+    pick here."""
+    own = self.selected_slot()
+    if (own is None or not self.owns_store()) and (theirs := self._newer_server_pick()) is not None:
       return self._server_row(theirs)
-    if (own := self.selected_slot()) is not None:
-      return self._own_row(own)
-    return self.default_model()
+    return self._own_row(own) if own is not None else self.default_model()
 
   def _own(self) -> tuple[dict | None, float | None]:
     """Our pick as a row, and when it was made by this clock: the slot's, or
@@ -276,7 +336,10 @@ class Models:
     return None, None
 
   def _own_row(self, own: dict) -> dict:
-    return self._row(own['name'], own['ref'], own['sha256'])
+    row = self._row(own['name'], own['ref'], own['sha256'])
+    if row['size'] is None and row['oid'] is not None:
+      row['size'] = own.get('nbytes')   # the slot's own hash and size: no index here knows the model
+    return row
 
   # -- picks on both ends -----------------------------------------------------
   # A pick is made on either end: in the comma's list (the default included,
@@ -301,12 +364,17 @@ class Models:
     """Our own pick, for the hello: {ref, sha256, nbytes, name, age_s, at},
     its oid and size where the index knows them (no network here), `at` when it
     was made by this clock. None with nothing picked here, or no date for it:
-    the server's pick, if any, stands."""
+    the server's pick, if any, stands. With a store of its own (owns_store) it
+    says so, `store`: 'comma'. The comma then has the model or is getting it,
+    and sends it when the server answers need_upload, so a server that reads the
+    key downloads none and says so (`fetches` false in its answer). One that
+    does not know the key ignores it."""
     row, at = self._own()
     if row is None or at is None or not (row['ref'] or row['oid']):
       return None
-    return {'ref': row['ref'], 'sha256': row['oid'], 'nbytes': row['size'], 'name': row['name'],
+    pick = {'ref': row['ref'], 'sha256': row['oid'], 'nbytes': row['size'], 'name': row['name'],
             'age_s': round(max(0.0, time.time() - at), 1), 'at': round(at, 3)}
+    return {**pick, 'store': 'comma'} if self.owns_store() else pick
 
   def heard(self, hello: dict, asked=_UNTOLD) -> dict:
     """The server's hello with its `pick` dated by this clock (_dated), and
@@ -377,11 +445,19 @@ class Models:
     only a model the catalog lists, which is all the model manager takes; any
     other drives all the same (selected_model). Without one, no model manager
     owns the slot, so the pick is written into it, whatever the model. Never
-    raises."""
+    raises.
+
+    With a store of its own (owns_store) the ask is a request, and the pick
+    here stands until the model manager has answered it: any model the index has
+    an ONNX of, which is what the comma can get and the link can run.
+    One it has none of, a file imported on the server say, is said and left."""
     try:
       if (theirs := self.server_pick()) is None or self._newer_server_pick() is None:
         return
       model, keys = self._server_row(theirs), self.op.keys
+      if self.owns_store():
+        self._request(model, keys.select)
+        return
       if keys.catalog is None:
         if keys.big_model:
           self.op.log.warning("jetlink: %s was picked on the server, picking it here too", model['name'])
@@ -398,6 +474,29 @@ class Models:
         self._slot_cache = None
     except Exception:
       self.op.log.exception("jetlink: could not take the server's pick")
+
+  def _request(self, model: dict, key: str | None) -> None:
+    """Ask the model manager (Keys.select) for a pick made on the server."""
+    ref = self._ref_for(model)
+    if ref is None or self.onnx_model(ref) is None:
+      self.op.log.warning("jetlink: %s was picked on the server; the comma's model index has no ONNX of it, so it is not picked here", model['name'])
+    elif key and self.op.get(key) is None:
+      # one the user asked for that is not taken yet is left alone: the next hello asks again
+      self.op.log.warning("jetlink: %s was picked on the server, asking the model manager for it", model['name'])
+      self.op.put(key, ref, block=True)
+
+  def unsettled(self) -> bool:
+    """Is the model manager about to change the pick here: a request it has not
+    answered (Keys.select), or a slot that names no model while the server has
+    said which it runs (server_model)? Two param reads, for a wait."""
+    self.forget_slot()
+    key = self.op.keys.select
+    return (bool(key) and self.op.get(key) is not None) or (self.selected_slot() is None and self.server_model() is not None)
+
+  def forget_slot(self) -> None:
+    """Read the slot again at the next question, for a caller that knows it may
+    just have changed."""
+    self._slot_cache = None
 
   def _catalog_refs(self) -> set[str]:
     """The refs the model manager's catalog lists: the index's without a

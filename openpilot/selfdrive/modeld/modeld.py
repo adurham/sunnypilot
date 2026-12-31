@@ -251,8 +251,8 @@ class ModelState(ModelStateBase):
 def main(demo=False):
   cloudlog.warning("modeld init")
 
-  # a cable is a chestnut on its way, unless a USB host is on it (upstream). fork: the Big Model pick says what is on the cable,
-  # so with the phone picked it is no chestnut, and neither is a cable that something else has enumerated on
+  # a cable is a chestnut on its way, unless a USB host is on it (upstream). fork: and only for a big model picked to run on one, so
+  # a phone's cable or an adapter is never taken for one, whatever is on disk; one that has enumerated is one unless the phone is picked
   CHESTNUT = chestnut_compiled() and jetlink_adapter.chestnut_fitted(chestnut_present(), cable_connected() and not usb_host_connected())
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice

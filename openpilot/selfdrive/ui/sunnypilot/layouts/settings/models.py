@@ -13,8 +13,9 @@ from openpilot.sunnypilot.jetlink_adapter import pick as jetlink_pick
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle, resolve_bundle_by_ref
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.ui_state import device, ui_state
-from openpilot.selfdrive.ui.sunnypilot.model_info import (big_model_state, bundles_for_source, carrying_model, default_model_name, link_state,
-                                                           model_cache_size_mb, pick_link, queued_name, refresh_in_progress, refresh_model_list)
+from openpilot.selfdrive.ui.sunnypilot.model_info import (big_model_state, bundles_for_source, carrying_model, default_model_name, link_progress, link_state,
+                                                           listed_bundles, model_cache_size_mb, pick_link, picked_names, queued_name,
+                                                           refresh_in_progress, refresh_model_list)
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import DialogResult, Widget
@@ -186,8 +187,7 @@ class ModelsLayout(Widget):
     for source, label in (("qcom", tr("small")), ("chestnut", tr("big"))):
       if segments:
         segments.append(("|", rl.GRAY, None, None))
-      bundle = get_selected_bundle(ui_state.params, source)
-      name = bundle.internalName if bundle else default_model_name(source)
+      name = picked_names(source)[0]
       color = ON_COLOR if (source == carry_source and name == carry_internal) else rl.LIGHTGRAY
       name = "● " + name
       if source == "chestnut":
@@ -215,7 +215,7 @@ class ModelsLayout(Widget):
     fallback is runner-matched: a Default big can only fall back to the Default
     small (stock modeld), a custom big has no automatic fallback yet."""
     if (link := link_state()) is not None:
-      return self._link_note(link)
+      return f"{self._link_note(link)} {link_progress()}".rstrip()
     if not ui_state.chestnut_present:
       return ""
     big_bundle = get_selected_bundle(ui_state.params, "chestnut")
@@ -327,15 +327,19 @@ class ModelsLayout(Widget):
     if not folders_list:
       gui_app.push_widget(alert_dialog(tr("No models are available for this hardware yet. Connect to the internet and refresh the model list.")))
       return
-    self.model_dialog = TreeOptionDialog(tr("Select a Model"), folders_list, self._slot_active_ref(source), "ModelManager_Favs",
+    active = self._slot_active_ref(source)
+    if source == "chestnut" and not any(node.ref == active for folder in folders_list for node in folder.nodes):
+      active = jetlink_pick.picked(ui_state.params) or active  # fork: the phone runs one that is on no list here
+    self.model_dialog = TreeOptionDialog(tr("Select a Model"), folders_list, active, "ModelManager_Favs",
                                          get_folders_fn=lambda favs: self._source_folders(favs, source), on_exit=self._on_model_selected)
     gui_app.push_widget(self.model_dialog)
 
   def _source_folders(self, favorites, source):
-    bundles = bundles_for_source(source)
-    # fork (G40): the phone is one more big model to pick, and needs no model list for it. A computer on the link is listed
-    # only while it is the pick: it was turned on by hand, and is not offered
-    on_link = [ref for ref in jetlink_pick.NAMES if ref in (jetlink_pick.PHONE, self._slot_active_ref(source))] if source == "chestnut" else []
+    bundles = listed_bundles(source)
+    # fork (G40): the phone is one more place for a big model to run, and needs no model list for it. With it picked the list is
+    # of the models it can run, and choosing one keeps it. A computer on the link is listed only while it is the pick: it was
+    # turned on by hand, and is not offered
+    on_link = [where for where in jetlink_pick.NAMES if where in (jetlink_pick.PHONE, jetlink_pick.picked(ui_state.params))] if source == "chestnut" else []
     if not bundles and not on_link:
       return []
     folders_list = [TreeFolder("", [TreeNode("Default", {'display_name': default_model_name(source)})] +
@@ -384,8 +388,7 @@ class ModelsLayout(Widget):
 
     carry_source, _, carry_display = carrying_model()
     for item, item_source in ((self.small_model_item, "qcom"), (self.big_model_item, "chestnut")):
-      bundle = get_selected_bundle(ui_state.params, item_source)
-      name = bundle.displayName if bundle else default_model_name(item_source)
+      name = picked_names(item_source)[1]
       color = ON_COLOR if (item_source == carry_source and name == carry_display) else style.ITEM_TEXT_VALUE_COLOR
       item.action_item.set_value(name, color)
 

@@ -48,7 +48,8 @@ COMPATIBLE = frozenset({API, 3})
 # and its wait, for a link turned off while one is pending. The model
 # manager's: the catalog is hardware and the library, not the setting
 BINDS_WITH_LINK_OFF = frozenset({'status', 'shutdown_step', 'request_shutdown', 'shutdown_pending', 'model_state',
-                                 'lists_big_models', 'big_catalog', 'listed_ref', 'should_extend_catalog', 'extend_catalog'})
+                                 'lists_big_models', 'big_catalog', 'listed_ref', 'onnx_model', 'should_extend_catalog',
+                                 'extend_catalog'})
 
 # what selfdrived is told when the swap events cannot run: none at all
 NO_EVENTS = Flags(False, False, False, False, False)
@@ -166,6 +167,12 @@ class _Hooks:
 
   def listed_ref(self, ref: str) -> str | None:
     return self._call('listed_ref', None, ref)
+
+  def onnx_model(self, ref: str) -> dict | None:
+    return self._call('onnx_model', None, ref)
+
+  def server_model(self) -> dict | None:
+    return self._call('server_model', None)
 
   # API 3's, until the next minor release
   def should_extend_catalog(self) -> bool:

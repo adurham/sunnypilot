@@ -11,11 +11,11 @@ import raylib_nb as rl
 from openpilot.cereal import custom
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog, BigDialog
 from openpilot.sunnypilot.jetlink_adapter import pick as jetlink_pick
-from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle
+from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl
 from openpilot.selfdrive.ui.ui_state import ui_state, device
-from openpilot.selfdrive.ui.sunnypilot.model_info import (active_source, big_model_state, bundles_for_source, carrying_model,
-                                                           default_model_name, model_cache_size_mb, model_info, pick_link, queued_name,
+from openpilot.selfdrive.ui.sunnypilot.model_info import (active_source, big_model_state, carrying_model, default_model_name, listed_bundles,
+                                                           model_cache_size_mb, model_info, pick_link, picked_names, queued_name,
                                                            refresh_in_progress, refresh_model_list)
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.multilang import tr
@@ -31,8 +31,7 @@ def _model_info() -> tuple[str, str, str]:
   state = big_model_state()
   _, _, carry_display = carrying_model()
   if carry_display is None:
-    big = get_selected_bundle(ui_state.params, "chestnut")
-    carry_display = big.displayName if big else default_model_name("chestnut")
+    carry_display = picked_names("chestnut")[1]
   active_text = (carry_display or active_name).lower()
   if state == 'failed':
     return active_text, tr("big model"), tr("unavailable")
@@ -131,8 +130,7 @@ class ModelsLayoutMici(NavScroller):
     hardware_btns = []
     active = active_source()
     for source, label in (("qcom", tr("small models")), ("chestnut", tr("big models"))):
-      bundle = get_selected_bundle(ui_state.params, source)
-      value = (bundle.internalName if bundle else default_model_name(source)).lower()
+      value = picked_names(source)[0].lower()
       if source == active:
         value += f" ({tr('active')})"
       btn = BigButton(label.lower(), value=value)
@@ -146,7 +144,7 @@ class ModelsLayoutMici(NavScroller):
     favs = ui_state.params.get("ModelManager_Favs")
     favorites = set(favs.split(';')) if favs else set()
 
-    bundles = bundles_for_source(source)
+    bundles = listed_bundles(source)
     if not bundles and source != "chestnut":  # fork (G40): the phone needs no model list
       gui_app.push_widget(BigDialog(title=tr("No models available"),
                                     description=tr("No models are available for this hardware yet. Connect to the internet and refresh the model list.")))
@@ -204,7 +202,7 @@ class ModelsLayoutMici(NavScroller):
     favs = ui_state.params.get("ModelManager_Favs")
     favorites = set(favs.split(';')) if favs else set()
 
-    folders = self._get_grouped_bundles(bundles_for_source(source), favorites)
+    folders = self._get_grouped_bundles(listed_bundles(source), favorites)
     bundles = sorted(folders.get(folder_name, []), key=lambda b: b.index, reverse=True)
 
     btns = []

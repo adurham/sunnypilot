@@ -291,8 +291,8 @@ def main(demo=False):
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
-  # fork: the Big Model pick says what is on the cable, so with the phone picked it is no chestnut, and neither is a cable that
-  # something else has enumerated on, or one with a USB host on it (stock modeld's guard, and the UI's)
+  # fork: the model's file on disk says nothing of the cable. A chestnut that has enumerated is one unless the phone is picked, and a
+  # bare cable is one on its way only for a big model picked to run on one, with no USB host on it (stock modeld's guard, and the UI's)
   CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and \
     jetlink_adapter.chestnut_fitted(chestnut_present(), cable_connected() and not usb_host_connected())
   jetlink_adapter.prepare(CHESTNUT)  # before going realtime: the GPU thread it starts would inherit SCHED_FIFO 54 on core 7

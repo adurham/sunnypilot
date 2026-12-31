@@ -118,6 +118,19 @@ class StatusSide(Protocol):
     """Where modeld's warp for this geometry is: openpilot's driving warp
     pickle, which warp.Warps.load reads."""
 
+  def owns_models(self) -> bool:
+    """Optional (OPTIONAL): is this device's model store the one the server is
+    supplied from? True, for a fork whose model manager owns the big slot
+    (Keys.big_model, catalog and select), means three things. The model the slot
+    names is the one that runs: a pick made on the server is a request the model
+    manager answers (Models.adopt), and a slot that names none yet is the model
+    manager's to name after the server (Jetlink.server_model). The comma holds
+    the picked model's ONNX, server or none (ProvisioningRun.stock). And parked,
+    a server that lacks the model is sent that copy, and asked to download one
+    itself only when the comma could not and it says it does (its hello's
+    `fetches`). The hello's pick says all this in one key, `store`: 'comma'
+    (Models.hello_pick). Off without the member, or with anything but True."""
+
 
 class WorkerSide(StatusSide, Protocol):
   """The provisioning run: writes, files, the network."""
@@ -265,6 +278,7 @@ class FrameWarp(Protocol):
 # the protocols, where a name would be a member itself; a type checker still
 # asks for these, as typing has no optional member
 OPTIONAL: dict[type, tuple[str, ...]] = {
+  StatusSide: ('owns_models',),
   ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'control_said', 'fallback_gate'),
   SmallModel: ('desire_key', 'numpy_inputs', 'lat_delay', 'PLANPLUS_CONTROL'),
   JoinedModel: ('get_action_from_model', 'constants', 'LAT_SMOOTH_SECONDS', 'LONG_SMOOTH_SECONDS', 'lat_delay'),

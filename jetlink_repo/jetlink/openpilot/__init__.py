@@ -329,6 +329,19 @@ class Jetlink:
     while the list is not jetlink's (lists_big_models)."""
     return self._parts.models.listed_ref(ref) if self.lists_big_models() else None
 
+  def onnx_model(self, ref: str) -> dict | None:
+    """One big model by its ref, as the link can run it: {name, short_name,
+    ref, oid, size} of its ONNX. None for a ref nothing is published for, which
+    is what a fork's own list has to leave out, and while the comma has no copy
+    of the index (big_catalog fetches it). No network (Models.onnx_model)."""
+    return self._parts.models.onnx_model(ref)
+
+  def server_model(self) -> dict | None:
+    """What the server runs with nothing picked here, in onnx_model()'s shape:
+    its own pick, else the default. None until it has said hello since boot
+    (Models.server_model)."""
+    return self._parts.models.server_model()
+
   # API 3's, until the next minor release: the catalog is left as fetched.
   # Its picks still drive, since the index knows every ref it ever saw
   def should_extend_catalog(self) -> bool:

@@ -15,6 +15,7 @@ from openpilot.sunnypilot.jetlink_adapter import pick as jetlink_pick
 from openpilot.sunnypilot.models.fetcher import get_cached_bundles
 from openpilot.sunnypilot.models.helpers import get_active_source, get_selected_bundle, resolve_bundle_by_ref
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL, DEFAULT_MODEL
+from openpilot.system.ui.lib.multilang import tr
 
 
 def model_cache_size_mb() -> float:
@@ -40,6 +41,15 @@ def bundles_for_source(source: str):
   return get_cached_bundles(ui_state.params, source)
 
 
+def listed_bundles(source: str):
+  """bundles_for_source as a page offers them. fork: for the big model on the phone, only the ones it can run. Upstream's big models
+  are compiled for a chestnut, and a few were never published as the ONNX a phone needs."""
+  bundles = bundles_for_source(source)
+  if source != "chestnut" or jetlink_pick.picked(ui_state.params) is None:
+    return bundles
+  return [bundle for bundle in bundles if jetlink_adapter.onnx_model(bundle.ref) is not None]
+
+
 def default_model(source: str) -> str:
   return DEFAULT_BIG_MODEL if source == 'chestnut' else DEFAULT_MODEL
 
@@ -48,11 +58,36 @@ def default_model_name(source: str) -> str:
   return f"{default_model(source)} (Default)"
 
 
+def picked_names(source: str) -> tuple[str, str]:
+  """(internal name, display name) of a slot's pick, or of its default. fork: the display name of one that runs on the phone says so,
+  since its pick names the model and not the place (the other is for a row with no room for it); until it names one the place is all
+  there is to say."""
+  bundle = get_selected_bundle(ui_state.params, source)
+  if bundle is None:
+    name = default_model_name(source)
+    return name, name
+  where = jetlink_pick.picked(ui_state.params) if source == "chestnut" else None
+  if where is None or bundle.ref in jetlink_pick.NAMES:
+    return bundle.internalName, bundle.displayName
+  return bundle.internalName, f"{bundle.displayName}, {tr(jetlink_pick.NAMES[where]).lower()}"
+
+
 def link_state() -> str | None:
   """fork (G40): how the big model does on the phone, one of jetlink_pick.STATES; None unless it is picked to run there."""
   if jetlink_pick.picked(ui_state.params) is None:
     return None
   return jetlink_pick.state(ui_state.jetlink, ui_state.started, ui_state.received_since_started("modelV2"))
+
+
+def link_progress() -> str:
+  """fork: how much of the big model has arrived, parked: here from the internet, on the phone from here, or on the phone from the internet
+  when this device could not get it. "" with nothing moving."""
+  progress = getattr(ui_state.jetlink, "progress", None) or {}
+  args = progress.get("args") or {}
+  said = {"downloading": tr("Downloading the big model: {} of {} MB."),
+          "upload": tr("Sending the big model to the phone: {} of {} MB."),
+          "download": tr("The phone is downloading the big model: {} of {} MB.")}.get(progress.get("code"), "")
+  return said.format(args["got_mb"], args["total_mb"]) if said and not ui_state.started and {"got_mb", "total_mb"} <= args.keys() else ""
 
 
 def big_model_state() -> str | None:
@@ -72,21 +107,13 @@ def carrying_model() -> tuple[str | None, str | None, str | None]:
   link = link_state()
   source = "chestnut" if link == 'driving' else active_source()
   if source == "chestnut":
-    bundle = get_selected_bundle(ui_state.params, "chestnut")
-    if bundle:
-      return "chestnut", bundle.internalName, bundle.displayName
-    name = default_model_name("chestnut")
-    return "chestnut", name, name
+    return "chestnut", *picked_names("chestnut")
   if ui_state.chestnut_present and link is None:
     if get_selected_bundle(ui_state.params, "chestnut") is None:
       name = default_model_name("qcom")
       return "qcom", name, name
     return None, None, None
-  bundle = get_selected_bundle(ui_state.params, "qcom")
-  if bundle:
-    return "qcom", bundle.internalName, bundle.displayName
-  name = default_model_name("qcom")
-  return "qcom", name, name
+  return "qcom", *picked_names("qcom")
 
 
 def pick_link(ref: str) -> None:
@@ -115,12 +142,7 @@ def model_info() -> tuple[str, str, str]:
   would flash the wrong model."""
   source = "chestnut" if link_state() == 'driving' else active_source()
   other = "qcom" if source == "chestnut" else "chestnut"
-  active_bundle = get_selected_bundle(ui_state.params, source)
-  other_bundle = get_selected_bundle(ui_state.params, other)
-
-  active_name = active_bundle.displayName if active_bundle else default_model_name(source)
-  other_name = other_bundle.displayName if other_bundle else default_model_name(other)
-  return source, active_name, other_name
+  return source, picked_names(source)[1], picked_names(other)[1]
 
 
 # mirrors the manager's ModelCache keys; the manager restamps them on a successful fetch
