@@ -118,6 +118,19 @@ class StatusSide(Protocol):
     """Where modeld's warp for this geometry is: openpilot's driving warp
     pickle, which warp.Warps.load reads."""
 
+  def owns_models(self) -> bool:
+    """Optional (OPTIONAL): is this device's model store the one the server is
+    supplied from? True, for a fork whose model manager owns the big slot
+    (Keys.big_model, catalog and select), means three things. The model the slot
+    names is the one that runs: a pick made on the server is a request the model
+    manager answers (Models.adopt), and a slot that names none yet is the model
+    manager's to name after the server (Jetlink.server_model). The comma holds
+    the picked model's ONNX, server or none (ProvisioningRun.stock). And parked,
+    a server that lacks the model is sent that copy, and asked to download one
+    itself only when the comma could not and it says it does (its hello's
+    `fetches`). The hello's pick says all this in one key, `store`: 'comma'
+    (Models.hello_pick). Off without the member, or with anything but True."""
+
 
 class WorkerSide(StatusSide, Protocol):
   """The provisioning run: writes, files, the network."""
@@ -171,6 +184,15 @@ class ModelSide(WorkerSide, Protocol):
     model takes over with nothing in control only. Off without the member, or
     with anything but True. Asked once on modeld's main thread; a raise is off,
     said."""
+
+  def fallback_gate(self) -> bool:
+    """Optional (OPTIONAL): with warm_handback, may a large model that has
+    handed back drive again with a few answers late (95 % of its last 25 s in
+    time, joining.PROOF_WINDOW), tried again within 10 s of late ones? False is
+    what it was before: 25 s without a late answer, then 60, up to a minute
+    between tries, and a late answer's wait in what the comma's frame costs. On
+    without the member, or with anything but False. Asked once on modeld's
+    main thread; a raise is on, said."""
 
   def control_said(self) -> str:
     """Optional (OPTIONAL): what is in control, as a log line says it, e.g.
@@ -256,7 +278,8 @@ class FrameWarp(Protocol):
 # the protocols, where a name would be a member itself; a type checker still
 # asks for these, as typing has no optional member
 OPTIONAL: dict[type, tuple[str, ...]] = {
-  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'control_said'),
+  StatusSide: ('owns_models',),
+  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'control_said', 'fallback_gate'),
   SmallModel: ('desire_key', 'numpy_inputs', 'lat_delay', 'PLANPLUS_CONTROL'),
   JoinedModel: ('get_action_from_model', 'constants', 'LAT_SMOOTH_SECONDS', 'LONG_SMOOTH_SECONDS', 'lat_delay'),
 }

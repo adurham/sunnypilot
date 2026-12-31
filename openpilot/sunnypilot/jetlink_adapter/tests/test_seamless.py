@@ -194,7 +194,7 @@ def _mode(value):
 
 class TestToThePhone(unittest.TestCase):
   def test_its_bounds(self):
-    self.assertEqual((joining.PROOF_FRAMES, joining.PROOF_GROWS, joining.PROOF_MOST, joining.AGREE_FRAMES), (100, 5, 1200, 20))
+    self.assertEqual((joining.PROOF_FRAMES, joining.AGREE_FRAMES), (100, 20))   # after a hand-back: test_fallback_gate.py
     self.assertEqual((joining.AGREE_LATERAL, joining.AGREE_ACCEL, joining.AGREE_POINTS), (0.25, 0.3, 15))
     self.assertEqual((joining.AGREE_SPEED, joining.AGREE_ASIDE, joining.AGREE_APART), ((0.5, 0.03), 0.5, (10.0, 3.0)))
     self.assertEqual((joining.FADE_FRAMES, joining.FADE_LATERAL, joining.WARM_FRAME_BUDGET, joining.WARM_REST), (10, 2.0, 0.046, 10.0))
@@ -321,7 +321,7 @@ class TestToThePhone(unittest.TestCase):
       rig.big.mode = 'behind'
       rig.frame()
       waits.append(rig.s._rejoin_at - rig.clock() + DT)
-    self.assertEqual([round(w) for w in waits], [1, 1, 1, 5, 10, 20, 40, 60, 60, 60, 60, 60])
+    self.assertEqual([round(w) for w in waits], [1, 1, 1, 5, 10, 10, 10, 10, 10, 10, 10, 10])
     self.assertIsNone(rig.s._shadow_off)
 
   def test_modeld_dropping_frames_lets_it_go_and_keeps_it_out(self):
@@ -368,9 +368,9 @@ class TestToTheComma(unittest.TestCase):
     self.assertFalse(rig.frame())
     self.assertEqual(rig.s._lags, 1)
 
-  def test_it_comes_back_after_longer_each_time(self):
+  def test_it_comes_back_after_25_s_however_often(self):
     rig = Rig(self)
-    for frames in (100, 500, 1200, 1200):
+    for frames in (100, 500, 500, 500):
       self.assertEqual(rig.until_it_drives(1300), frames)
       rig.big.mode = 'end'
       rig.frame()
@@ -631,7 +631,7 @@ class TestOverASocket(unittest.TestCase):
     phone = Phone(shadow._spec())
     self.addCleanup(phone.close)
     tmp, log = Path(tempfile.mkdtemp()), shadow.Log()
-    for target, name, value in ((joining, 'KEEPALIVE_PERIOD', 30.0), (joining, 'PROOF_FRAMES', 40), (joining, 'PROOF_GROWS', 2),
+    for target, name, value in ((joining, 'KEEPALIVE_PERIOD', 30.0), (joining, 'PROOF_FRAMES', 40), (joining, 'PROOF_WINDOW', 80), (joining, 'PROOF_LATE', 40),
                                 (joining, 'SHADOW_COST_BUDGET', 10.0), (joining, 'SHADOW_STEP_BUDGET', 10.0), (joining, 'WARM_FRAME_BUDGET', 10.0),
                                 (gadget, 'RECORD_PERIOD', 3600.0),
                                 (gadget, 'MODELD', tmp / 'modeld.json'), (gadget, 'STATUS', tmp / 's.json')):
@@ -679,6 +679,23 @@ class TestOverASocket(unittest.TestCase):
     self.assertEqual(phone.dials, 2)
     self.assertLess(np.abs(np.diff(steered)).max(), 0.025, 'the steering stepped')
     self.assertLess(max(took), 0.12, 'a frame waited on the silent phone')
+    # what it hears of that (FORK.md row 231): over the lost link nothing, over the next one why, before its first frame
+    (dial, frames, said), = phone.left
+    self.assertEqual((dial, frames, said['cause'], said['driving'], said['drops'], said['lags']), (2, 0, 'lost', True, 1, 0))
+    self.assertRegex(said['reason'], r'^lost link while driving, [1-9] s ago \(LinkError: no answer to \d frames in 0\.2s; link abandoned\)$')
+    self.assertGreater(said['frames'], 80)
+    # and answers late: the link stays, and says whose the fault was
+    phone.late = 0.052
+    self.assertIsNotNone(until(False, 60), log.said())
+    phone.late = 0.0
+    self.assertIsNotNone(until(False, 1), log.said())
+    end = time.monotonic() + 2.0
+    while len(phone.left) < 2 and time.monotonic() < end:
+      time.sleep(0.01)
+    self.assertEqual((s._drops, s._lags, phone.dials), (1, 1, 2))
+    dial, _, said = phone.left[1]
+    self.assertEqual((dial, said['cause'], said['driving'], said['lags']), (2, 'late', True, 1))
+    self.assertRegex(said['reason'], r'^late answers while driving \(held \d+ frames in ')
 
 
 if __name__ == '__main__':

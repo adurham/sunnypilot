@@ -333,13 +333,13 @@ class JetlinkClient:
     return json.loads(bytes(self._expect(P.Msg.SHUTDOWN_RESP, seq, timeout).payload))
 
   def leave(self, reason: str, timeout: float = 0.5, **measured) -> None:
-    """Say why this client stops using the link (protocol.LEAVE_REASONS), and
-    what it measured over it (JetlinkModelState.trips): the server logs both
-    next to its own numbers, which are the half the comma cannot see, and the
-    other way round. No reply is read, and the connection stays: a later hello
-    starts a new session over it. An older server answers ERROR
-    unknown_message, which _dispatch discards by this seq. Never raises, and
-    says nothing over a dead link; a send that fails leaves it dead."""
+    """Say why this client stops using the link (protocol.LEAVE_REASONS, or
+    words of its own), and what it measured over it (JetlinkModelState.trips):
+    the server logs both next to its own numbers, which are the half the comma
+    cannot see, and the other way round. No reply is read, and the connection
+    stays: a later hello starts a new session over it. An older server answers
+    ERROR unknown_message, which _dispatch discards by this seq. Never raises,
+    and says nothing over a dead link; a send that fails leaves it dead."""
     if self.dead:
       return
     seq = self._next_seq()

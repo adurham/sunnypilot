@@ -41,13 +41,14 @@ whatever is in control and never takes over: its frame goes out before the
 small model's run and its answer is read after, and the small model drives
 every frame, on what modeld handed the frame as it was handed it. That is the
 cost the paragraph above names, paid on purpose, over that link only, and
-bounded: each frame's link work and the whole frame are timed against a
-budget (SHADOW_COST_BUDGET, SHADOW_STEP_BUDGET) and its waits on the link
-held to SHADOW_IO_WAIT. It is let go as a driving one hands back (lost, not
-finite, behind), past its budget, and when the frames it costs modeld near
-selfdrived's lag limit (DROP_LIMIT), unpublished, and the small model, which
-ran every frame, keeps its history. A let-go is the shadow's own: nothing the
-driver sees or a hand-back reads moves. SHADOW_LET_GO_MAX let-gos and it is off
+bounded: each frame's link work and the whole frame, less what it waited for
+the answer, are timed against a budget (SHADOW_COST_BUDGET,
+SHADOW_STEP_BUDGET) and its waits on the link held to SHADOW_IO_WAIT. It is
+let go as a driving one hands back (lost, not finite, behind), past its
+budget, and when the frames it costs modeld near selfdrived's lag limit
+(DROP_LIMIT), unpublished, and the small model, which ran every frame, keeps
+its history. A let-go is the shadow's own: nothing the driver sees or a
+hand-back reads moves. SHADOW_LET_GO_MAX let-gos and it is off
 until modeld restarts, and none is swapped in while modeld still drops frames
 (SHADOW_SWAP_DROP_RATIO).
 
@@ -82,6 +83,7 @@ import threading
 import time
 from collections import deque
 from types import SimpleNamespace
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -91,6 +93,7 @@ from jetlink.openpilot.latency import percentile
 from jetlink.openpilot.linkdiag import LinkDiag, is_timeout
 from jetlink.openpilot.model_state import (HOLD_FRAME, PROVING_FRAMES, SETTLING_FRAMES, JetlinkModelState,
                                            telemetry_fields)
+from jetlink.transport.base import LinkError
 from jetlink.transport.priority import background_thread
 
 # after a join fails or the large model dies mid-drive. Long enough not to
@@ -100,6 +103,16 @@ REJOIN_DELAY = 5.0
 # A link that dies on its first frame every time must not cost a swap, a
 # demote and an alert every few seconds
 REJOIN_DELAY_MAX = 60.0
+# and no further than this after late answers (BEHIND), with the link up and the
+# large model coming back beside the small one (BESIDE): a try there costs the
+# driver nothing and modeld under a millisecond (the 64 of 2026-12-30), and on
+# that drive the phone, late in bursts of 3 to 5 s, spent 25 of 54 minutes in
+# these waits. Everything else keeps the minute, the link still up or not: a
+# comma too slow for it (COSTLY, DROPPED), an answer not finite, a frame or a
+# load that failed, a lost link, a shadow that may never drive. That drive says
+# nothing about those, and a slow comma is not faster for being tried sooner.
+# Late answers keep it too with the fallback gate off (PROOF_GROWS)
+REJOIN_DELAY_UP = 10.0
 STABLE_SECONDS = 60.0
 # after a join that held: a link that ran for minutes and then went is a USB
 # drop, and the host re-enumerates a rebound gadget in under a second
@@ -150,7 +163,10 @@ READY_BESIDE = 'takes over by itself once it agrees with the small model'
 SHADOW = 'running in shadow, not driving'
 # why a demote happened, as the log says it
 LOST = 'lost jetlink'
-BEHIND = 'jetlink fell behind'
+BEHIND = 'jetlink fell behind'   # its answers came late (model_state, `behind`)
+# past DROP_LIMIT. The comma's own time, not the host's: a frame waits for a
+# late answer no longer than HOLD_FRAME, and dropped none for it on 2026-12-30
+DROPPED = 'modeld dropped camera frames'
 # a NaN or an inf in an output: a host that answers, wrongly. A lag and not a
 # drop, the link is kept, and the next swap starts the host from a reset
 BAD_OUTPUT = 'jetlink output not finite'
@@ -162,14 +178,21 @@ COSTLY = 'jetlink cost the frame too much in shadow'
 SMALL_READS = ('desire_key', 'numpy_inputs')
 # why a built model was let go before it drove
 NOT_UP = 'could not bring up the large model'
-# and as the leave says it to the server (protocol.Msg.LEAVE): a shadow too
-# costly for the comma is the comma falling behind the large model
-LEAVING = {LOST: P.LEAVE_LOST, BEHIND: P.LEAVE_BEHIND, COSTLY: P.LEAVE_BEHIND}
+# and as the leave says it to the server (leaving): a code, and the words a
+# server that does not know them logs as they are, so the host's own log says
+# whose the fault was. It was 'behind' for all of them, in the app's words
+# 'modeld fell behind the large model': of the 61 of 2026-12-30 the phone was
+# late in 60, and 57 were no hand-back
+LEAVING = {BEHIND: ('late', 'late answers'), DROPPED: ('cost', 'car cost'), COSTLY: ('cost', 'car cost'),
+           LOST: ('lost', 'lost link'), BAD_OUTPUT: ('not_finite', 'answer not finite'), NOT_UP: ('load', 'failed load')}
+# a frame that failed (LOST) over a link that still carries: not the link's
+FAILED = ('failed', 'failed frame')
 # the demotes that count as lag, which says nothing about the cable
-LAGS = (BEHIND, BAD_OUTPUT)
+LAGS = (BEHIND, DROPPED, BAD_OUTPUT)
 # and as the panel's one line says it while the join tries again, with the
 # `why` of its progress code (status.PROGRESS_CODES 'reconnecting')
 RECONNECTING = {LOST: ('reconnecting', 'lost'), BEHIND: ('fell behind, reconnecting', 'behind'),
+                DROPPED: ('dropped camera frames, reconnecting', 'behind'),
                 NOT_UP: ('load failed, reconnecting', 'load_failed'),
                 BAD_OUTPUT: ('bad output, reconnecting', 'bad_output'),
                 COSTLY: ('too slow in shadow, reconnecting', 'behind')}
@@ -183,16 +206,20 @@ LINK_LOG_PERIOD = 1.0
 # on each of its calls. Timed every frame on the monotonic clock: its link
 # work (prepare and send before the small model's run, end after; a frame
 # not split, its whole run) and the whole frame (its prepare to its end, the
-# small model's run between). The comma's own numbers (F-JLSHADOW-2026-12-03,
-# the 2026-12-01 drive): the small model 33.0 ms p50 and 34.1 p95 of the
-# 50 ms frame, modeld's own work around run() the 4 ms past HOLD_FRAME; the
-# large model's warp 3.1 to 3.3 ms p50 (p95 3.4 to 3.6), its send 3.3 (3.4),
-# its parse under 1 ms. So a shadow may cost 50 - 4 - 34.1 = 11.9 ms at the
-# small model's p95 before modeld drops camera frames: its link work's budget
-# is 10 ms, and the whole frame's HOLD_FRAME. A few ms would let every shadow
-# go: its warp and send alone are ~6.6. Over either on SHADOW_OVER_IN_A_ROW
-# counted frames in a row, or either's p95 over the last SHADOW_BUDGET_WINDOW
-# frames past it, and it is let go (COSTLY), unpublished
+# small model's run between). What it waited for the answer is in neither
+# (model_state.waited): that is the host's time, and over at HOLD_FRAME
+# whatever the host does. Counted, as it is with the fallback gate off
+# (PROOF_GROWS), six late answers in 5 s were a comma too slow, which is what
+# 35 of the 36 such let-gos of 2026-12-30 were. The comma's own numbers
+# (F-JLSHADOW-2026-12-03, the 2026-12-01 drive): the small model 33.0 ms p50
+# and 34.1 p95 of the 50 ms frame, modeld's own work around run() the 4 ms past
+# HOLD_FRAME; the large model's warp 3.1 to 3.3 ms p50 (p95 3.4 to 3.6), its
+# send 3.3 (3.4), its parse under 1 ms. So a shadow may cost 50 - 4 - 34.1 =
+# 11.9 ms at the small model's p95 before modeld drops camera frames: its link
+# work's budget is 10 ms, and the whole frame's HOLD_FRAME. A few ms would let
+# every shadow go: its warp and send alone are ~6.6. Over either on
+# SHADOW_OVER_IN_A_ROW counted frames in a row, or either's p95 over the last
+# SHADOW_BUDGET_WINDOW frames past it, and it is let go (COSTLY), unpublished
 SHADOW_COST_BUDGET = 0.010
 SHADOW_STEP_BUDGET = HOLD_FRAME
 SHADOW_OVER_IN_A_ROW = 3
@@ -269,10 +296,20 @@ BESIDE = 'beside the small model until the two agree'
 WARM_FRAME_BUDGET = 0.046
 WARM_REST = 10.0
 # The large model takes over on this many answers in time, running: its whole
-# history (5 s) is real frames by then. After each time it fell behind or was
-# lost while it drove, this many times more, to a minute: a phone that comes and
-# goes does not hand the drive back and forth
-PROOF_FRAMES, PROOF_GROWS, PROOF_MOST = 100, 5, 1200
+# history (5 s) is real frames by then. Once it has fallen behind or been lost
+# while it drove, however often, on 95 % of its last 25 s in time instead: of
+# the last PROOF_WINDOW answers no more than PROOF_LATE late, and none in the
+# last second (AGREE_FRAMES, as the agreement asks for anyway). Half the share
+# that hands it back (model_state.HOLDS_ALLOWED). It was 25 s without a late
+# one, then 60: a phone 3 % late in bursts never has that (2026-12-30: 37 s at
+# best), and after its second hand-back it sat out the last 35 minutes
+PROOF_FRAMES = 100
+PROOF_WINDOW, PROOF_LATE = 500, 25
+# With the fallback gate off (`fallback_gate`) it is what it was: this many
+# times more of them for each time, to a minute. The waits between tries
+# (REJOIN_DELAY_UP) and the comma's cost (SHADOW_STEP_BUDGET) are what they
+# were with it: the three decide together when it drives
+PROOF_GROWS, PROOF_MOST = 5, 1200
 # and, with something in control, once the two have agreed this many frames
 # running. On what modeld would publish of either: the steering as lateral
 # acceleration (m/s^2, at no less than SPEED_FLOOR m/s), the acceleration, the
@@ -423,6 +460,47 @@ def _said_error(e: BaseException) -> str:
     return type(e).__name__
 
 
+class Retired(NamedTuple):
+  """A large model the frame thread let go of, for the join thread to say
+  goodbye to: its model state, or the bare client of a build that failed; why
+  (LOST, BEHIND, ...); what decided it, as the log says it; whether it drove."""
+  model: Any
+  why: str
+  rule: str = ''
+  drove: bool = False
+
+
+def link_up(model) -> bool:
+  """Whether the link of a large model, or of a bare client, still carries."""
+  return not getattr(getattr(model, 'client', model), 'dead', True)
+
+
+def leaving(gone: Retired, up: bool, ago: float | None = None) -> dict:
+  """Why the comma let go of a large model, as its leave says it to the server
+  (JetlinkClient.leave): `reason`, which a server logs as it is, says whose the
+  fault was, whether it drove and what decided it; `cause`, `driving` and `rule`
+  are the same for one that words it itself. `ago` is for a lost link, said
+  over the next one: how long before (s)."""
+  # a why without words goes as it is: this runs on the join thread, which must
+  # not die of one
+  cause, words = FAILED if gone.why == LOST and up else LEAVING.get(gone.why, ('other', gone.why))
+  rule = str(gone.rule)[:200]   # an error's text can be any length
+  said = f"{words} while {'' if gone.drove else 'not '}driving"
+  said += '' if ago is None else f', {ago:.0f} s ago'
+  said += f' ({rule})' if rule else ''
+  out = {'reason': said, 'cause': cause, 'driving': gone.drove, 'rule': rule}
+  return out if ago is None else {**out, 'ago_s': round(ago, 1)}
+
+
+def rejoin_delay(failures: int, most: float) -> float:
+  """The wait before the next try after so many failures running. The doubling
+  stops well past `most`: a float has no 2 ** 1024, which is three hours of
+  tries REJOIN_DELAY_UP apart, and this runs on the frame thread."""
+  if failures <= QUICK_RETRIES:
+    return REJOIN_DELAY_QUICK
+  return min(REJOIN_DELAY * 2 ** min(failures - QUICK_RETRIES - 1, 10), most)
+
+
 def ethernet_carrier() -> bool | None:
   """Whether the USB Ethernet adapter that carries a phone's cable has its
   carrier (the wire to the phone's own adapter), as the owner's live status
@@ -456,10 +534,12 @@ class JoiningModelState:
   them with something in control (BESIDE); it needs `reset_small`, and modeld
   to read its action function off the model (_action). Off, a swap waits for
   nothing in control and a hand-back starts the small model cold.
+  `fallback_gate` is how a large model that has handed back gets to drive
+  again (PROOF_WINDOW); off, as it did before there was one (PROOF_GROWS).
   """
 
   def __init__(self, small, connect, build, prepare=None, reset_small=None, *, progress, log, in_control=None,
-               name=None, warm_handback=False, marks=None, event=None, shadow=None, control_said=None):
+               name=None, warm_handback=False, marks=None, event=None, shadow=None, control_said=None, fallback_gate=True):
     self._small = small
     self._active = small
     self._connect = connect
@@ -503,10 +583,12 @@ class JoiningModelState:
     # the large model state, from the swap until it hands back: always _active.
     # Only the frame thread assigns it
     self._big = None
-    # what the frame thread let go of and why (LOST, BEHIND, BAD_OUTPUT, or a
-    # build that failed), for the join thread to say goodbye to and close or keep.
-    # Assigned under the lock
-    self._retired: tuple[object, str] | None = None
+    # what the frame thread let go of and why, for the join thread to say
+    # goodbye to and close or keep. Assigned under the lock
+    self._retired: Retired | None = None
+    # and the join thread's own: one that went with its link, when, and what the
+    # comma measured over it, to say first thing on the next (_say_lost)
+    self._lost: tuple[float, Retired, dict] | None = None
     self._lock = threading.Lock()
     self._rejoin = threading.Event()
     self._rejoin.set()
@@ -523,8 +605,9 @@ class JoiningModelState:
     # changes of the model that drives, and decisions to change it: modeld
     # compares it across run() (handovers)
     self._handovers = 0
-    # set on a frame the large model fell behind on; the next frame demotes
-    self._lagging = False
+    # what the large model fell behind by, set on the frame it did; the next
+    # frame demotes
+    self._lagging: str | None = None
     # modeld's share of dropped camera frames, for the frame about to run
     self._frame_drop_ratio = 0.0
     # set by the large model's first frame: the join thread clears the
@@ -603,9 +686,10 @@ class JoiningModelState:
     # both models on every frame (BESIDE), all of it the frame thread's, as _big
     # is, and unused without `warm_handback`. _may_drive: the large model in
     # shadow is one that may take over, its link's gate said so; _on_time and
-    # _agreed: its answers running that came in time and that agreed; _other:
-    # the model that does not drive and its answer to this frame, for the
-    # action read; _history: the small model's frames since its last reset, 0
+    # _agreed: its answers running that came in time and that agreed; _lately
+    # and _late: whether each of its last PROOF_WINDOW answers was late, and how
+    # many were; _other: the model that does not drive and its answer to this
+    # frame, for the action read; _history: the small model's frames since its last reset, 0
     # when a gap in them wants one; _warm_off and _warm_again: why it does not
     # run beside a driving large model, and until when; _own: each model's last
     # own acceleration, by whether it is the small one's (_own_action); _fade
@@ -614,6 +698,12 @@ class JoiningModelState:
     self._both = bool(warm_handback) and reset_small is not None
     self._may_drive = False
     self._on_time = self._agreed = 0
+    self._lately: deque = deque(maxlen=PROOF_WINDOW)
+    self._late = 0
+    # `fallback_gate`, and what of a frame beside the small model it counts as
+    # the comma's (SHADOW_STEP_BUDGET), as the log calls it
+    self._fallback_gate = bool(fallback_gate)
+    self._step_of = 'the frame less its wait' if self._fallback_gate else 'the frame with its wait'
     self._other: tuple | None = None
     self._history = 0
     self._warm_off: str | None = None
@@ -761,21 +851,21 @@ class JoiningModelState:
   def run(self, bufs, transforms, inputs, after_enqueue=None):
     if self._ask_in_control is not None:
       self.in_control = self._ask_in_control()
-    if self._lagging:
+    if self._lagging is not None:
       # the last frame was the large model's last, published as it came
-      self._lagging = False
-      self._demote(BEHIND)
+      rule, self._lagging = self._lagging, None
+      self._demote(BEHIND, rule)
     elif self._active is not self._small and self._frame_drop_ratio > DROP_LIMIT:
       # modeld is behind the large model; this frame is the small model's
       self._log.warning("jetlink: modeld dropped %.2f %% of camera frames behind the large model, "
                         "the small model drives from this one", self._frame_drop_ratio * 100)
-      self._demote(BEHIND)
+      self._demote(DROPPED, f'{DROPPED}, {self._frame_drop_ratio * 100:.2f} %')
     elif self._shadowing is not None and self._frame_drop_ratio > DROP_LIMIT:
       # a shadow costs modeld its frames too: let go before selfdrived's lag
       # limit, the small model's frames are the drive
       self._log.warning("jetlink: modeld dropped %.2f %% of camera frames with the large model in shadow; "
                         "letting it go", self._frame_drop_ratio * 100)
-      self._let_go(BEHIND)
+      self._let_go(DROPPED, f'{DROPPED}, {self._frame_drop_ratio * 100:.2f} %')
     self._other = None
     if self._may_drive and self._proven():
       self._take_over()
@@ -819,7 +909,7 @@ class JoiningModelState:
     # for the join thread's timeout line (_timed_out): one store, no read
     self._loss = (e, failed)
     self._log.exception("jetlink: large model failed mid-drive, back to the small model")
-    self._demote(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST)
+    self._demote(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST, _said_error(e))
     demoted = time.monotonic()
     if ran is not None:
       self._log.warning("jetlink: fallback frame %.0f ms: link with the small model's warm run in its wait %.0f, "
@@ -897,9 +987,23 @@ class JoiningModelState:
 
   def _proven(self) -> bool:
     """May the large model beside the small one drive this frame? It has kept
-    up for PROOF_FRAMES and, with something in control, the two agree."""
-    proof = min(PROOF_FRAMES * PROOF_GROWS ** (self._drops + self._lags), PROOF_MOST)
-    return self._on_time >= proof and (self._agreed >= AGREE_FRAMES or not self._in_control)
+    up, for PROOF_FRAMES or over PROOF_WINDOW, and, with something in control,
+    the two agree."""
+    handed_back = self._drops + self._lags
+    if handed_back and self._fallback_gate:
+      kept_up = len(self._lately) == PROOF_WINDOW and self._late <= PROOF_LATE and self._on_time >= AGREE_FRAMES
+    else:
+      kept_up = self._on_time >= min(PROOF_FRAMES * PROOF_GROWS ** handed_back, PROOF_MOST)
+    return kept_up and (self._agreed >= AGREE_FRAMES or not self._in_control)
+
+  def _answered(self, late: bool) -> None:
+    """One more frame of the large model beside the small one, its answer late
+    or not, for _proven. Constant time a frame, as ShadowBudget."""
+    if len(self._lately) == self._lately.maxlen:
+      self._late -= self._lately[0]   # the oldest goes with this append
+    self._lately.append(late)
+    self._late += late
+    self._on_time = 0 if late else self._on_time + 1
 
   def _take_over(self) -> None:
     """The large model beside the small one drives, from this frame. The small
@@ -914,8 +1018,9 @@ class JoiningModelState:
     self._cold = None
     self._fade, self._offset = FADE_FRAMES, None
     self._handed_over()
-    self._log.warning("jetlink: the large model takes over: its last %d answers were in time and the last %d agreed with the "
-                      "small model (%s)", self._on_time, self._agreed, 'in control' if self._in_control else 'nothing in control')
+    self._log.warning("jetlink: the large model takes over: its last %d answers were in time, %d of the last %d late, and the last %d "
+                      "agreed with the small model (%s)", self._on_time, self._late, len(self._lately), self._agreed,
+                      'in control' if self._in_control else 'nothing in control')
 
   def _action(self, model_output, prev_action, lat_action_t, long_action_t, v_ego, *args, **kwargs):
     """modeld's action read: the driving model's own, what is left of a
@@ -1034,7 +1139,7 @@ class JoiningModelState:
       self._log.warning("jetlink: large model joined mid-drive, modelV2.big is now true")
     if big.behind:
       # this frame's output is published as it came; its stall is forgiven now
-      self._lagging = True
+      self._lagging = big.behind
       self._handed_over()
       self._log.warning("jetlink: large model %s, the small model drives from the next", big.behind)
     return result
@@ -1087,15 +1192,16 @@ class JoiningModelState:
         return result
     done = time.monotonic()
     self._shadow_frames += 1
-    if getattr(big, 'held', False):
+    late = bool(getattr(big, 'held', False))
+    self._answered(late)
+    if late:
       self._shadow_held += 1
-      self._on_time = self._agreed = 0
+      self._agreed = 0
     else:
       # the runtime record's last answer, as for one that drives; its
       # `active` stays False, so no reader takes it for driving
       self._shadow_answers += 1
       self._output_at = time.monotonic()
-      self._on_time += 1
       if any(np.any(value[1:]) for key, value in inputs.items() if key.startswith('desire')):
         # a lane change or a turn is asked for, by a pulse the large model may
         # have come too late for: no agreement counts until it is over
@@ -1104,7 +1210,7 @@ class JoiningModelState:
         self._other = (big, out)
     if (behind := getattr(big, 'behind', None)) is not None:
       self._log.warning("jetlink: large model %s in shadow (%s); letting it go", behind, self._shadowing)
-      self._let_go(BEHIND)
+      self._let_go(BEHIND, behind)
       return result
     if self._shadow_frames > SHADOW_SETTLING_FRAMES:
       # Both counted every frame, so their windows are the same frames. What
@@ -1120,11 +1226,15 @@ class JoiningModelState:
       allowed = getattr(big, 'io_wait', None) or 0.0
       work = (sent - started) + max(0.0, (done - ran) - allowed) if split else done - started
       cost = self._shadow_cost.add(work)
-      step = self._shadow_step.add(done - started)
+      # and the whole frame, less the wait itself, late answer or not: with it
+      # a frame whose answer is late ends at the hold, which is this budget.
+      # With the fallback gate off it is in there, as it was
+      step = self._shadow_step.add(done - started - (getattr(big, 'waited', 0.0) if self._fallback_gate else 0.0))
       if cost is not None or step is not None:
+        rule = ' and '.join(f'{what} {over}' for what, over in (('its link work', cost), (self._step_of, step)) if over)
         self._log.warning("jetlink: large model in shadow (%s) costs the small model's frame too much: %s; letting "
-                          "it go", self._shadowing, f'its link work {cost}' if cost else f'the frame {step}')
-        self._let_go(COSTLY)
+                          "it go", self._shadowing, rule)
+        self._let_go(COSTLY, rule)
         return result
     now = time.monotonic()
     if self._shadow_let_gos and now - self._shadow_since >= SHADOW_CLEAN_SECONDS:
@@ -1137,9 +1247,10 @@ class JoiningModelState:
                         SHADOW_CLEAN_SECONDS)
     if first or now - self._shadow_said >= SHADOW_LOG_PERIOD:
       self._shadow_said = now
-      self._log.warning("jetlink: large model in shadow, not driving (%s): %d frames, %d answered, %d held; its link "
-                        "work %s, the frame %s", self._shadowing, self._shadow_frames, self._shadow_answers,
-                        self._shadow_held, self._shadow_cost.said(), self._shadow_step.said())
+      self._log.warning("jetlink: large model in shadow, not driving (%s): %d frames, %d answered, %d held, %d of the last %d "
+                        "late; its link work %s, %s %s", self._shadowing, self._shadow_frames, self._shadow_answers,
+                        self._shadow_held, self._late, len(self._lately), self._shadow_cost.said(), self._step_of,
+                        self._shadow_step.said())
     return result
 
   def _let_go_failed(self, e: Exception) -> None:
@@ -1149,9 +1260,9 @@ class JoiningModelState:
     one's does (_fall_back)."""
     self._loss = (e, time.monotonic())
     self._log.exception("jetlink: large model failed in shadow, unpublished; the small model drives on")
-    self._let_go(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST)
+    self._let_go(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST, _said_error(e))
 
-  def _let_go(self, why: str) -> None:
+  def _let_go(self, why: str, rule: str) -> None:
     """The large model in shadow goes, unpublished: retired for the join
     thread to say goodbye to (a live link is kept for the next attempt) and
     backed off on the shadow's own streak (_shadow_back_off). The small model
@@ -1179,8 +1290,8 @@ class JoiningModelState:
     else:
       self._shadow_lags += 1
     with self._lock:
-      self._retired = (big, why)
-    self._shadow_back_off()
+      self._retired = Retired(big, why, rule)
+    self._shadow_back_off(up=self._fallback_gate and beside and why == BEHIND and link_up(big))
     if beside:
       # nothing that drives has changed and modeld is forgiven no frame for it,
       # which is what the rests below are for: the back-off alone holds it
@@ -1232,17 +1343,18 @@ class JoiningModelState:
     self._log.warning("jetlink: the shadow's rest is over (%d of %d rests spent this run); it runs in shadow again "
                       "once a frame has nothing in control", self._shadow_rests, SHADOW_RESTS_MAX)
 
-  def _shadow_back_off(self) -> None:
+  def _shadow_back_off(self, up: bool = False) -> None:
     """_back_off's schedule for a shadow let go or not built, over the
     shadow's own streak: one that held STABLE_SECONDS starts a new one. None
     of the drive's: its failure streak, which state() and a driving model's
-    backoff read, and its replug skip are left as they are."""
+    backoff read, and its replug skip are left as they are. `up`: it was late
+    and no more, over a link that carries still, and it may drive
+    (REJOIN_DELAY_UP)."""
     held = time.monotonic() - self._joined_at if self._joined_at else 0.0
     self._shadow_failures = 1 if self._joined_at and held > STABLE_SECONDS else self._shadow_failures + 1
     self._joined_at = 0.0
     n = self._shadow_failures
-    delay = REJOIN_DELAY_QUICK if n <= QUICK_RETRIES else min(REJOIN_DELAY * 2 ** (n - QUICK_RETRIES - 1),
-                                                              REJOIN_DELAY_MAX)
+    delay = rejoin_delay(n, REJOIN_DELAY_UP if up else REJOIN_DELAY_MAX)
     self._rejoin_at = time.monotonic() + delay
     self._rejoin.set()
     self._log.warning("jetlink: next attempt in %.0f s (shadow failure %d, held %.0f s; let go %d times this run)",
@@ -1315,10 +1427,10 @@ class JoiningModelState:
       big = self._build(client, spec)
       big.lat_delay = getattr(self._small, 'lat_delay', big.lat_delay)
       self._log.warning("jetlink: built the large model state in %.0f ms", (time.monotonic() - t0) * 1000)
-    except Exception:
+    except Exception as e:
       self._log.exception("jetlink: could not bring up the large model, staying small")
       with self._lock:
-        self._retired = (client, NOT_UP)
+        self._retired = Retired(client, NOT_UP, _said_error(e))
       # a shadow's on its own streak, as its let-go (_let_go)
       if shadow is not None:
         self._shadow_back_off()
@@ -1333,7 +1445,8 @@ class JoiningModelState:
       pass
     self._joined_at = time.monotonic()
     self._may_drive = shadow is not None and gate is None
-    self._on_time = self._agreed = 0
+    self._on_time = self._agreed = self._late = 0
+    self._lately.clear()
     if not self._may_drive:
       # no wake: the record says the swap with the first answer, which wakes it
       self._handovers += 1
@@ -1367,20 +1480,21 @@ class JoiningModelState:
       return
     self._active = big
 
-  def _demote(self, why: str) -> None:
-    """Back to the small model, from a reset history. On the frame thread, so
-    nothing here waits: the join thread reads the port, reports and closes
-    the link, moments later. Counted as a lost link or a hand-back for lag,
-    and backed off. A small model that ran every frame beside the large one
-    (_history) is not reset, and what the two were apart is faded out."""
+  def _demote(self, why: str, rule: str) -> None:
+    """Back to the small model, from a reset history; `why` and `rule` as
+    Retired has them. On the frame thread, so nothing here waits: the join
+    thread reads the port, reports and closes the link, moments later. Counted
+    as a lost link or a hand-back for lag, and backed off. A small model that
+    ran every frame beside the large one (_history) is not reset, and what the
+    two were apart is faded out."""
     big, self._big = self._big, None
     if why in LAGS:
       self._lags += 1
     else:
       self._drops += 1
     with self._lock:
-      self._retired = (big, why)
-    self._back_off()
+      self._retired = Retired(big, why, rule, drove=True)
+    self._back_off(up=self._fallback_gate and self._both and why == BEHIND and link_up(big))
     self._active = self._small
     self._handed_over()
     self._loading = True
@@ -1396,42 +1510,77 @@ class JoiningModelState:
     self._handovers += 1
     self._record.set()
 
-  def _close_retired(self, retired, why: str) -> None:
+  def _close_retired(self, gone: Retired) -> None:
     """Say goodbye over the retired large model's link, then close it if it
     is dead. A live one stays, on `Link`, for the next attempt, which is a
     hello and a model request over it and not a reconnect: a model that fell
-    behind, or failed on the comma's side, leaves one. `retired` is the model
-    state, or the bare client of a build that failed."""
-    self._leave(retired, LEAVING.get(why, why))
-    if not getattr(getattr(retired, 'client', retired), 'dead', True):
+    behind, or failed on the comma's side, leaves one. Over a dead one, or one
+    that dies of the goodbye, nobody hears it: that is kept for the next
+    (_say_lost). A goodbye that raises costs the goodbye: this is the only
+    thread that opens a link."""
+    model = gone.model
+    try:
+      measured = self._measured(model)
+      if link_up(model):
+        self._say_leaving(getattr(model, 'client', model), **leaving(gone, up=True), **measured)
+      if not link_up(model):
+        self._lost = (time.monotonic(), gone._replace(model=None), measured)
+    except Exception:
+      self._log.exception("jetlink: could not say why the link is left")
+    if link_up(model):
       return
     try:
-      retired.close()
+      model.close()
     except Exception:
       self._log.exception('jetlink: closing the retired link')
 
+  def _say_lost(self, client) -> bool:
+    """First thing over a new link, on the join thread before anything else
+    may use it: that the one before it was lost, and how. The server's own log
+    cannot tell a link the comma gave up on from one that went quiet. False
+    when the new one died of it, not one to hand over, and it is kept for the
+    next. One that raises is dropped, as in _close_retired."""
+    if self._lost is None or not link_up(client):
+      return True
+    lost, self._lost = self._lost, None
+    try:
+      at, gone, measured = lost
+      self._say_leaving(client, **leaving(gone, up=False, ago=time.monotonic() - at), **measured)
+    except Exception:
+      self._log.exception("jetlink: could not say why the link is left")
+    if link_up(client):
+      return True
+    self._lost = lost
+    return False
+
+  def _measured(self, model) -> dict:
+    """What the comma measured over a large model's link (model_state.Trips)."""
+    trips = getattr(model, 'trips', None)
+    return trips.summary() if trips is not None else {}
+
   def _leave(self, model, reason: str) -> None:
     """Tell the server why the large model `model` stops using its link, with
-    what the comma measured over it (model_state.Trips). Off the frame thread."""
-    self._say_leaving(getattr(model, 'client', None), reason, getattr(model, 'trips', None))
+    what the comma measured over it. Off the frame thread."""
+    self._say_leaving(getattr(model, 'client', None), reason, **self._measured(model))
 
-  def _say_leaving(self, client, reason: str, trips=None) -> None:
+  def _say_leaving(self, client, reason: str, **more) -> None:
     """JetlinkClient.leave, which says nothing over a dead link."""
     leave = getattr(client, 'leave', None)
     if leave is None:
       return
-    measured = trips.summary() if trips is not None else {}
     try:
-      leave(reason, drops=self._drops, lags=self._lags, **measured)
+      leave(reason, drops=self._drops, lags=self._lags, **more)
     except Exception:
       self._log.exception("jetlink: could not say why the link is left")
 
-  def _back_off(self) -> None:
+  def _back_off(self, up: bool = False) -> None:
     """Push the next attempt out, further each time one fails on its heels.
 
     Each failed cycle is a swap frame, a demote frame and the alerts that go
     with them. The first QUICK_RETRIES failures of a streak are retried in
-    REJOIN_DELAY_QUICK; the ones after double from REJOIN_DELAY. A join that
+    REJOIN_DELAY_QUICK; the ones after double from REJOIN_DELAY, to
+    REJOIN_DELAY_MAX, or REJOIN_DELAY_UP for one that was late and no more, its
+    link `up` and the large model coming back beside the small one. A join that
     held for STABLE_SECONDS starts a new streak.
     """
     held = time.monotonic() - self._joined_at if self._joined_at else 0.0
@@ -1440,10 +1589,7 @@ class JoiningModelState:
     if stable:
       self._replugged = False   # a new streak may skip a backoff for a replug again
     self._joined_at = 0.0
-    if self._failures <= QUICK_RETRIES:
-      delay = REJOIN_DELAY_QUICK
-    else:
-      delay = min(REJOIN_DELAY * 2 ** (self._failures - QUICK_RETRIES - 1), REJOIN_DELAY_MAX)
+    delay = rejoin_delay(self._failures, REJOIN_DELAY_UP if up else REJOIN_DELAY_MAX)
     self._rejoin_at = time.monotonic() + delay
     self._rejoin.set()
     self._log.warning("jetlink: next attempt in %.0f s (failure %d, link held %.0f s, drop %d, lag %d this drive)",
@@ -1483,7 +1629,7 @@ class JoiningModelState:
     # has still been replugged
     self._host_left = not gadget.host_attached()
     self._log.warning("jetlink: %s, %s; drop %d, lag %d this drive", why, port, self._drops, self._lags)
-    msg, code = RECONNECTING[why]
+    msg, code = RECONNECTING.get(why, RECONNECTING[LOST])   # a why without words does not end this thread, as in leaving()
     self._report('connect', msg, 'reconnecting', {'why': code})
 
   def _timed_out(self, model, why: str) -> None:
@@ -1534,15 +1680,14 @@ class JoiningModelState:
       with self._lock:
         retired, self._retired = self._retired, None
       if retired is not None:
-        model, why = retired
         if not self._stop.is_set():
           # before the teardown below, which can block: the port is read about
           # when it let go. Not after close(), which has cleared the progress
-          self._note_link_loss(why)
-          self._timed_out(model, why)
+          self._note_link_loss(retired.why)
+          self._timed_out(retired.model, retired.why)
         # unbind and reader joins can block; only this thread does teardown,
         # and it finishes before opening another link
-        self._close_retired(model, why)
+        self._close_retired(retired)
       if self._stop.is_set():
         return
       self._rejoin.clear()
@@ -1553,6 +1698,10 @@ class JoiningModelState:
         # the connect can take minutes when the picked model still has to be
         # built, so it is handed the flag close() sets rather than polled
         client, spec = self._connect(self._stop.is_set)
+        if not self._say_lost(client):
+          # opened again from here, and not found dead by a frame
+          client.close()
+          raise LinkError("the link died as the loss of the last one was said over it")
       except Exception as e:
         # expected while the Jetson boots, so no stack trace. A failure that
         # knows when it is worth asking again says so (link.ModelMissing), and
@@ -1976,7 +2125,7 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
                            progress=parts.progress, log=parts.log, in_control=op.in_control,
                            name=parts.models.name_for, warm_handback=warm_handback(op, parts.log),
                            marks=marks, event=op.event, shadow=links.drive_gate,
-                           control_said=getattr(op, 'control_said', None))
+                           control_said=getattr(op, 'control_said', None), fallback_gate=fallback_gate(op, parts.log))
 
 
 def warm_handback(op, log) -> bool:
@@ -1997,3 +2146,22 @@ def warm_handback(op, log) -> bool:
     return False
   log.warning("jetlink: both models run on every frame, the small one kept warm for a hand-back (warm_handback)")
   return True
+
+
+def fallback_gate(op, log) -> bool:
+  """The adapter's fallback_gate() (interface.ModelSide), asked once: False and
+  nothing else turns the fallback gate off (PROOF_GROWS). On without the
+  member, and on, said, when it raises or answers something else. Which of the
+  two it is, is said either way: a drive's log is read by it."""
+  ask = getattr(op, 'fallback_gate', None)
+  answer = True
+  if ask is not None:
+    try:
+      answer = ask()
+    except Exception:
+      log.exception("jetlink: the adapter's fallback_gate() failed; the fallback gate stays on")
+  if answer is not True and answer is not False:
+    log.error("jetlink: the adapter's fallback_gate() answered %r, not True or False; the fallback gate stays on", answer)
+    answer = True
+  log.warning("jetlink: the fallback gate is %s", 'on' if answer else 'off, as before 2026-12-31')
+  return answer

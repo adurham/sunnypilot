@@ -337,6 +337,10 @@ class JetlinkModelState:
     self.behind: str | None = None
     # whether the last frame published the one before it: the runtime record's
     self.held = False
+    # how much of the last frame went by waiting for its answer (s), within the
+    # hold: the host's part of it. The rest is the comma's, a wake-up past the
+    # hold included (joining.SHADOW_STEP_BUDGET)
+    self.waited = 0.0
 
   def slice_outputs(self, model_outputs: np.ndarray, output_slices: dict[str, slice]) -> dict[str, np.ndarray]:
     return {k: model_outputs[np.newaxis, v] for k, v in output_slices.items()}
@@ -476,6 +480,7 @@ class JetlinkModelState:
     if after_enqueue is not None:
       after_enqueue()
     waiting_from = time.perf_counter()
+    hold = 0.0
     if frame.seq is None:
       model_output = None   # not sent (see send): held
     else:
@@ -492,6 +497,7 @@ class JetlinkModelState:
         self.trips.record(time.perf_counter() - frame.t0, self.client.last_timings[2])
         raise
     t4 = time.perf_counter()
+    self.waited = t4 - waiting_from if hold is None else min(t4 - waiting_from, max(hold, 0.0))
     held = self.held = model_output is None
     # a held frame's own reply is still out, and lands in a later drain: its
     # lateness is measured from the hold's deadline when it does (_replied).

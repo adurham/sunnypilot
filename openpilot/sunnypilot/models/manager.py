@@ -23,7 +23,7 @@ from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.jetlink_adapter import pick as jetlink_pick
 from openpilot.sunnypilot.models.fetcher import ModelFetcher
-from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, get_active_bundle, get_selected_bundle,
+from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, REQUIRED_JSON_VERSION, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
@@ -42,6 +42,7 @@ REPORT_INTERVAL = 0.5  # seconds between progress publications
 NO_COMPRESSION = {"Accept-Encoding": "identity"}
 SPEED_SMOOTHING = 0.7  # weight of the previous speed sample in the published speed
 SPEED_FLOOR = 0.05 * 1024 ** 2  # bytes/s; anything slower would only display as 0.0 MB/s, so it reads as no rate
+INDEX_RETRY = 60.0  # fork: seconds between attempts to fetch the list of the models the phone can run
 
 
 class DownloadCancelled(Exception):
@@ -193,6 +194,8 @@ class ModelManagerSP:
     self._block_size = 128 * 1000  # 128 KB network read blocks
     self._download_start_times: dict[str, float] = {}  # Track start time per model
     self._download_ref: bytes | str | None = None
+    self._index_synced: int | None = -1  # fork: the big manifest's sync time as the phone's list was last fetched; never yet
+    self._index_retry = 0.0
 
   def _download_interrupted(self) -> bool:
     # only removal cancels: a different ref is a queued selection that
@@ -418,7 +421,9 @@ class ModelManagerSP:
       if self._download_interrupted():
         raise DownloadCancelled("Download cancelled")
       self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.downloaded
-      self.params.put(ACTIVE_BUNDLE_KEYS[source], model_bundle.to_dict(), block=True)
+      picked = model_bundle.to_dict()
+      # fork: a big model downloaded here is one to run on a chestnut, and says so (one for the phone is not downloaded here)
+      self.params.put(ACTIVE_BUNDLE_KEYS[source], jetlink_pick.for_chestnut(picked) if source == "chestnut" else picked, block=True)
       self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
 
     except DownloadCancelled:
@@ -444,6 +449,10 @@ class ModelManagerSP:
         return
       last_ref = ref_to_download
       resolved = resolve_bundle_by_ref(ref_to_download, self.source_models)
+      if jetlink_pick.take(self.params, ref_to_download, resolved):  # fork: a big model for the phone has nothing to download here
+        self._download_ref = ref_to_download
+        self._release_download_ref()
+        continue
       if not resolved:
         return
       model_to_download, source = resolved
@@ -458,6 +467,17 @@ class ModelManagerSP:
         self.selected_bundle = None
       finally:
         self._release_download_ref()
+
+  def _refresh_phone_models(self) -> None:
+    """fork: while the big model runs on the phone, the list of the ones it can run (jetlink's model index: which refs were
+    published as ONNX), as fresh as upstream's own list: fetched when that was, by the hour or by the refresh button. Kept as a
+    file, which the page and the provisioning run read; a fetch that fails leaves the last one"""
+    synced = self.params.get("ModelManager_LastSyncTime_Chestnut")
+    if jetlink_pick.picked(self.params) is None or synced == self._index_synced or time.monotonic() < self._index_retry:
+      return
+    self._index_retry = time.monotonic() + INDEX_RETRY
+    if jetlink_adapter.big_catalog(REQUIRED_JSON_VERSION) is not None:
+      self._index_synced = synced
 
   def main_thread(self) -> None:
     """Main thread for model management"""
@@ -480,7 +500,9 @@ class ModelManagerSP:
             from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
             self.params.put("ModelManager_DownloadRef", DEFAULT_MODEL_REF)
 
+        self._refresh_phone_models()  # before the requests, which are answered by it
         self._process_download_requests()
+        jetlink_pick.name_model(self.params)
         jetlink_pick.follow(self.params)  # after the downloads: one that finishes is a pick too
 
         if self.params.get("ModelManager_ClearCache"):

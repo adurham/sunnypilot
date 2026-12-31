@@ -101,14 +101,14 @@ BLOCKED_PARAMS = {
 
 
 def picks_the_phone(key: str, value: str, compression: bool) -> bool:
-  """fork (G40): JetlinkLink, blocked above, follows the Big Model pick, so a pick that runs on the phone is refused here too. Anything
-  else a model slot is sent stays upstream's: the web page's Default button writes an empty one."""
+  """fork (G40): JetlinkLink, blocked above, follows the Big Model pick, so a pick that runs on the phone is refused here too, whichever
+  model it names. Anything else a model slot is sent stays upstream's: the web page's Default button writes an empty one."""
   if not key.startswith("ModelManager_ActiveBundle"):
     return False
-  from openpilot.sunnypilot.jetlink_adapter.pick import NAMES  # lazy: avoids heavy import at module level
+  from openpilot.sunnypilot.jetlink_adapter import LINKS, target  # lazy: only a write to a model slot needs it
   raw = base64.b64decode(value)
   bundle = json.loads(gzip.decompress(raw) if compression else raw)
-  return isinstance(bundle, dict) and bundle.get("ref") in NAMES
+  return target(bundle) in LINKS
 
 
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
