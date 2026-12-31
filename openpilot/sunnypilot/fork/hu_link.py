@@ -32,20 +32,25 @@ The body-signal bridge is one direction only; two pure codecs + one card hook ad
   bus 0: byte 0 ``SpeedLim_Nav_Clu`` (0..255), byte 1 bits 0-2 ``frwInfo`` / bits 4-5 ``spdUnit``, bytes 2-3 low
   13 bits ``(countryCode << 3) | linkClass``, byte 4 bits 5-7 ``mapSource``, byte 3 bit 5/6 the DBC
   ``SpeedLim_Nav_General`` / ``SpeedLim_Nav_Cam`` flags.
-* comma -> HU: ``encode_lca11_frame`` / ``build_lca11_run`` / ``build_lca11_message`` carry a 0..255 value and an
-  optional status byte on the ``0x58b LCA11`` message's 3 spare bits (byte 7 bits 7:5, DBC bits 61-63). Bytes 0-6
+* comma -> HU: ``encode_lca11_frame`` / ``build_lca11_run`` / ``build_lca11_message`` carry a 0..255 value and a
+  0..48 status on the ``0x58b LCA11`` message's 3 spare bits (byte 7 bits 7:5, DBC bits 61-63). Bytes 0-6
   are copied verbatim from a fresh real 0x58b frame (byte 0 stays 0x11: CF_Lca_Stat=1, CF_Rcta_Stat=1, so the HU
-  lamp-diag path sees no change) and byte 7 keeps the real low 5 bits. No checksum: framing is run-length 3-bit
-  symbols — a MAGIC symbol 7 preamble run, three symbols (9 bits, ``c0 | c1 << 3 | c2 << 6``) per byte, a MAGIC
-  separator run, three status symbols — each run 12 frames. ``decode_lca11_symbol`` / ``decode_lca11_message``
-  drop the real 10-20 Hz frames (length-1 runs below the >= 3 run threshold), merge adjacent runs and recover the
-  field sequence.
+  lamp-diag path sees no change) and byte 7 keeps the real low 5 bits. No checksum: the 3-bit alphabet is
+  base-7 — symbol 7 is a separator, digits 0..6 are data. The HU reads the fn 0x40 (0x58b) stream at only
+  11.43 Hz (87.5 ms/sample), so every symbol is held for ``LCA11_SLOT_S`` (0.45 s ≈ 5 samples, above the
+  decoder's >= 3 sample run threshold). Message = 10 time slots ``[7][d0][7][d1][7][d2][7][s0][7][s1]`` with
+  value = d0 + 7*d1 + 49*d2 (0..255) and status = s0 + 7*s1 (0..48); the separator before every digit also
+  stops adjacent equal digits from merging (value 0 / status 1 decodes where the v1 9-bit framing could not)
+  and keeps digit 7 out of the data (v1's c0=7 == MAGIC collision). ``decode_lca11_symbol`` /
+  ``decode_lca11_message`` drop runs shorter than 3 samples (real 10-20 Hz frames / sampler glitches, without
+  breaking a same-symbol run), skip separator runs, and collect the next 3 digits as value + next 2 as status.
 * ``HuLinkCanHook`` is the card-side glue: it observes 0x544 and real 0x58b frames in the card CAN list, keeps the
   latest decoded Navi_HU dict + the latest real 0x58b template, and — only when param ``HuLinkCan`` is ON — emits
   the symbol message through the fork's sendcan path (``can_send([(0x58b, payload, bus 0)])``): only 0x58b bus 0,
-  at most one 8-byte frame per ``LCA11_FRAME_INTERVAL_S`` (8 ms), runs of 12 frames, idle gap between messages.
-  OFF by default: the param is read lazily and any param error (missing key) means OFF; the hook never raises
-  into card.
+  at most one 8-byte frame per ``LCA11_FRAME_INTERVAL_S`` (8 ms) at the card's ~48-50 Hz hook rate, each of the
+  10 slots held ``LCA11_SLOT_S`` (0.45 s), the message repeated continuously (~4.5 s cycle, value/status latched
+  at each message start). OFF by default: the param is read lazily and any param error (missing key) means OFF;
+  the hook never raises into card.
 
 Defaults: host 192.168.86.33, port 9099, interval 1 s, snapshot /data/hu-link.json, log /data/hu-link.log.
 Run: ``python3 -m openpilot.sunnypilot.fork.hu_link [host] [port] [interval] [--out PATH] [--log PATH] [--once]``
@@ -82,21 +87,30 @@ LCA11_BYTE0 = 0x11           # real CF_Lca_Stat=1 / CF_Rcta_Stat=1; must stay 0x
 LCA11_SYMBOL_SHIFT = 5       # byte 7 bits 7:5 are the 3 spare bits (DBC bits 61-63)
 LCA11_SYMBOL_MASK = 0x07
 LCA11_LOW_MASK = 0x1F        # byte 7 bits 4:0 preserved from the real template
-LCA11_MAGIC = 7              # 3-bit sync symbol (preamble/separator run)
-LCA11_VALUE_MAX = 255        # value/status byte 0..255 -> 9-bit field (3 symbols)
-LCA11_MIN_RUN = 3            # runs shorter than this are real 10-20 Hz interleaving and are dropped
+LCA11_SEPARATOR = 7          # symbol 7 is the separator run; digits are 0..6 (base-7 alphabet)
+LCA11_DIGIT_MAX = 6
+LCA11_VALUE_MAX = 255        # value 0..255 -> 3 base-7 digits (d0 + 7*d1 + 49*d2)
+LCA11_STATUS_MAX = 48        # status 0..48 -> 2 base-7 digits (s0 + 7*s1)
+LCA11_VALUE_DIGITS = 3
+LCA11_STATUS_DIGITS = 2
+LCA11_DIGITS = LCA11_VALUE_DIGITS + LCA11_STATUS_DIGITS
+LCA11_MIN_RUN = 3            # runs shorter than this are real 10-20 Hz frames / glitches and are dropped
+LCA11_RUN_MAX = 60           # longer = idle real stream (TX off): reset the partial message (covers 0.45 s slots
+                             # at up to ~130 Hz frame rates; the HU reads at 11.43 Hz so idle runs are >> 60 frames)
 
-# Framing / sender defaults: 12 frames per run at the card's ~100 Hz tick (8 ms min interval).
-LCA11_RUN_FRAMES = 12        # ~120 ms per 3-bit symbol
-LCA11_FRAME_INTERVAL_S = 0.008
-LCA11_IDLE_S = 1.00          # quiet after a message before the next one
+# Protocol v2 timing: the HU fn 0x40 stream samples 0x58b at 11.43 Hz (87.5 ms/sample), so a slot of
+# 0.45 s gives ~5 samples (>= LCA11_MIN_RUN). Message = [7][d0][7][d1][7][d2][7][s0][7][s1] = 10 slots.
+LCA11_SLOT_S = 0.45
+LCA11_SLOTS = 10
+LCA11_MESSAGE_S = LCA11_SLOTS * LCA11_SLOT_S   # 4.5 s per repeated message cycle
+LCA11_FRAME_INTERVAL_S = 0.008                 # rate limit: at most one 8-byte frame per 8 ms
 
 # Hook gates.
 PARAM_ENABLE = "HuLinkCan"   # BOOL, default OFF (openpilot/common/params_keys.h)
 PARAM_REFRESH_S = 1.0
 TEMPLATE_TTL_S = 2.0         # no send without a real 0x58b seen this recently (ignition/bus alive)
 
-# Status byte bits (comma -> HU status symbol).
+# Status byte bits (comma -> HU status digits). status_byte() yields 0x01..0x07, inside LCA11_STATUS_MAX.
 STATUS_ALIVE = 0x01
 STATUS_ENGAGED = 0x02
 STATUS_LONG_ACTIVE = 0x04
@@ -155,11 +169,33 @@ def append_log_line(path: str, row: dict) -> None:
 # Pure codecs: HU -> comma 0x544 Navi_HU, comma -> HU 0x58b LCA11 spare-bit channel
 # ---------------------------------------------------------------------------------------------------------------
 
-def lca11_symbols(value: int) -> tuple[int, int, int]:
-  """Split one 0..255 byte into its three 3-bit symbols: ``c0 | c1 << 3 | c2 << 6``."""
+def lca11_value_digits(value: int) -> tuple[int, int, int]:
+  """Split a 0..255 value into its three base-7 digits ``d0 + 7*d1 + 49*d2`` (each 0..6)."""
   if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= LCA11_VALUE_MAX:
     raise ValueError(f"value must be 0..{LCA11_VALUE_MAX}, got {value!r}")
-  return value & LCA11_SYMBOL_MASK, (value >> 3) & LCA11_SYMBOL_MASK, (value >> 6) & LCA11_SYMBOL_MASK
+  return value % 7, (value // 7) % 7, (value // 49) % 7
+
+
+def lca11_status_digits(status: int) -> tuple[int, int]:
+  """Split a 0..48 status into its two base-7 digits ``s0 + 7*s1`` (each 0..6)."""
+  if isinstance(status, bool) or not isinstance(status, int) or not 0 <= status <= LCA11_STATUS_MAX:
+    raise ValueError(f"status must be 0..{LCA11_STATUS_MAX}, got {status!r}")
+  return status % 7, status // 7
+
+
+def lca11_message_symbols(value: int, status: int = STATUS_ALIVE) -> list[int]:
+  """Protocol-v2 message as its 10 symbol slots: ``[7][d0][7][d1][7][d2][7][s0][7][s1]``.
+
+  Symbol 7 is the separator before every base-7 digit (0..6). ``value = d0 + 7*d1 + 49*d2`` (0..255),
+  ``status = s0 + 7*s1`` (0..48). The separator keeps adjacent equal digits distinct (value 0, status 1)
+  and keeps digit 7 out of the data.
+  """
+  d0, d1, d2 = lca11_value_digits(value)
+  s0, s1 = lca11_status_digits(status)
+  sep = LCA11_SEPARATOR
+  symbols = [sep, d0, sep, d1, sep, d2, sep, s0, sep, s1]
+  assert len(symbols) == LCA11_SLOTS
+  return symbols
 
 
 def decode_navi_hu(data: bytes) -> dict:
@@ -211,7 +247,7 @@ def decode_lca11_symbol(frame: bytes) -> int:
   return (b[7] >> LCA11_SYMBOL_SHIFT) & LCA11_SYMBOL_MASK
 
 
-def build_lca11_run(symbol: int, template: bytes, frames: int = LCA11_RUN_FRAMES) -> list[bytes]:
+def build_lca11_run(symbol: int, template: bytes, frames: int = 1) -> list[bytes]:
   """Payloads for one run of the same 3-bit symbol (``frames`` consecutive frames)."""
   if isinstance(frames, bool) or not isinstance(frames, int) or frames < 1:
     raise ValueError(f"frames must be >= 1, got {frames!r}")
@@ -219,45 +255,33 @@ def build_lca11_run(symbol: int, template: bytes, frames: int = LCA11_RUN_FRAMES
   return [encode_lca11_frame(symbol, template) for _ in range(frames)]
 
 
-def build_lca11_message(value: int, template: bytes, status: int | None = None, *,
-                        run_frames: int = LCA11_RUN_FRAMES) -> list[bytes]:
-  """Frames for one message: ``[7][c0][c1][c2]`` (plus ``[7][s0][s1][s2]`` when ``status`` is given).
+def build_lca11_message(value: int, status: int = STATUS_ALIVE, *, slots: int | None = None) -> list[int]:
+  """Symbol slots of one protocol-v2 message: ``[7][d0][7][d1][7][d2][7][s0][7][s1]``.
 
-  Each entry is a run of ``run_frames`` frames carrying one 3-bit symbol; the preamble and the
-  value/status separator are ``LCA11_MAGIC`` (7). ``value`` and ``status`` are 0..255 bytes split
-  into three symbols each (``c0 | c1 << 3 | c2 << 6``). No checksum: the only bits changed from
-  the real 0x58b template are byte 7 bits 7:5.
+  Returns the 10 symbols (each 0..7); the sender holds each slot for ``LCA11_SLOT_S`` seconds and
+  encodes one 0x58b frame per hook step with ``encode_lca11_frame(symbol, template)``. ``slots`` is
+  a test hook that repeats the message ``slots`` times (default: one message).
   """
-  t = bytes(template)
-  if len(t) != LCA11_DLC:
-    raise ValueError(f"LCA11 template must be 8 bytes, got {len(t)}")
-  if isinstance(run_frames, bool) or not isinstance(run_frames, int) or run_frames < 1:
-    raise ValueError(f"run_frames must be >= 1, got {run_frames!r}")
-  lca11_symbols(value)
-  if status is not None:
-    lca11_symbols(status)
-
-  def run(sym: int) -> list[bytes]:
-    return [encode_lca11_frame(sym, t) for _ in range(run_frames)]
-
-  frames = run(LCA11_MAGIC)
-  for sym in lca11_symbols(value):
-    frames += run(sym)
-  if status is not None:
-    frames += run(LCA11_MAGIC)
-    for sym in lca11_symbols(status):
-      frames += run(sym)
-  return frames
+  if slots is not None and (isinstance(slots, bool) or not isinstance(slots, int) or slots < 1):
+    raise ValueError(f"slots must be >= 1, got {slots!r}")
+  one = lca11_message_symbols(value, status)
+  return one if slots is None else one * slots
 
 
-def decode_lca11_message(payloads, min_run: int = LCA11_MIN_RUN, run_frames: int = LCA11_RUN_FRAMES):
-  """Decode one value+status message from a mixed 0x58b payload stream -> ``(value, status)`` or None.
+def decode_lca11_message(payloads, min_run: int = LCA11_MIN_RUN):
+  """Decode one value+status pair from a mixed 0x58b payload stream -> ``(value, status)`` or None.
 
-  ``payloads`` is an iterable of 8-byte frames (or ``(t, frame)`` pairs). Real 10-20 Hz 0x58b
-  frames appear as short runs (1-2 symbols) and are dropped by ``min_run``; same-symbol runs
-  split by those interleaved frames are merged again. Each field is a run of ``run_frames``
-  symbols, so a merged run of ``n`` frames yields ``max(1, round(n / run_frames))`` fields. Scans
-  the field sequence for MAGIC, c0, c1, c2, MAGIC, s0, s1, s2 and returns ``(value, status)``.
+  Protocol v2: 3-bit symbols, 7 = separator, digits 0..6 in base 7; message is
+  ``[7][d0][7][d1][7][d2][7][s0][7][s1]`` (each slot held 0.45 s ≈ 5 HU samples).
+
+  The stream is run-length encoded into runs of equal symbol. Runs shorter than ``min_run`` are
+  glitches (real 10-20 Hz 0x58b frames, sampler jitter): a short run of another symbol does not break
+  a run of the same symbol, so samples of one slot that are split by a glitch are merged again. Then
+  separator (7) runs are skipped and the next non-7 runs are the digits in order: every digit must
+  follow a separator run (a non-7 run without one — the idle real stream or a framing loss — resets
+  the partial message). The first 3 digits are the value ``d0 + 7*d1 + 49*d2`` (0..255), the next 2
+  are the status ``s0 + 7*s1`` (0..48); the digit counter then resets. An out-of-range value (> 255,
+  a misaligned grouping) is ignored and decoding continues. Returns the first valid pair or None.
   """
   symbols = []
   for item in payloads or ():
@@ -269,32 +293,61 @@ def decode_lca11_message(payloads, min_run: int = LCA11_MIN_RUN, run_frames: int
       continue
   if not symbols:
     return None
-  runs: list[list[int]] = []
+  raw: list[list[int]] = []
   for sym in symbols:
-    if runs and runs[-1][0] == sym:
-      runs[-1][1] += 1
+    if raw and raw[-1][0] == sym:
+      raw[-1][1] += 1
     else:
-      runs.append([sym, 1])
-  merged: list[tuple[int, int]] = []
-  for sym, n in runs:
-    if n < min_run:
+      raw.append([sym, 1])
+  # Glitch filter: a run shorter than min_run is a glitch (real 10-20 Hz frame sample or sampler jitter).
+  # First absorb every short run whose two neighbours carry the same symbol (so one slot split by a glitch,
+  # even 2 + glitch + 2, is merged again); then drop edge glitches and finally the shortest remaining
+  # short runs (between differing neighbours) until every remaining run is >= min_run.
+  while True:
+    best = -1
+    for k in range(1, len(raw) - 1):
+      if raw[k][1] < min_run and raw[k - 1][0] == raw[k + 1][0]:
+        # absorb the SHORTEST such glitch first (a 1-sample glitch inside a 7 slot vs a 2-sample
+        # separator fragment next to it: merging the 2-sample separator fragment would swallow the
+        # separator slot)
+        if best < 0 or raw[k][1] < raw[best][1]:
+          best = k
+    if best >= 0:
+      raw[best - 1][1] += raw[best][1] + raw[best + 1][1]
+      del raw[best:best + 2]
       continue
-    if merged and merged[-1][0] == sym:
-      merged[-1] = (sym, merged[-1][1] + n)
-    else:
-      merged.append((sym, n))
-  fields: list[int] = []
-  for sym, n in merged:
-    fields.extend([sym] * max(1, int(round(n / run_frames))))
-  for i in range(len(fields) - 7):
-    if fields[i] != LCA11_MAGIC or fields[i + 4] != LCA11_MAGIC:
+    if raw and raw[0][1] < min_run:
+      del raw[0]
       continue
-    c0, c1, c2 = fields[i + 1:i + 4]
-    s0, s1, s2 = fields[i + 5:i + 8]
-    value = c0 | (c1 << 3) | (c2 << 6)
-    status = s0 | (s1 << 3) | (s2 << 6)
-    if value <= LCA11_VALUE_MAX and status <= LCA11_VALUE_MAX:
-      return value, status
+    if raw and raw[-1][1] < min_run:
+      del raw[-1]
+      continue
+    short = [k for k, r in enumerate(raw) if r[1] < min_run]
+    if not short:
+      break
+    del raw[min(short, key=lambda k: raw[k][1])]
+  kept: list[tuple[int, int]] = [(sym, n) for sym, n in raw]
+  digits: list[int] = []
+  after_sep = False
+  for sym, n in kept:
+    if sym == LCA11_SEPARATOR:
+      after_sep = True
+      continue
+    if n > LCA11_RUN_MAX:        # long non-7 run = idle real stream (TX off / gap): reset and resync
+      digits = []
+      after_sep = False
+      continue
+    if not after_sep:
+      digits = []
+      continue
+    after_sep = False
+    digits.append(sym)
+    if len(digits) == LCA11_DIGITS:
+      d0, d1, d2, s0, s1 = digits
+      digits = []
+      value = d0 + 7 * d1 + 49 * d2
+      if value <= LCA11_VALUE_MAX:
+        return value, s0 + 7 * s1
   return None
 
 
@@ -336,8 +389,9 @@ class HuLinkCanHook:
   ``observe(can_list, now)`` always runs and keeps ``navi_hu`` (latest decoded 0x544 dict, timestamp, count) and
   ``lca11_template`` (latest real bus-0 0x58b payload used as the sender template). ``step`` adds the sender: when
   the param is ON, a fresh template exists and ``can_send`` is set, it emits one 8-byte 0x58b bus-0 frame per call
-  at most every ``LCA11_FRAME_INTERVAL_S`` (8 ms) — a MAGIC preamble run, three value symbol runs, a MAGIC
-  separator run, three status symbol runs, then an idle gap before the next message. Every path is contained:
+  at most every ``LCA11_FRAME_INTERVAL_S`` (8 ms). The message is 10 time slots ``[7][d0][7][d1][7][d2][7][s0][7][s1]``
+  (protocol v2, base-7 digits + separator 7), each slot held ``LCA11_SLOT_S`` (0.45 s) and the whole message
+  repeated continuously (~4.5 s cycle); value/status are latched at each message start. Every path is contained:
   this hook never raises into card.
   """
 
@@ -363,11 +417,12 @@ class HuLinkCanHook:
     self.sent = 0
     self.last_err: str | None = None
     self._next_param_read: float | None = None
-    self._runs: list[list] = []
-    self._run_i = 0
-    self._frame_i = 0
+    self._symbols: list[int] = []
+    self._slot_i = 0
+    self._slot_start_t: float | None = None
+    self._msg_value = 0
+    self._msg_status = STATUS_ALIVE
     self._next_send_t: float | None = None
-    self._idle_until: float | None = None
 
   def snapshot(self) -> dict:
     """JSON-friendly CAN-side state (latest decoded 0x544 + counters + sender status)."""
@@ -420,21 +475,17 @@ class HuLinkCanHook:
       self.enabled = False
 
   def _clear_message(self) -> None:
-    self._runs = []
-    self._run_i = 0
-    self._frame_i = 0
+    self._symbols = []
+    self._slot_i = 0
+    self._slot_start_t = None
     self._next_send_t = None
 
   def _start_message(self, now: float) -> None:
-    self._runs = [[LCA11_MAGIC] * LCA11_RUN_FRAMES]
-    for sym in lca11_symbols(self.value):
-      self._runs.append([sym] * LCA11_RUN_FRAMES)
-    if self.status is not None:
-      self._runs.append([LCA11_MAGIC] * LCA11_RUN_FRAMES)
-      for sym in lca11_symbols(self.status):
-        self._runs.append([sym] * LCA11_RUN_FRAMES)
-    self._run_i = 0
-    self._frame_i = 0
+    self._msg_value = self.value
+    self._msg_status = self.status
+    self._symbols = lca11_message_symbols(self._msg_value, self._msg_status)
+    self._slot_i = 0
+    self._slot_start_t = now
     self._next_send_t = now
 
   def step(self, can_list, now: float | None = None, *, value=None, status=None) -> None:
@@ -446,45 +497,49 @@ class HuLinkCanHook:
       if value is not None:
         self.value = max(0, min(LCA11_VALUE_MAX, int(value)))
       if status is not None:
-        self.status = max(0, min(LCA11_VALUE_MAX, int(status)))
+        self.status = max(0, min(LCA11_STATUS_MAX, int(status)))
       if can_list is not None:
         self.observe(can_list, now)
       self._refresh_enabled(now)
       if not self.enabled:
         self._clear_message()
-        self._idle_until = None
         return
       if self.can_send is None:
         return
       if self.lca11_template is None or self.lca11_ts is None or (now - self.lca11_ts) > self.template_ttl_s:
         self._clear_message()
         return
-      if not self._runs:
-        if self._idle_until is not None and now < self._idle_until:
-          return
+      if not self._symbols:
         self._start_message(now)
+
+      # Time-slot advance: each symbol slot lasts LCA11_SLOT_S (0.45 s). When the 10 slots complete, the
+      # message repeats with the latest value/status latched at the new message start.
+      if self._slot_start_t is None:
+        self._slot_start_t = now
+      elapsed = now - self._slot_start_t
+      if elapsed >= LCA11_SLOT_S:
+        steps = int(elapsed // LCA11_SLOT_S)
+        self._slot_i += steps
+        self._slot_start_t += steps * LCA11_SLOT_S
+        if self._slot_i >= LCA11_SLOTS:
+          self._slot_i %= LCA11_SLOTS
+          self._msg_value = self.value
+          self._msg_status = self.status
+          self._symbols = lca11_message_symbols(self._msg_value, self._msg_status)
+
       if self._next_send_t is not None and now < self._next_send_t:
         return
 
-      symbol = self._runs[self._run_i][self._frame_i]
+      symbol = self._symbols[self._slot_i]
       template = self.lca11_template
       frame = encode_lca11_frame(symbol, template)
       self.can_send([(LCA11_ADDR, frame, LCA11_BUS)])
       self.sent += 1
       self.last_err = None
       self._next_send_t = now + LCA11_FRAME_INTERVAL_S
-      self._frame_i += 1
-      if self._frame_i >= len(self._runs[self._run_i]):
-        self._frame_i = 0
-        self._run_i += 1
-        if self._run_i >= len(self._runs):
-          self._runs = []
-          self._run_i = 0
-          self._idle_until = now + LCA11_IDLE_S
     except Exception as e:
       self.last_err = f"{type(e).__name__}: {e}"
       self._clear_message()
-      self._idle_until = float(now) + LCA11_IDLE_S if isinstance(now, (int, float)) else None
 
 
 class HuLinkPoller:
