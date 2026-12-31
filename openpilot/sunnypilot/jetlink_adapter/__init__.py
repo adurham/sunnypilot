@@ -44,6 +44,10 @@ KEYS = _Keys(link='JetlinkLink', offroad='IsOffroad', progress='JetlinkProgress'
 _AGNOS = os.path.isfile('/AGNOS')
 USB_CLASS_HUB = 0x09
 
+# Turns the fallback gate off while it is there (Adapter.fallback_gate, FORK.md row 231). The gate is on by default. A file
+# and not a Params key: a new key needs libparams_c.so rebuilt
+FALLBACK_GATE_OFF = '/data/jetlink_fallback_gate_off'
+
 
 def _params_dir() -> Path:
   """The params store's directory, by params.cc and hw.h's rule: PARAMS_ROOT, else /data/params on a device and
@@ -192,12 +196,22 @@ def _adapter_class():
       # jetlink.openpilot.interface.ModelSide.warm_handback (optional): both models run on every frame while the phone is
       # there, so the drive moves between them during the drive, engaged or not, with nothing asked of the driver (FORK.md
       # row 228). The phone's model runs beside the small one, unpublished, until it has kept up for 5 s and the two have
-      # agreed for one; the small one runs beside the phone's all along, so it takes over with its whole history on the
-      # frame the phone falls behind or is lost. What is left between them fades out over half a second. The conditions are
-      # jetlink's (joining.BESIDE, PROOF_*, AGREE_*, FADE_*). Only the joining model asks, once, on modeld's main thread,
-      # and it exists only while JetlinkLink is on: with the link off (the default) nothing asks and nothing changes.
+      # agreed for one (after a hand-back: on 95 % of 25 s, row 231); the small one runs beside the phone's all along, so it
+      # takes over with its whole history on the frame the phone falls behind or is lost. What is left between them fades out
+      # over half a second. The conditions are jetlink's (joining.BESIDE, PROOF_*, AGREE_*, FADE_*). Only the joining model
+      # asks, once, on modeld's main thread, and it exists only while JetlinkLink is on: with the link off (the default)
+      # nothing asks and nothing changes.
       # Delete this method and a swap waits for openpilot and MADS both off, and a hand-back starts the small model cold
       return True
+
+    def fallback_gate(self) -> bool:
+      # jetlink.openpilot.interface.ModelSide.fallback_gate (optional): how the phone's model gets the drive back once it has
+      # handed back (FORK.md row 231). On, the default: 95 % of its last 25 s in time, tried again within 10 s of late
+      # answers, and its lateness not counted as this device being slow. `touch /data/jetlink_fallback_gate_off` turns it off
+      # from the next drive, `rm` on again: then who drives, and when, is what it was before 2026-12-31. Asked once, as
+      # modeld starts, so a file that comes or goes during a drive waits for the next. A file that cannot be asked for is
+      # not there. The drive's log says which: 'jetlink: the fallback gate is on' (or off)
+      return not os.path.exists(FALLBACK_GATE_OFF)
 
     def control_said(self) -> str:
       # jetlink.openpilot.interface.ModelSide.control_said (optional): what is in control, for jetlink's once-a-minute

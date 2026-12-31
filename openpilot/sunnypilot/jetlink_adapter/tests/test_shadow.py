@@ -9,6 +9,7 @@ something was in control; it had never been on, and went with that build's revie
 Pure Python and loopback sockets: no native params library, no model; the comma's records are a temporary directory's,
 never the machine's.
 """
+import json
 import sys
 import tempfile
 import threading
@@ -472,15 +473,17 @@ def _spec() -> ModelSpec:
 class Phone:
   """The phone's end of the cable over loopback TCP: every dial accepted and served on its own thread, each frame
   answered with its frame id; `quiet` stops the next frame's reader for that long (not reading, not answering), as a
-  phone whose app stops taking frames."""
+  phone whose app stops taking frames, and `late` every answer. `left`: each LEAVE it was sent, with the dial it came
+  over and the frames that dial had carried."""
 
   def __init__(self, spec):
     self.spec = spec
     self.srv = TcpTransport.listen('127.0.0.1', 0, backlog=4)
     self.port = self.srv.getsockname()[1]
     self.dials = 0
-    self.quiet = 0.0
+    self.quiet = self.late = 0.0
     self.quiet_at = None
+    self.left: list = []
     self._stop = threading.Event()
     threading.Thread(target=self._accept, daemon=True).start()
 
@@ -495,19 +498,24 @@ class Phone:
       threading.Thread(target=self._serve, args=(TcpTransport(sock),), daemon=True).start()
 
   def _serve(self, t):
+    dial, frames = self.dials, 0
     try:
       while not self._stop.is_set():
         try:
           msg = t.recv(timeout=0.2)
         except LinkTimeout:
           continue
+        if msg.msg_type == P.Msg.LEAVE:
+          self.left.append((dial, frames, json.loads(bytes(msg.payload))))
         if msg.msg_type != P.Msg.INFER_REQ:
           continue
+        frames += 1
         frame_id = P.unpack_infer_req(msg.payload)[0]
         if self.quiet:
           quiet, self.quiet = self.quiet, 0.0
           self.quiet_at = time.monotonic()
           time.sleep(quiet)
+        time.sleep(self.late)
         payload = P.pack_infer_resp(frame_id, P.Status.OK, 0, 0, 0) + np.full(self.spec.reply_nelem, frame_id,
                                                                                np.float32).tobytes()
         t.send(P.Msg.INFER_RESP, msg.seq, (payload,))

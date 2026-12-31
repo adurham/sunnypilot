@@ -1,7 +1,7 @@
 # Jetlink on this fork
 
 Runs the comma large driving model on an iPhone over the comma's AUX USB-C port, with the small model as the always-on
-fallback. (A Mac, PC or Jetson works over the same link.) `FORK.md` rows 148, 156, 188, 204, 226 and 228.
+fallback. (A Mac, PC or Jetson works over the same link.) `FORK.md` rows 148, 156, 188, 204, 226, 228 and 231.
 
 ## The setting: Models > Big Model > "On the phone"
 
@@ -52,19 +52,35 @@ While the phone is there both models run on every frame and one of them drives (
 
 - **To the phone:** once its last 100 answers (5 s) were all in time and, for a second running, the two models asked for the same
   thing: steering within 0.25 m/s2, acceleration within 0.3, both stopping or neither, and the same road ahead (`PROOF_*`,
-  `AGREE_*`). Not in a lane change or a turn. After it has fallen behind or been lost it has to keep up for 25 s, then 60.
+  `AGREE_*`). Not in a lane change or a turn. Once it has fallen behind or been lost, 95 % of its last 25 s in time is what it
+  takes, however often that was.
 - **To the comma:** on the frame the phone falls behind or is lost. The small model has run every frame, so it is not reset.
 - **The rest of the difference** in the steering fades out over half a second (`FADE_*`). The acceleration is not held: each
   model's own 0.3 s of smoothing carries it over, so a brake is no later than on any other frame.
 
 If the small model cannot keep up beside the phone's it rests for 10 s; a hand-back in that time starts it cold, faded.
 
+A phone let go of for late answers is tried again after 1 s three times, then after 5, then every 10 (`REJOIN_DELAY_UP`). After
+anything else the wait goes on to a minute: the comma too slow for it, dropped camera frames, an answer that is no number, a
+frame or a load that failed, a lost link, a phone that may not drive.
+
+**The fallback gate's switch.** Those two, the 95 % and the 10 s, are the fallback gate. It is on by default. On the comma,
+`touch /data/jetlink_fallback_gate_off` turns it off and `rm /data/jetlink_fallback_gate_off` on again, both from the next drive.
+Off, it is as before 2026-12-31: after a hand-back 25 s without one late answer, then 60, and tries up to a minute apart. Late
+answers then count as the comma's own time too, so the phone's log may call them `car cost`, with `the frame with its wait`. The
+drive's log says which it was: `jetlink: the fallback gate is on`.
+
+**Whose fault it was** is in the phone's own log, as the comma tells it (`joining.leaving`): `late answers`, `car cost` (the
+comma's own part of a frame, without its wait for the phone, or camera frames modeld dropped) or `lost link` (said over the next
+one, with how long ago), then `while driving` or `while not driving`, then the rule. Only `while driving` is a hand-back.
+
 ## The vendored library
 
 `jetlink_repo` is adurham/jetlink (fork of zoompilot/jetlink) at `ca02c05` (`jetlink/ethernet-join-2026-12-11`, jetlink/ tree
 `996d68dc`), edited in place since: the shadow's rests and the why-is-it-waiting lines (row 204), and row 226 (the warp's
-memory on the pinned tinygrad, the hand-back reset, the cable check, the retired switches, `Status.shadow`), and row 228 (both
-models on every frame). A re-vendor has to carry these; `tests/` fails without them. API 4. Adapter derived from zoompilot's (MIT, Zeph Leggett).
+memory on the pinned tinygrad, the hand-back reset, the cable check, the retired switches, `Status.shadow`), row 228 (both
+models on every frame) and row 231 (when it may drive again, and why it was let go). A re-vendor has to carry these; `tests/`
+fails without them. API 4. Adapter derived from zoompilot's (MIT, Zeph Leggett).
 
 ## Test
 

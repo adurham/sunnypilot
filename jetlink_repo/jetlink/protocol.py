@@ -81,7 +81,9 @@ class Msg(IntEnum):
   LEAVE = 19           # json: {reason, ...what the client measured}; client -> server, no reply.
                        # The client stops using the link: it handed the model back or is exiting.
                        # The connection may stay for a later HELLO_REQ. An older server answers
-                       # ERROR unknown_message, which the client discards (JetlinkClient.leave)
+                       # ERROR unknown_message, which the client discards (JetlinkClient.leave).
+                       # One with `ago_s` is about the link before this one, which was lost: a
+                       # line for the log and no more, the session it comes over has just begun
   FRAME_STAMPS = 20    # FrameStamps: what the server measured of one frame. Unsolicited,
                        # after its INFER_RESP, and only for a request that set
                        # Flag.WANT_STAMPS: an older server never sends one, and an
@@ -90,7 +92,11 @@ class Msg(IntEnum):
 
 
 # Why a client stops using the link, LEAVE's json 'reason' (JetlinkClient.leave);
-# the server logs each in words (Session.onLeave) and anything else verbatim
+# the server logs each in words (Session.onLeave) and anything else verbatim.
+# For a model it lets go of modeld sends words of its own, whose the fault was,
+# whether it drove and what decided it, with `cause`, `driving` and `rule` for a
+# server that words it itself (openpilot.joining.leaving); LEAVE_BEHIND and
+# LEAVE_LOST are what it said for all of them before
 LEAVE_BEHIND = 'behind'            # modeld fell behind the large model
 LEAVE_LOST = 'lost'                # the comma lost the link, said when it can still carry it
 LEAVE_STOPPED = 'stopped'          # modeld stopped

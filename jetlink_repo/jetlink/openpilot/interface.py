@@ -172,6 +172,15 @@ class ModelSide(WorkerSide, Protocol):
     with anything but True. Asked once on modeld's main thread; a raise is off,
     said."""
 
+  def fallback_gate(self) -> bool:
+    """Optional (OPTIONAL): with warm_handback, may a large model that has
+    handed back drive again with a few answers late (95 % of its last 25 s in
+    time, joining.PROOF_WINDOW), tried again within 10 s of late ones? False is
+    what it was before: 25 s without a late answer, then 60, up to a minute
+    between tries, and a late answer's wait in what the comma's frame costs. On
+    without the member, or with anything but False. Asked once on modeld's
+    main thread; a raise is on, said."""
+
   def control_said(self) -> str:
     """Optional (OPTIONAL): what is in control, as a log line says it, e.g.
     'openpilot 0, MADS 1', from the messages in_control() last read. For the
@@ -256,7 +265,7 @@ class FrameWarp(Protocol):
 # the protocols, where a name would be a member itself; a type checker still
 # asks for these, as typing has no optional member
 OPTIONAL: dict[type, tuple[str, ...]] = {
-  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'control_said'),
+  ModelSide: ('small_reset', 'model_warp', 'warm_handback', 'control_said', 'fallback_gate'),
   SmallModel: ('desire_key', 'numpy_inputs', 'lat_delay', 'PLANPLUS_CONTROL'),
   JoinedModel: ('get_action_from_model', 'constants', 'LAT_SMOOTH_SECONDS', 'LONG_SMOOTH_SECONDS', 'lat_delay'),
 }

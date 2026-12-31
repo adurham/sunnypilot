@@ -89,6 +89,7 @@ A file that is there or not, read at start. No page shows them, `sunnylink` cann
 | `lateral_own_pid_on` | present | the jerk-aware steering controller runs on upstream's fixed gains (row 209) |
 | `fca11_stop_firmup` | `16` | stop firm-up level (row 210) |
 | `fca11_engage_hold_off` | absent | turns the engage hold floor OFF (row 196) |
+| `jetlink_fallback_gate_off` | absent | turns the fallback gate OFF (row 231): after a hand-back the phone's model waits for 25 s, then 60, without one late answer, and tries are up to a minute apart, as before 2026-12-31 |
 | `lead_forecast_on` | absent | lead forecast (row 180) |
 | `launch_style_on`, `gas_trim_off` | present | nothing any more; can be deleted |
 | `launch_lag_bypass_on`, `rollin_hold_off`, `blinker_hold_off`, `turn_gate_off` | absent | nothing any more (gone 2026-12-29, row 225) |
