@@ -49,7 +49,10 @@ The body-signal bridge is one direction only; two pure codecs + one card hook ad
   the symbol message through the fork's sendcan path (``can_send([(0x58b, payload, bus 0)])``): only 0x58b bus 0,
   at most one 8-byte frame per ``LCA11_FRAME_INTERVAL_S`` (8 ms) at the card's ~48-50 Hz hook rate, each of the
   10 slots held ``LCA11_SLOT_S`` (0.45 s), the message repeated continuously (~4.5 s cycle, value/status latched
-  at each message start). OFF by default: the param is read lazily and any param error (missing key) means OFF;
+  at each message start). TX happens ONLY within ``LCA11_QUIET_WINDOW_S`` (22 ms) after a real 0x58b frame
+  arrived: continuous 100 Hz TX collided with the real ~20 Hz LCA11 transmitter (CAN error frames -> pedal
+  interceptor FAULT_SCE / FCA11 unavailable; real LCA11 starved -> canError "Unknown Vehicle Variant").
+  OFF by default: the param is read lazily and any param error (missing key) means OFF;
   the hook never raises into card.
 
 Defaults: host 192.168.86.33, port 9099, interval 1 s, snapshot /data/hu-link.json, log /data/hu-link.log.
@@ -104,6 +107,13 @@ LCA11_SLOT_S = 0.45
 LCA11_SLOTS = 10
 LCA11_MESSAGE_S = LCA11_SLOTS * LCA11_SLOT_S   # 4.5 s per repeated message cycle
 LCA11_FRAME_INTERVAL_S = 0.008                 # rate limit: at most one 8-byte frame per 8 ms
+# Collision avoidance (2026-12-31): the real LCA11 transmitter sends 0x58b at ~20 Hz (50 ms period). Sending
+# continuously at the card's 100 Hz collided with it (same ID, byte 7 differs -> bit error -> CAN error frames):
+# the pedal interceptor latched FAULT_SCE (0x701 STATE=3 -> the fork's pedal-fault latch -> FCA11 braking
+# unavailable for that ignition) and the real LCA11 frames were starved (the carState LCA11 parser timed out ->
+# canValid false -> canError "Unknown Vehicle Variant"). The sender therefore transmits ONLY in the quiet window
+# right after a real 0x58b frame arrived (~3 frames per 50 ms period), never in the real transmitter's slot.
+LCA11_QUIET_WINDOW_S = 0.022
 
 # Hook gates.
 PARAM_ENABLE = "HuLinkCan"   # BOOL, default OFF (openpilot/common/params_keys.h)
@@ -528,6 +538,9 @@ class HuLinkCanHook:
           self._symbols = lca11_message_symbols(self._msg_value, self._msg_status)
 
       if self._next_send_t is not None and now < self._next_send_t:
+        return
+      # Collision avoidance: never transmit in the real LCA11 transmitter's own slot (see LCA11_QUIET_WINDOW_S).
+      if (now - self.lca11_ts) > LCA11_QUIET_WINDOW_S:
         return
 
       symbol = self._symbols[self._slot_i]

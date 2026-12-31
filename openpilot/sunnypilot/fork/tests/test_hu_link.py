@@ -813,6 +813,40 @@ class TestHuLinkCanHook(unittest.TestCase):
     self.assertEqual(hl.decode_lca11_symbol(sent[0][0][1]), hl.LCA11_SEPARATOR)
     self.assertIsNone(hook.last_err)
 
+  def test_sender_only_transmits_inside_the_quiet_window_after_a_real_0x58b(self):
+    # 2026-12-31 collision fix: the real LCA11 transmitter sends 0x58b at ~20 Hz (50 ms). Continuous 100 Hz TX
+    # produced CAN error frames (pedal interceptor FAULT_SCE -> FCA11 unavailable; real LCA11 starved -> canError).
+    sent = []
+    hook = hl.HuLinkCanHook(_FakeParams(True), sent.append, param_refresh_s=0.0)
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0, value=7, status=1)
+    n0 = len(sent)
+    self.assertEqual(n0, 1)                            # the tick that saw the real frame sends
+    # ticks at +10 ms and +20 ms fall inside the 22 ms window -> one frame each
+    hook.step(_can(0, []), 0.010)
+    hook.step(_can(0, []), 0.020)
+    self.assertEqual(len(sent), 3)
+    # outside the window (real slot) nothing goes out, however long we wait
+    for t in (0.030, 0.040, 0.049, 0.060, 0.200):
+      hook.step(_can(0, []), t)
+    self.assertEqual(len(sent), 3)
+    # next real frame re-opens the window
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.250)
+    self.assertEqual(len(sent), 4)
+    # a long real-traffic run at 20 Hz ~ 3 frames per 50 ms period, all 0x58b bus 0, symbol held per slot
+    sent.clear()
+    hook._clear_message()                              # restart at a slot-0 separator (fresh message)
+    t = 1.0
+    for i in range(100):                               # 5 s: real frame every 50 ms, ticks every 10 ms in between
+      hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), t)
+      t += 0.010
+      hook.step(_can(0, []), t); t += 0.010
+      hook.step(_can(0, []), t); t += 0.010
+      hook.step(_can(0, []), t); t += 0.010
+      hook.step(_can(0, []), t); t += 0.010
+    self.assertGreaterEqual(len(sent), 100)
+    self.assertLessEqual(len(sent), 310)               # <= ~3 per 50 ms period (was 100/s continuous: 500)
+    self.assertEqual(hl.decode_lca11_message([e[0][1] for e in sent]), (7, 1))
+
 
 class TestHuLinkCardWiring(unittest.TestCase):
   def setUp(self):
