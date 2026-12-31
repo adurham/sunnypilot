@@ -329,6 +329,16 @@ REAL_58B = bytes.fromhex("1100000000000000")          # live bus-0 0x58b LCA11 f
 REAL_58B_LOW = bytes.fromhex("110000000000001f")       # template with byte7 low 5 bits set (must be preserved)
 
 
+def _hu_sample(frames, every=5):
+  """Downsample a 50-60 Hz sent frame list to the HU fn 0x40 sampler (~5 samples per 0.45 s slot).
+
+  The HU decoder (Bridge.Lca11Decoder) only ever sees this ~11.43 Hz sampled stream; protocol v3's
+  start marker is a double separator (~10 samples) vs a single separator (~5 samples). Decoding raw
+  50-60 Hz frames would make every separator slot "long" (20+ samples), which is not a real input.
+  """
+  return list(frames)[::every]
+
+
 class TestDecodeNaviHu(unittest.TestCase):
   def test_baseline_and_speed_limit_frames(self):
     base = hl.decode_navi_hu(NAVI_BASE)
@@ -421,7 +431,7 @@ class TestLca11Frame(unittest.TestCase):
 
 class TestLca11Codec(unittest.TestCase):
   def _frames(self, value, status, samples=5, template=REAL_58B):
-    """Payload list for one v2 message: each of the 10 slots repeated ``samples`` times."""
+    """Payload list for one v3 message: each of the 11 slots repeated ``samples`` times."""
     return [hl.encode_lca11_frame(sym, template)
             for sym in hl.build_lca11_message(value, status)
             for _ in range(samples)]
@@ -439,116 +449,169 @@ class TestLca11Codec(unittest.TestCase):
       with self.subTest(value=bad):
         with self.assertRaises(ValueError):
           hl.lca11_value_digits(bad)
-    self.assertEqual(hl.lca11_status_digits(0), (0, 0))
-    self.assertEqual(hl.lca11_status_digits(1), (1, 0))
-    self.assertEqual(hl.lca11_status_digits(7), (0, 1))
-    self.assertEqual(hl.lca11_status_digits(48), (6, 6))
-    for bad in (-1, 49, 256, 1.0, True, "7", None):
+    # v3: status_byte() is always 1..7 -> one base-7 digit s = status - 1
+    self.assertEqual(hl.lca11_status_code(1), 0)
+    self.assertEqual(hl.lca11_status_code(2), 1)
+    self.assertEqual(hl.lca11_status_code(7), 6)
+    for bad in (0, 8, -1, 49, 1.0, True, "1", None):
       with self.subTest(status=bad):
         with self.assertRaises(ValueError):
-          hl.lca11_status_digits(bad)
+          hl.lca11_status_code(bad)
+    # check digit: (d0 + d1 + d2 + s) % 7
+    self.assertEqual(hl.lca11_check_digit(0, 0, 0, 0), 0)
+    self.assertEqual(hl.lca11_check_digit(6, 2, 1, 2), 4)
+    self.assertEqual(hl.lca11_check_digit(3, 1, 5, 6), 1)
 
-  def test_message_symbol_layout_separator_before_every_digit(self):
-    self.assertEqual(hl.build_lca11_message(0, 1), [7, 0, 7, 0, 7, 0, 7, 1, 7, 0])
-    self.assertEqual(hl.build_lca11_message(69, 33), [7, 6, 7, 2, 7, 1, 7, 5, 7, 4])  # 69=6+14+49, 33=5+28
-    self.assertEqual(hl.build_lca11_message(255, 48), [7, 3, 7, 1, 7, 5, 7, 6, 7, 6])
-    self.assertEqual(hl.lca11_message_symbols(7, 7), [7, 0, 7, 1, 7, 0, 7, 0, 7, 1])   # data never equals 7
+  def test_message_symbol_layout_double_separator_marker(self):
+    # [7][7][d0][7][d1][7][d2][7][s][7][c]
+    self.assertEqual(hl.build_lca11_message(0, 1), [7, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0])
+    self.assertEqual(hl.build_lca11_message(69, 3), [7, 7, 6, 7, 2, 7, 1, 7, 2, 7, 4])  # 69=6+14+49, s=2, c=4
+    self.assertEqual(hl.build_lca11_message(255, 7), [7, 7, 3, 7, 1, 7, 5, 7, 6, 7, 1])  # s=6, c=15%7=1
+    self.assertEqual(hl.lca11_message_symbols(7, 7), [7, 7, 0, 7, 1, 7, 0, 7, 6, 7, 0])   # data never equals 7
     self.assertEqual(hl.build_lca11_message(42), hl.build_lca11_message(42, hl.STATUS_ALIVE))
     self.assertEqual(hl.build_lca11_message(42, 1, slots=2), hl.build_lca11_message(42, 1) * 2)
-    for v, st in ((0, 1), (255, 48), (69, 33)):
+    for v, st in ((0, 1), (69, 3), (255, 7)):
       syms = hl.build_lca11_message(v, st)
       with self.subTest(value=v, status=st):
         self.assertEqual(len(syms), hl.LCA11_SLOTS)
-        for i, sym in enumerate(syms):
-          if i % 2 == 0:
-            self.assertEqual(sym, hl.LCA11_SEPARATOR)
-          else:
-            self.assertIn(sym, range(hl.LCA11_DIGIT_MAX + 1))
-    for v, st in ((256, 1), (-1, 1), (True, 1), (42, 49), (42, -1), (42, True), (42, "1")):
+        self.assertEqual(syms[:2], [7, 7])
+        for i in (0, 1, 3, 5, 7, 9):
+          self.assertEqual(syms[i], hl.LCA11_SEPARATOR)
+        for i in (2, 4, 6, 8, 10):
+          self.assertIn(syms[i], range(hl.LCA11_DIGIT_MAX + 1))
+        d0, d1, d2 = hl.lca11_value_digits(v)
+        s = hl.lca11_status_code(st)
+        self.assertEqual(syms[2:], [d0, 7, d1, 7, d2, 7, s, 7, hl.lca11_check_digit(d0, d1, d2, s)])
+    for v, st in ((256, 1), (-1, 1), (True, 1), (42, 0), (42, 8), (42, -1), (42, True), (42, "1")):
       with self.subTest(value=v, status=st):
         with self.assertRaises(ValueError):
           hl.build_lca11_message(v, st)
     with self.assertRaises(ValueError):
       hl.build_lca11_message(42, 1, slots=0)
 
-  def test_all_256_values_and_49_statuses_round_trip(self):
+  def test_all_256_values_and_7_statuses_round_trip(self):
     for v in range(256):
-      st = v % 49
+      st = 1 + v % 7
       with self.subTest(value=v, status=st):
         self.assertEqual(hl.decode_lca11_message(self._frames(v, st)), (v, st))
-    for st in range(49):
+    for st in range(1, 8):
       with self.subTest(status=st):
         self.assertEqual(hl.decode_lca11_message(self._frames(255, st)), (255, st))
-    # every slot held only 3 samples (the minimum run) still decodes
-    for v, st in ((0, 1), (69, 33), (255, 48)):
-      self.assertEqual(hl.decode_lca11_message(self._frames(v, st, samples=3)), (v, st))
+    # 4 samples per slot (the minimum that keeps the double separator >= 7 samples) still decodes
+    for v, st in ((0, 1), (69, 3), (255, 7)):
+      self.assertEqual(hl.decode_lca11_message(self._frames(v, st, samples=4)), (v, st))
+    # 3 samples per slot: the double separator is only 6 samples (< LCA11_LONG_SEP_MIN) -> no pair
+    self.assertIsNone(hl.decode_lca11_message(self._frames(69, 3, samples=3)))
 
   def test_parked_value_0_status_1_decodes(self):
-    # The v1 failure: value 0 (c0=c1=c2=0) and status 1 merged adjacent equal fields. v2 separators fix it.
+    # The v1 failure: value 0 (c0=c1=c2=0) and status 1 merged adjacent equal fields. v2 separators fixed it;
+    # v3 adds the double-separator start marker and a check digit.
     frames = self._frames(0, 1)
-    self.assertEqual([hl.decode_lca11_symbol(frames[i * 5]) for i in range(10)],
-                     [7, 0, 7, 0, 7, 0, 7, 1, 7, 0])
+    self.assertEqual([hl.decode_lca11_symbol(frames[i * 5]) for i in range(11)],
+                     [7, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0])
     self.assertEqual(hl.decode_lca11_message(frames), (0, 1))
-    self.assertEqual(hl.decode_lca11_message(self._frames(0, 0)), (0, 0))
+    with self.assertRaises(ValueError):
+      hl.build_lca11_message(0, 0)          # status 0 is never sent (ALIVE bit always set)
 
   def test_decode_survives_real_frame_glitches_and_short_runs(self):
     # 20 Hz real 0x58b frames (symbol 0) after every slot and inside two slots: 1-sample glitches are dropped
     # (or absorbed into the same-symbol run) and do not break the slot sequence.
-    frames = self._frames(69, 33)
+    frames = self._frames(69, 3)
     real = hl.encode_lca11_frame(0, REAL_58B)
     stream = []
     for i, f in enumerate(frames):
       stream.append(f)
       if i % 5 == 4:
         stream.append(real)                 # one real frame between slots
-    self.assertEqual(hl.decode_lca11_message(stream), (69, 33))
-    # mid-slot glitches: slot 1 split 2+0+3, slot 3 split 2+3(glitch)+2 -> merged back
-    syms = hl.build_lca11_message(69, 33)
+    self.assertEqual(hl.decode_lca11_message(stream), (69, 3))
+    # mid-slot glitches: slot 2 (d0=6) split 2+0+3, slot 4 (d1=2) split 2+3(glitch)+2 -> merged back
+    syms = hl.build_lca11_message(69, 3)
     split = []
     for si, sym in enumerate(syms):
-      if si == 1:
+      if si == 2:
         split += [sym] * 2 + [0] + [sym] * 3
-      elif si == 3:
+      elif si == 4:
         split += [sym] * 2 + [3] + [sym] * 2
       else:
         split += [sym] * 5
-    self.assertEqual(hl.decode_lca11_message([hl.encode_lca11_frame(s, REAL_58B) for s in split]), (69, 33))
-    # separator slot fragmented 2 + 0(glitch) + 2 right after a 0 digit: the 1-sample glitch is absorbed into
-    # the separator (not the 2-sample separator fragments into the 0s), so the separator survives
-    frag = ([7] * 5 + [0] * 5 + [7] * 2 + [0] + [7] * 2 + [0] * 5 + [7] * 5 + [0] * 5 +
-            [7] * 5 + [1] * 5 + [7] * 5 + [0] * 5)
+    self.assertEqual(hl.decode_lca11_message([hl.encode_lca11_frame(s, REAL_58B) for s in split]), (69, 3))
+    # a single separator slot fragmented 2 + 0(glitch) + 2 right after a 0 digit: the 1-sample glitch is
+    # absorbed into the separator (not the 2-sample separator fragments into the 0s), so it survives
+    frag = ([7] * 10 + [0] * 5 +
+            [7] * 2 + [0] + [7] * 2 + [0] * 5 +
+            [7] * 5 + [0] * 5 + [7] * 5 + [0] * 5 + [7] * 5 + [0] * 5)
     self.assertEqual(hl.decode_lca11_message([hl.encode_lca11_frame(s, REAL_58B) for s in frag]), (0, 1))
     # (t, frame) pairs accepted; short-run noise alone yields None; empty stream yields None
-    self.assertEqual(hl.decode_lca11_message([(t * 0.01, f) for t, f in enumerate(frames)]), (69, 33))
+    self.assertEqual(hl.decode_lca11_message([(t * 0.01, f) for t, f in enumerate(frames)]), (69, 3))
     reals = [hl.encode_lca11_frame(s, REAL_58B) for s in (0, 1, 2, 0)]
     self.assertEqual(hl.decode_lca11_message(reals * 5), None)
     self.assertEqual(hl.decode_lca11_message([]), None)
 
+  def test_decode_requires_the_long_separator_marker(self):
+    # a v2 (10-slot, no marker) stream fails safe: no long separator -> None
+    v2_syms = [7, 6, 7, 2, 7, 1, 7, 2, 7, 4]
+    v2 = [hl.encode_lca11_frame(s, REAL_58B) for s in v2_syms for _ in range(5)]
+    self.assertIsNone(hl.decode_lca11_message(v2))
+    # same 5 digits behind a single separator slot (5 samples) are ignored
+    single = [hl.encode_lca11_frame(s, REAL_58B) for s in [7, 6, 7, 2, 7, 1, 7, 2, 7, 4] for _ in range(5)]
+    self.assertIsNone(hl.decode_lca11_message(single + single))
+    # a double separator cut down to 6 samples by noise is not a marker; 8 samples is
+    syms = hl.build_lca11_message(69, 3)
+    no_marker = [hl.encode_lca11_frame(7, REAL_58B)] * 6 + [
+      hl.encode_lca11_frame(s, REAL_58B) for s in syms[2:] for _ in range(5)]
+    self.assertIsNone(hl.decode_lca11_message(no_marker))
+    marker8 = [hl.encode_lca11_frame(7, REAL_58B)] * 8 + [
+      hl.encode_lca11_frame(s, REAL_58B) for s in syms[2:] for _ in range(5)]
+    self.assertEqual(hl.decode_lca11_message(marker8), (69, 3))
+
+  def test_decode_rejects_corrupted_check_digit_and_waits_for_next_marker(self):
+    good = self._frames(69, 3)
+    syms = hl.build_lca11_message(69, 3)
+    # corrupt the check digit (last slot): rejected, then the next good message decodes
+    bad_chk = [hl.encode_lca11_frame(s, REAL_58B) for s in syms[:10] for _ in range(5)]
+    bad_chk += [hl.encode_lca11_frame((syms[10] + 1) % 7, REAL_58B)] * 5
+    self.assertIsNone(hl.decode_lca11_message(bad_chk))
+    self.assertEqual(hl.decode_lca11_message(bad_chk + good), (69, 3))
+    # a corrupted value digit is rejected too (check digit mismatch)
+    bad_d1 = syms[:]
+    bad_d1[4] = (bad_d1[4] + 1) % 7
+    self.assertIsNone(hl.decode_lca11_message(
+      [hl.encode_lca11_frame(s, REAL_58B) for s in bad_d1 for _ in range(5)]))
+    # a second message after the rejected group decodes aligned
+    self.assertEqual(hl.decode_lca11_message(
+      [hl.encode_lca11_frame(s, REAL_58B) for s in bad_d1 for _ in range(5)] + good), (69, 3))
+
   def test_decode_ignores_idle_run_and_resyncs_after_partial_message(self):
-    frames = self._frames(69, 33)
+    frames = self._frames(69, 3)
     idle = [hl.encode_lca11_frame(0, REAL_58B)] * 200
     # idle real stream before the burst (one long sym-0 run) does not count as a digit
-    self.assertEqual(hl.decode_lca11_message(idle + frames), (69, 33))
-    # a partial message interrupted by the idle stream resets; the next full message starts aligned
-    syms = hl.build_lca11_message(69, 33)
+    self.assertEqual(hl.decode_lca11_message(idle + frames), (69, 3))
+    # a partial message interrupted by the idle stream disarms; the next full message starts aligned
+    syms = hl.build_lca11_message(69, 3)
     partial = [hl.encode_lca11_frame(s, REAL_58B) for s in syms[:4] for _ in range(5)]
-    self.assertEqual(hl.decode_lca11_message(partial + idle + frames), (69, 33))
-    # partial message ending right after a separator slot (after_sep true) + long idle run: the idle run
-    # must not count as a digit; the next message still decodes aligned
-    partial_sep = [hl.encode_lca11_frame(s, REAL_58B) for s in syms[:3] for _ in range(5)]  # [7][d0][7]
-    self.assertEqual(hl.decode_lca11_message(partial_sep + idle + frames), (69, 33))
+    self.assertEqual(hl.decode_lca11_message(partial + idle + frames), (69, 3))
+    # partial message ending right after a separator slot + long idle run: must not count as a digit
+    partial_sep = [hl.encode_lca11_frame(s, REAL_58B) for s in syms[:3] for _ in range(5)]  # [7][7][d0]
+    self.assertEqual(hl.decode_lca11_message(partial_sep + idle + frames), (69, 3))
     # non-7 runs that are not preceded by a separator are ignored
     no_sep = [hl.encode_lca11_frame(5, REAL_58B)] * 5 + frames
-    self.assertEqual(hl.decode_lca11_message(no_sep), (69, 33))
+    self.assertEqual(hl.decode_lca11_message(no_sep), (69, 3))
+    # a dropped digit inside a message fails the check digit and the next marker re-aligns
+    missing_digit = [hl.encode_lca11_frame(s, REAL_58B) for s in syms[:4] for _ in range(5)]
+    missing_digit += [hl.encode_lca11_frame(s, REAL_58B) for s in syms[5:] for _ in range(5)]
+    self.assertIsNone(hl.decode_lca11_message(missing_digit))
+    self.assertEqual(hl.decode_lca11_message(missing_digit + frames), (69, 3))
 
   def test_decode_rejects_misaligned_value_over_255_then_reacquires(self):
-    bad = [hl.encode_lca11_frame(s, REAL_58B) for s in (7, 6, 7, 6, 7, 6, 7, 6, 7, 6) for _ in range(5)]
-    self.assertEqual(hl.decode_lca11_message(bad), None)     # 6+42+294 = 342 > 255
+    # d2=6 => value = 6+42+294 = 342 > 255 even with a matching check digit
+    bad_syms = [7, 7, 6, 7, 6, 7, 6, 7, 0, 7, hl.lca11_check_digit(6, 6, 6, 0)]
+    bad = [hl.encode_lca11_frame(s, REAL_58B) for s in bad_syms for _ in range(5)]
+    self.assertEqual(hl.decode_lca11_message(bad), None)
     good = self._frames(0, 1)
     self.assertEqual(hl.decode_lca11_message(bad + good), (0, 1))
 
   def test_message_frames_carry_only_spare_bits_changed(self):
-    frames = self._frames(69, 33)
+    frames = self._frames(69, 3)
     for f in frames:
       self.assertEqual(len(f), 8)
       self.assertEqual(f[:7], REAL_58B[:7])
@@ -669,7 +732,7 @@ class TestHuLinkCanHook(unittest.TestCase):
   def test_sender_transmits_lca11_message_rate_limited_on_0x58b_bus0(self):
     sent = []
     hook = hl.HuLinkCanHook(_FakeParams(True), sent.append)
-    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0, value=69, status=33)
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0, value=69, status=3)
     self.assertEqual(len(sent), 1)                     # first separator frame goes out immediately
     self.assertEqual(hl.decode_lca11_symbol(sent[0][0][1]), hl.LCA11_SEPARATOR)
     for _ in range(10):                                # same timestamp -> rate-limited, no burst
@@ -682,34 +745,45 @@ class TestHuLinkCanHook(unittest.TestCase):
     self.assertEqual(len(sent), 2)
 
     # Simulate the card loop at its observed ~48-50 Hz hook rate (20 ms steps) through two full message cycles
-    # (10 slots x 0.45 s = 4.5 s each). Value/status stay constant.
+    # (11 slots x 0.45 s = 4.95 s each). Value/status stay constant.
     sent.clear()
     hook = hl.HuLinkCanHook(_FakeParams(True), sent.append)
-    syms = []
+    timeline = []
     t = 0.0
     step = 0.02
-    expected = hl.build_lca11_message(69, 33)
-    for i in range(475):                               # 9.5 s
+    expected = hl.build_lca11_message(69, 3)
+    for i in range(495):                               # 9.9 s: two full cycles
       before = len(sent)
-      hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), t, value=69, status=33)  # real 0x58b keeps arriving
+      hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), t, value=69, status=3)  # real 0x58b keeps arriving
       self.assertLessEqual(len(sent) - before, 1, "at most one frame per card step")
       if len(sent) > before:
-        syms.append(hl.decode_lca11_symbol(sent[-1][0][1]))
+        timeline.append((t, hl.decode_lca11_symbol(sent[-1][0][1])))
       t += step
-    self.assertGreaterEqual(len(sent), 440)
+    self.assertGreaterEqual(len(sent), 450)
+    for t_i, sym in timeline:
+      self.assertEqual(sym, expected[int(t_i // hl.LCA11_SLOT_S) % hl.LCA11_SLOTS], f"t={t_i}")
+    # collapse consecutive equal symbols to slot runs: per message the double separator (slots 0+1) is one
+    # ~0.9 s run (~45 frames) and every other slot is one 0.45 s run (~22 frames)
     runs = []
-    for sym in syms:
+    for t_i, sym in timeline:
       if runs and runs[-1][0] == sym:
-        runs[-1][1] += 1
+        runs[-1][1].append(t_i)
       else:
-        runs.append([sym, 1])
-    self.assertIn(len(runs), (21, 22))               # two messages + slot 0 (and start of slot 1) of the third
-    for i, (sym, n) in enumerate(runs):
-      self.assertEqual(sym, expected[i % hl.LCA11_SLOTS], f"run {i}")
-      if i < len(runs) - 1:                          # the last run is cut by the 9.5 s window
-        self.assertGreaterEqual(n, 20, f"run {i} only {n} frames (slot must last ~0.45 s)")
-        self.assertLessEqual(n, 24, f"run {i} has {n} frames")
-    self.assertGreaterEqual(runs[0][1], 22)          # first slot really held 0.45 s before the first change
+        runs.append((sym, [t_i]))
+    collapsed = []
+    for sym in expected:
+      if not collapsed or collapsed[-1] != sym:
+        collapsed.append(sym)
+    self.assertIn(len(runs), (20, 21))               # two messages; last run may be cut by the 9.9 s window
+    for i, (sym, ts) in enumerate(runs):
+      self.assertEqual(sym, collapsed[i % len(collapsed)], f"run {i}")
+      if i < len(runs) - 1:
+        if i % len(collapsed) == 0:                  # double separator start marker
+          self.assertGreaterEqual(len(ts), 40, f"run {i} double separator only {len(ts)} frames")
+          self.assertLessEqual(len(ts), 48, f"run {i} double separator has {len(ts)} frames")
+        else:
+          self.assertGreaterEqual(len(ts), 20, f"run {i} only {len(ts)} frames (slot must last ~0.45 s)")
+          self.assertLessEqual(len(ts), 24, f"run {i} has {len(ts)} frames")
     for entry in sent:
       self.assertEqual(len(entry), 1)
       addr, frame, bus = entry[0]
@@ -717,18 +791,19 @@ class TestHuLinkCanHook(unittest.TestCase):
       self.assertEqual(len(frame), 8)
       self.assertEqual(frame[:7], REAL_58B[:7])
       self.assertEqual(frame[0], hl.LCA11_BYTE0)
-    self.assertEqual(hl.decode_lca11_message([e[0][1] for e in sent]), (69, 33))
+    self.assertEqual(hl.decode_lca11_message(_hu_sample([e[0][1] for e in sent])), (69, 3))
     self.assertEqual(hook.sent, len(sent))
 
   def test_sender_latches_value_at_message_start_and_repeats(self):
     sent = []
     hook = hl.HuLinkCanHook(_FakeParams(True), sent.append, param_refresh_s=0.0)
     t = 0.0
-    for i in range(460):                               # 9.2 s at 20 ms
+    for i in range(525):                               # 10.5 s at 20 ms: two full 4.95 s cycles
       value = 69 if t < 1.0 else 10                    # value changes mid-message
       hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), t, value=value, status=1)
       t += 0.02
-    # collapse consecutive equal frames to slot runs; first 10 = message 0, next 10 = message 1 (latched value)
+    # collapse consecutive equal frames to slot runs; per message 10 runs (the double separator slots 0+1
+    # merge into one run). First 10 = message 0, next 10 = message 1 (latched value).
     runs = []
     for entry in sent:
       sym = hl.decode_lca11_symbol(entry[0][1])
@@ -737,14 +812,14 @@ class TestHuLinkCanHook(unittest.TestCase):
       else:
         runs.append((sym, [entry[0][1]]))
     self.assertGreaterEqual(len(runs), 20)
-    msg0 = hl.build_lca11_message(69, 1)
-    msg1 = hl.build_lca11_message(10, 1)
+    msg0 = [s for i, s in enumerate(hl.build_lca11_message(69, 1)) if i == 0 or s != hl.build_lca11_message(69, 1)[i - 1]]
+    msg1 = [s for i, s in enumerate(hl.build_lca11_message(10, 1)) if i == 0 or s != hl.build_lca11_message(10, 1)[i - 1]]
     self.assertEqual([r[0] for r in runs[:10]], msg0)
     self.assertEqual([r[0] for r in runs[10:20]], msg1)
     frames0 = [f for _, fs in runs[:10] for f in fs]
     frames1 = [f for _, fs in runs[10:20] for f in fs]
-    self.assertEqual(hl.decode_lca11_message(frames0), (69, 1))   # mid-message value change waits for the next start
-    self.assertEqual(hl.decode_lca11_message(frames1), (10, 1))
+    self.assertEqual(hl.decode_lca11_message(_hu_sample(frames0)), (69, 1))   # mid-message value change waits for the next start
+    self.assertEqual(hl.decode_lca11_message(_hu_sample(frames1)), (10, 1))
 
   def test_disable_mid_message_stops_and_reenable_restarts_with_separator(self):
     sent = []
@@ -765,7 +840,7 @@ class TestHuLinkCanHook(unittest.TestCase):
     self.assertEqual(hook.navi_hu["SpeedLim_Nav_Clu"], 80)   # read path keeps working while TX is off
     params.enabled = True
     reenabled = []
-    for i in range(240):                               # 4.8 s after re-enable: one full message
+    for i in range(250):                               # 5.0 s after re-enable: one full 4.95 s message
       t += 0.02
       before = len(sent)
       hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), t, value=42, status=1)
@@ -773,7 +848,7 @@ class TestHuLinkCanHook(unittest.TestCase):
         reenabled.append(sent[-1][0][1])
     self.assertGreater(len(reenabled), 200)
     self.assertEqual(hl.decode_lca11_symbol(reenabled[0]), hl.LCA11_SEPARATOR)
-    self.assertEqual(hl.decode_lca11_message(reenabled), (42, 1))
+    self.assertEqual(hl.decode_lca11_message(_hu_sample(reenabled)), (42, 1))
 
   def test_sender_rebuilds_frames_from_each_fresh_template(self):
     # byte 7 low 5 bits / bytes 0-6 follow the latest real 0x58b template frame
@@ -786,12 +861,16 @@ class TestHuLinkCanHook(unittest.TestCase):
     hook.step(_can(0, [(hl.LCA11_ADDR, t1, 0)]), 0.008)
     self.assertEqual(sent[-1][0][1].hex(), "11000000000000ff")   # (0x1f) | (7 << 5)
 
-  def test_status_is_clamped_to_0_48(self):
+  def test_status_is_clamped_to_1_7(self):
     sent = []
     hook = hl.HuLinkCanHook(_FakeParams(True), sent.append, param_refresh_s=0.0)
     hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0, value=300, status=200)
     self.assertEqual((hook.value, hook.status), (hl.LCA11_VALUE_MAX, hl.LCA11_STATUS_MAX))
-    self.assertEqual(hook._symbols, hl.build_lca11_message(255, 48))
+    self.assertEqual(hook._symbols, hl.build_lca11_message(255, 7))
+    hook2 = hl.HuLinkCanHook(_FakeParams(True), sent.append, param_refresh_s=0.0)
+    hook2.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0, value=0, status=0)
+    self.assertEqual((hook2.value, hook2.status), (0, hl.LCA11_STATUS_MIN))
+    self.assertEqual(hook2._symbols, hl.build_lca11_message(0, 1))
 
   def test_can_send_error_is_contained(self):
     calls = []
@@ -845,7 +924,7 @@ class TestHuLinkCanHook(unittest.TestCase):
       hook.step(_can(0, []), t); t += 0.010
     self.assertGreaterEqual(len(sent), 100)
     self.assertLessEqual(len(sent), 310)               # <= ~3 per 50 ms period (was 100/s continuous: 500)
-    self.assertEqual(hl.decode_lca11_message([e[0][1] for e in sent]), (7, 1))
+    self.assertEqual(hl.decode_lca11_message(_hu_sample([e[0][1] for e in sent])), (7, 1))
 
 
 class TestHuLinkCardWiring(unittest.TestCase):
