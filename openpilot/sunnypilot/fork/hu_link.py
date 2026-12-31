@@ -26,23 +26,26 @@ What it does
 Bidirectional CAN link (Elantra N HU, proven on the car 2026-12-30)
 -------------------------------------------------------------------
 The body-signal bridge is one direction only; two pure codecs + one card hook add the CAN side
-(``research/hu-to-comma.md`` and ``research/c2h-link-design.md``):
+(``research/hu-to-comma.md`` and ``research/carrier-batch2.md``):
 
 * HU -> comma: ``decode_navi_hu`` decodes the 8-byte ``0x544 Navi_HU`` payload the head unit writes at 5 Hz on
   bus 0: byte 0 ``SpeedLim_Nav_Clu`` (0..255), byte 1 bits 0-2 ``frwInfo`` / bits 4-5 ``spdUnit``, bytes 2-3 low
   13 bits ``(countryCode << 3) | linkClass``, byte 4 bits 5-7 ``mapSource``, byte 3 bit 5/6 the DBC
   ``SpeedLim_Nav_General`` / ``SpeedLim_Nav_Cam`` flags.
-* comma -> HU: ``encode_yrs12_frame`` / ``build_band_burst`` / ``build_band_message`` encode an integer 0..255 and
-  an optional status byte onto the ``0x140 YRS12`` reserved band: symbol ``k`` -> raw ``56305 + 32*k``
-  (3.000..4.040 g, 256 codes), magic sync -> raw 65535, MAGIC burst then symbol burst, valid CRC8/J1850 +
-  counter nibble. ``decode_band_g`` / ``decode_band_samples`` are the matching bridge-side decoder for
-  ``LongAccelVal`` (int 0..255, ``BAND_MAGIC`` or None for real/out-of-band samples; majority needs >= 2 samples).
-* ``HuLinkCanHook`` is the card-side glue: it observes 0x544 and real 0x140 frames in the card CAN list, keeps the
-  latest decoded Navi_HU dict + the latest real 0x140 template, and — only when param ``HuLinkCan`` is ON — emits
-  the band message through the fork's sendcan path (``can_send([(0x140, payload, bus 0)])``): only 0x140 bus 0,
-  only reserved-band/magic symbols, at most one 8-byte frame per ``BAND_FRAME_INTERVAL_S`` (8 ms), a MAGIC+value
-  burst then a MAGIC+status burst separated by a release gap. OFF by default: the param is read lazily and any
-  param error (missing key) means OFF; the hook never raises into card.
+* comma -> HU: ``encode_lca11_frame`` / ``build_lca11_run`` / ``build_lca11_message`` carry a 0..255 value and an
+  optional status byte on the ``0x58b LCA11`` message's 3 spare bits (byte 7 bits 7:5, DBC bits 61-63). Bytes 0-6
+  are copied verbatim from a fresh real 0x58b frame (byte 0 stays 0x11: CF_Lca_Stat=1, CF_Rcta_Stat=1, so the HU
+  lamp-diag path sees no change) and byte 7 keeps the real low 5 bits. No checksum: framing is run-length 3-bit
+  symbols — a MAGIC symbol 7 preamble run, three symbols (9 bits, ``c0 | c1 << 3 | c2 << 6``) per byte, a MAGIC
+  separator run, three status symbols — each run 12 frames. ``decode_lca11_symbol`` / ``decode_lca11_message``
+  drop the real 10-20 Hz frames (length-1 runs below the >= 3 run threshold), merge adjacent runs and recover the
+  field sequence.
+* ``HuLinkCanHook`` is the card-side glue: it observes 0x544 and real 0x58b frames in the card CAN list, keeps the
+  latest decoded Navi_HU dict + the latest real 0x58b template, and — only when param ``HuLinkCan`` is ON — emits
+  the symbol message through the fork's sendcan path (``can_send([(0x58b, payload, bus 0)])``): only 0x58b bus 0,
+  at most one 8-byte frame per ``LCA11_FRAME_INTERVAL_S`` (8 ms), runs of 12 frames, idle gap between messages.
+  OFF by default: the param is read lazily and any param error (missing key) means OFF; the hook never raises
+  into card.
 
 Defaults: host 192.168.86.33, port 9099, interval 1 s, snapshot /data/hu-link.json, log /data/hu-link.log.
 Run: ``python3 -m openpilot.sunnypilot.fork.hu_link [host] [port] [interval] [--out PATH] [--log PATH] [--once]``
@@ -71,36 +74,27 @@ REQUEST = b"GET\n"
 NAVI_HU_ADDR = 0x544
 NAVI_HU_BUS = 0
 
-# --- comma -> HU: 0x140 YRS12 reserved-band channel (research/c2h-link-design.md) ---
-YRS12_ADDR = 0x140
-YRS12_BUS = 0
-YRS12_DLC = 8
-YRS12_GAIN = 0.000127465
-YRS12_OFFSET = 4.17677312
-BAND_RAW0 = 56305            # code 0 -> 3.0001 g; 32 raw LSB per code (step 0.00407888 g)
-BAND_STEP = 32
-BAND_MAX_CODE = 255          # raw 56305..64465 (3.000..4.040 g)
-BAND_MAGIC_RAW = 65535       # 4.1766 g sync symbol, above the data band
-BAND_MAGIC = "MAGIC"         # decode_band_g sentinel for the magic symbol
-BAND_G0 = BAND_RAW0 * YRS12_GAIN - YRS12_OFFSET
-BAND_STEP_G = BAND_STEP * YRS12_GAIN
-BAND_MAGIC_G = BAND_MAGIC_RAW * YRS12_GAIN - YRS12_OFFSET
-BAND_TOL_G = 0.0018
-BAND_MAGIC_TOL_G = 0.0015
+# --- comma -> HU: 0x58b LCA11 spare-bit channel (research/carrier-batch2.md) ---
+LCA11_ADDR = 0x58B
+LCA11_BUS = 0
+LCA11_DLC = 8
+LCA11_BYTE0 = 0x11           # real CF_Lca_Stat=1 / CF_Rcta_Stat=1; must stay 0x11 (lamp-diag silent)
+LCA11_SYMBOL_SHIFT = 5       # byte 7 bits 7:5 are the 3 spare bits (DBC bits 61-63)
+LCA11_SYMBOL_MASK = 0x07
+LCA11_LOW_MASK = 0x1F        # byte 7 bits 4:0 preserved from the real template
+LCA11_MAGIC = 7              # 3-bit sync symbol (preamble/separator run)
+LCA11_VALUE_MAX = 255        # value/status byte 0..255 -> 9-bit field (3 symbols)
+LCA11_MIN_RUN = 3            # runs shorter than this are real 10-20 Hz interleaving and are dropped
 
-# Framing / sender defaults proven in c2h_send.py (200 ms magic + 500 ms value at ~100 Hz, 8 ms period).
-BAND_FRAME_INTERVAL_S = 0.008
-BAND_SYNC_S = 0.20
-BAND_DATA_S = 0.50
-BAND_SYNC_FRAMES = 20        # ~0.20 s at the card's 100 Hz tick (8 ms min interval)
-BAND_DATA_FRAMES = 50        # ~0.50 s at the card's 100 Hz tick
-BAND_GAP_S = 0.30            # release between the value and status bursts
-BAND_IDLE_S = 1.00           # release after a message before the next one
+# Framing / sender defaults: 12 frames per run at the card's ~100 Hz tick (8 ms min interval).
+LCA11_RUN_FRAMES = 12        # ~120 ms per 3-bit symbol
+LCA11_FRAME_INTERVAL_S = 0.008
+LCA11_IDLE_S = 1.00          # quiet after a message before the next one
 
 # Hook gates.
 PARAM_ENABLE = "HuLinkCan"   # BOOL, default OFF (openpilot/common/params_keys.h)
 PARAM_REFRESH_S = 1.0
-TEMPLATE_TTL_S = 2.0         # no send without a real 0x140 seen this recently (ignition/ACU alive)
+TEMPLATE_TTL_S = 2.0         # no send without a real 0x58b seen this recently (ignition/bus alive)
 
 # Status byte bits (comma -> HU status symbol).
 STATUS_ALIVE = 0x01
@@ -158,17 +152,14 @@ def append_log_line(path: str, row: dict) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Pure codecs: HU -> comma 0x544 Navi_HU, comma -> HU 0x140 YRS12 band channel
+# Pure codecs: HU -> comma 0x544 Navi_HU, comma -> HU 0x58b LCA11 spare-bit channel
 # ---------------------------------------------------------------------------------------------------------------
 
-def hyundai_checksum(data: bytes) -> int:
-  """CRC8/J1850 (poly 0x1D, init 0xFD, xor-out 0xDF) over bytes 0-6, stored in byte 7 (opendbc hyundaican)."""
-  c = 0xFD ^ 0xDF
-  for b in bytes(data):
-    c ^= b
-    for _ in range(8):
-      c = ((c << 1) ^ 0x1D) & 0xFF if c & 0x80 else (c << 1) & 0xFF
-  return c ^ 0xDF
+def lca11_symbols(value: int) -> tuple[int, int, int]:
+  """Split one 0..255 byte into its three 3-bit symbols: ``c0 | c1 << 3 | c2 << 6``."""
+  if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= LCA11_VALUE_MAX:
+    raise ValueError(f"value must be 0..{LCA11_VALUE_MAX}, got {value!r}")
+  return value & LCA11_SYMBOL_MASK, (value >> 3) & LCA11_SYMBOL_MASK, (value >> 6) & LCA11_SYMBOL_MASK
 
 
 def decode_navi_hu(data: bytes) -> dict:
@@ -196,153 +187,115 @@ def decode_navi_hu(data: bytes) -> dict:
   }
 
 
-def raw_to_g(raw: int) -> float:
-  """YRS12 raw 16-bit value -> LongAccelVal g (raw * 0.000127465 - 4.17677312)."""
-  return raw * YRS12_GAIN - YRS12_OFFSET
+def encode_lca11_frame(symbol: int, template: bytes) -> bytes:
+  """Build one 8-byte 0x58b LCA11 payload carrying one 3-bit symbol in byte 7 bits 7:5.
 
-
-def code_to_raw(code: int) -> int:
-  """Reserved-band symbol 0..255 -> raw 56305 + 32*code. Anything else raises ValueError."""
-  if isinstance(code, bool) or not isinstance(code, int) or not 0 <= code <= BAND_MAX_CODE:
-    raise ValueError(f"band code out of range 0..{BAND_MAX_CODE}: {code!r}")
-  return BAND_RAW0 + code * BAND_STEP
-
-
-def raw_for_symbol(symbol) -> int:
-  """Band code 0..255 or ``BAND_MAGIC`` -> YRS12 raw. Only the reserved band / magic is accepted."""
-  if symbol == BAND_MAGIC:
-    return BAND_MAGIC_RAW
-  if isinstance(symbol, bool) or not isinstance(symbol, int) or not 0 <= symbol <= BAND_MAX_CODE:
-    raise ValueError(f"symbol must be a band code 0..{BAND_MAX_CODE} or {BAND_MAGIC!r}: {symbol!r}")
-  return BAND_RAW0 + symbol * BAND_STEP
-
-
-def decode_band_g(g):
-  """Bridge ``LongAccelVal`` float -> int 0..255, ``BAND_MAGIC``, or None (real / out-of-band / invalid)."""
-  if g is None or isinstance(g, bool):
-    return None
-  try:
-    g = float(g)
-  except (TypeError, ValueError):
-    return None
-  if not math.isfinite(g):
-    return None
-  if abs(g - BAND_MAGIC_G) <= BAND_MAGIC_TOL_G:
-    return BAND_MAGIC
-  k = int(round((g - BAND_G0) / BAND_STEP_G))
-  if 0 <= k <= BAND_MAX_CODE and abs(g - (BAND_G0 + k * BAND_STEP_G)) <= BAND_TOL_G:
-    return k
-  return None
-
-
-def decode_band_samples(samples, min_samples: int = 2):
-  """Decode one burst window of bridge samples -> ``(value, n_value, n_magic, n_total)``.
-
-  ``samples`` is an iterable of LongAccelVal values (or ``(t, value)`` pairs); real/out-of-band samples are
-  ignored. ``value`` is the majority integer symbol only when it appears at least ``min_samples`` times (>= 2
-  rejects a one-off transient), else None. Magic samples are counted separately (sync / channel-alive marker).
+  Bytes 0-6 are copied verbatim from the real bus-0 template (byte 0 stays its real value, 0x11);
+  byte 7 keeps the template's low 5 bits and carries ``symbol`` in bits 7:5. Only 0..7 is accepted.
   """
-  counts: dict[int, int] = {}
-  n_magic = 0
-  n_total = 0
-  for item in samples:
-    if isinstance(item, (tuple, list)) and len(item) == 2:
-      item = item[1]
-    d = decode_band_g(item)
-    if d is None:
-      continue
-    n_total += 1
-    if d == BAND_MAGIC:
-      n_magic += 1
-    else:
-      counts[d] = counts.get(d, 0) + 1
-  if not counts:
-    return None, 0, n_magic, n_total
-  value = min(counts, key=lambda k: (-counts[k], k))  # majority, lowest code on a tie
-  n_value = counts[value]
-  if n_value < min_samples:
-    return None, n_value, n_magic, n_total
-  return value, n_value, n_magic, n_total
-
-
-def encode_yrs12_frame(symbol, template: bytes, counter: int, tag: bool = False) -> bytes:
-  """Build one 8-byte 0x140 YRS12 payload carrying a reserved-band symbol (or magic).
-
-  * ``symbol``: band code 0..255 or ``BAND_MAGIC``; every other raw is refused (only the reserved band).
-  * ``template``: 8-byte real ACU 0x140 frame; bytes 2-5 are preserved so the frame looks like the ACU's
-    (with ``tag=True``: byte 2 = 0x00, byte 5 = 0xA5, byte 6 high nibble = 0xE, the proven wire tag that the HU
-    parser ignores).
-  * ``counter``: 4-bit CR_Yrs_MsgCnt2 (byte 6 low nibble).
-  * byte 7 = CRC8/J1850 over bytes 0-6.
-  """
-  if isinstance(counter, bool) or not isinstance(counter, int) or not 0 <= counter <= 0xF:
-    raise ValueError(f"counter must be 0..15, got {counter!r}")
+  if isinstance(symbol, bool) or not isinstance(symbol, int) or not 0 <= symbol <= LCA11_SYMBOL_MASK:
+    raise ValueError(f"symbol must be 0..{LCA11_SYMBOL_MASK}, got {symbol!r}")
   t = bytes(template)
-  if len(t) != YRS12_DLC:
-    raise ValueError(f"YRS12 template must be 8 bytes, got {len(t)}")
-  raw = raw_for_symbol(symbol)
+  if len(t) != LCA11_DLC:
+    raise ValueError(f"LCA11 template must be 8 bytes, got {len(t)}")
   d = bytearray(t)
-  d[0] = raw & 0xFF
-  d[1] = (raw >> 8) & 0xFF
-  if tag:
-    d[2] = 0x00
-    d[5] = 0xA5
-    hi = 0xE0
-  else:
-    hi = t[6] & 0xF0
-  d[6] = (hi | counter) & 0xFF
-  d[7] = hyundai_checksum(bytes(d[:7]))
+  d[7] = (t[7] & LCA11_LOW_MASK) | ((symbol & LCA11_SYMBOL_MASK) << LCA11_SYMBOL_SHIFT)
   return bytes(d)
 
 
-def build_band_burst(symbol, template: bytes, sync_frames: int = BAND_SYNC_FRAMES,
-                     data_frames: int = BAND_DATA_FRAMES, tag: bool = False,
-                     start_counter: int | None = None) -> list[bytes]:
-  """Payloads for one framed symbol: MAGIC sync burst then symbol burst, counters +1 mod 16 per frame.
+def decode_lca11_symbol(frame: bytes) -> int:
+  """Extract the 3-bit symbol from one 8-byte 0x58b payload (byte 7 bits 7:5)."""
+  b = bytes(frame)
+  if len(b) != LCA11_DLC:
+    raise ValueError(f"LCA11 payload must be 8 bytes, got {len(b)}")
+  return (b[7] >> LCA11_SYMBOL_SHIFT) & LCA11_SYMBOL_MASK
 
-  ``start_counter`` defaults to the template's counter nibble + 1 (what the ACU would send next).
+
+def build_lca11_run(symbol: int, template: bytes, frames: int = LCA11_RUN_FRAMES) -> list[bytes]:
+  """Payloads for one run of the same 3-bit symbol (``frames`` consecutive frames)."""
+  if isinstance(frames, bool) or not isinstance(frames, int) or frames < 1:
+    raise ValueError(f"frames must be >= 1, got {frames!r}")
+  encode_lca11_frame(symbol, template)  # validate symbol/template before the loop
+  return [encode_lca11_frame(symbol, template) for _ in range(frames)]
+
+
+def build_lca11_message(value: int, template: bytes, status: int | None = None, *,
+                        run_frames: int = LCA11_RUN_FRAMES) -> list[bytes]:
+  """Frames for one message: ``[7][c0][c1][c2]`` (plus ``[7][s0][s1][s2]`` when ``status`` is given).
+
+  Each entry is a run of ``run_frames`` frames carrying one 3-bit symbol; the preamble and the
+  value/status separator are ``LCA11_MAGIC`` (7). ``value`` and ``status`` are 0..255 bytes split
+  into three symbols each (``c0 | c1 << 3 | c2 << 6``). No checksum: the only bits changed from
+  the real 0x58b template are byte 7 bits 7:5.
   """
   t = bytes(template)
-  if len(t) != YRS12_DLC:
-    raise ValueError(f"YRS12 template must be 8 bytes, got {len(t)}")
-  if sync_frames < 0 or data_frames < 1:
-    raise ValueError(f"need sync_frames >= 0 and data_frames >= 1, got {sync_frames}/{data_frames}")
-  c = ((t[6] & 0x0F) + 1) & 0x0F if start_counter is None else start_counter
-  if isinstance(c, bool) or not isinstance(c, int) or not 0 <= c <= 0xF:
-    raise ValueError(f"start_counter must be 0..15, got {c!r}")
-  frames = []
-  for _ in range(sync_frames):
-    frames.append(encode_yrs12_frame(BAND_MAGIC, t, c, tag=tag))
-    c = (c + 1) & 0x0F
-  for _ in range(data_frames):
-    frames.append(encode_yrs12_frame(symbol, t, c, tag=tag))
-    c = (c + 1) & 0x0F
+  if len(t) != LCA11_DLC:
+    raise ValueError(f"LCA11 template must be 8 bytes, got {len(t)}")
+  if isinstance(run_frames, bool) or not isinstance(run_frames, int) or run_frames < 1:
+    raise ValueError(f"run_frames must be >= 1, got {run_frames!r}")
+  lca11_symbols(value)
+  if status is not None:
+    lca11_symbols(status)
+
+  def run(sym: int) -> list[bytes]:
+    return [encode_lca11_frame(sym, t) for _ in range(run_frames)]
+
+  frames = run(LCA11_MAGIC)
+  for sym in lca11_symbols(value):
+    frames += run(sym)
+  if status is not None:
+    frames += run(LCA11_MAGIC)
+    for sym in lca11_symbols(status):
+      frames += run(sym)
   return frames
 
 
-def build_band_message(value: int, template: bytes, status: int | None = None, *,
-                       sync_frames: int = BAND_SYNC_FRAMES, data_frames: int = BAND_DATA_FRAMES,
-                       tag: bool = False, start_counter: int | None = None) -> list[list[bytes]]:
-  """Frames for one message: ``[value burst]`` or ``[value burst, status burst]``.
+def decode_lca11_message(payloads, min_run: int = LCA11_MIN_RUN, run_frames: int = LCA11_RUN_FRAMES):
+  """Decode one value+status message from a mixed 0x58b payload stream -> ``(value, status)`` or None.
 
-  Each burst is a MAGIC sync burst followed by the symbol burst; counters continue across bursts. Only
-  integer band codes 0..255 are accepted for ``value`` / ``status`` (magic is reserved for sync).
+  ``payloads`` is an iterable of 8-byte frames (or ``(t, frame)`` pairs). Real 10-20 Hz 0x58b
+  frames appear as short runs (1-2 symbols) and are dropped by ``min_run``; same-symbol runs
+  split by those interleaved frames are merged again. Each field is a run of ``run_frames``
+  symbols, so a merged run of ``n`` frames yields ``max(1, round(n / run_frames))`` fields. Scans
+  the field sequence for MAGIC, c0, c1, c2, MAGIC, s0, s1, s2 and returns ``(value, status)``.
   """
-  code_to_raw(value)
-  if status is not None:
-    code_to_raw(status)
-  t = bytes(template)
-  if len(t) != YRS12_DLC:
-    raise ValueError(f"YRS12 template must be 8 bytes, got {len(t)}")
-  c = ((t[6] & 0x0F) + 1) & 0x0F if start_counter is None else start_counter
-  if isinstance(c, bool) or not isinstance(c, int) or not 0 <= c <= 0xF:
-    raise ValueError(f"start_counter must be 0..15, got {c!r}")
-  value_frames = build_band_burst(value, t, sync_frames, data_frames, tag=tag, start_counter=c)
-  bursts = [value_frames]
-  c = (c + len(value_frames)) & 0x0F
-  if status is not None:
-    bursts.append(build_band_burst(status, t, sync_frames, data_frames, tag=tag, start_counter=c))
-  return bursts
+  symbols = []
+  for item in payloads or ():
+    if isinstance(item, (tuple, list)) and len(item) == 2:
+      item = item[1]
+    try:
+      symbols.append(decode_lca11_symbol(item))
+    except (TypeError, ValueError):
+      continue
+  if not symbols:
+    return None
+  runs: list[list[int]] = []
+  for sym in symbols:
+    if runs and runs[-1][0] == sym:
+      runs[-1][1] += 1
+    else:
+      runs.append([sym, 1])
+  merged: list[tuple[int, int]] = []
+  for sym, n in runs:
+    if n < min_run:
+      continue
+    if merged and merged[-1][0] == sym:
+      merged[-1] = (sym, merged[-1][1] + n)
+    else:
+      merged.append((sym, n))
+  fields: list[int] = []
+  for sym, n in merged:
+    fields.extend([sym] * max(1, int(round(n / run_frames))))
+  for i in range(len(fields) - 7):
+    if fields[i] != LCA11_MAGIC or fields[i + 4] != LCA11_MAGIC:
+      continue
+    c0, c1, c2 = fields[i + 1:i + 4]
+    s0, s1, s2 = fields[i + 5:i + 8]
+    value = c0 | (c1 << 3) | (c2 << 6)
+    status = s0 | (s1 << 3) | (s2 << 6)
+    if value <= LCA11_VALUE_MAX and status <= LCA11_VALUE_MAX:
+      return value, status
+  return None
 
 
 def status_byte(*, enabled: bool = False, long_active: bool = False) -> int:
@@ -351,14 +304,14 @@ def status_byte(*, enabled: bool = False, long_active: bool = False) -> int:
 
 
 def speed_code(v_ego) -> int:
-  """vEgo (m/s) -> 0..255 km/h band code (rounded, clamped; non-finite -> 0)."""
+  """vEgo (m/s) -> 0..255 km/h value code (rounded, clamped; non-finite -> 0)."""
   try:
     v = float(v_ego)
   except (TypeError, ValueError):
     return 0
   if not math.isfinite(v):
     return 0
-  return max(0, min(BAND_MAX_CODE, int(round(v * 3.6))))
+  return max(0, min(LCA11_VALUE_MAX, int(round(v * 3.6))))
 
 
 def _iter_can_frames(can_list):
@@ -378,33 +331,31 @@ def _iter_can_frames(can_list):
 
 
 class HuLinkCanHook:
-  """Card-side glue for the HU CAN link: 0x544 in -> state, 0x140 band message out (off unless ``HuLinkCan``).
+  """Card-side glue for the HU CAN link: 0x544 in -> state, 0x58b LCA11 symbol message out (off unless ``HuLinkCan``).
 
   ``observe(can_list, now)`` always runs and keeps ``navi_hu`` (latest decoded 0x544 dict, timestamp, count) and
-  ``yrs12_template`` (latest real bus-0 0x140 payload used as the sender template). ``step`` adds the sender: when
-  the param is ON, a fresh template exists and ``can_send`` is set, it emits one 8-byte 0x140 bus-0 frame per call
-  at most every ``BAND_FRAME_INTERVAL_S`` — MAGIC+value burst, release gap, MAGIC+status burst, release gap +
-  idle — then repeats. Every message starts its counter at the template's counter nibble + 1 (what the ACU would
-  send next) and increments it +1 mod 16 per frame, so each burst follows the real stream's counter. Every path is
-  contained: this hook never raises into card.
+  ``lca11_template`` (latest real bus-0 0x58b payload used as the sender template). ``step`` adds the sender: when
+  the param is ON, a fresh template exists and ``can_send`` is set, it emits one 8-byte 0x58b bus-0 frame per call
+  at most every ``LCA11_FRAME_INTERVAL_S`` (8 ms) — a MAGIC preamble run, three value symbol runs, a MAGIC
+  separator run, three status symbol runs, then an idle gap before the next message. Every path is contained:
+  this hook never raises into card.
   """
 
   def __init__(self, params=None, can_send=None, param_key: str = PARAM_ENABLE, clock=None,
-               param_refresh_s: float = PARAM_REFRESH_S, template_ttl_s: float = TEMPLATE_TTL_S, tag: bool = False):
+               param_refresh_s: float = PARAM_REFRESH_S, template_ttl_s: float = TEMPLATE_TTL_S):
     self.params = params
     self.can_send = can_send
     self.param_key = param_key
     self._clock = clock if clock is not None else time.monotonic
     self.param_refresh_s = float(param_refresh_s)
     self.template_ttl_s = float(template_ttl_s)
-    self.tag = bool(tag)
     # observed state
     self.navi_hu: dict | None = None
     self.navi_hu_ts: float | None = None
     self.navi_hu_frames = 0
-    self.yrs12_template: bytes | None = None
-    self.yrs12_ts: float | None = None
-    self.yrs12_frames = 0
+    self.lca11_template: bytes | None = None
+    self.lca11_ts: float | None = None
+    self.lca11_frames = 0
     # sender state
     self.value = 0
     self.status = STATUS_ALIVE
@@ -412,13 +363,11 @@ class HuLinkCanHook:
     self.sent = 0
     self.last_err: str | None = None
     self._next_param_read: float | None = None
-    self._bursts: list[list] = []
-    self._burst_i = 0
+    self._runs: list[list] = []
+    self._run_i = 0
     self._frame_i = 0
     self._next_send_t: float | None = None
-    self._gap_until: float | None = None
     self._idle_until: float | None = None
-    self._tx_counter = 0
 
   def snapshot(self) -> dict:
     """JSON-friendly CAN-side state (latest decoded 0x544 + counters + sender status)."""
@@ -426,8 +375,8 @@ class HuLinkCanHook:
       "navi_hu": self.navi_hu,
       "navi_hu_ts": self.navi_hu_ts,
       "navi_hu_frames": self.navi_hu_frames,
-      "yrs12_frames": self.yrs12_frames,
-      "yrs12_ts": self.yrs12_ts,
+      "lca11_frames": self.lca11_frames,
+      "lca11_ts": self.lca11_ts,
       "enabled": self.enabled,
       "value": self.value,
       "status": self.status,
@@ -435,7 +384,7 @@ class HuLinkCanHook:
     }
 
   def observe(self, can_list, now: float) -> None:
-    """Decode 0x544 Navi_HU (bus 0) into ``navi_hu`` and keep the latest real 0x140 frame as the TX template."""
+    """Decode 0x544 Navi_HU (bus 0) into ``navi_hu`` and keep the latest real 0x58b frame as the TX template."""
     for address, dat, src in _iter_can_frames(can_list):
       try:
         if src != 0:  # only the real bus-0 stream; ignore panda TX echoes (128) and bus-2 mirrors (130)
@@ -447,10 +396,10 @@ class HuLinkCanHook:
           self.navi_hu = decode_navi_hu(data)
           self.navi_hu_ts = now
           self.navi_hu_frames += 1
-        elif address == YRS12_ADDR:
-          self.yrs12_template = data
-          self.yrs12_ts = now
-          self.yrs12_frames += 1
+        elif address == LCA11_ADDR:
+          self.lca11_template = data
+          self.lca11_ts = now
+          self.lca11_frames += 1
       except Exception:
         continue
 
@@ -471,36 +420,33 @@ class HuLinkCanHook:
       self.enabled = False
 
   def _clear_message(self) -> None:
-    self._bursts = []
-    self._burst_i = 0
+    self._runs = []
+    self._run_i = 0
     self._frame_i = 0
     self._next_send_t = None
-    self._gap_until = None
 
   def _start_message(self, now: float) -> None:
-    # Re-sync the outgoing counter to the template's counter nibble + 1 (build_band_burst's documented rule, what
-    # the ACU would send next) at every message start: after the idle gap, after an OFF/ON toggle and after a
-    # stale-template restart, instead of free-running from the first-ever send.
-    template = self.yrs12_template
-    self._tx_counter = ((template[6] & 0x0F) + 1) & 0x0F if template is not None else 0
-    self._bursts = [[BAND_MAGIC] * BAND_SYNC_FRAMES + [self.value] * BAND_DATA_FRAMES]
+    self._runs = [[LCA11_MAGIC] * LCA11_RUN_FRAMES]
+    for sym in lca11_symbols(self.value):
+      self._runs.append([sym] * LCA11_RUN_FRAMES)
     if self.status is not None:
-      self._bursts.append([BAND_MAGIC] * BAND_SYNC_FRAMES + [self.status] * BAND_DATA_FRAMES)
-    self._burst_i = 0
+      self._runs.append([LCA11_MAGIC] * LCA11_RUN_FRAMES)
+      for sym in lca11_symbols(self.status):
+        self._runs.append([sym] * LCA11_RUN_FRAMES)
+    self._run_i = 0
     self._frame_i = 0
     self._next_send_t = now
-    self._gap_until = None
 
   def step(self, can_list, now: float | None = None, *, value=None, status=None) -> None:
-    """Observe this card frame's CAN and (when enabled) send at most one 0x140 band frame. Never raises."""
+    """Observe this card frame's CAN and (when enabled) send at most one 0x58b LCA11 frame. Never raises."""
     try:
       if now is None:
         now = self._clock()
       now = float(now)
       if value is not None:
-        self.value = max(0, min(BAND_MAX_CODE, int(value)))
+        self.value = max(0, min(LCA11_VALUE_MAX, int(value)))
       if status is not None:
-        self.status = max(0, min(BAND_MAX_CODE, int(status)))
+        self.status = max(0, min(LCA11_VALUE_MAX, int(status)))
       if can_list is not None:
         self.observe(can_list, now)
       self._refresh_enabled(now)
@@ -510,41 +456,35 @@ class HuLinkCanHook:
         return
       if self.can_send is None:
         return
-      if self.yrs12_template is None or self.yrs12_ts is None or (now - self.yrs12_ts) > self.template_ttl_s:
+      if self.lca11_template is None or self.lca11_ts is None or (now - self.lca11_ts) > self.template_ttl_s:
         self._clear_message()
         return
-      if not self._bursts:
+      if not self._runs:
         if self._idle_until is not None and now < self._idle_until:
           return
         self._start_message(now)
-      if self._gap_until is not None and now < self._gap_until:
-        return
       if self._next_send_t is not None and now < self._next_send_t:
         return
 
-      symbol = self._bursts[self._burst_i][self._frame_i]
-      template = self.yrs12_template
-      frame = encode_yrs12_frame(symbol, template, self._tx_counter, tag=self.tag)
-      self.can_send([(YRS12_ADDR, frame, YRS12_BUS)])
+      symbol = self._runs[self._run_i][self._frame_i]
+      template = self.lca11_template
+      frame = encode_lca11_frame(symbol, template)
+      self.can_send([(LCA11_ADDR, frame, LCA11_BUS)])
       self.sent += 1
       self.last_err = None
-      self._tx_counter = (self._tx_counter + 1) & 0x0F
-      self._next_send_t = now + BAND_FRAME_INTERVAL_S
+      self._next_send_t = now + LCA11_FRAME_INTERVAL_S
       self._frame_i += 1
-      if self._frame_i >= len(self._bursts[self._burst_i]):
+      if self._frame_i >= len(self._runs[self._run_i]):
         self._frame_i = 0
-        self._burst_i += 1
-        if self._burst_i >= len(self._bursts):
-          self._bursts = []
-          self._burst_i = 0
-          self._gap_until = None
-          self._idle_until = now + BAND_GAP_S + BAND_IDLE_S
-        else:
-          self._gap_until = now + BAND_GAP_S
+        self._run_i += 1
+        if self._run_i >= len(self._runs):
+          self._runs = []
+          self._run_i = 0
+          self._idle_until = now + LCA11_IDLE_S
     except Exception as e:
       self.last_err = f"{type(e).__name__}: {e}"
       self._clear_message()
-      self._idle_until = float(now) + BAND_IDLE_S if isinstance(now, (int, float)) else None
+      self._idle_until = float(now) + LCA11_IDLE_S if isinstance(now, (int, float)) else None
 
 
 class HuLinkPoller:

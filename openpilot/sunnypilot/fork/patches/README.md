@@ -50,7 +50,7 @@ The gitlink stays on upstream's commit. Never pin a branch that already carries 
 | 0100 | `0100-fork-hyundai-launch-by-personality.patch` | FOLD patch: the launch ramp (0039), fast release (0058), lag bypass (0075) and launch ceiling (0076) are one table by personality; no switch files, no code switch (row 225); lands with its superproject half |
 | 0101 | `0101-fork-hyundai-panda-no-throttle-without-brakes.patch` | SAFETY C: panda refuses non-zero GAS_COMMAND while the FCA11 driver cut or pedal-fault cut holds our brakes off (review H1 panda backstop); row 218 |
 | 0102 | `0102-fork-hyundai-safety-baseline-flag-16384-coverage.patch` | SAFETY C: move the remapped-pedal safety flag 32→16384 (upstream owns 32; 64 is next), fix the test_hyundai abstract import and cover the 55 missing branches to 100% line+branch; keeps fail-closed TX mismatch; **firmware build + reflash** |
-| 0103 | `0103-fork-hyundai-hu-link-yrs12-tx-allowlist.patch` | SAFETY C: add `{0x140, 0, 8, .check_relay = false}` (YRS12 Bus 0, head-unit link carrier, gateway-forwarded overlap id) to `HYUNDAI_FCA11_LONG_REMAPPED_TX_MSGS` in `opendbc/safety/modes/hyundai.h` and `[0x140, 0]` to the remapped safety test's `TX_MSGS` (row 149); **firmware build + reflash** |
+| 0103 | `0103-fork-hyundai-hu-link-lca11-tx-allowlist.patch` | SAFETY C: add `{0x58b, 0, 8, .check_relay = false}` (LCA11 bus 0, head-unit link carrier, 3 spare bits byte7[7:5]; ESC-safe) to `HYUNDAI_FCA11_LONG_REMAPPED_TX_MSGS` in `opendbc/safety/modes/hyundai.h` and `[0x58b, 0]` to the remapped safety test's `TX_MSGS` (row 149); **firmware build + reflash** |
 
 **0092-0098 change the panda's safety code: one firmware build, one reflash.** They were cut in this order and tested as a set, so take all
 seven or none.

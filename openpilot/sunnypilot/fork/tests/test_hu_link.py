@@ -319,13 +319,14 @@ class TestMainAndDefaults(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Bidirectional CAN link: 0x544 Navi_HU decoder + 0x140 YRS12 band codec + HuLinkCanHook
+# Bidirectional CAN link: 0x544 Navi_HU decoder + 0x58b LCA11 spare-bit codec + HuLinkCanHook
 # ---------------------------------------------------------------------------------------------------------------
 
 NAVI_BASE = bytes.fromhex("0060401a00000000")
 NAVI_LIMIT80 = bytes.fromhex("5060401a00000000")
 NAVI_GENERAL = bytes.fromhex("0060403a00000000")
-REAL_140 = bytes.fromhex("847f005c20000f83")
+REAL_58B = bytes.fromhex("1100000000000000")          # live bus-0 0x58b LCA11 frame (20 Hz, byte0=0x11, byte7=0)
+REAL_58B_LOW = bytes.fromhex("110000000000001f")       # template with byte7 low 5 bits set (must be preserved)
 
 
 class TestDecodeNaviHu(unittest.TestCase):
@@ -376,165 +377,133 @@ class TestDecodeNaviHu(unittest.TestCase):
           hl.decode_navi_hu(bad)
 
 
-class TestCrc8J1850(unittest.TestCase):
-  # Real 0x140 YRS12 frames captured on bus 0 (research/c2h-link-design.md, can-spoof-test.md) + the three
-  # +0.25 g spoof frames from can-spoof-test.md §2.
-  REAL_FRAMES = (
-    ("847f005c20000f83", 0x83),
-    ("847f005c20000676", 0x76),
-    ("807f005c20000702", 0x02),
-    ("647f005c2000030f", 0x0F),
-    ("4c7f005b20000415", 0x15),
-    ("5c7f005b200005b1", 0xB1),
-    ("a987005c20000403", 0x03),
-    ("a987005c20000639", 0x39),
-    ("a987005c20000df6", 0xF6),
-  )
-
-  def test_crc_vectors_from_real_frames(self):
-    for hexed, expected in self.REAL_FRAMES:
-      frame = bytes.fromhex(hexed)
-      with self.subTest(frame=hexed):
-        self.assertEqual(hl.hyundai_checksum(frame[:7]), expected)
-        self.assertEqual(frame[7], expected)
-
-
-class TestBandCodec(unittest.TestCase):
-  def test_band_raw_layout_and_endpoints(self):
-    self.assertEqual(hl.code_to_raw(0), 56305)
-    self.assertEqual(hl.code_to_raw(7), 56529)
-    self.assertEqual(hl.code_to_raw(42), 57649)
-    self.assertEqual(hl.code_to_raw(255), 64465)
-    self.assertAlmostEqual(hl.raw_to_g(56305), 3.000143705, places=7)
-    self.assertAlmostEqual(hl.raw_to_g(64465), 4.040258105, places=7)
-    self.assertAlmostEqual(hl.BAND_MAGIC_G, 4.176645655, places=7)
-    self.assertEqual(round(hl.BAND_G0, 3), 3.0)
-    self.assertEqual(round(hl.raw_to_g(64465), 3), 4.04)
-    self.assertEqual(round(hl.BAND_MAGIC_G, 3), 4.177)
-    for bad in (-1, 256, 1.0, True, "1", None):
-      with self.subTest(code=bad):
-        with self.assertRaises(ValueError):
-          hl.code_to_raw(bad)
-        with self.assertRaises(ValueError):
-          hl.raw_for_symbol(bad)
-
-  def test_all_256_codes_round_trip_through_bridge_rounding(self):
-    for k in range(256):
-      raw = hl.code_to_raw(k)
-      self.assertTrue(0 <= raw <= 0xFFFF)
-      self.assertLess(raw, 65535)
-      g3 = round(hl.raw_to_g(raw), 3)   # Bridge.java rounds LongAccelVal to 3 decimals
-      self.assertEqual(hl.decode_band_g(g3), k, (k, raw, g3))
-
-  def test_magic_and_real_values_decode(self):
-    self.assertEqual(hl.decode_band_g(hl.BAND_MAGIC_G), hl.BAND_MAGIC)
-    self.assertEqual(hl.decode_band_g(round(hl.BAND_MAGIC_G, 3)), hl.BAND_MAGIC)
-    for real in (-4.177, -2.0, -0.5, -0.019, -0.015, 0.0, 0.25, 0.5, 1.0, 2.0, 2.99, 4.10, 5.0):
-      with self.subTest(g=real):
-        self.assertIsNone(hl.decode_band_g(real))
-    for bad in (None, True, False, "0.25", float("nan"), float("inf"), float("-inf"), object()):
-      with self.subTest(bad=bad):
-        self.assertIsNone(hl.decode_band_g(bad))
-
-  def test_decode_band_samples_needs_two_samples_and_handles_magic(self):
-    g42 = round(hl.raw_to_g(hl.code_to_raw(42)), 3)
-    g7 = round(hl.raw_to_g(hl.code_to_raw(7)), 3)
-    magic = round(hl.BAND_MAGIC_G, 3)
-    self.assertEqual(hl.decode_band_samples([g42, -0.015, g42]), (42, 2, 0, 2))
-    self.assertEqual(hl.decode_band_samples([(0.1, g42), (0.2, g42), (0.3, -0.015)]), (42, 2, 0, 2))
-    self.assertEqual(hl.decode_band_samples([g42]), (None, 1, 0, 1))
-    self.assertEqual(hl.decode_band_samples([g42, -0.015]), (None, 1, 0, 1))
-    self.assertEqual(hl.decode_band_samples([magic, magic, g7, -0.015, g7]), (7, 2, 2, 4))
-    self.assertEqual(hl.decode_band_samples([magic, magic]), (None, 0, 2, 2))
-    self.assertEqual(hl.decode_band_samples([g7, g7, g42]), (7, 2, 0, 3))
-    self.assertEqual(hl.decode_band_samples([-0.015, -0.02, 0.0]), (None, 0, 0, 0))
-    self.assertEqual(hl.decode_band_samples([]), (None, 0, 0, 0))
-    self.assertEqual(hl.decode_band_samples([g42, g42], min_samples=3), (None, 2, 0, 2))
-
-
-class TestYrs12Encode(unittest.TestCase):
-  def test_known_band_frames_from_real_template(self):
-    # template 847f005c20000f83 (real ACU frame from can-spoof-test.md; counter nibble 0xf -> next is 0)
-    self.assertEqual(hl.encode_yrs12_frame(42, REAL_140, 4).hex(), "31e1005c20000438")
-    self.assertEqual(hl.encode_yrs12_frame(hl.BAND_MAGIC, REAL_140, 15).hex(), "ffff005c20000f1e")
-    self.assertEqual(hl.encode_yrs12_frame(42, REAL_140, 5, tag=True).hex(), "31e1005c20a5e54a")
-    self.assertEqual(hl.encode_yrs12_frame(42, REAL_140, 4)[:2], bytes([0x31, 0xE1]))
-    self.assertEqual(hl.encode_yrs12_frame(7, bytes.fromhex("847f005c20000676"), 1)[:2], bytes([0xD1, 0xDC]))
-
-  def test_frame_fields_crc_and_round_trip(self):
-    for symbol in (0, 7, 42, 255, hl.BAND_MAGIC):
-      for tag in (False, True):
-        f = hl.encode_yrs12_frame(symbol, REAL_140, 9, tag=tag)
-        with self.subTest(symbol=symbol, tag=tag):
+class TestLca11Frame(unittest.TestCase):
+  # Real bus-0 0x58b LCA11 frame is 1100000000000000 (20 Hz); the batch-2 spoof phases reached the HU
+  # hscan_mux fn 0x40 stream as 1100000000000020 / 1100000000000040 (byte7 bits 7:5 = symbol).
+  def test_frame_vectors_from_real_and_spoof_frames(self):
+    self.assertEqual(hl.encode_lca11_frame(0, REAL_58B).hex(), "1100000000000000")
+    self.assertEqual(hl.encode_lca11_frame(1, REAL_58B).hex(), "1100000000000020")
+    self.assertEqual(hl.encode_lca11_frame(2, REAL_58B).hex(), "1100000000000040")
+    self.assertEqual(hl.encode_lca11_frame(3, REAL_58B).hex(), "1100000000000060")
+    self.assertEqual(hl.encode_lca11_frame(hl.LCA11_MAGIC, REAL_58B).hex(), "11000000000000e0")
+    # bytes 0-6 copied verbatim; byte 7 low 5 bits kept from the template
+    self.assertEqual(hl.encode_lca11_frame(2, REAL_58B_LOW).hex(), "110000000000005f")
+    self.assertEqual(hl.encode_lca11_frame(0, REAL_58B_LOW).hex(), "110000000000001f")
+    for sym in range(8):
+      for tmpl in (REAL_58B, REAL_58B_LOW):
+        f = hl.encode_lca11_frame(sym, tmpl)
+        with self.subTest(sym=sym, tmpl=tmpl.hex()):
           self.assertEqual(len(f), 8)
-          raw = f[0] | (f[1] << 8)
-          if symbol == hl.BAND_MAGIC:
-            self.assertEqual(raw, 65535)
-          else:
-            self.assertEqual(raw, hl.code_to_raw(symbol))
-          self.assertEqual(f[3:5], REAL_140[3:5])
-          if tag:
-            self.assertEqual(f[2], 0x00)
-            self.assertEqual(f[5], 0xA5)
-            self.assertEqual(f[6] >> 4, 0x0E)
-          else:
-            self.assertEqual(f[2:6], REAL_140[2:6])
-            self.assertEqual(f[6] >> 4, REAL_140[6] >> 4)
-          self.assertEqual(f[6] & 0x0F, 9)
-          self.assertEqual(f[7], hl.hyundai_checksum(f[:7]))
-          self.assertEqual(hl.decode_band_g(round(hl.raw_to_g(raw), 3)), symbol)
+          self.assertEqual(f[:7], tmpl[:7])
+          self.assertEqual(f[7] & 0x1F, tmpl[7] & 0x1F)
+          self.assertEqual((f[7] >> 5) & 0x07, sym)
+          self.assertEqual(hl.decode_lca11_symbol(f), sym)
+          self.assertEqual(f[0], hl.LCA11_BYTE0)  # byte 0 never changes (lamp-diag silent)
 
-  def test_rejects_non_band_symbols_bad_counter_and_bad_template(self):
-    for symbol in (-1, 256, 65535, 34729, "42", None):
-      with self.subTest(symbol=symbol):
+  def test_rejects_bad_symbol_template_and_frames(self):
+    for sym in (-1, 8, 9, True, False, 1.0, "1", None):
+      with self.subTest(symbol=sym):
         with self.assertRaises(ValueError):
-          hl.encode_yrs12_frame(symbol, REAL_140, 0)
-    for counter in (-1, 16, 17, True, 1.0, "1"):
-      with self.subTest(counter=counter):
+          hl.encode_lca11_frame(sym, REAL_58B)
+    for tmpl in (b"", bytes(7), bytes(9), bytes(16)):
+      with self.subTest(template_len=len(tmpl)):
         with self.assertRaises(ValueError):
-          hl.encode_yrs12_frame(42, REAL_140, counter)
-    for template in (b"", bytes(7), bytes(9)):
-      with self.subTest(template_len=len(template)):
+          hl.encode_lca11_frame(0, tmpl)
+    for bad in (b"", bytes(7), bytes(9)):
+      with self.subTest(frame_len=len(bad)):
         with self.assertRaises(ValueError):
-          hl.encode_yrs12_frame(42, template, 0)
-
-  def test_build_band_burst_and_message(self):
-    burst = hl.build_band_burst(42, REAL_140, sync_frames=3, data_frames=2)
-    self.assertEqual(len(burst), 5)
-    syms = [hl.decode_band_g(round(hl.raw_to_g(f[0] | (f[1] << 8)), 3)) for f in burst]
-    self.assertEqual(syms, [hl.BAND_MAGIC, hl.BAND_MAGIC, hl.BAND_MAGIC, 42, 42])
-    # template counter 0xf -> first frame counter 0, then 1..4
-    self.assertEqual([f[6] & 0x0F for f in burst], [0, 1, 2, 3, 4])
-    for f in burst:
-      self.assertEqual(f[7], hl.hyundai_checksum(f[:7]))
-      self.assertEqual(f[2:6], REAL_140[2:6])
-
-    msgs = hl.build_band_message(42, REAL_140, status=7, sync_frames=2, data_frames=2)
-    self.assertEqual(len(msgs), 2)
-    self.assertEqual([len(b) for b in msgs], [4, 4])
-    self.assertEqual([hl.decode_band_g(round(hl.raw_to_g(f[0] | (f[1] << 8)), 3)) for f in msgs[0]],
-                     [hl.BAND_MAGIC, hl.BAND_MAGIC, 42, 42])
-    self.assertEqual([hl.decode_band_g(round(hl.raw_to_g(f[0] | (f[1] << 8)), 3)) for f in msgs[1]],
-                     [hl.BAND_MAGIC, hl.BAND_MAGIC, 7, 7])
-    # counters continue across the two bursts of one message
-    self.assertEqual([f[6] & 0x0F for b in msgs for f in b], [0, 1, 2, 3, 4, 5, 6, 7])
-    self.assertEqual(len(hl.build_band_message(42, REAL_140, sync_frames=1, data_frames=1)), 1)
-    for kwargs in ({"value": 256}, {"value": -1}, {"value": 42, "status": 256}):
-      with self.subTest(kwargs=kwargs):
+          hl.decode_lca11_symbol(bad)
+    for frames in (0, -1, True, 1.0, "1"):
+      with self.subTest(frames=frames):
         with self.assertRaises(ValueError):
-          hl.build_band_message(template=REAL_140, sync_frames=1, data_frames=1, **kwargs)
-    tagged = hl.build_band_message(42, REAL_140, status=7, sync_frames=1, data_frames=1, tag=True)[0][0]
-    self.assertEqual((tagged[2], tagged[5], tagged[6] >> 4), (0x00, 0xA5, 0x0E))
-    self.assertEqual(tagged[7], hl.hyundai_checksum(tagged[:7]))
+          hl.build_lca11_run(0, REAL_58B, frames=frames)
 
-  def test_burst_round_trips_through_interleaved_bridge_samples(self):
-    burst = hl.build_band_burst(42, REAL_140, sync_frames=2, data_frames=3)
-    samples = []
-    for f in burst:
-      samples.append(round(hl.raw_to_g(f[0] | (f[1] << 8)), 3))
-      samples.extend([-0.015, -0.017])  # real ACU frames interleaved between ours
-    self.assertEqual(hl.decode_band_samples(samples), (42, 3, 2, 5))
 
+class TestLca11Codec(unittest.TestCase):
+  def test_lca11_symbols_split_value_9_bits(self):
+    self.assertEqual(hl.lca11_symbols(0), (0, 0, 0))
+    self.assertEqual(hl.lca11_symbols(1), (1, 0, 0))
+    self.assertEqual(hl.lca11_symbols(7), (7, 0, 0))      # c0 == MAGIC
+    self.assertEqual(hl.lca11_symbols(42), (2, 5, 0))
+    self.assertEqual(hl.lca11_symbols(63), (7, 7, 0))     # c0, c1 == MAGIC
+    self.assertEqual(hl.lca11_symbols(255), (7, 7, 3))
+    for bad in (-1, 256, 1.0, True, "42", None):
+      with self.subTest(value=bad):
+        with self.assertRaises(ValueError):
+          hl.lca11_symbols(bad)
+
+  def test_build_message_run_layout_from_real_template(self):
+    frames = hl.build_lca11_message(42, REAL_58B, status=7)
+    self.assertEqual(len(frames), 8 * hl.LCA11_RUN_FRAMES)
+    syms = [hl.decode_lca11_symbol(f) for f in frames]
+    self.assertEqual(syms, [7] * 12 + [2] * 12 + [5] * 12 + [0] * 12 +
+                     [7] * 12 + [7] * 12 + [0] * 12 + [0] * 12)
+    for f in frames:
+      self.assertEqual(f[:7], REAL_58B[:7])
+    # no status -> magic + three value runs only
+    value_only = hl.build_lca11_message(255, REAL_58B)
+    self.assertEqual(len(value_only), 4 * hl.LCA11_RUN_FRAMES)
+    self.assertEqual([hl.decode_lca11_symbol(f) for f in value_only],
+                     [7] * 12 + [7] * 12 + [7] * 12 + [3] * 12)
+    custom = hl.build_lca11_message(42, REAL_58B, status=7, run_frames=3)
+    self.assertEqual(len(custom), 24)
+    for value, status in ((256, None), (-1, None), (42, 256), (True, None)):
+      with self.subTest(value=value, status=status):
+        with self.assertRaises(ValueError):
+          hl.build_lca11_message(value, REAL_58B, status=status)
+    with self.assertRaises(ValueError):
+      hl.build_lca11_message(42, REAL_58B, status=7, run_frames=0)
+
+  def test_all_256_values_round_trip(self):
+    for v in range(256):
+      st = (v * 7 + 1) & 0xFF
+      frames = hl.build_lca11_message(v, REAL_58B, status=st)
+      with self.subTest(value=v, status=st):
+        self.assertEqual(hl.decode_lca11_message(frames), (v, st))
+    self.assertEqual(hl.decode_lca11_message(hl.build_lca11_message(42, REAL_58B)), None)
+
+  def test_decode_drops_real_interleaving_and_merges_runs(self):
+    frames = hl.build_lca11_message(42, REAL_58B, status=7)
+    # 20 Hz real 0x58b frames (symbol 0, 1100000000000000) interleaved between our ~100 Hz frames: one every 4.
+    stream = []
+    real = hl.encode_lca11_frame(0, REAL_58B)
+    for i, f in enumerate(frames):
+      stream.append(f)
+      if i % 4 == 3:
+        stream.append(real)
+    self.assertEqual(hl.decode_lca11_message(stream), (42, 7))
+    # 10 Hz real frames carrying a changing top nibble (symbols 1,2,3 in byte7 bits 7:5) still decode:
+    # length-1 runs are dropped, adjacent runs of our symbol merged.
+    stream = []
+    reals = [hl.encode_lca11_frame(s, REAL_58B) for s in (1, 2, 3)]
+    for i, f in enumerate(frames):
+      stream.append(f)
+      if i % 10 == 9:
+        stream.append(reals[(i // 10) % 3])
+    self.assertEqual(hl.decode_lca11_message(stream), (42, 7))
+    # (t, frame) pairs accepted; short-run noise alone yields None
+    self.assertEqual(hl.decode_lca11_message([(t * 0.01, f) for t, f in enumerate(frames)]), (42, 7))
+    self.assertEqual(hl.decode_lca11_message([real, reals[0], real]), None)
+    self.assertEqual(hl.decode_lca11_message([]), None)
+
+  def test_decode_handles_magic_merged_into_data_symbols(self):
+    # value 7 -> c0 == 7 merges with the MAGIC preamble; value 63 -> c0,c1 == 7; value 255 -> c0,c1 == 7.
+    for v, st in ((7, 0), (63, 7), (255, 255), (7, 7)):
+      frames = hl.build_lca11_message(v, REAL_58B, status=st)
+      with self.subTest(value=v, status=st):
+        self.assertEqual(hl.decode_lca11_message(frames), (v, st))
+
+  def test_message_frames_carry_only_spare_bits_changed(self):
+    frames = hl.build_lca11_message(42, REAL_58B, status=7)
+    for f in frames:
+      self.assertEqual(len(f), 8)
+      self.assertEqual(f[:7], REAL_58B[:7])
+      self.assertEqual(f[0], 0x11)
+      self.assertEqual(f[1:7], bytes(6))
+      self.assertIn(f[7] >> 5, range(8))
+
+
+class TestStatusAndSpeed(unittest.TestCase):
   def test_status_byte_and_speed_code(self):
     self.assertEqual(hl.status_byte(), hl.STATUS_ALIVE)
     self.assertEqual(hl.status_byte(enabled=True), hl.STATUS_ALIVE | hl.STATUS_ENGAGED)
@@ -572,40 +541,40 @@ def _can(nanos, frames):
 
 
 class TestHuLinkCanHook(unittest.TestCase):
-  def test_observe_decodes_0544_and_captures_0x140_template(self):
+  def test_observe_decodes_0544_and_captures_0x58b_template(self):
     hook = hl.HuLinkCanHook()
-    hook.step(_can(1, [(hl.NAVI_HU_ADDR, NAVI_LIMIT80, 0), (hl.YRS12_ADDR, REAL_140, 0),
-                       (hl.NAVI_HU_ADDR, NAVI_BASE, 130), (hl.YRS12_ADDR, bytes(8), 128)]), 10.0)
+    hook.step(_can(1, [(hl.NAVI_HU_ADDR, NAVI_LIMIT80, 0), (hl.LCA11_ADDR, REAL_58B, 0),
+                       (hl.NAVI_HU_ADDR, NAVI_BASE, 130), (hl.LCA11_ADDR, bytes(8), 128)]), 10.0)
     self.assertIsNotNone(hook.navi_hu)
     self.assertEqual(hook.navi_hu["SpeedLim_Nav_Clu"], 80)
     self.assertEqual(hook.navi_hu["countryCode"], 840)
     self.assertEqual((hook.navi_hu_ts, hook.navi_hu_frames), (10.0, 1))
-    self.assertEqual(hook.yrs12_template, REAL_140)
-    self.assertEqual((hook.yrs12_ts, hook.yrs12_frames), (10.0, 1))
+    self.assertEqual(hook.lca11_template, REAL_58B)
+    self.assertEqual((hook.lca11_ts, hook.lca11_frames), (10.0, 1))
     # flat frame list also accepted; latest 0x544 wins
     hook.observe([(hl.NAVI_HU_ADDR, NAVI_BASE, 0)], 11.0)
     self.assertEqual(hook.navi_hu["SpeedLim_Nav_Clu"], 0)
     self.assertEqual((hook.navi_hu_ts, hook.navi_hu_frames), (11.0, 2))
     snap = hook.snapshot()
     self.assertEqual(snap["navi_hu"]["SpeedLim_Nav_Clu"], 0)
-    self.assertEqual(snap["yrs12_frames"], 1)
+    self.assertEqual(snap["lca11_frames"], 1)
     self.assertFalse(snap["enabled"])
 
   def test_observe_ignores_non_bus0_bad_lengths_and_garbage(self):
     hook = hl.HuLinkCanHook()
     hook.observe(_can(1, [(hl.NAVI_HU_ADDR, NAVI_LIMIT80, 2), (hl.NAVI_HU_ADDR, NAVI_LIMIT80, 128),
-                          (hl.YRS12_ADDR, REAL_140, 130), (hl.NAVI_HU_ADDR, NAVI_LIMIT80[:7], 0),
-                          (hl.YRS12_ADDR, REAL_140[:7], 0)]), 1.0)
+                          (hl.LCA11_ADDR, REAL_58B, 130), (hl.NAVI_HU_ADDR, NAVI_LIMIT80[:7], 0),
+                          (hl.LCA11_ADDR, REAL_58B[:7], 0)]), 1.0)
     hook.observe([None, 42, "x", (1, 2)], 2.0)
     self.assertIsNone(hook.navi_hu)
-    self.assertIsNone(hook.yrs12_template)
-    self.assertEqual((hook.navi_hu_frames, hook.yrs12_frames), (0, 0))
+    self.assertIsNone(hook.lca11_template)
+    self.assertEqual((hook.navi_hu_frames, hook.lca11_frames), (0, 0))
 
   def test_sender_is_off_by_default_and_when_param_raises(self):
     sent = []
     params = _FakeParams(False)
     hook = hl.HuLinkCanHook(params, sent.append)
-    hook.step(_can(0, [(hl.YRS12_ADDR, REAL_140, 0)]), 0.0)
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0)
     for i in range(1, 50):
       hook.step(_can(0, []), i * 0.01)
     self.assertEqual(sent, [])
@@ -614,38 +583,38 @@ class TestHuLinkCanHook(unittest.TestCase):
     self.assertGreaterEqual(params.calls, 1)
 
     boom = hl.HuLinkCanHook(_BoomParams(), sent.append)
-    boom.step(_can(0, [(hl.YRS12_ADDR, REAL_140, 0)]), 0.0)
+    boom.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0)
     boom.step(_can(0, []), 2.0)
     self.assertEqual(sent, [])
     self.assertFalse(boom.enabled)
 
-  def test_sender_needs_a_fresh_real_0x140_template(self):
+  def test_sender_needs_a_fresh_real_0x58b_template(self):
     sent = []
     hook = hl.HuLinkCanHook(_FakeParams(True), sent.append)
     for i in range(100):
       hook.step(_can(0, []), i * 0.01)       # enabled but no template yet
     self.assertEqual(sent, [])
-    hook.step(_can(0, [(hl.YRS12_ADDR, REAL_140, 128)]), 1.0)  # TX echo / mirror is not a template
-    self.assertIsNone(hook.yrs12_template)
-    hook.step(_can(0, [(hl.YRS12_ADDR, REAL_140, 0)]), 1.0)    # real template -> starts sending
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 128)]), 1.0)  # TX echo / mirror is not a template
+    self.assertIsNone(hook.lca11_template)
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 1.0)    # real template -> starts sending
     self.assertEqual(len(sent), 1)
-    self.assertEqual(sent[0][0][0], hl.YRS12_ADDR)
-    # stale template (no real 0x140 for > TEMPLATE_TTL_S) stops the sender
+    self.assertEqual(sent[0][0][0], hl.LCA11_ADDR)
+    self.assertEqual(hl.decode_lca11_symbol(sent[0][0][1]), hl.LCA11_MAGIC)
+    # stale template (no real 0x58b for > TEMPLATE_TTL_S) stops the sender
     sent.clear()
     hook.step(_can(0, []), 1.0 + hl.TEMPLATE_TTL_S + 0.1)
     for i in range(20):
       hook.step(_can(0, []), 1.0 + hl.TEMPLATE_TTL_S + 0.11 + i * 0.01)
     self.assertEqual(sent, [])
-    # a new real frame restarts with the MAGIC sync symbol
-    hook.step(_can(0, [(hl.YRS12_ADDR, REAL_140, 0)]), 10.0)
+    # a new real frame restarts with the MAGIC preamble symbol
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 10.0)
     self.assertEqual(len(sent), 1)
-    f = sent[0][0][1]
-    self.assertEqual(hl.decode_band_g(round(hl.raw_to_g(f[0] | (f[1] << 8)), 3)), hl.BAND_MAGIC)
+    self.assertEqual(hl.decode_lca11_symbol(sent[0][0][1]), hl.LCA11_MAGIC)
 
-  def test_sender_transmits_band_message_rate_limited_on_0x140_bus0(self):
+  def test_sender_transmits_lca11_message_rate_limited_on_0x58b_bus0(self):
     sent = []
     hook = hl.HuLinkCanHook(_FakeParams(True), sent.append)
-    hook.step(_can(0, [(hl.YRS12_ADDR, REAL_140, 0)]), 0.0, value=42, status=7)
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0, value=42, status=7)
     self.assertEqual(len(sent), 1)                     # first MAGIC frame goes out immediately
     for _ in range(10):                                # same timestamp -> rate-limited, no burst
       hook.step(_can(0, []), 0.0)
@@ -656,57 +625,54 @@ class TestHuLinkCanHook(unittest.TestCase):
     hook.step(_can(0, []), 0.008)
     self.assertEqual(len(sent), 2)
 
-    # Simulate the card loop at the 8 ms send interval through one whole message (2 bursts of 25+63 frames).
+    # Simulate the card loop at the 8 ms send interval through one whole message (8 runs of 12 frames).
     sent.clear()
     hook = hl.HuLinkCanHook(_FakeParams(True), sent.append)
     times = []
     t = 0.0
-    step = hl.BAND_FRAME_INTERVAL_S
-    for n in range(250):
+    step = hl.LCA11_FRAME_INTERVAL_S
+    for n in range(200):
       before = len(sent)
-      hook.step(_can(0, [(hl.YRS12_ADDR, REAL_140, 0)]), t, value=42, status=7)  # real 0x140 keeps arriving
+      hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), t, value=42, status=7)  # real 0x58b keeps arriving
       self.assertLessEqual(len(sent) - before, 1, "at most one frame per card step")
       if len(sent) > before:
         times.append(t)
       t += step
-    one_burst = hl.BAND_SYNC_FRAMES + hl.BAND_DATA_FRAMES
-    self.assertEqual(len(sent), 2 * one_burst, f"expected one value+status message, got {len(sent)} frames")
+    one_message = 8 * hl.LCA11_RUN_FRAMES
+    self.assertEqual(len(sent), one_message, f"expected one value+status message, got {len(sent)} frames")
     for i in range(1, len(times)):
-      self.assertGreaterEqual(times[i] - times[i - 1], hl.BAND_FRAME_INTERVAL_S - 1e-9)
-    # the inter-burst gap is a real release gap
-    self.assertGreaterEqual(times[one_burst] - times[one_burst - 1], hl.BAND_GAP_S)
+      self.assertGreaterEqual(times[i] - times[i - 1], hl.LCA11_FRAME_INTERVAL_S - 1e-9)
 
     syms = []
     for entry in sent:
       self.assertEqual(len(entry), 1)
       addr, frame, bus = entry[0]
-      self.assertEqual((addr, bus), (hl.YRS12_ADDR, hl.YRS12_BUS))
+      self.assertEqual((addr, bus), (hl.LCA11_ADDR, hl.LCA11_BUS))
       self.assertEqual(len(frame), 8)
-      self.assertEqual(frame[7], hl.hyundai_checksum(frame[:7]))
-      self.assertEqual(frame[3:5], REAL_140[3:5])
-      raw = frame[0] | (frame[1] << 8)
-      self.assertIn(raw, set(hl.code_to_raw(k) for k in range(256)) | {hl.BAND_MAGIC_RAW})
-      syms.append(hl.decode_band_g(round(hl.raw_to_g(raw), 3)))
-    self.assertEqual(syms, [hl.BAND_MAGIC] * hl.BAND_SYNC_FRAMES + [42] * hl.BAND_DATA_FRAMES +
-                     [hl.BAND_MAGIC] * hl.BAND_SYNC_FRAMES + [7] * hl.BAND_DATA_FRAMES)
-    self.assertEqual([e[0][1][6] & 0x0F for e in sent[:16]], list(range(16)))  # counters +1 mod 16
+      self.assertEqual(frame[:7], REAL_58B[:7])
+      self.assertEqual(frame[0], hl.LCA11_BYTE0)
+      syms.append(hl.decode_lca11_symbol(frame))
+    self.assertEqual(syms, [hl.LCA11_MAGIC] * hl.LCA11_RUN_FRAMES + [2] * hl.LCA11_RUN_FRAMES +
+                     [5] * hl.LCA11_RUN_FRAMES + [0] * hl.LCA11_RUN_FRAMES +
+                     [hl.LCA11_MAGIC] * hl.LCA11_RUN_FRAMES + [hl.LCA11_MAGIC] * hl.LCA11_RUN_FRAMES +
+                     [0] * hl.LCA11_RUN_FRAMES + [0] * hl.LCA11_RUN_FRAMES)
+    self.assertEqual(hl.decode_lca11_message([e[0][1] for e in sent]), (42, 7))
     self.assertEqual(hook.sent, len(sent))
 
     # After the message the channel idles; the next message starts after the idle period with MAGIC again.
     n_before = len(sent)
-    t_idle = times[-1] + hl.BAND_GAP_S + hl.BAND_IDLE_S
+    t_idle = times[-1] + hl.LCA11_IDLE_S
     hook.step(_can(0, []), t_idle - 0.001)
     self.assertEqual(len(sent), n_before, "idle gap must hold the channel quiet")
     hook.step(_can(0, []), t_idle)
     self.assertEqual(len(sent), n_before + 1)
-    self.assertEqual(hl.decode_band_g(round(hl.raw_to_g(sent[-1][0][1][0] | (sent[-1][0][1][1] << 8)), 3)),
-                     hl.BAND_MAGIC)
+    self.assertEqual(hl.decode_lca11_symbol(sent[-1][0][1]), hl.LCA11_MAGIC)
 
-  def test_disable_mid_burst_stops_and_reenable_restarts_with_magic(self):
+  def test_disable_mid_message_stops_and_reenable_restarts_with_magic(self):
     sent = []
     params = _FakeParams(True)
     hook = hl.HuLinkCanHook(params, sent.append, param_refresh_s=0.0)
-    hook.step(_can(0, [(hl.YRS12_ADDR, REAL_140, 0)]), 0.0, value=42)
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0, value=42)
     for i in range(1, 10):
       hook.step(_can(0, []), i * 0.008)
     self.assertEqual(len(sent), 10)
@@ -717,59 +683,18 @@ class TestHuLinkCanHook(unittest.TestCase):
     params.enabled = True
     hook.step(_can(0, []), 0.2)
     self.assertEqual(len(sent), 11)
-    self.assertEqual(hl.decode_band_g(round(hl.raw_to_g(sent[-1][0][1][0] | (sent[-1][0][1][1] << 8)), 3)),
-                     hl.BAND_MAGIC)
+    self.assertEqual(hl.decode_lca11_symbol(sent[-1][0][1]), hl.LCA11_MAGIC)
 
-  def _drive_message(self, hook, sent, t, template, *, value=42, status=7):
-    """Step at the 8 ms send tick until one full value+status message is out; return the next tick time."""
-    need = len(sent) + 2 * (hl.BAND_SYNC_FRAMES + hl.BAND_DATA_FRAMES)
-    for _ in range(10000):
-      if len(sent) >= need:
-        break
-      hook.step(_can(0, [(hl.YRS12_ADDR, template, 0)]), t, value=value, status=status)
-      t += hl.BAND_FRAME_INTERVAL_S
-    self.assertEqual(len(sent), need)
-    return t
-
-  def test_tx_counter_resyncs_to_template_counter_at_every_message_start(self):
-    tmpl_f = REAL_140                            # real 0x140 frame, counter nibble 0xf -> first frame 0
-    tmpl_6 = bytes.fromhex("847f005c20000676")   # real 0x140 frame, counter nibble 6 -> first frame 7
-    tmpl_3 = bytes.fromhex("847f005c2000030f")   # real 0x140 frame, counter nibble 3 -> first frame 4
-    tmpl_5 = bytes.fromhex("847f005c200005b1")   # real 0x140 frame, counter nibble 5 -> first frame 6
-
-    def counters(frames):
-      return [f[6] & 0x0F for f in frames]
-
+  def test_sender_rebuilds_frames_from_each_fresh_template(self):
+    # byte 7 low 5 bits / bytes 0-6 follow the latest real 0x58b template frame
     sent = []
-    params = _FakeParams(True)
-    hook = hl.HuLinkCanHook(params, sent.append, param_refresh_s=0.0)
-
-    # Message 1: the first frame carries template nibble + 1, then +1 mod 16 across both bursts.
-    t = self._drive_message(hook, sent, 0.0, tmpl_f)
-    self.assertEqual(counters([e[0][1] for e in sent]), [i & 0x0F for i in range(len(sent))])
-
-    # Message 2 after the idle gap with a different real template counter: re-synced to the template, not free-run.
-    t = self._drive_message(hook, sent, t - hl.BAND_FRAME_INTERVAL_S + hl.BAND_GAP_S + hl.BAND_IDLE_S + 0.001, tmpl_6)
-    msg2 = sent[-2 * (hl.BAND_SYNC_FRAMES + hl.BAND_DATA_FRAMES):]
-    self.assertEqual(counters([e[0][1] for e in msg2]), [((7 + i) & 0x0F) for i in range(len(msg2))])
-
-    # OFF/ON toggle: the restarted message re-syncs to the template observed while OFF (nibble 3 -> first frame 4).
-    n_before = len(sent)
-    params.enabled = False
-    hook.step(_can(0, [(hl.YRS12_ADDR, tmpl_3, 0)]), t)
-    self.assertEqual(len(sent), n_before, "OFF must not transmit")
-    params.enabled = True
-    t = self._drive_message(hook, sent, t + hl.BAND_FRAME_INTERVAL_S, tmpl_3)
-    msg3 = sent[n_before:]
-    self.assertEqual(counters([e[0][1] for e in msg3]), [((4 + i) & 0x0F) for i in range(len(msg3))])
-
-    # Stale-template restart: once the TTL expires the next fresh template re-syncs (nibble 5 -> first frame 6).
-    t_last = t - hl.BAND_FRAME_INTERVAL_S
-    hook.step(_can(0, []), t_last + hl.TEMPLATE_TTL_S + 0.1)
-    n_before = len(sent)
-    t = self._drive_message(hook, sent, t_last + hl.TEMPLATE_TTL_S + 0.2, tmpl_5)
-    msg4 = sent[n_before:]
-    self.assertEqual(counters([e[0][1] for e in msg4]), [((6 + i) & 0x0F) for i in range(len(msg4))])
+    hook = hl.HuLinkCanHook(_FakeParams(True), sent.append, param_refresh_s=0.0)
+    t0 = bytes.fromhex("1100000000000000")
+    t1 = bytes.fromhex("110000000000001f")
+    hook.step(_can(0, [(hl.LCA11_ADDR, t0, 0)]), 0.0, value=1, status=1)
+    self.assertEqual(sent[-1][0][1].hex(), "11000000000000e0")   # MAGIC symbol 7 on t0
+    hook.step(_can(0, [(hl.LCA11_ADDR, t1, 0)]), 0.008)
+    self.assertEqual(sent[-1][0][1].hex(), "11000000000000ff")   # (0x1f) | (7 << 5)
 
   def test_can_send_error_is_contained(self):
     calls = []
@@ -779,14 +704,14 @@ class TestHuLinkCanHook(unittest.TestCase):
       raise RuntimeError("sendcan broke")
 
     hook = hl.HuLinkCanHook(_FakeParams(True), boom)
-    hook.step(_can(0, [(hl.YRS12_ADDR, REAL_140, 0)]), 0.0)
+    hook.step(_can(0, [(hl.LCA11_ADDR, REAL_58B, 0)]), 0.0)
     self.assertEqual(len(calls), 1)
     self.assertEqual(hook.sent, 0)
     self.assertIn("RuntimeError", hook.last_err)
     # recover on a later send after the idle pause
     sent = []
     hook.can_send = sent.append
-    hook.step(_can(0, []), hl.BAND_IDLE_S + 0.1)
+    hook.step(_can(0, []), hl.LCA11_IDLE_S + 0.1)
     self.assertEqual(len(sent), 1)
     self.assertIsNone(hook.last_err)
 
@@ -804,7 +729,7 @@ class TestHuLinkCardWiring(unittest.TestCase):
     self.assertRegex(src, r"self\.hu_link_hook\.step\(can_list, now_nanos / 1e9, value=speed_code\(CS\.vEgo\),")
 
   def test_hook_sendcan_event_carries_valid_cs_can_valid(self):
-    # The hook's 0x140 TX must carry the same valid=CS.canValid flag as the production TX path (controls_update).
+    # The hook's 0x58b TX must carry the same valid=CS.canValid flag as the production TX path (controls_update).
     src = self.card_src
     self.assertIn("def _send_hu_link_can(self, msgs: list[CanData]) -> None:", src)
     self.assertIn("can_list_to_can_capnp(msgs, msgtype='sendcan', valid=self._hu_link_can_valid)", src)
