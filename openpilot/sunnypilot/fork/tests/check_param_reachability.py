@@ -58,6 +58,8 @@ FORK_KEY_PREFIXES = ("HyundaiFca11", "HyundaiGasInterceptor", "DriveModePersonal
                      "MinGapBrakeFloor",     # 2026-11-19: low-speed minimum-gap brake floor (fork/min_gap_floor.py) - a whole
                                              #          key outside every prefix; a stale libparams_c.so must fail this guard
                      "AdaptiveFollowDistance",  # same class of miss (a fork key outside every Hyundai* prefix), covered now
+                     "SpeedLimitSoftCap",    # 2026-12-30: soft speed cap (fork/soft_speed_cap.py) - a whole key outside every
+                                             #          prefix; with a stale libparams_c.so it is off without a word
                      "ConfidenceMeter",      # 3X confidence dot (2026-11-20): a whole key outside every prefix. The UI
                                              #          builds Settings > Display at startup and reads it there, so a
                                              #          stale libparams_c.so raises UnknownKeyName and the UI cannot start;

@@ -1,11 +1,13 @@
 """
-Tests for the fork's lead closing-speed filter (sunnypilot/fork/lead_closing.py) and for the NoCloseOnLead invariant
+Tests for the fork's lead closing-speed filter (sunnypilot/fork/lead_closing.py) and for the NoCloseOnLead rules
 through the REAL LongitudinalPlanner.update path (MPC, cruise, e2e gate, AccelBoost, min(), cap).
 
 Owner complaints (2026-11-04): #3 "accelerating towards a car for no reason ... must NEVER happen" and #4 "gas flutter".
 Measured mechanism (lane D, routes 189-194): the cap read the raw per-frame vEgo - vLead of a vision-only lead, which
 reads "matched / opening" while the gap shrinks at range, and jitters 0.4-0.7 m/s per frame across the cap's ramp.
 """
+from unittest import mock
+
 import numpy as np
 
 from openpilot.cereal import log
@@ -15,6 +17,7 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.modeld.constants import ModelConstants
 import openpilot.selfdrive.controls.lib.longitudinal_planner as lp
 from openpilot.sunnypilot.fork import no_close as nc
+from openpilot.sunnypilot.fork.adaptive_follow import AdaptiveFollow
 
 T = np.array(ModelConstants.T_IDXS)
 DT = 0.05
@@ -132,19 +135,70 @@ class TestNoCloseInvariantPlanner(OpenpilotTestCase):
   a 0.25/0.6 m/s band)."""
 
   def test_no_throttle_while_the_gap_shrinks_and_vrel_reads_matched(self):
-    """Complaint 3 (194 t=329-336, 193 t=297-302): cruising below set speed, a lead far ahead, the gap shrinking ~1 m/s
-    while the vision vRel reads 0..+0.3. The MPC chases the gap; the published ask must not stay positive."""
-    for v_ego, d0 in ((12., 45.), (17., 80.), (25., 95.)):
+    """Complaint 3 (194 t=329-336, 193 t=297-302): cruising below set speed, a lead far ahead, the gap shrinking fast (up to
+    3.8 m/s there) while the vision vRel reads 0..+0.3. The MPC chases the gap; the published ask must not stay positive."""
+    for v_ego, d0 in ((12., 60.), (17., 80.), (25., 95.)):
       with self.subTest(v_ego=v_ego, d0=d0):
         p = make_planner()
-        out = drive(p, 120, v_ego, d0, -1.0, lambda i: 0.3 if i % 2 else 0.0)
+        out = drive(p, 120, v_ego, d0, -2.5, lambda i: 0.3 if i % 2 else 0.0)
+        self.assertGreater(p._log_pre_cap, 0.1)   # the plan itself does ask for throttle (premise check)
         self.assertLessEqual(out[60:].max(), 1e-6, f'positive ask while closing: max {out[60:].max():.3f}')
 
-  def test_matched_lead_gets_no_throttle_at_speed(self):
-    """'Never faster than the lead': with the gap constant and the lead matched, a gap-chasing ask is not published."""
+  def test_a_wide_gap_is_closed_gently(self):
+    """Leads 3 s and more ahead, matched or closed on at 1 m/s (owner, 2026-12-30): throttle, but never above 0.4, whatever the plan
+    asks for."""
+    for v_ego, d0 in ((17., 80.), (20., 90.), (25., 95.)):
+      for gap_rate in (0., -1.):
+        with self.subTest(v_ego=v_ego, d0=d0, gap_rate=gap_rate):
+          p = make_planner()
+          out = drive(p, 120, v_ego, d0, gap_rate, lambda i: 0.3 if i % 2 else 0.0, desired=1.0)
+          self.assertGreater(p._log_pre_cap, 0.6)
+          self.assertGreater(out[60:].min(), 0.1)
+          self.assertLessEqual(out.max(), 0.4 + 1e-6)
+
+  def test_a_wide_gap_to_a_lead_that_slows_is_not_closed(self):
+    """17 routes: the ask went from throttle to a brake request within a second 75 times without this, against 32 times with the strict
+    rule alone and 42 with it."""
+    for a_lead, want in ((0., 0.4), (-0.35, 0.)):
+      with self.subTest(a_lead=a_lead):
+        p = make_planner()
+        for _ in range(60):
+          sm = planner_sm(17., 1.0, 80., 0.)
+          sm['radarState'].leadOne.aLeadK = a_lead
+          p.update(sm)
+        self.assertGreater(p._log_pre_cap, 0.3)   # the plan itself does ask for throttle (premise check)
+        self.assertAlmostEqual(float(p.output_a_target), want, places=6)
+
+  def test_matched_lead_inside_the_gap_gets_no_throttle(self):
+    """'Never faster than the lead' from 1.5 s on, also for a planner that wants to be nearer than that."""
     p = make_planner()
-    out = drive(p, 80, 17., 70., 0., lambda i: 0.)
+    with mock.patch.object(lp.LongitudinalPlannerSP, 'get_effective_t_follow', lambda self, sm, v_ego: 0.6):
+      out = drive(p, 80, 17., 1.45 * 17., 0., lambda i: 0.)
+    self.assertGreater(p._log_pre_cap, 0.1)       # premise check
     self.assertLessEqual(out[20:].max(), 1e-6)
+
+  def test_closed_loop_the_car_settles_near_1_5_s(self):
+    """Route 20c, I-65: set to 80, 2.8 s behind a car doing 63.5 mph. The car (a point mass that delivers what is asked) closes the gap
+    without ever getting nearer than 1.5 s and without a brake request the friction brake would answer (-0.5); with the strict rule
+    alone it stays where it was."""
+    end = {}
+    for gap_accel in (0.4, 0.):
+      with mock.patch.object(nc, 'GAP_ACCEL', gap_accel):
+        p = make_planner(v0=28.4)
+        p.adaptive_follow = AdaptiveFollow(False, params=FakeParams())   # the car's 1.5 s target
+        v, d, gaps, asks = 28.4, 2.8 * 28.4, [], []
+        for _ in range(1200):
+          p.update(planner_sm(v, 1.0, d, 28.4 - v, v_cruise_kph=128.))
+          asks.append(float(p.output_a_target))
+          v += asks[-1] * DT
+          d += (28.4 - v) * DT
+          gaps.append(d / v)
+      end[gap_accel] = gaps[-1]
+      self.assertGreaterEqual(min(gaps), 1.5)
+      self.assertGreater(min(asks), -0.5)
+      self.assertLessEqual(max(asks), 0.4 + 1e-6)
+    self.assertLess(end[0.4], 1.8)
+    self.assertGreater(end[0.], 2.7)
 
   def test_pulling_away_lead_is_followed_without_flutter(self):
     """Complaint 4 (194 t=429-431): a lead pulling away at 1.0 m/s, vision vRel noise 0.7 m/s. The old cap zeroed the

@@ -187,10 +187,22 @@ class TestPlannerFillsTheChain(OpenpilotTestCase):
     return p, rows
 
   def test_the_cap_chain_reproduces_on_a_closing_lead(self):
-    p, rows = self._run(120, 17., 80., -1.0, lambda i: 0.3 if i % 2 else 0.0)
+    p, rows = self._run(120, 17., 80., -2.5, lambda i: 0.3 if i % 2 else 0.0)
     engaged = [nc for _, nc in rows if nc.applies]
-    self.assertTrue(engaged, 'the cap never applied on a 1 m/s closing lead')
-    self.assertTrue(any(nc.factor < 0.5 for nc in engaged), 'the factor never dropped on a 1 m/s closing lead')
+    self.assertTrue(engaged, 'the cap never applied on a 2.5 m/s closing lead')
+    self.assertTrue(any(nc.factor < 0.5 for nc in engaged), 'the factor never dropped on a 2.5 m/s closing lead')
+    self._check_chain(rows)
+
+  def test_the_cap_chain_reproduces_while_a_wide_gap_is_closed(self):
+    """The gentle rule (2026-12-30) is in `factor` too, so a review still gets the ask from the log alone. It shows as a factor above
+    rawFactor, the strict rule's own for the frame."""
+    _, rows = self._run(120, 17., 80., -1.0, lambda i: 0.3 if i % 2 else 0.0, desired=1.0)
+    closing = [nc for _, nc in rows[60:]]
+    self.assertTrue(all(nc.rawFactor == 0. and 0.2 < nc.factor < 0.8 for nc in closing))
+    self.assertTrue(all(0.38 < nc.postCapAccel < 0.4 + 1e-6 for nc in closing))
+    self._check_chain(rows)
+
+  def _check_chain(self, rows):
     for ask, nc in rows:
       self.assertTrue(0. <= nc.factor <= 1.)
       self.assertEqual(nc.leadPresent, True)

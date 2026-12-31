@@ -332,7 +332,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     {"AdaptiveFollowDistance", {PERSISTENT | BACKUP, BOOL, "1"}},  // fork: sunnypilot/fork/adaptive_follow.py
     {"PlannerEarlierBraking", {PERSISTENT | BACKUP, BOOL, "1"}},  // fork: sunnypilot/fork/planner_earlier.py (default ON for this car)
-    {"NoCloseOnLead", {PERSISTENT | BACKUP, BOOL, "1"}},  // fork: sunnypilot/fork/no_close.py (never accelerate toward a lead)
+    {"NoCloseOnLead", {PERSISTENT | BACKUP, BOOL, "1"}},  // fork: sunnypilot/fork/no_close.py (never race toward a lead: gently, and only to a 1.5 s gap)
     {"StopApproachCommit", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork (17c): sunnypilot/fork/stop_commit.py (default OFF)
     {"MinGapBrakeFloor", {PERSISTENT | BACKUP, BOOL, "0"}},  // fork: sunnypilot/fork/min_gap_floor.py (low-speed minimum-gap brake floor, default OFF)
     {"BlindSpot", {PERSISTENT | BACKUP, BOOL, "0"}},
@@ -372,9 +372,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // Speed Limit
     {"SpeedLimitMode", {PERSISTENT | BACKUP, INT, "1"}},
-    {"SpeedLimitOffsetType", {PERSISTENT | BACKUP, INT, "0"}},
+    {"SpeedLimitOffsetType", {PERSISTENT | BACKUP, INT, "1"}},  // fork: fixed, with the 10 below what the soft speed cap adds (upstream: 0, none)
     {"SpeedLimitPolicy", {PERSISTENT | BACKUP, INT, "3"}},
-    {"SpeedLimitValueOffset", {PERSISTENT | BACKUP, INT, "0"}},
+    {"SpeedLimitSoftCap", {PERSISTENT | BACKUP, BOOL, "1"}},  // fork: sunnypilot/fork/soft_speed_cap.py (set speed, at most limit + offset)
+    {"SpeedLimitValueOffset", {PERSISTENT | BACKUP, INT, "10"}},  // fork: 10 mph or 10 km/h (upstream: 0)
 
     // Smart Cruise Control
     {"MapTargetVelocities", {CLEAR_ON_ONROAD_TRANSITION, STRING}},

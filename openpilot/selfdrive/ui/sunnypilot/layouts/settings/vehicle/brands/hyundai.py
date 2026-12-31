@@ -74,7 +74,7 @@ class HyundaiSettings(BrandSettings):
     # Following and stopping are longitudinal behaviours, not Hyundai-specific switches.
     self.follow_header = _section(tr("Following and stopping"))
     self._elastic_desc = tr("Keeps one following gap at every personality, shrinking a little at highway speed.")
-    self._no_close_desc = tr("Never speeds up to close on a car it can already see; it holds or coasts instead.")
+    self._no_close_desc = tr("Never races up to a car it can see. More than 1.5 seconds behind it, it closes the gap gently; nearer, it holds or coasts.")
     self._stop_desc = tr("On an empty-road stop, commits to the stop point the car's own plan already chose instead of creeping past it.")
     self.elastic_follow_toggle = toggle_item_sp(tr("Single Follow Gap"), self._elastic_desc,
                                                  param="AdaptiveFollowDistance", callback=self._on_toggle_changed)

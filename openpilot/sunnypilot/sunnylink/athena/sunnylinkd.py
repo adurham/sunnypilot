@@ -95,6 +95,7 @@ BLOCKED_PARAMS = {
   "MinGapBrakeFloor",
   "NoCloseOnLead",
   "PlannerEarlierBraking",
+  "SpeedLimitSoftCap",
   "StopApproachCommit",
 }
 

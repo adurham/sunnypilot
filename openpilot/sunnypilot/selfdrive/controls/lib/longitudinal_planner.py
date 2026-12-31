@@ -19,6 +19,7 @@ from openpilot.sunnypilot.fork.adaptive_follow import AdaptiveFollow, is_throttl
 from openpilot.sunnypilot.fork.planner_earlier import PlannerEarlierBraking
 from openpilot.sunnypilot.fork.scc import ForkSmartCruiseControl
 from openpilot.sunnypilot.fork.setspeed_ease import SetSpeedEase, law_reference_speed
+from openpilot.sunnypilot.fork.soft_speed_cap import SoftSpeedCap
 from openpilot.sunnypilot.fork.standstill_launch import StandstillBlinkerHold
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
@@ -48,6 +49,7 @@ class LongitudinalPlannerSP:
     self.adaptive_follow = AdaptiveFollow(is_throttle_only(CP, CP_SP))
     self.planner_earlier = PlannerEarlierBraking()  # fork: optional earlier lead/stop-approach braking
     self.setspeed_ease = SetSpeedEase()  # fork: gentler, personality-dependent chase of a raised target
+    self.soft_speed_cap = SoftSpeedCap()  # fork: the posted limit + offset, under the set speed, for every source
 
     self.output_v_target = 0.
     self.output_a_target = 0.
@@ -106,20 +108,25 @@ class LongitudinalPlannerSP:
     long_enabled = sm['carControl'].enabled
     long_override = sm['carControl'].cruiseControl.override
 
-    # Smart Cruise Control (evaluate the merge gate first so SCC-V can be excluded during a merge window)
-    merging = self.setspeed_ease.merge_state(sm, v_cruise, CS.vEgo)
-    self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise, merging)
-
-    # Speed Limit Resolver
+    # Speed Limit Resolver (fork: before Smart Cruise Control, which gets the capped speed)
     self.resolver.update(v_ego, sm)
+
+    # fork: the drive's speed from here on, the set speed or the posted limit + offset, whichever is lower (fork/soft_speed_cap.py).
+    # v_cruise stays the set speed itself: the ease reads the driver's presses from it
+    v_cruise_soft = self.soft_speed_cap.update(v_cruise, self.resolver.speed_limit_final_last, self.resolver.speed_limit_valid)
+
+    # Smart Cruise Control (evaluate the merge gate first so SCC-V can be excluded during a merge window)
+    merging = self.setspeed_ease.merge_state(sm, v_cruise_soft, CS.vEgo)
+    self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise_soft, merging)
 
     # Speed Limit Assist
     has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
 
+    # fork: with the capped speed in the min(), no source gets past it. Where it binds, the source reads `cruise`
     targets = {
-      LongitudinalPlanSource.cruise: (v_cruise, a_ego),
+      LongitudinalPlanSource.cruise: (v_cruise_soft, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),

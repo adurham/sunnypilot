@@ -8,13 +8,16 @@ from collections.abc import Callable
 from enum import IntEnum
 
 import raylib_nb as rl
+from openpilot.common.params import UnknownKeyName
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.speed_limit_policy import SpeedLimitPolicyLayout
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.sunnypilot.fork.soft_speed_cap import PARAM as SOFT_CAP_PARAM
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType as SpeedLimitOffsetType
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.widgets import get_highlighted_description
-from openpilot.system.ui.sunnypilot.widgets.list_view import multiple_button_item_sp, option_item_sp, simple_button_item_sp, LineSeparatorSP
+from openpilot.system.ui.sunnypilot.widgets.list_view import multiple_button_item_sp, option_item_sp, simple_button_item_sp, toggle_item_sp, \
+  LineSeparatorSP
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.network import NavButton
 from openpilot.system.ui.widgets.scroller_tici import Scroller
@@ -86,15 +89,41 @@ class SpeedLimitSettingsLayout(Widget):
       label_callback=self._get_offset_label,
     )
 
+    # fork: fork/soft_speed_cap.py. No param= on the row: a libparams that predates the key would raise here and take the UI down
+    self._soft_cap = toggle_item_sp(
+      title=lambda: tr("Soft Speed Cap"),
+      description=lambda: tr("Drives no faster than the speed limit plus the offset above, even when the set speed is higher. " +
+                             "The set speed stays the maximum. Where no speed limit is known, only the set speed counts. " +
+                             "Works with every Speed Limit setting above, Off included."),
+      initial_state=self._read_soft_cap(),
+      callback=self._on_soft_cap,
+    )
+
     items = [
       self._speed_limit_mode,
       LineSeparatorSP(40),
       self._source_button,
       LineSeparatorSP(40),
       self._speed_limit_offset_type,
-      self._speed_limit_value_offset
+      self._speed_limit_value_offset,
+      LineSeparatorSP(40),
+      self._soft_cap,
     ]
     return items
+
+  @staticmethod
+  def _read_soft_cap() -> bool:
+    try:
+      return ui_state.params.get_bool(SOFT_CAP_PARAM)
+    except UnknownKeyName:
+      return False
+
+  @staticmethod
+  def _on_soft_cap(state: bool):
+    try:
+      ui_state.params.put_bool(SOFT_CAP_PARAM, state)
+    except UnknownKeyName:
+      pass
 
   def _set_current_panel(self, panel: PanelType):
     self._current_panel = panel
@@ -156,6 +185,9 @@ class SpeedLimitSettingsLayout(Widget):
 
     offset_type = ui_state.params.get("SpeedLimitOffsetType", return_default=True)
     self._speed_limit_value_offset.set_visible(offset_type != int(SpeedLimitOffsetType.off))
+
+    # whatever the Speed Limit mode; it only needs openpilot (or ICBM) to set the speed
+    self._soft_cap.action_item.set_enabled(ui_state.has_longitudinal_control or ui_state.has_icbm)
 
   def _render(self, rect):
     if self._current_panel == PanelType.POLICY:
