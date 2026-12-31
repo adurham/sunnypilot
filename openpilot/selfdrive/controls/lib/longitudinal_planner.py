@@ -176,8 +176,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.lead_forecast = lead_forecast_enabled()
     cloudlog.info(f"fork: lead forecast MPC path {'ON (/data/lead_forecast_on)' if self.lead_forecast else 'OFF (default)'}")
     self.stop_commit = StopCommit()  # fork (17c): no-lead stop-approach commitment, param-gated (default OFF)
-    # fork: never accelerate toward a lead (fork/no_close.py, param NoCloseOnLead). Owner 2026-11-01: the car must
-    # not speed up to reach the follow gap on a car it can already see.
+    # fork: never race toward a lead (fork/no_close.py, param NoCloseOnLead). Owner 2026-11-01: the car must not speed up to
+    # reach the follow gap on a car it can already see; 2026-12-30: gently, while the gap is wider than 1.5 s.
     self.no_close = NoCloseCap()
     # fork: low-speed minimum-gap brake floor (fork/min_gap_floor.py, param MinGapBrakeFloor, default OFF). Keys on the
     # GAP alone, so a vision lead-speed failure cannot disarm it. CP_SP goes in for its dependency gate: the floor arms
@@ -415,11 +415,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self._log_pre_cap = float(output_a_target)        # fork (2026-11-19): log-only, pre-cap candidate
     self._log_pre_cap_src = int(self.mpc.source)      # fork (2026-11-19): log-only, which candidate won
-    # fork: last-stage cap - no positive ask while the gap to the lead is not growing (fork/no_close.py). After the min()
-    # so no candidate can raise it back; dRel/vRel feed its closing-speed filter (fork/lead_closing.py).
+    # fork: last-stage cap - no positive ask while the gap to the lead is not growing, a gentle one beyond 1.5 s
+    # (fork/no_close.py). After the min() so no candidate can raise it back; dRel/vRel feed its closing-speed filter
+    # (fork/lead_closing.py), aLeadK stops the gentle one while the lead slows.
     _lead = sm['radarState'].leadOne
     output_a_target = self.no_close.update(output_a_target, v_ego, bool(_lead.present), float(_lead.vLead),
-                                           float(_lead.dRel), float(_lead.vRel))
+                                           float(_lead.dRel), float(_lead.vRel), float(_lead.aLeadK))
     self._log_lead_present = bool(_lead.present)      # fork (2026-11-19): log-only
     # fork (2026-11-19): log-only, the ask the cap returned (custom.capnp postCapAccel) -- taken BEFORE every later stage
     # (any optional post-cap stage, the standstill-launch hold, the ACCEL_MIN/MAX clip), so it is NOT
@@ -462,6 +463,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                               output_a_target_e2e < _ls_e2e_pre_commit, not reset_state)
     self.launch_style.log_mpc = output_a_target_mpc     # log-only (longitudinalPlanSP.launchStyle), values computed above
     self.launch_style.log_cruise = self.a_cruise
+    # fork: the cruise law has the last word too. It is in the min() above; here it holds for every stage behind that, so nothing
+    # can ask for more than the set speed or the soft cap allows (fork/soft_speed_cap.py)
+    output_a_target = min(output_a_target, self.a_cruise)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0

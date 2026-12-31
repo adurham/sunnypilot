@@ -199,6 +199,13 @@ sections:
         key: SpeedLimitOffsetType
         op: '>'
         value: 0
+    - key: SpeedLimitSoftCap
+      widget: toggle
+      blocked: true
+      title: Soft Speed Cap
+      description: Drives no faster than the speed limit plus the offset above, even when the set speed is higher. The set speed
+        stays the maximum. Where no speed limit is known, only the set speed counts. Works with every Speed Limit setting above,
+        Off included.
 - id: smart_cruise
   title: Smart Cruise Control
   description: ''

@@ -31,7 +31,7 @@ A new one has to be added there; `test_sunnylinkd.py` fails until it is, if it i
 `PARAM`. Restoring a sunnylink backup still writes them, parked only.
 
 Scope: every fork-owned key the Hyundai vehicle page can show or the car stores, plus the three
-longitudinal rail switches that share that page. (`OffloadMode` is gone: the Mac offload path was dropped 2026-12-21,
+longitudinal rail switches that share that page, and `SpeedLimitSoftCap` (Cruise > Speed Limit). (`OffloadMode` is gone: the Mac offload path was dropped 2026-12-21,
 FORK.md row 56.)
 
 ## The model
@@ -74,6 +74,7 @@ this car.
 |---|---|---|---|
 | `LongitudinalPersonality` (the drive mode picks it, `DriveModePersonality`) | standard in NORMAL | the launch: ramp, brake release, take-off curve, pedal ceiling (rows 65, 158, 173, 203). Relaxed and aggressive have the same ramp and release, and upstream's take-off | any other personality or drive mode |
 | `CustomAccIncrementsEnabled` + `CustomAccShortPressIncrement` | on, 5 mph | with a short press above 1 the car eases into the set speed: a gentle climb to it (after a press, an engage or a car ahead leaving), a coast down one step (rows 29, 182) | short press 1, or the increments off |
+| `SpeedLimitOffsetType` + `SpeedLimitValueOffset`, `SpeedLimitPolicy` | fixed, 5 mph, to be 10 with the soft speed cap; the car's sign first, then the map | the soft speed cap is the limit they give (`SpeedLimitSoftCap`, row 230). After a settings reset: fixed, 10 (the fork's default since 2026-12-30, upstream none) | `SpeedLimitSoftCap` off |
 | `LaneTurnDesire` + `LaneTurnValue` | on, 20 mph | the turn request waits until the car drives and plans no stop (row 168) | `LaneTurnDesire` off: no turn request at all |
 | Models > Big Model (`ModelManager_ActiveBundleChestnut`) | "On the phone", taken over from `JetlinkLink` = 2 at the first start | that entry: the large model runs on an iPhone on the AUX port, the small one drives until it takes over (rows 148, 226). `JetlinkLink` follows the pick; a value set by hand lasts a second | any other big model, or Default |
 | none: upstream's `StopHold` | always on | a held stop is released on a real launch only, and with a blinker on only on the driver's gas (rows 133, 160, 167) | - |
@@ -134,7 +135,8 @@ Read sites are the deployed build `744a2de4` (`dev`, 2026-11-07) for `opendbc/..
 | `DriveModePersonality` | BOOL `"0"` | Drive Mode Personality | `fork/drive_mode_personality.py:37`; `selfdrived.py:150,292,676` | ECO→relaxed, NORMAL→standard, SPORT→aggressive; N/N-Custom blocks openpilot longitudinal; lateral untouched | **live** (selfdrived params thread, 0.1 s) | never | genuine live switch |
 | `HyundaiLongitudinalTuning` | INT `"0"` | Stock Acceleration Tuning (Stock only) | `initialize_params:121` → `opendbc/sunnypilot/car/interfaces.py:253` | `CP.longitudinalActuatorDelay` via the tuning config; the tuned accel is published but never sent on a pedal car | next ignition | pedal armed (`scc_long` False; this car's DEFAULT delay is already 0.50 s) | **dead as configured** on this car; not dead code |
 | `AdaptiveFollowDistance` | BOOL **`"1"`** | Single Follow Gap | `fork/adaptive_follow.py:38,143`; planner `:38` | one continuous follow gap for every personality (1.45 s town → ~1.19 s at 72 mph) | next ignition / planner start | never | genuine rail switch; **default is 1, not 0** |
-| `NoCloseOnLead` | BOOL **`"1"`** | Don't Speed Up To A Lead | `fork/no_close.py:54,129`; planner `:136` | caps a positive ask while the gap is closing; only removes acceleration | next ignition / planner start | never | genuine rail switch; **default is 1, not 0** |
+| `NoCloseOnLead` | BOOL **`"1"`** | Don't Speed Up To A Lead | `fork/no_close.py`; planner `:181,422` | no throttle toward a lead at or inside a 1.5 s gap, at most a gentle 0.4 m/s² further back (FORK.md row 229); only removes acceleration | next ignition / planner start | never | genuine rail switch; **default is 1, not 0** |
+| `SpeedLimitSoftCap` | BOOL **`"1"`** | Cruise > Speed Limit: Soft Speed Cap | `fork/soft_speed_cap.py`; `LongitudinalPlannerSP.update_targets` and the end of `LongitudinalPlanner.update` | nothing in the drive goes for more than the set speed or the posted limit plus the Speed Limit Offset, whichever is lower (FORK.md row 230); only ever lowers | **live**, within 3 s | no limit posted. Not with Speed Limit set to Off: it has no other switch | owner feature 2026-12-30; needs a `libparams_c.so` that knows the key |
 | `StopApproachCommit` | BOOL `"0"` | Commit To The Stop | `fork/stop_commit.py:64,205`; planner `:135` | deepens the final e2e candidate toward the model's own stop point; only ever deepens | next ignition / planner start | never | genuine rail switch; ON on the car |
 
 ### Does anything actually read it? Any dead keys?
